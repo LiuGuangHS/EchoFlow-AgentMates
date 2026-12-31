@@ -738,7 +738,7 @@ export async function handleSkillsApi(
         })
         if (scope.mobile) {
           // The command loader follows aliases. Match the entry check used by mobile detail.
-          const visible = []
+          const visible: typeof mentions.skills = []
           for (const skill of mentions.skills) {
             if (skill.path && skill.source !== 'bundled' && !await skillEntryFile(skill.path, scope.mobile)) continue
             visible.push(skill)

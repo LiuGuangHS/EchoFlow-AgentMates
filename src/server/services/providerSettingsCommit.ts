@@ -122,7 +122,12 @@ export async function recoverProviderSettings(root: string): Promise<void> {
       throw ApiError.conflict('Provider index changed during recovery. Preserve the pending update for inspection.')
     }
     const recover = async () => {
-      const changes = []
+      const changes: Array<{
+        filePath: string
+        identity: string | undefined
+        data: Buffer
+        before: Buffer | undefined
+      }> = []
       let published = true
       for (const key of ['managed', 'user'] as const) {
         const saved = receipt[key]

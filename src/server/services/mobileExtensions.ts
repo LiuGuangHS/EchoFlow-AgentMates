@@ -70,7 +70,7 @@ export async function readMobilePlugins(scope: MobileExtensionScope): Promise<
   }
   const state = await loadInstalledPluginsForProject(cwd, installed)
   for (const key of ['enabled', 'disabled'] as const) {
-    const visible = []
+    const visible: PluginLoadResult[typeof key] = []
     for (const plugin of state[key]) {
       if (await scope.readPath(plugin.path)) visible.push(plugin)
     }

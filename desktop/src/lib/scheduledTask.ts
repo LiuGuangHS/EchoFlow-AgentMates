@@ -81,7 +81,7 @@ export function parseScheduledTaskResult(
   if (result.kind === 'scheduled_task_list' && Array.isArray(result.tasks)) {
     const { totalCount } = result
     if (totalCount !== undefined && (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0)) return null
-    const tasks = []
+    const tasks: Record<string, unknown>[] = []
     for (const task of result.tasks) {
       const entry = readTaskSummary(task, allowMissingCron)
       if (!entry || (entry.promptPreview !== undefined && typeof entry.promptPreview !== 'string')) return null
