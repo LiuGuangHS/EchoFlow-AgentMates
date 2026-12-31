@@ -85,7 +85,7 @@ test.each([
     } else {
       release.resolve()
     }
-    expect(await nextTurn).toEqual(expected)
+    expect(await nextTurn).toEqual([...expected])
     expect(policy).toHaveBeenCalled()
   } finally {
     release.resolve()
