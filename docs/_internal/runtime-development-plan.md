@@ -21,6 +21,8 @@ order: 14
 
 ### 发版前先处理的事项
 
+2026-12-31 已合入分工程类型迁移、Electron 宿主切换和升级检查路由。集成负责人从[项目交接 G54](project-handoff.md#已核对的基线)取实测提交和后续差异。发布负责人按实际桌面标签及上一稳定版核对安装升级。内置 Agent 仍由用户主动选择，首批纯文本入口保持空工具表。受控读取按 H01、T01、T02 的顺序另验。
+
 | 顺序与负责人 | 可立即执行的工作 | 交付判据 |
 | --- | --- | --- |
 | 1 · 工程门禁 | `cec2e48dd` 已将根目录和 `adapters/` 的冻结安装接入 [PR Quality](../../.github/workflows/pr-quality.yml)，保留[缺根依赖的重现用例](../../scripts/pr/pr-quality-workflow.test.ts)。改依赖或准备步骤时复验 QQ 真实入口 | 只装适配器时子进程缺 `lodash-es/memoize.js`，补齐后[原用例](../../adapters/qq/__tests__/connection-state.test.ts)与[主线检查](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52381316033)通过。保留收到 ready 才在线、退出只停一次的断言 |
