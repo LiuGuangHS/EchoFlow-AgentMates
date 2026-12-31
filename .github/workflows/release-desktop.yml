@@ -389,7 +389,8 @@ jobs:
       - release-contract
       - signing-preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # One runner covers all three main CI shards, agent flow and adapters.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -444,7 +445,8 @@ jobs:
       - release-contract
       - signing-preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Both desktop shards and the storage upgrade suite run in sequence.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:

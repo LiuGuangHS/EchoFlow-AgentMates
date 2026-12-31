@@ -2334,7 +2334,8 @@ fi
         expect(packageScripts[check], lane + ' uses ' + check).toBeDefined()
       }
       for (const expected of expectedChecks) {
-        expect(checks, lane + ' runs ' + expected).toContain(expected)
+        const occurrences = checks.filter(check => check === expected)
+        expect(occurrences, `${lane} runs ${expected} once`).toHaveLength(1)
       }
     }
   })
