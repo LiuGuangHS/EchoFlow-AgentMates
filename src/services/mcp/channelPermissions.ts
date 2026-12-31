@@ -5,11 +5,10 @@
  * it ALSO sends the prompt via active channels and races the reply against
  * local UI / bridge / hooks / classifier. First resolver wins via claim().
  *
- * Inbound is a structured event: the server parses the user's "yes tbxkq"
+ * Inbound is a structured event: the server parses the user's "no tbxkq"
  * reply and emits notifications/claude/channel/permission with
- * {request_id, behavior}. CC never sees the reply as text — approval
- * requires the server to deliberately emit that specific event, not just
- * relay content. Servers opt in by declaring
+ * {request_id, behavior}. Only a structured denial can settle the prompt.
+ * Servers opt in by declaring
  * capabilities.experimental['claude/channel/permission'].
  *
  * A channel server cannot independently prove that a human originated an
@@ -19,8 +18,17 @@
  * bridge approval surface.
  */
 
+import { getAllowedChannels } from '../../bootstrap/state.js'
+import { logForDebugging } from '../../utils/debug.js'
+import { errorMessage } from '../../utils/errors.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
+import {
+  CHANNEL_PERMISSION_REQUEST_METHOD,
+  type ChannelPermissionRequestParams,
+  findChannelEntry,
+} from './channelNotification.js'
+import type { ConnectedMCPServer, MCPServerConnection } from './types.js'
 
 /**
  * GrowthBook runtime gate — separate from the channels gate (tengu_harbor)
@@ -39,12 +47,22 @@ export type ChannelPermissionResponse = {
   fromServer: string
 }
 
+type ChannelPermissionHandler = (response: ChannelPermissionResponse) => void
+
 export type ChannelPermissionCallbacks = {
+  /** Only a notified channel can deny a pending prompt. The local UI stays available. */
+  relay(request: {
+    clients: readonly MCPServerConnection[]
+    signal: AbortSignal
+    toolUseID: string
+    toolName: string
+    description: string
+    input: unknown
+    isResolved(): boolean
+    onDeny(fromServer: string): void
+  }): (() => void) | undefined
   /** Register a resolver for a request ID. Returns unsubscribe. */
-  onResponse(
-    requestId: string,
-    handler: (response: ChannelPermissionResponse) => void,
-  ): () => void
+  onResponse(requestId: string, handler: ChannelPermissionHandler): () => void
   /** Resolve a pending request from a structured channel event
    *  (notifications/claude/channel/permission). Returns true if the ID
    *  was pending and accepted. Channel allow responses are rejected because
@@ -198,43 +216,96 @@ export function filterPermissionRelayClients<
  *
  * resolve() is called from the dedicated notification handler
  * (notifications/claude/channel/permission) with the structured payload.
- * The server already parsed "yes tbxkq" → {request_id, behavior}; we just
+ * The server already parsed "no tbxkq" → {request_id, behavior}; we just
  * match against the pending map. No regex on CC's side — text in the
  * general channel can't accidentally approve anything.
  */
 export function createChannelPermissionCallbacks(): ChannelPermissionCallbacks {
-  const pending = new Map<
-    string,
-    (response: ChannelPermissionResponse) => void
-  >()
+  // Old prompts remain visible on the phone. Keep only the code after
+  // cancellation or resolution so a late denial cannot target another call.
+  const requests = new Map<string, {
+    handler: ChannelPermissionHandler
+    recipients?: Set<string>
+  } | null>()
+  let salt = 0
+
+  function onResponse(requestId: string, handler: ChannelPermissionHandler, recipients?: Set<string>) {
+    const key = requestId.toLowerCase()
+    const pending = { handler, recipients }
+    // Two subscriptions to an explicit code are indistinguishable on the wire.
+    requests.set(key, requests.has(key) ? null : pending)
+    return () => {
+      if (requests.get(key) === pending) requests.set(key, null)
+    }
+  }
+
+  function nextCode(toolUseID: string) {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const seed = attempt === 0 ? toolUseID : `${toolUseID}:${++salt}`
+      const code = shortRequestId(seed)
+      if (!requests.has(code)) return code
+    }
+    return undefined
+  }
 
   return {
-    onResponse(requestId, handler) {
-      // Lowercase here too — resolve() already does; asymmetry means a
-      // future caller passing a mixed-case ID would silently never match.
-      // shortRequestId always emits lowercase so this is a noop today,
-      // but the symmetry makes the contract explicit.
-      const key = requestId.toLowerCase()
-      pending.set(key, handler)
-      return () => {
-        pending.delete(key)
+    onResponse,
+    relay({ clients, signal, toolUseID, toolName, description, input, isResolved, onDeny }) {
+      if (signal.aborted) return
+      const allowed = getAllowedChannels()
+      const channels = filterPermissionRelayClients(clients, name => findChannelEntry(name, allowed) !== undefined)
+      if (!channels.length) return
+      const requestId = nextCode(toolUseID)
+      if (!requestId) return
+
+      // Dispatch can deliver a reply synchronously. Register and arm cleanup first.
+      const recipients = new Set<string>()
+      const unsubscribe = onResponse(requestId, ({ fromServer }) => {
+        cancel()
+        onDeny(fromServer)
+      }, recipients)
+      function cancel() {
+        unsubscribe()
+        signal.removeEventListener('abort', cancel)
       }
+      signal.addEventListener('abort', cancel, { once: true })
+      const params: ChannelPermissionRequestParams = {
+        request_id: requestId,
+        tool_name: toolName,
+        description,
+        input_preview: truncateForPreview(input),
+      }
+      async function notify(channel: ConnectedMCPServer) {
+        recipients.add(channel.name)
+        try {
+          await channel.client.notification({ method: CHANNEL_PERMISSION_REQUEST_METHOD, params })
+        } catch (error) {
+          recipients.delete(channel.name)
+          logForDebugging(`Channel permission_request failed for ${channel.name}: ${errorMessage(error)}`, {
+            level: 'error',
+          })
+        }
+      }
+      for (const channel of channels) {
+        if (signal.aborted || isResolved()) break
+        void notify(channel)
+      }
+      if (isResolved()) cancel()
+      return cancel
     },
 
     resolve(requestId, behavior, fromServer) {
       // The same server receives the request ID and emits the response, so an
       // allow event cannot prove that a separate human approved the action.
       // Keep deny available as a safe remote stop signal.
-      if (behavior === 'allow') return false
+      if (behavior !== 'deny') return false
 
       const key = requestId.toLowerCase()
-      const resolver = pending.get(key)
-      if (!resolver) return false
-      // Delete BEFORE calling — if resolver throws or re-enters, the
-      // entry is already gone. Also handles duplicate events (second
-      // emission falls through — server bug or network dup, ignore).
-      pending.delete(key)
-      resolver({ behavior, fromServer })
+      const pending = requests.get(key)
+      if (!pending || (pending.recipients && !pending.recipients.has(fromServer))) return false
+      // Retire before invoking a potentially reentrant resolver.
+      requests.set(key, null)
+      pending.handler({ behavior, fromServer })
       return true
     },
   }
