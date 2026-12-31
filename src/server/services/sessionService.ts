@@ -5863,8 +5863,11 @@ export class SessionService {
               await fs.unlink(file.filePath)
             }
           } catch (error) {
-            rollback?.()
-            await cancelExclusion?.()
+            try {
+              rollback?.()
+            } finally {
+              await cancelExclusion?.()
+            }
             throw error
           }
           committed = true

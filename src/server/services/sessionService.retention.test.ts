@@ -108,6 +108,55 @@ test('a delayed title never recreates an old transcript deleted after lookup', a
 })
 
 
+test.each(['reservation', 'unlink', 'rollback', 'success'])('coordinates deferred migration with a session deletion: %s', async stage => {
+  await retention(365)
+  const { sessionId } = await service.createSession(directory)
+  const info = (await service.getSessionLaunchInfo(sessionId))!
+  const original = await readFile(info.filePath)
+  const storage = await import('../../services/storageMigration.js')
+  const files = await import('node:fs/promises')
+  const unlink = files.unlink
+  const steps: string[] = []
+  const exclusion = spyOn(storage, 'reservePendingSessionDeletion').mockImplementation(async (root, id) => {
+    expect(root).toBe(directory)
+    expect(id).toBe(sessionId)
+    steps.push('exclude')
+    return async () => { steps.push('restore') }
+  })
+  const remove = spyOn(files, 'unlink').mockImplementation(async file => {
+    if (file === info.filePath) {
+      steps.push('unlink')
+      if (stage !== 'success') throw new Error('unlink failed')
+    }
+    await unlink(file)
+  })
+  try {
+    const deletion = service.deleteSession(sessionId, id => {
+      expect(id).toBe(sessionId)
+      steps.push('reserve')
+      if (stage === 'reservation') throw new Error('reservation failed')
+      return () => {
+        steps.push('rollback')
+        if (stage === 'rollback') throw new Error('rollback failed')
+      }
+    })
+    if (stage === 'success') {
+      await deletion
+      expect(steps).toEqual(['exclude', 'reserve', 'unlink'])
+      expect(await transcripts()).toEqual([])
+    } else {
+      await expect(deletion).rejects.toThrow(stage + ' failed')
+      expect(steps).toEqual(stage === 'reservation'
+        ? ['exclude', 'reserve', 'restore']
+        : ['exclude', 'reserve', 'unlink', 'rollback', 'restore'])
+      expect(await readFile(info.filePath)).toEqual(original)
+    }
+  } finally {
+    remove.mockRestore()
+    exclusion.mockRestore()
+  }
+})
+
 test('memory-only sessions can be deleted and cleared without creating JSONL', async () => {
   await retention(0)
   const { sessionId, workDir } = await service.createSession(directory)
