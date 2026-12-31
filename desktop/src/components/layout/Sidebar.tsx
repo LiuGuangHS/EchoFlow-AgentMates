@@ -1071,7 +1071,8 @@ export function Sidebar({
     })
   }, [addToast, hiddenProjectKeys, persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, t])
 
-  const openProjectInFileManager = useCallback(async (project: ProjectGroup) => {
+  const openProjectInFileManager = useCallback(async (project: ProjectGroup, owner: AbortSignal) => {
+    if (owner.aborted) return
     setProjectContextMenu(null)
     try {
       if (!project.workDir) {
@@ -1079,14 +1080,16 @@ export function Sidebar({
       }
       const store = useOpenTargetStore.getState()
       await store.ensureTargets()
-      const latest = useOpenTargetStore.getState()
-      const target = latest.targets.find((item) => item.id === 'finder')
-        ?? latest.targets.find((item) => item.kind === 'file_manager')
+      if (owner.aborted) return
+      const { targets } = useOpenTargetStore.getState()
+      const target = targets.find((item) => item.id === 'finder')
+        ?? targets.find((item) => item.kind === 'file_manager')
       if (!target) {
         throw new Error(t('sidebar.openInFileManagerUnavailable'))
       }
-      await latest.openTarget(target.id, project.workDir)
+      await store.openTarget(target.id, project.workDir)
     } catch (error) {
+      if (owner.aborted) return
       addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('sidebar.openInFileManagerFailed'),
@@ -2124,7 +2127,7 @@ export function Sidebar({
             )}
             {!workspace && <SidebarMenuItem
               icon={<FolderOpen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-              onClick={() => void openProjectInFileManager(project)}
+              onClick={() => void openProjectInFileManager(project, projectContextMenu.owner)}
             >
               {t(openInFileManagerKey(fileManagerPlatform))}
             </SidebarMenuItem>}

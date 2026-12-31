@@ -3548,6 +3548,66 @@ describe('Sidebar', () => {
     expect(openTargetStoreMock.openTarget).toHaveBeenCalledWith('finder', '/workspace/alpha')
   })
 
+  function renderFileManagerCommand() {
+    useSessionStore.setState({
+      sessions: [makeSession('alpha-1', 'Alpha Session', '/workspace/alpha', '2026-01-01')],
+    })
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole('button', { name: 'Project actions for alpha' }))
+    return screen.getByRole('menuitem', { name: 'Open in Finder' })
+  }
+
+  it.each(['same', 'changed', 'reconnected'])('binds file-manager discovery to the project menu connection (%s)', async connection => {
+    const discovery = createDeferred<void>()
+    openTargetStoreMock.ensureTargets.mockReturnValue(discovery.promise)
+    fireEvent.click(renderFileManagerCommand())
+    expect(openTargetStoreMock.ensureTargets).toHaveBeenCalledTimes(2)
+    expect(openTargetStoreMock.openTarget).not.toHaveBeenCalled()
+
+    await act(async () => {
+      if (connection !== 'same') endConnection()
+      if (connection === 'reconnected') endConnection()
+      openTargetStoreMock.targets = [{
+        id: 'explorer', kind: 'file_manager', label: 'Explorer', platform: 'win32',
+      }]
+      discovery.resolve()
+    })
+    if (connection === 'same') {
+      expect(openTargetStoreMock.openTarget).toHaveBeenCalledExactlyOnceWith('explorer', '/workspace/alpha')
+    } else {
+      expect(openTargetStoreMock.openTarget).not.toHaveBeenCalled()
+    }
+    expect(addToast).not.toHaveBeenCalled()
+  })
+
+  it('ignores a file-manager click from a retired project menu before the next render', async () => {
+    const command = renderFileManagerCommand()
+    await act(async () => {
+      endConnection()
+      fireEvent.click(command)
+    })
+    expect(openTargetStoreMock.ensureTargets).toHaveBeenCalledOnce()
+    expect(openTargetStoreMock.openTarget).not.toHaveBeenCalled()
+    expect(addToast).not.toHaveBeenCalled()
+  })
+
+  it.each(['same', 'changed'])('reports a file-manager error only on its original connection (%s)', async connection => {
+    const opening = createDeferred<void>()
+    openTargetStoreMock.openTarget.mockReturnValueOnce(opening.promise)
+    const command = renderFileManagerCommand()
+    await act(async () => { fireEvent.click(command) })
+    expect(openTargetStoreMock.openTarget).toHaveBeenCalledExactlyOnceWith('finder', '/workspace/alpha')
+    await act(async () => {
+      if (connection === 'changed') endConnection()
+      opening.reject(new Error('Finder unavailable'))
+    })
+    if (connection === 'same') {
+      expect(addToast).toHaveBeenCalledExactlyOnceWith({ type: 'error', message: 'Finder unavailable' })
+    } else {
+      expect(addToast).not.toHaveBeenCalled()
+    }
+  })
+
   it.each([
     ['win32', 'explorer', 'Open in File Explorer'],
     ['linux', 'file-manager', 'Open in File Manager'],

@@ -406,6 +406,102 @@ describe('task inbox refresh and reminders', () => {
     expect(readReminderFile()?.reminders).toEqual([])
   })
 
+  it.each(['deleted', 'recovered'])('defers a due off-page reminder after a cached summary times out (%s)', async outcome => {
+    snooze(6_000)
+    const saved = readReminderFile()
+    const empty: SessionListItem[] = []
+    useSessionStore.setState({ sessions: empty })
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([]))
+    const summary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValueOnce(row)
+      .mockRejectedValueOnce(new Error('timeout'))
+    if (outcome === 'deleted') summary.mockRejectedValue(new ApiError(404, null))
+    else summary.mockResolvedValue({ ...row, title: 'Recovered book' })
+    const { result } = renderHook(() => useTaskInbox(false, empty, running))
+    await flush()
+    expect(result.current.items.get(row.id)?.reminder).toBeDefined()
+    await flush(5_000)
+    expect(result.current.stale).toBe(true)
+    expect(result.current.items.get(row.id)?.session).toEqual(row)
+    await flush(1_000)
+    expect(readReminderFile()).toEqual(saved)
+    expect(notifications.notifyDesktop).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toEqual([])
+
+    await flush(4_000)
+    expect(summary).toHaveBeenCalledTimes(3)
+    expect(readReminderFile()?.reminders).toEqual([])
+    await flush(10_000)
+    if (outcome === 'deleted') {
+      expect(notifications.notifyDesktop).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts).toEqual([])
+    } else {
+      expect(notifications.notifyDesktop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        body: 'Recovered book', target: { type: 'session', sessionId: row.id },
+      }))
+      expect(useUIStore.getState().toasts).toMatchObject([{ type: 'info', message: expect.stringContaining('Recovered book') }])
+    }
+  })
+
+  it('claims only verified off-page reminders and current page reminders during a partial timeout', async () => {
+    snooze(6_000)
+    const until = Date.now() + 6_000
+    changeReminder('host', 'unreachable', { until, signals: [] })
+    changeReminder('host', 'reachable', { until, signals: [] })
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([]))
+    const summary = vi.spyOn(sessionsApi, 'getSummary').mockImplementation(async id => ({ ...row, id }))
+    const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+    await flush()
+    summary.mockRejectedValueOnce(new Error('timeout'))
+    await flush(5_000)
+    expect(result.current.stale).toBe(true)
+    await flush(1_000)
+    expect(readReminderFile()?.reminders).toMatchObject([{ sessionId: 'unreachable', until }])
+    expect(vi.mocked(notifications.notifyDesktop).mock.calls.map(([options]) => options.target)).toEqual([
+      { type: 'session', sessionId: row.id }, { type: 'session', sessionId: 'reachable' },
+    ])
+  })
+
+  it('waits for an in-flight off-page summary before claiming an expired reminder', async () => {
+    snooze(6_000)
+    const empty: SessionListItem[] = []
+    useSessionStore.setState({ sessions: empty })
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([]))
+    let reject!: (error: ApiError) => void
+    const pending = new Promise<SessionListItem>((_, fail) => { reject = fail })
+    const summary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValueOnce(row).mockReturnValue(pending)
+    renderHook(() => useTaskInbox(false, empty, running))
+    await flush()
+    await flush(5_000)
+    expect(summary).toHaveBeenCalledTimes(2)
+    await flush(1_000)
+    expect(readReminderFile()?.reminders).toHaveLength(1)
+    reject(new ApiError(404, null))
+    await flush()
+    expect(readReminderFile()?.reminders).toEqual([])
+    expect(notifications.notifyDesktop).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('rechecks a cached off-page row when another window delivers an expired reminder', async () => {
+    const empty: SessionListItem[] = []
+    useSessionStore.setState({ sessions: empty })
+    const summary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValueOnce(row)
+      .mockRejectedValueOnce(new Error('timeout')).mockRejectedValue(new ApiError(404, null))
+    const { result } = renderHook(() => useTaskInbox(true, empty, running))
+    await flush()
+    expect(result.current.items.get(row.id)?.session).toEqual(row)
+    snooze(100)
+    await flush(100)
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: REMINDER_STORAGE_KEY })) })
+    await flush()
+    expect(summary).toHaveBeenCalledTimes(2)
+    expect(readReminderFile()?.reminders).toHaveLength(1)
+    await flush(5_000)
+    expect(readReminderFile()?.reminders).toEqual([])
+    expect(notifications.notifyDesktop).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
   it('retains a reminder on transient errors and retires it without a notification on confirmed deletion', async () => {
     snooze(100)
     useSessionStore.setState({ sessions: [] })

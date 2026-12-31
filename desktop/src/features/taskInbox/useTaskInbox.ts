@@ -87,6 +87,7 @@ async function fetchMissing(
   }
   const missing = [...ids].filter(id => !known.has(id))
   const unavailable = new Set<string>()
+  const verified = new Set<SessionListItem>()
   let stale = false
   // A single slow or deleted conversation must not discard other decisions.
   for (let start = 0; start < missing.length && !signal.aborted; start += SUMMARY_BATCH_SIZE) {
@@ -99,6 +100,7 @@ async function fetchMissing(
           unavailable.add(id)
           continue
         }
+        verified.add(result.value)
         extra.push(result.value)
       } else if (result.status === 'rejected' && result.reason instanceof ApiError && result.reason.status === 404) {
         unavailable.add(id)
@@ -109,7 +111,7 @@ async function fetchMissing(
       }
     }
   }
-  return { extra, unavailable, stale }
+  return { extra, verified, unavailable, stale }
 }
 
 function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefined, owner: AbortSignal) {
@@ -117,6 +119,7 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
   const current = result?.owner === owner ? result : undefined
   // A later poll must see removals even if React batches both reads into one render.
   const latest = useRef<ReadResult>()
+  const verifiedSummaries = useRef<ReadonlySet<SessionListItem>>()
   const publish = useCallback((next: ReadResult | undefined) => {
     latest.current = next
     setResult(next)
@@ -153,6 +156,9 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
       controller = new AbortController()
       const { signal } = controller
       const active = () => !disposed && !signal.aborted && !owner.aborted
+      // A storage event can start a poll and run the expiry effect in the same
+      // render. Invalidate the previous check immediately, keeping the rows visible.
+      verifiedSummaries.current = undefined
       try {
         const snapshot = await sessionsApi.getAttention(signal)
         if (!active()) return
@@ -160,8 +166,12 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
         const previous = latest.current
         const cached = previous?.owner === owner && previous.snapshot.hostId === snapshot.hostId
           ? previous.extra : []
-        const summaries = await fetchMissing(snapshot, signal, visible, new Map(cached.map(row => [row.id, row])))
-        if (active()) publish({ owner, snapshot, ...summaries })
+        const cachedById = new Map(cached.map(row => [row.id, row]))
+        const { verified, ...summaries } = await fetchMissing(snapshot, signal, visible, cachedById)
+        if (active()) {
+          verifiedSummaries.current = verified
+          publish({ owner, snapshot, ...summaries })
+        }
       } catch {
         const last = latest.current
         if (active()) publish(last?.owner === owner ? { ...last, stale: true } : {
@@ -176,12 +186,13 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
     document.addEventListener('visibilitychange', poll)
     return () => {
       disposed = true
+      verifiedSummaries.current = undefined
       window.clearTimeout(timer)
       controller?.abort()
       document.removeEventListener('visibilitychange', poll)
     }
   }, [enabled, hasReminders, owner, publish, revision, visible])
-  return { result: enabled ? current : undefined, enabled, refresh, forget }
+  return { result: enabled ? current : undefined, enabled, refresh, forget, verifiedSummaries }
 }
 
 export function useTaskInbox(
@@ -192,7 +203,7 @@ export function useTaskInbox(
   const t = useTranslation()
   const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
   const [file, setFile] = useState(readReminderFile)
-  const { result, enabled, refresh, forget } = useHostAttention(visible, file?.reminders, owner)
+  const { result, enabled, refresh, forget, verifiedSummaries } = useHostAttention(visible, file?.reminders, owner)
   const hostId = result?.snapshot.hostId
   const complete = !!result?.snapshot.complete && !result.stale
   const selectCards = useMemo(createCardSelector, [])
@@ -272,6 +283,8 @@ export function useTaskInbox(
         earliest = Math.min(earliest, reminder.until)
         continue
       }
+      // Only a page row or the exact summary verified by this poll may claim a reminder.
+      if (!sessions.includes(item.session) && !verifiedSummaries.current?.has(item.session)) continue
       const next = changeReminder(hostId, reminder.sessionId, null, reminder)
       if (!next) continue
       setFile(next)
@@ -299,7 +312,7 @@ export function useTaskInbox(
       const timer = window.setTimeout(() => setFile(readReminderFile()), Math.min(earliest - now, 2_147_483_647))
       return () => window.clearTimeout(timer)
     }
-  }, [cards, file, hostId, items, owner, result, sessions, t])
+  }, [cards, file, hostId, items, owner, result, sessions, t, verifiedSummaries])
 
   return {
     attention, items, refresh, forget, complete,
