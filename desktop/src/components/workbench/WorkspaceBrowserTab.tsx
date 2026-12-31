@@ -36,7 +36,7 @@ import {
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
-import { useWorkspaceBrowserStore } from '../../stores/workspaceBrowserStore'
+import { useWorkspaceBrowserStore, type WorkspaceBrowserPageState } from '../../stores/workspaceBrowserStore'
 import { isWorkspaceVisible, useWorkspaceStore } from '../../stores/workspaceStore'
 import { type PreviewSelectionDraft, usePreviewSelectionStore } from '../../stores/previewSelectionStore'
 import { normalizeBrowserAddress } from '../../lib/workspace/browserAddress'
@@ -102,6 +102,12 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   const hasPendingNavigation = pendingNavigation !== null
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
+  const [findDraft, setFindDraft] = useState<string | null>(null)
+  const [previousMatch, setPreviousMatch] = useState<WorkspaceBrowserPageState['find']>()
+  const findRequestRef = useRef(0)
+  const findNavigationRef = useRef<number | null>(null)
+  const findBarRef = useRef<HTMLDivElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
   const menuTriggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const appZoom = useSettingsStore((state) => state.uiZoom)
@@ -115,6 +121,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   const lifetimeRef = useRef<{ id: string; ready: boolean; cancelled: boolean } | null>(null)
   const navigationRequestRef = useRef(0)
   const page = useWorkspaceBrowserStore((state) => state.pageByTabId[browserTabId])
+  const match = previousMatch !== undefined && page?.find !== previousMatch ? page?.find : null
   // Only a page the host adopted can take commands. A page registered by an
   // earlier mount is ready at once, so re-activating a tab does not flash a
   // disabled toolbar.
@@ -167,7 +174,49 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     }
   }, [active, pendingNavigation])
 
+  // A tab can switch away and back before React renders the replacement.
+  useLayoutEffect(() => {
+    if (!menuOpen && !findOpen) return
+    const checkOwner = () => {
+      const foreground = useTabStore.getState().activeTabId
+      const workspace = useWorkspaceStore.getState()
+      const current = workspace.getActiveTab(sessionId, 'side')
+      if (active && (!foreground || foreground === sessionId) && isWorkspaceVisible(workspace.getSession(sessionId)) &&
+          current?.kind === 'browser' && current.browserTabId === browserTabId) return
+      menuRequestRef.current = null
+      setMenuOpen(false)
+      findRequestRef.current++
+      setFindOpen(false)
+      setFindDraft(null)
+      setPreviousMatch(undefined)
+    }
+    checkOwner()
+    const stopSession = useTabStore.subscribe(checkOwner)
+    const stopWorkspace = useWorkspaceStore.subscribe(checkOwner)
+    return () => {
+      stopSession()
+      stopWorkspace()
+    }
+  }, [active, browserTabId, findOpen, menuOpen, sessionId])
+
   const stillOwned = useCallback(() => useWorkspaceStore.getState().findBrowserTabOwner(browserTabId)?.sessionId === sessionId, [browserTabId, sessionId])
+  useLayoutEffect(() => {
+    if (!findOpen) return
+    // Parking a guest preserves its native highlights. Release only a search
+    // that this bar started on the same, still-owned document.
+    const guest = registeredBrowserGuestId(browserTabId)
+    const host = getDesktopHost().browser
+    return () => {
+      const searched = findNavigationRef.current
+      findNavigationRef.current = null
+      if (searched === null || !stillOwned() || guest === undefined || guest !== registeredBrowserGuestId(browserTabId)) return
+      if (host !== getDesktopHost().browser || searched !== useWorkspaceBrowserStore.getState().getPage(browserTabId).navigationId) return
+      void workspaceBrowserHost.stopFind(browserTabId).catch((error: unknown) => {
+        console.error('Failed to stop workspace browser search', error)
+      })
+    }
+  }, [browserTabId, findOpen, stillOwned])
+
   const canCommand = useCallback(() => {
     const lifetime = lifetimeRef.current
     return lifetime?.id === browserTabId && !lifetime.cancelled && stillOwned() &&
@@ -205,6 +254,10 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     setMenuOpen(false)
     setMenuError(null)
     setPanel(null)
+    setFindOpen(false)
+    setFindText('')
+    setFindDraft(null)
+    setPreviousMatch(undefined)
     const lifetime = { id: browserTabId, ready: false, cancelled: false }
     lifetimeRef.current = lifetime
     const request = ++navigationRequestRef.current
@@ -421,17 +474,37 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
   }
 
   const runFind = (text: string, findNext: boolean) => {
-    if (!text) {
-      runCommand(() => workspaceBrowserHost.stopFind(browserTabId))
-      return
+    const samePage = capturePage()
+    if (!active || !samePage()) return
+    const request = ++findRequestRef.current
+    findNavigationRef.current = text.trim() ? navigationId : null
+    // The store retains the last reported counter until the host emits a new one.
+    if (!findNext || previousMatch === undefined) {
+      setPreviousMatch(text.trim() ? page?.find ?? null : undefined)
     }
-    runCommand(() => workspaceBrowserHost.find(browserTabId, text, { findNext, forward: true }))
+    const command = text
+      ? workspaceBrowserHost.find(browserTabId, text, { findNext, forward: true })
+      : workspaceBrowserHost.stopFind(browserTabId)
+    void command.catch((error: unknown) => {
+      if (findRequestRef.current === request && samePage()) reportHostError(error)
+    })
+  }
+
+  const closeFind = () => {
+    setFindOpen(false)
+    setFindDraft(null)
+    runFind('', false)
+    if (findBarRef.current?.contains(document.activeElement)) {
+      menuTriggerRef.current?.focus({ preventScroll: true })
+    }
   }
 
   const openMenu = async () => {
     if (!canCommand() || !menuAllowedRef.current || menuRequestRef.current) return
     const anchor = menuTriggerRef.current?.getBoundingClientRect()
     if (!anchor) return
+    const focused = document.activeElement
+    const samePage = capturePage()
     const lifetime = lifetimeRef.current
     const request = {}
     menuRequestRef.current = request
@@ -467,7 +540,10 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
       if (!tab.url && (action === 'find' || action === 'print' || action === 'capture' || action === 'pickElement')) return
       switch (action) {
         case 'find':
+          if (!samePage() || (document.activeElement !== focused && document.activeElement !== document.body)) return
+          findRequestRef.current++
           setFindOpen(true)
+          findInputRef.current?.focus({ preventScroll: true })
           break
         case 'print':
           runCommand(() => workspaceBrowserHost.printToPdf(browserTabId))
@@ -626,19 +702,44 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
       ) : null}
       {findOpen ? (
         <div
+          ref={findBarRef}
           data-testid="workspace-browser-find"
           className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2"
         >
           <SearchField
+            ref={findInputRef}
             autoFocus
             size="sm"
             containerClassName="flex-1"
-            value={findText}
+            value={findDraft ?? findText}
             label={t('workspace.browser.findInPage')}
             clearable={false}
             clearLabel={t('common.clearSearch')}
             placeholder={t('workspace.browser.findPlaceholder')}
+            onCompositionStart={event => setFindDraft(event.currentTarget.value)}
+            onCompositionEnd={event => {
+              if (findDraft === null) return
+              const input = event.currentTarget
+              const value = input.value
+              setFindDraft(null)
+              setFindText(value)
+              if (value === findText) return
+              // The final change can follow compositionend. Let it supersede
+              // this fallback, including when it supplies a different value.
+              const request = ++findRequestRef.current
+              queueMicrotask(() => {
+                if (request !== findRequestRef.current || input !== document.activeElement || input.dataset.imeComposing) return
+                runFind(value, false)
+              })
+            }}
+            onBlur={() => {
+              if (findDraft !== null) setFindDraft(null)
+            }}
             onChange={value => {
+              if (findInputRef.current?.dataset.imeComposing) {
+                setFindDraft(value)
+                return
+              }
               setFindText(value)
               runFind(value, false)
             }}
@@ -649,16 +750,15 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
               }
               if (event.key === 'Escape') {
                 event.preventDefault()
-                setFindOpen(false)
-                runCommand(() => workspaceBrowserHost.stopFind(browserTabId))
+                closeFind()
               }
             }}
           />
           <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
-            {page?.find
+            {match
               ? t('workspace.browser.findMatches', {
-                  index: page.find.active,
-                  total: page.find.total,
+                  index: match.active,
+                  total: match.total,
                 })
               : ''}
           </span>
@@ -667,10 +767,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
             label={t('workspace.browser.findClose')}
             size="xs"
             tone="muted"
-            onClick={() => {
-              setFindOpen(false)
-              runCommand(() => workspaceBrowserHost.stopFind(browserTabId))
-            }}
+            onClick={closeFind}
           />
         </div>
       ) : null}

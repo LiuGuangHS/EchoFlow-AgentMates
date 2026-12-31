@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { FindInPageModal } from './FindInPageModal'
 import {
@@ -9,11 +9,167 @@ import {
 import { useSettingsStore } from '../../stores/settingsStore'
 import { createDefaultSessionState, useChatStore } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
+import { useUIStore } from '../../stores/uiStore'
+import { useKeyboardShortcuts } from '../../hooks/useKeyboardShortcuts'
 import { MessageList } from '../chat/MessageList'
 import { AgentTeamsCommunicationFeed } from '../agentTeams/AgentTeamsCommunicationFeed'
 import { RawRequestDetail } from '../trace/detail/RawRequestDetail'
 import type { TeamWorkbenchSnapshot } from '../../types/team'
 import type { TraceCallRecord } from '../../types/trace'
+
+describe('FindInPageModal · keyboard owner and composition', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    useSettingsStore.setState({ locale: 'en' })
+    const { activeModal } = useUIStore.getState()
+    const { activeTabId } = useTabStore.getState()
+    useUIStore.setState({ activeModal: null })
+    useTabStore.setState({ activeTabId: 'origin' })
+    return () => {
+      useUIStore.setState({ activeModal })
+      useTabStore.setState({ activeTabId })
+    }
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  function Shell() {
+    useKeyboardShortcuts()
+    const open = useUIStore(state => state.activeModal === 'findInPage')
+    return <>
+      <input aria-label="Editor" defaultValue="draft text" />
+      <button type="button">Elsewhere</button>
+      <FindInPageModal open={open} onClose={useUIStore.getState().closeModal} />
+    </>
+  }
+
+  function openFind() {
+    render(<Shell />)
+    const editor = screen.getByRole<HTMLInputElement>('textbox', { name: 'Editor' })
+    editor.focus()
+    editor.setSelectionRange(1, 4)
+    expect(fireEvent.keyDown(editor, { key: 'f', ctrlKey: true })).toBe(false)
+    return { editor, field: screen.getByRole('searchbox', { name: 'Find' }) }
+  }
+
+  it('returns to the original editor and selection only after a non-IME Escape', () => {
+    const { editor, field } = openFind()
+    act(() => vi.advanceTimersToNextFrame())
+    expect(field).toHaveFocus()
+    fireEvent.compositionStart(field)
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(field).toHaveFocus()
+    fireEvent.compositionEnd(field)
+    fireEvent.keyDown(field, { key: 'Escape', keyCode: 229 })
+    expect(field).toHaveFocus()
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(editor).toHaveValue('draft text')
+    expect(editor).toHaveFocus()
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([1, 4])
+  })
+
+  it.each(['before focus', 'after focus'] as const)('respects focus moved elsewhere %s', when => {
+    openFind()
+    const other = screen.getByRole('button', { name: 'Elsewhere' })
+    if (when === 'after focus') act(() => vi.advanceTimersToNextFrame())
+    other.focus()
+    act(() => vi.advanceTimersToNextFrame())
+    expect(other).toHaveFocus()
+    fireEvent.keyDown(other, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(other).toHaveFocus()
+  })
+
+  it('retires the original focus and unfinished draft on a tab round trip', () => {
+    const { editor, field } = openFind()
+    act(() => vi.advanceTimersToNextFrame())
+    fireEvent.compositionStart(field)
+    fireEvent.change(field, { target: { value: 'xiangmu' } })
+    act(() => {
+      useTabStore.setState({ activeTabId: 'other' })
+      useTabStore.setState({ activeTabId: 'origin' })
+    })
+    fireEvent.change(field, { target: { value: '项目' } })
+    fireEvent.compositionEnd(field)
+    expect(field).toHaveValue('')
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(editor).not.toHaveFocus()
+  })
+
+  it('debounces only the committed candidate and cancels the previous pending lookup', () => {
+    const highlights = new Map<string, Set<Range>>()
+    vi.stubGlobal('CSS', { ...globalThis.CSS, highlights })
+    vi.stubGlobal('Highlight', Set)
+    render(<><main>pending xiangmu 项目 项目</main><FindInPageModal open onClose={vi.fn()} /></>)
+    const result = screen.getByRole('main')
+    const scroll = vi.fn()
+    Object.defineProperty(result, 'scrollIntoView', { value: scroll })
+    const field = screen.getByRole('searchbox', { name: 'Find' })
+    act(() => vi.advanceTimersToNextFrame())
+    fireEvent.change(field, { target: { value: 'pending' } })
+    fireEvent.compositionStart(field)
+    fireEvent.change(field, { target: { value: 'xiangmu' } })
+    act(() => vi.advanceTimersByTime(250))
+    expect(field).toHaveValue('xiangmu')
+    expect(scroll).not.toHaveBeenCalled()
+    expect(highlights.size).toBe(0)
+    fireEvent.change(field, { target: { value: '项目' } })
+    fireEvent.compositionEnd(field)
+    act(() => vi.advanceTimersByTime(250))
+    expect(scroll).toHaveBeenCalledOnce()
+    expect(screen.getByRole('status')).toHaveTextContent('1 / 2')
+    fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+    expect(screen.getByRole('status')).toHaveTextContent('2 / 2')
+  })
+
+  it('drops an interrupted IME draft on blur and accepts the next ordinary search', () => {
+    const search = vi.fn(() => 1)
+    const release = registerConversationFindController({ search, navigate: vi.fn(), clear: vi.fn() })
+    try {
+      const { field } = openFind()
+      act(() => vi.advanceTimersToNextFrame())
+      fireEvent.compositionStart(field)
+      fireEvent.change(field, { target: { value: 'xiangmu' } })
+      const other = screen.getByRole('button', { name: 'Elsewhere' })
+      act(() => other.focus())
+      fireEvent.compositionEnd(field)
+      act(() => vi.advanceTimersByTime(250))
+      expect(search).not.toHaveBeenCalled()
+      expect(other).toHaveFocus()
+      field.focus()
+      fireEvent.change(field, { target: { value: 'next' } })
+      act(() => vi.advanceTimersByTime(250))
+      expect(search).toHaveBeenCalledExactlyOnceWith('next', 0)
+    } finally {
+      act(() => release())
+    }
+  })
+
+  it('uses the final input when the IME finishes in the same render as the change', () => {
+    const search = vi.fn(() => 1)
+    const release = registerConversationFindController({ search, navigate: vi.fn(), clear: vi.fn() })
+    try {
+      const { field } = openFind()
+      act(() => vi.advanceTimersToNextFrame())
+      fireEvent.compositionStart(field)
+      fireEvent.change(field, { target: { value: 'xiangmu' } })
+      act(() => {
+        fireEvent.compositionEnd(field)
+        fireEvent.change(field, { target: { value: '项目' } })
+      })
+      act(() => vi.advanceTimersByTime(250))
+      expect(field).toHaveValue('项目')
+      expect(search).toHaveBeenCalledExactlyOnceWith('项目', 0)
+    } finally {
+      act(() => release())
+    }
+  })
+})
 
 describe('FindInPageModal', () => {
   beforeEach(() => {

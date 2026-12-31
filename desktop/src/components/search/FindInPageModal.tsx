@@ -19,6 +19,7 @@ import { SearchField } from '@/components/ui/SearchField'
 import { IconButton } from '@/components/ui/IconButton'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { useTranslation } from '../../i18n'
+import { useTabStore } from '../../stores/tabStore'
 
 // JS-based scoped find-in-page. We walk text nodes in the document body EXCLUDING the
 // sidebar (.sidebar-panel) and this find bar ([data-find-bar]), then highlight matches
@@ -60,6 +61,8 @@ type Props = {
 export function FindInPageModal({ open, onClose }: Props) {
   const t = useTranslation()
   const [query, setQuery] = useState('')
+  const [composition, setComposition] = useState<string | null>(null)
+  const composing = composition !== null
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [count, setCount] = useState(0)
   const [activeIndex, setActiveIndex] = useState(0)
@@ -86,6 +89,7 @@ export function FindInPageModal({ open, onClose }: Props) {
       clearFindHighlights()
       rangesRef.current = []
       lastSearchQueryRef.current = ''
+      setComposition(null)
       setQuery('')
       setDebouncedQuery('')
       setCount(0)
@@ -97,22 +101,37 @@ export function FindInPageModal({ open, onClose }: Props) {
     setCount(0)
     setActiveIndex(0)
     rangesRef.current = []
-    const origin = traceSelection()
-    const id = requestAnimationFrame(() => inputRef.current?.focus())
+    const focused = document.activeElement
+    const selection = traceSelection()
+    const origin = selection ?? (focused instanceof HTMLElement ? focused : null)
+    const bar = inputRef.current?.closest('[data-find-bar]')
+    // The shell keeps this bar mounted across tabs, even on a batched switch back.
+    let sameTab = true
+    const unsubscribe = useTabStore.subscribe((state, previous) => {
+      if (state.activeTabId === previous.activeTabId) return
+      sameTab = false
+      setComposition(null)
+    })
+    const id = requestAnimationFrame(() => {
+      if (sameTab && document.activeElement === focused) inputRef.current?.focus()
+    })
     return () => {
+      unsubscribe()
       cancelAnimationFrame(id)
-      if (!origin || !isFindScopeVisible(origin) || origin.getAttribute('aria-selected') !== 'true') return
-      if (document.activeElement !== document.body && !document.activeElement?.closest('[data-find-bar]')) return
-      const target = origin.closest<HTMLElement>('[role="listbox"]') ?? origin
+      if (!sameTab || !origin || origin === document.body || !isFindScopeVisible(origin)) return
+      if (selection && selection.getAttribute('aria-selected') !== 'true') return
+      if (document.activeElement !== document.body && !bar?.contains(document.activeElement)) return
+      const target = selection?.closest<HTMLElement>('[role="listbox"]') ?? origin
       target.focus({ preventScroll: true })
     }
   }, [open])
 
-  // Debounce the typed query.
+  // Starting a candidate also cancels a pending lookup for the previous text.
   useEffect(() => {
+    if (!open || composing) return
     const id = setTimeout(() => setDebouncedQuery(query), FIND_DEBOUNCE_MS)
     return () => clearTimeout(id)
-  }, [query])
+  }, [open, composing, query])
 
   // Clear highlights on unmount.
   useEffect(() => () => {
@@ -274,8 +293,25 @@ export function FindInPageModal({ open, onClose }: Props) {
           ref={inputRef}
           size={touch ? 'xl' : 'sm'}
           containerClassName="w-56 min-w-0"
-          value={query}
-          onChange={setQuery}
+          value={composition ?? query}
+          onChange={value => {
+            // SearchField updates this flag synchronously, before React can
+            // render the end of composition and the final input may arrive.
+            if (inputRef.current?.dataset.imeComposing) {
+              setComposition(current => current === null ? null : value)
+            } else {
+              setQuery(value)
+            }
+          }}
+          onCompositionStart={event => setComposition(event.currentTarget.value)}
+          onCompositionEnd={event => {
+            if (!composing) return
+            setQuery(event.currentTarget.value)
+            setComposition(null)
+          }}
+          onBlur={() => {
+            if (composing) setComposition(null)
+          }}
           clearable={false}
           clearLabel={t('common.clearSearch')}
           placeholder={t('search.findInPage.placeholder')}
