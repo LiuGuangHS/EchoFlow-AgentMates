@@ -92,6 +92,20 @@ describe('echoflowsihub external browser', () => {
     ])
   })
 
+  it('does not consume a manual retry when another callback arrives in the same turn', async () => {
+    const login = open()
+    await login.loading
+    login.request.mockResolvedValueOnce(Response.json({ pending: true, syncFailed: true }))
+    const link = 'echoflowcode://oauth/callback?code=fixture-code&state=' + state
+    deliverEchoFlowSiHubCallback(link)
+    await login.syncFailed
+    deliverEchoFlowSiHubCallback(link)
+    expect(login.request).toHaveBeenCalledTimes(2)
+    login.check()
+    expect(login.request).toHaveBeenCalledTimes(3)
+    await expect(login.result).resolves.toBe('authenticated')
+  })
+
   it('rejects a callback for another state and maps access denial to cancellation', async () => {
     const mismatch = open()
     await mismatch.loading

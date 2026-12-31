@@ -16,8 +16,10 @@ let activeCallbackReceiver: ((callbackUrl: string) => void) | undefined
 // Only a known prior browser attempt can explain a mismatched state.
 const retiredStates: string[] = []
 
-export function deliverEchoFlowSiHubCallback(callbackUrl: string): void {
-  activeCallbackReceiver?.(callbackUrl)
+export function deliverEchoFlowSiHubCallback(callbackUrl: string): boolean {
+  if (!activeCallbackReceiver) return false
+  activeCallbackReceiver(callbackUrl)
+  return true
 }
 
 async function loginFailure(response: Response): Promise<EchoFlowLoginResult> {
@@ -108,14 +110,8 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
         checking = false
       }
     }
-    let ignorePairedCheck = false
     const receiveCallback = (value: string) => {
-      if (callbackUrl) {
-        // DeepLinkHandler immediately calls onCheck too. A second link must not retry the first grant.
-        ignorePairedCheck = true
-        queueMicrotask(() => { ignorePairedCheck = false })
-        return
-      }
+      if (callbackUrl) return
       const callback = parseCallback(value)
       if (!callback) return finish('failed')
       if (callback.state !== start.state) {
@@ -128,10 +124,7 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
     let unsubscribe: (() => void) | undefined
     try {
       activeCallbackReceiver = receiveCallback
-      unsubscribe = onCheck(() => {
-        if (ignorePairedCheck) ignorePairedCheck = false
-        else if (syncFailed) void check()
-      })
+      unsubscribe = onCheck(() => { if (syncFailed) void check() })
       void openExternal(authorize.href).catch(() => finish('failed'))
       return await outcome
     } finally {

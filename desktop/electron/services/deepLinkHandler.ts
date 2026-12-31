@@ -18,8 +18,8 @@ export class DeepLinkHandler {
 
   handle(url: string): void {
     if (isEchoFlowSiHubCallback(url)) {
-      deliverEchoFlowSiHubCallback(url)
-      this.checkLogin?.(url)
+      // A duplicate browser redirect must not also act as a manual model-sync retry.
+      if (!deliverEchoFlowSiHubCallback(url)) this.checkLogin?.(url)
       return
     }
     if (isEchoFlowSiHubCallbackRoute(url)) return
