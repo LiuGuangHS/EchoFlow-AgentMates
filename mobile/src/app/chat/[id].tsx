@@ -15,19 +15,22 @@ import { useApp, useConnection } from '../../state/AppContext'
 import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
-import { createChatState, sameReferences, validateCliInputSize, type ChatState } from '../../core/chat'
+import { canIdentifyCliInput, createChatState, sameReferences, validateCliInputSize, type ChatState } from '../../core/chat'
 import { approvalKey, selectToolApproval, takeNotificationApproval, watchToolApprovals } from '../../core/approvalHandoff'
 import { ChatRecovery } from '../../core/chatRecovery'
 import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   buildComposerMessage,
+  editAttachment,
   editComposerCommand,
   forkTargetMessageId,
   matchesCommandTarget,
   persistedMessageId,
+  sameEditMaterials,
   validateMessageSize,
   visibleMessageText,
+  type EditMaterial,
 } from '../../core/chatComposer'
 import {
   acceptsRuntimeResponse,
@@ -147,7 +150,10 @@ import { simulatedPhoneChrome } from '../../ui/webChrome'
 type Panel = 'menu' | 'rename' | 'delete' | 'run' | 'stop' | 'select' | 'edit' | 'activity' | 'context' | 'workflows' | 'git' | 'browser' | 'team' | null
 type RewindPreview = {
   previewToken?: string
-  target: { targetUserMessageId: string }
+  mode?: string
+  sessionId?: string
+  lastUserMessageId?: string
+  target: { targetUserMessageId: string; userMessageIndex?: number; userMessageCount?: number }
   conversation: { messagesRemoved: number; removedMessageIds?: string[] }
 }
 type EditPreview = RewindPreview & {
@@ -157,6 +163,13 @@ type EditPreview = RewindPreview & {
   runtime?: ChatState['runtime']
   team: boolean
   expectedContent: string
+  text: string
+  queueTarget: string
+  materials?: EditMaterial[]
+  promptIds?: string[]
+  owner: object
+  workDir?: string | null
+  profile?: Session['agentProfile']
   submitted?: boolean
   retryOnly?: boolean
 }
@@ -166,7 +179,88 @@ type TaskHandoff = {
   networkBaseline?: Promise<void>
   phase: 'initial' | 'history' | 'config' | 'rewind' | 'done' | 'failed'
   /** 编辑只使用独立弹层，保留输入框里的原草稿和材料。 */
-  edit?: EditPreview & { text: string; queueTarget: string }
+  edit?: EditPreview
+}
+
+function editAttachments(edit: EditPreview) {
+  return edit.materials?.map(({ attachment }) => {
+    if (!attachment) throw new Error('材料内容缺失，请逐项重新选择后再发送。')
+    return attachment
+  }) ?? []
+}
+
+function savedPromptIds(state: ChatState) {
+  const ids = new Set<string>()
+  for (const item of state.items) {
+    const id = item.type === 'user' && persistedMessageId(item)
+    if (id) ids.add(id)
+  }
+  return [...ids]
+}
+
+// Loading earlier pages may extend the prefix. A new turn or a different
+// retained conversation cannot receive a correction intended for this one.
+function matchesMaterialHistory(edit: EditPreview, state: ChatState, rewound: boolean) {
+  if (!edit.promptIds) return true
+  const { targetUserMessageId, userMessageCount, userMessageIndex } = edit.target
+  const cutoff = edit.promptIds.indexOf(targetUserMessageId)
+  const expected = rewound ? edit.promptIds.slice(0, cutoff) : edit.promptIds
+  const current = savedPromptIds(state)
+  const offset = current.length - expected.length
+  const total = rewound ? userMessageIndex : userMessageCount
+  return cutoff >= 0 && offset >= 0 && current.length <= (total ?? expected.length) &&
+    expected.every((id, index) => current[offset + index] === id)
+}
+
+function matchesMaterialReceipt(edit: EditPreview, result: RewindPreview, sessionId: string) {
+  const { removedMessageIds: ids, messagesRemoved } = result.conversation
+  if (!Array.isArray(ids) || !edit.promptIds || ids.length !== messagesRemoved ||
+      messagesRemoved !== edit.conversation.messagesRemoved) return false
+  const cutoff = edit.promptIds.indexOf(edit.target.targetUserMessageId)
+  const removed = new Set(ids)
+  return removed.size === ids.length &&
+    ids.every(id => typeof id === 'string' && id.trim()) &&
+    edit.promptIds.every((id, index) => removed.has(id) === (index >= cutoff)) &&
+    (result.sessionId === undefined || result.sessionId === sessionId) &&
+    (result.previewToken === undefined || result.previewToken === edit.previewToken) &&
+    result.target.userMessageIndex === edit.target.userMessageIndex &&
+    result.target.userMessageCount === edit.target.userMessageCount &&
+    result.lastUserMessageId === edit.lastUserMessageId
+}
+
+function editOriginal(item: ChatItem) {
+  if (item.type !== 'user' || item.awaitingReplay || item.isError || item.guideId ||
+      (item.delivery && item.delivery !== 'confirmed')) return
+  return item.attachments?.length ? item.materialEditContent : item.editableText
+}
+
+async function previewRewind(client: ApiClient, sessionId: string, targetUserMessageId: string,
+  expectedContent: string, promptIds?: string[], signal?: AbortSignal): Promise<RewindPreview> {
+  const preview = await client.post<RewindPreview>(
+    `${sessionPath(sessionId)}/rewind`,
+    { targetUserMessageId, expectedContent, dryRun: true, mode: 'conversation' },
+    { signal },
+  )
+  if (preview?.target?.targetUserMessageId !== targetUserMessageId ||
+      !Number.isSafeInteger(preview.conversation?.messagesRemoved) || preview.conversation.messagesRemoved < 1 ||
+      (preview.sessionId !== undefined && preview.sessionId !== sessionId) ||
+      (preview.mode !== undefined && preview.mode !== 'conversation')) {
+    throw new Error('回退目标已变化，请刷新会话。')
+  }
+  const { previewToken, target, lastUserMessageId, conversation } = preview
+  if (promptIds) {
+    const { userMessageCount: count, userMessageIndex: index } = target
+    const cutoff = promptIds.indexOf(targetUserMessageId)
+    if (typeof previewToken !== 'string' || !previewToken.trim() || cutoff < 0 ||
+        conversation.messagesRemoved < promptIds.length - cutoff ||
+        (lastUserMessageId !== undefined && lastUserMessageId !== promptIds.at(-1)) ||
+        ((count !== undefined || index !== undefined) &&
+          (count === undefined || !Number.isSafeInteger(count) || count < promptIds.length ||
+           index !== count - promptIds.length + cutoff))) {
+      throw new Error('当前连接无法确认带材料的回退范围，请保留原消息。')
+    }
+  }
+  return { previewToken, target: { ...target }, lastUserMessageId, conversation: { messagesRemoved: conversation.messagesRemoved } }
 }
 
 function chatBusy(state: ChatState) {
@@ -312,20 +406,28 @@ function ChatSession({
   const [selected, setSelected] = useState<{ item: ChatItem; layout: BubbleLayout } | null>(null)
   const [menuBusy, setMenuBusy] = useState<'edit' | 'fork' | null>(null)
   const [completedReplies] = useState(() => new WeakSet<ChatItem>())
-  const activeMenu = useRef<{ selection: NonNullable<typeof selected>; fork?: AbortController } | undefined>(undefined)
+  const activeMenu = useRef<{ selection: NonNullable<typeof selected>; request?: AbortController } | undefined>(undefined)
   const dismissMessageMenu = useCallback(() => {
     const menu = activeMenu.current
     if (!menu) return
     activeMenu.current = undefined
-    if (menu.fork) {
-      menu.fork.abort()
+    if (menu.request) {
+      menu.request.abort()
       setMenuBusy(null)
     }
     setSelected(null)
   }, [])
   const [selectText, setSelectText] = useState('')
-  const [editText, setEditText] = useState('')
   const [rewindPreview, setRewindPreview] = useState<EditPreview | null>(null)
+  const editText = rewindPreview?.text ?? ''
+  const editOwner = useMemo(() => ({ client }), [client, registry.selectedId, local ? phoneInstance : undefined])
+  const currentEditOwner = useRef(editOwner)
+  const editRequest = useRef<{
+    controller: AbortController
+    picking: boolean
+    parkOnReturn: boolean
+  } | undefined>(undefined)
+  const [checkingEdit, setCheckingEdit] = useState(false)
   // 每次预览只能提交一次，旧的点击回调也不能再次回退。
   const activeEdit = useRef<EditPreview | undefined>(undefined)
   const [revision, setRevision] = useState(0)
@@ -430,22 +532,49 @@ function ChatSession({
       setPanel(current => current === 'edit' ? null : current)
     }
     const { text, team } = edit
-    if (!text.trim()) return
-    const message = buildComposerMessage(text, [], team, edit.sessionReferences)
+    const attachments = editAttachments(edit)
+    if (!text.trim() && !attachments.length) return
+    const message = buildComposerMessage(text, attachments, team, edit.sessionReferences)
     const item: QueuedMessage = {
       id: `queued-${++queueSeq}`, target: edit.queueTarget, pausedFor: edit.client,
-      text, attachments: [], team, message,
+      text, attachments, team, message,
       references: message.sessionReferences?.map(({ sessionId }) => ({
         kind: 'session', hostId, id: sessionId, name: sessionId, displayName: sessionId, description: '', modelText: '',
       })),
     }
     const current = leaving.current
     const next = { ...current, queue: [...current.queue, item] }
+    if (firstEditor.current === current && firstRecord.current) firstEditor.current = next
     replaceComposer(next)
     saveComposerDraft(draftKey, next, drafts)
   }, [draftKey, draftOwner, drafts, hostId, replaceComposer])
+  function beginEditRequest(picking = false) {
+    const request = { controller: new AbortController(), picking, parkOnReturn: false }
+    editRequest.current = request
+    setCheckingEdit(true)
+    setSheetError('')
+    return request
+  }
+  const cancelEditRequest = useCallback(() => {
+    if (!editRequest.current) return
+    editRequest.current.controller.abort()
+    editRequest.current = undefined
+    if (mounted.current) setCheckingEdit(false)
+  }, [])
+  useLayoutEffect(() => {
+    currentEditOwner.current = editOwner
+    if (handoff.current.edit && handoff.current.edit.owner !== editOwner) recoverEdit()
+    return cancelEditRequest
+  }, [editOwner, cancelEditRequest, recoverEdit])
   const suspendHandoff = useEffectEvent(() => {
     cancelFirstTask(handoff.current)
+    // A native picker can pause this very socket. The rejected draft is
+    // already local. Park it with the user's final selection on return.
+    if (editRequest.current?.picking && handoff.current.edit?.retryOnly) {
+      editRequest.current.parkOnReturn = true
+      return
+    }
+    if (!editRequest.current?.picking) cancelEditRequest()
     recoverEdit()
   })
   const checkFirstDelivery = useEffectEvent((value?: ChatState) => {
@@ -985,6 +1114,7 @@ function ChatSession({
         focused.current = false
         deleteTarget.current = null
         dismissMessageMenu()
+        cancelEditRequest()
         recoverEdit()
         if (mounted.current) {
           setPanel(current => current === 'delete' ? null : current)
@@ -993,7 +1123,7 @@ function ChatSession({
         }
         if (leaving.current.queue.some(item => !item.pausedFor)) restoreQueue(leaving.current)
       }
-    }, [dismissMessageMenu, recoverEdit, restoreQueue])
+    }, [dismissMessageMenu, cancelEditRequest, recoverEdit, restoreQueue])
   )
   function sendQueuedNow(itemId: string) {
     const item = leaving.current.queue.find((value) => value.id === itemId)
@@ -1214,22 +1344,23 @@ function ChatSession({
 
   function sendEditedMessage(edit: EditPreview, message: ReturnType<typeof buildComposerMessage>) {
     const channel = transport.current
+    const sent: TaskHandoff = { phase: 'done' }
     const onRejected = () => {
-      if (!mounted.current || draftOwner.aborted || deleted.current || transport.current !== channel || activeEdit.current) return
+      if (!mounted.current || draftOwner.aborted || deleted.current || transport.current !== channel ||
+          handoff.current !== sent || activeEdit.current) return
       // The rewind already succeeded. Keep this edit separate from the current composer.
-      const retry = { ...edit, retryOnly: true, epoch: connectionEpoch.current }
       const text = edit.team ? stripAgentTeamRequest(message.content).content : message.content
-      handoff.current = { phase: 'failed', edit: { ...retry, text, queueTarget: target } }
+      const retry = { ...edit, target: { ...edit.target }, text, retryOnly: true, epoch: connectionEpoch.current }
+      handoff.current = { phase: 'failed', edit: retry }
       if (!focused.current) return recoverEdit()
       activeEdit.current = retry
       setRewindPreview(retry)
-      setEditText(text)
       setSheetError('')
       setPanel('edit')
     }
     if (!channel?.send(message, { onRejected })) throw new Error('回退后未能发送，请核对会话。')
     activeEdit.current = undefined
-    handoff.current = { phase: 'done' }
+    handoff.current = sent
     setPanel(null)
     setRewindPreview(null)
   }
@@ -1251,6 +1382,10 @@ function ChatSession({
     const live = transport.current?.state
     const staleEdit = edit && (
       !focused.current || client !== edit.client || session.id !== id || !live || live.sessionId !== id ||
+      edit.owner !== editOwner || session.workDir !== edit.workDir || session.agentProfile !== edit.profile ||
+      (edit.materials && (!matchesMaterialHistory(edit, live, true) ||
+        hasUnconfirmedInput(live) || !!transport.current?.historyPage?.page?.contentTruncated ||
+        !!transport.current?.historyPage?.page?.omittedOversizedEntries)) ||
       connectionRef.current !== 'ready' || live.error || live.configPending || chatBusy(live) || live.backgroundTaskIds.length ||
       teamEditBlocked || !matchesEditRuntime(edit, live, runtime) ||
       state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId) ||
@@ -1280,7 +1415,7 @@ function ChatSession({
         return
       }
       const message = edit
-        ? buildComposerMessage(edit.text, [], edit.team, edit.sessionReferences)
+        ? buildComposerMessage(edit.text, editAttachments(edit), edit.team, edit.sessionReferences)
         : task && buildComposerMessage(task.content, task.attachments, false, sessionTargets(task.references, hostId, id), selectedCommand)
       if (!message) return
       validateCliInputSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
@@ -1515,6 +1650,7 @@ function ChatSession({
     if (working) return
     deleteTarget.current = null
     if (panel === 'edit') {
+      cancelEditRequest()
       activeEdit.current = undefined
       recoverEdit()
       setRewindPreview(null)
@@ -1719,18 +1855,18 @@ function ChatSession({
   async function fork(item: ChatItem) {
     const menu = activeMenu.current
     const channel = transport.current
-    if (!client || !channel || !menu || menu.fork || working || menuBusy) return
+    if (!client || !channel || !menu || menu.request || working || menuBusy) return
     const current = () => activeMenu.current === menu && mounted.current && focused.current &&
       !draftOwner.aborted && !deleted.current && transport.current === channel && channel.state.sessionId === id &&
       connectionRef.current === 'ready' && connectionEpoch.current === workbenchEpoch
     const { targetMessageId } = forkOption(item, channel.state)
     if (!current() || !targetMessageId) return
     // Claim this menu before React can render the busy state or receive a second tap.
-    menu.fork = new AbortController()
+    menu.request = new AbortController()
     setMenuBusy('fork')
     try {
       const result = await client.post<{ sessionId: string; sourceSessionId?: string; targetMessageId?: string }>(
-        `${sessionPath(id)}/branch`, { targetMessageId }, { signal: menu.fork.signal }
+        `${sessionPath(id)}/branch`, { targetMessageId }, { signal: menu.request.signal }
       )
       if (!current()) return
       if (!validSessionTarget(result?.sessionId) || result.sessionId === id ||
@@ -1746,36 +1882,38 @@ function ChatSession({
   }
   async function previewEdit(item: ChatItem) {
     const targetUserMessageId = persistedMessageId(item)
-    const expectedContent = item.editableText
+    const expectedContent = editOriginal(item)
     const channel = transport.current
     const menu = activeMenu.current
-    if (!client || !channel || !menu || !focused.current || !targetUserMessageId || !expectedContent?.trim() || busy || working || menuBusy) return
+    if (!client || client.host.id !== hostId || !channel || !menu || menu.request || !focused.current ||
+        !targetUserMessageId?.trim() || !expectedContent?.trim() || busy || working || menuBusy ||
+        !ready || session?.id !== id || channel.state.sessionId !== id) return
     const current = () => mounted.current && activeMenu.current === menu && channel === transport.current &&
-      !draftOwner.aborted && !deleted.current && connectionEpoch.current === workbenchEpoch
-    const input = item.commandHistory?.displayText ?? expectedContent
+      !draftOwner.aborted && !deleted.current && currentEditOwner.current === editOwner &&
+      connectionEpoch.current === workbenchEpoch && connectionRef.current === 'ready'
+    const materials = item.attachments?.length ? item.attachments.map(file => ({
+      source: { ...file }, attachment: editAttachment(file),
+    })) : undefined
+    const input = materials ? item.text : item.commandHistory?.displayText ?? expectedContent
     const original = visibleMessageText(input)
     const team = original !== input
+    menu.request = new AbortController()
     setMenuBusy('edit')
     try {
       if (agy || channel.state.antigravity || (team && lean)) {
         throw new Error('当前运行环境不支持回退这条消息。')
       }
-      const preview = await client.post<RewindPreview>(
-        `${sessionPath(id)}/rewind`,
-        { targetUserMessageId, expectedContent, dryRun: true, mode: 'conversation' }
-      )
-      if (preview?.target?.targetUserMessageId !== targetUserMessageId ||
-          !Number.isSafeInteger(preview.conversation?.messagesRemoved) || preview.conversation.messagesRemoved < 1) {
-        throw new Error('回退目标已变化，请刷新会话。')
-      }
+      const promptIds = materials && savedPromptIds(channel.state)
+      const preview = await previewRewind(client, id, targetUserMessageId, expectedContent, promptIds, menu.request.signal)
       if (current()) {
         const edit = {
           ...preview, expectedContent, client, runtime, epoch: workbenchEpoch,
-          team, sessionReferences: item.sessionReferences,
+          team, sessionReferences: item.sessionReferences?.map(ref => ({ ...ref })),
+          text: original, materials, promptIds, queueTarget: target, owner: editOwner,
+          workDir: session.workDir, profile: session.agentProfile,
         }
         activeEdit.current = edit
         setRewindPreview(edit)
-        setEditText(original)
         openPanel('edit')
       }
     } catch (e) {
@@ -1784,15 +1922,24 @@ function ChatSession({
         setError(errorText(e))
       }
     } finally {
-      if (mounted.current) setMenuBusy(null)
+      if (activeMenu.current === menu) dismissMessageMenu()
     }
   }
-  function editBlockedReason(current: ChatState) {
+  function editBlockedReason(current: ChatState, reviewing = false) {
     if (!rewindPreview || rewindPreview.submitted) return
     if (!ready || !client || !session) return '连接后才能回退。'
-    if (workbenchEpoch !== rewindPreview.epoch) return '连接已变化，请重新选择消息。'
+    if (rewindPreview.owner !== editOwner || (!reviewing && workbenchEpoch !== rewindPreview.epoch))
+      return '连接已变化，请重新选择消息。'
     if (chatBusy(current) || current.configPending || current.backgroundTaskIds.length) return '请等待当前操作完成后再回退。'
     if (workspaceMissing) return '工作目录不可用，暂时无法重新发送。'
+    if (session.workDir !== rewindPreview.workDir || session.agentProfile !== rewindPreview.profile)
+      return '工作目录或运行环境已变化，请重新选择消息。'
+    if (rewindPreview.materials) {
+      if (hasUnconfirmedInput(current)) return '请先核对尚未确认的消息。'
+      if (!matchesMaterialHistory(rewindPreview, current, !!rewindPreview.retryOnly))
+        return '会话记录已变化，请核对原消息。'
+      if (rewindPreview.sessionReferences?.some(ref => ref.sessionId === id)) return '会话引用已失效，请核对原消息。'
+    }
     if (teamEditBlocked) return teamEditBlocked
     if (rewindPreview.team && editTeams === 'unknown') return '正在读取团队设置。'
     if (!matchesEditRuntime(rewindPreview, current, runtime)) {
@@ -1806,15 +1953,72 @@ function ChatSession({
     }
     if (client !== rewindPreview.client || session.id !== id || current.sessionId !== id || !current.items.some(item =>
       persistedMessageId(item) === rewindPreview.target.targetUserMessageId &&
-      item.editableText === rewindPreview.expectedContent && sameReferences(item.sessionReferences, rewindPreview.sessionReferences)
+      editOriginal(item) === rewindPreview.expectedContent && sameReferences(item.sessionReferences, rewindPreview.sessionReferences) &&
+      (rewindPreview.materials ? sameEditMaterials(rewindPreview.materials, item.attachments) : !item.attachments?.length)
     )) return '回退目标已变化，请重新选择消息。'
   }
-  const editBlocked = editBlockedReason(state)
+  const editBlocked = editBlockedReason(state) || (rewindPreview?.materials?.some(slot => !slot.attachment)
+    ? '材料内容缺失，请逐项重新选择后再发送。' : undefined)
+  const canReviewEdit = rewindPreview?.materials && !rewindPreview.retryOnly && !rewindPreview.submitted &&
+    rewindPreview.epoch !== workbenchEpoch && !editBlockedReason(state, true)
+  function updateEdit(edit: EditPreview) {
+    activeEdit.current = edit
+    if (edit.retryOnly) handoff.current.edit = edit
+    setRewindPreview(edit)
+    setSheetError('')
+  }
+  function changeEditText(text: string) {
+    const edit = activeEdit.current
+    if (!edit || edit.target !== rewindPreview?.target || editRequest.current) return
+    updateEdit({ ...edit, text })
+  }
+  // An Android picker can background the app and retire the socket. Keep its
+  // local selection, but require a fresh preview and a new confirmation.
+  async function changeEditMaterial(index?: number) {
+    const edit = rewindPreview
+    const channel = transport.current
+    if (!client || !edit?.materials || activeEdit.current !== edit || editRequest.current || working ||
+        !channel || !focused.current || !mounted.current || draftOwner.aborted || deleted.current ||
+        edit.owner !== currentEditOwner.current || edit.client !== client || channel.state.sessionId !== id) return
+    const request = beginEditRequest(index !== undefined)
+    const current = () => editRequest.current === request && activeEdit.current === edit &&
+      mounted.current && focused.current && !draftOwner.aborted && !deleted.current && channel === transport.current
+    try {
+      if (index === undefined) {
+        if (!canReviewEdit || editBlockedReason(channel.state, true) || connectionEpoch.current !== workbenchEpoch) return
+        const preview = await previewRewind(client, id, edit.target.targetUserMessageId, edit.expectedContent, edit.promptIds, request.controller.signal)
+        if (current() && connectionRef.current === 'ready' && connectionEpoch.current === workbenchEpoch)
+          updateEdit({ ...edit, ...preview, epoch: workbenchEpoch })
+        return
+      }
+      const slot = edit.materials[index]
+      if (!slot) return
+      const { pickChatMaterial } = await import('../../ui/chatMaterials')
+      if (!current()) return
+      const picked = await pickChatMaterial(slot.source.type === 'image' ? 'photos' : 'file', request.controller.signal)
+      if (!current() || !picked.length) return
+      const attachment = picked.length === 1 && editAttachment(picked[0])
+      if (!attachment || attachment.type !== slot.source.type) {
+        setSheetError(slot.source.type === 'image' ? '请为这一项选择一张可读取的图片。' : '请为这一项选择一个可读取的文件。')
+        return
+      }
+      const materials = edit.materials.map(item => item === slot ? { ...slot, attachment } : item)
+      updateEdit({ ...edit, materials })
+    } catch (error) {
+      if (current()) setSheetError(errorText(error))
+    } finally {
+      if (editRequest.current === request) {
+        cancelEditRequest()
+        if (request.parkOnReturn && handoff.current.edit?.target === edit.target) recoverEdit()
+      }
+    }
+  }
   async function resendEdit() {
-    if (!client || !focused.current || !rewindPreview || activeEdit.current !== rewindPreview || editBlocked || working || mutating.current ||
+    if (!client || !focused.current || !rewindPreview || activeEdit.current !== rewindPreview || editRequest.current || editBlocked || working || mutating.current ||
         !mounted.current || draftOwner.aborted || deleted.current) return
     const channel = transport.current
-    if (!channel || connectionEpoch.current !== rewindPreview.epoch || connectionRef.current !== 'ready') {
+    if (!channel || currentEditOwner.current !== rewindPreview.owner ||
+        connectionEpoch.current !== rewindPreview.epoch || connectionRef.current !== 'ready') {
       setSheetError('连接已变化，请重新选择消息。')
       return
     }
@@ -1822,8 +2026,31 @@ function ChatSession({
     try {
       const blocked = editBlockedReason(channel.state)
       if (blocked) throw new Error(blocked)
-      message = buildComposerMessage(editText, [], rewindPreview.team, rewindPreview.sessionReferences)
+      message = buildComposerMessage(editText, editAttachments(rewindPreview), rewindPreview.team, rewindPreview.sessionReferences)
+      if (rewindPreview.materials && !canIdentifyCliInput(message)) throw new Error('带材料的命令无法确认送达，请改为普通消息。')
       validateCliInputSize(message, client.host.auth)
+      if (rewindPreview.materials && message.sessionReferences?.length) {
+        const request = beginEditRequest()
+        const { signal } = request.controller
+        try {
+          for (const { sessionId } of message.sessionReferences) {
+            const ref = await client.get<Session>(sessionPath(sessionId) + '/summary', { signal })
+            if (signal.aborted || activeEdit.current !== rewindPreview) return
+            if (ref?.id !== sessionId) throw new Error('引用会话已变化。')
+          }
+        } catch {
+          if (!signal.aborted && activeEdit.current === rewindPreview)
+            setSheetError('无法确认引用会话，请核对后重试。')
+          return
+        } finally {
+          if (editRequest.current === request) cancelEditRequest()
+        }
+        if (transport.current !== channel || connectionEpoch.current !== rewindPreview.epoch ||
+            connectionRef.current !== 'ready' || mutating.current || draftOwner.aborted || deleted.current) return
+        const changed = editBlockedReason(channel.state)
+        if (changed) throw new Error(changed)
+        validateCliInputSize(message, client.host.auth)
+      }
       if (rewindPreview.retryOnly) {
         sendEditedMessage(rewindPreview, message)
         return
@@ -1835,7 +2062,7 @@ function ChatSession({
     const { targetUserMessageId } = rewindPreview.target
     activeEdit.current = undefined
     const finish = beginMutation(client)
-    const attempt: TaskHandoff = { phase: 'rewind', edit: { ...rewindPreview, text: editText, queueTarget: target } }
+    const attempt: TaskHandoff = { phase: 'rewind', edit: rewindPreview }
     handoff.current = attempt
     try {
       const result = await client.post<RewindPreview & { mode: string }>(`${sessionPath(id)}/rewind`, {
@@ -1848,7 +2075,8 @@ function ChatSession({
       const removed = result?.conversation?.removedMessageIds
       if (channel !== transport.current || result?.target?.targetUserMessageId !== targetUserMessageId ||
           result.mode !== 'conversation' || !Number.isSafeInteger(result.conversation?.messagesRemoved) ||
-          result.conversation.messagesRemoved < 1 || (removed !== undefined && removed[0] !== targetUserMessageId)) {
+          result.conversation.messagesRemoved < 1 || (removed !== undefined && removed[0] !== targetUserMessageId) ||
+          (rewindPreview.materials && !matchesMaterialReceipt(rewindPreview, result, id))) {
         throw new Error('回退回执与当前会话不匹配')
       }
       if (connectionEpoch.current !== rewindPreview.epoch || !matchesEditRuntime(rewindPreview, channel.state, runtime)) {
@@ -1981,7 +2209,7 @@ function ChatSession({
     []
   )
   const longPress = useCallback((item: ChatItem, layout: BubbleLayout) => {
-    if (activeMenu.current?.fork) return
+    if (activeMenu.current?.request) return
     const selection = { item, layout }
     activeMenu.current = { selection }
     setSelected(selection)
@@ -2298,10 +2526,10 @@ function ChatSession({
           ? '这一轮结束后才能用'
           : !persisted
             ? '等这条消息保存后可用'
-            : item.editableText === undefined
-              ? '带材料的消息请复制文字后重新添加材料'
+            : !editOriginal(item)?.trim()
+              ? '无法核对原文或材料，请复制文字后重新添加材料'
               : '回退到这条消息，保留当前文件',
-        disabled: busy || working || !persisted || item.editableText === undefined || menuBusy === 'fork',
+        disabled: busy || working || !persisted?.trim() || !editOriginal(item)?.trim() || menuBusy === 'fork',
         busy: menuBusy === 'edit',
       })
     const option = forkOption(item, state)
@@ -2822,26 +3050,28 @@ function ChatSession({
           copy(selectText)
         }}
       />
-      {rewindPreview?.retryOnly ? (
+      {rewindPreview?.retryOnly && !rewindPreview.materials ? (
         <Sheet visible={panel === 'edit'} onClose={closePanel} title="已回退，修改内容未送达">
-          <Input variant="card" value={editText} accessibilityLabel="修改后的消息" multiline onChangeText={text => {
-            if (activeEdit.current !== rewindPreview || !handoff.current.edit) return
-            handoff.current.edit.text = text
-            setEditText(text)
-          }} />
+          <Input variant="card" value={editText} accessibilityLabel="修改后的消息" multiline onChangeText={changeEditText} />
           <InlineError text={editBlocked || sheetError} />
           <Button title="发送修改内容" disabled={!!editBlocked || !editText.trim()} onPress={() => void resendEdit()} />
         </Sheet>
       ) : <EditResendSheet
         visible={panel === 'edit' && !!rewindPreview}
-        onClose={closePanel}
+        onClose={() => {
+          if (rewindPreview && (activeEdit.current?.target === rewindPreview.target || handoff.current.edit?.target === rewindPreview.target)) closePanel()
+        }}
         value={editText}
-        onChange={setEditText}
+        onChange={changeEditText}
+        materials={rewindPreview?.materials}
+        onReplace={changeEditMaterial}
+        onReview={canReviewEdit ? () => void changeEditMaterial() : undefined}
+        retryOnly={rewindPreview?.retryOnly}
         removed={rewindPreview?.conversation.messagesRemoved ?? 0}
-        busy={working}
-        disabled={!!editBlocked || !!rewindPreview?.submitted}
+        busy={working || checkingEdit}
+        disabled={!!editBlocked || !!rewindPreview?.submitted || checkingEdit}
         submitted={rewindPreview?.submitted}
-        disabledReason={editBlocked}
+        disabledReason={canReviewEdit ? '连接已恢复，请重新核对回退范围。' : editBlocked}
         error={sheetError}
         onConfirm={() => void resendEdit()}
       />}

@@ -28,6 +28,31 @@ export type ComposerAttachment = AttachmentRef & {
   bytes: number
 }
 
+export type EditMaterial = {
+  source: AttachmentRef
+  attachment?: ComposerAttachment
+}
+
+/** A stored path identifies the original slot, never a file the phone may read or forward. */
+export function editAttachment(file: AttachmentRef): ComposerAttachment | undefined {
+  const { data, type } = file
+  if (file.isDirectory || typeof data !== 'string' || !data || data.length % 4 === 1 ||
+      (data.endsWith('=') && data.length % 4 !== 0) || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return
+  const name = attachmentName(file.name || '').replace(/[\x00-\x1f]/g, '') || (type === 'image' ? '图片' : '文件')
+  const attachment = attachmentFromBase64({ name, base64: data, mimeType: file.mimeType || 'application/octet-stream' })
+  if (attachment.type !== type || ('bytes' in file && file.bytes !== attachment.bytes)) return
+  if ('id' in file && typeof file.id === 'string' && file.id) attachment.id = file.id
+  return attachment
+}
+
+export function sameEditMaterials(materials: EditMaterial[], files: ChatItem['attachments']) {
+  return files?.length === materials.length && materials.every(({ source }, index) => {
+    const file = files[index]
+    return file.type === source.type && file.path === source.path && file.data === source.data &&
+      file.name === source.name && file.mimeType === source.mimeType && file.isDirectory === source.isDirectory
+  })
+}
+
 /** A pick belongs to the catalog on the original connection and project. Only the selection goes on the wire. */
 export type ComposerCommand = {
   selectedCommand?: PromptCommandSelection

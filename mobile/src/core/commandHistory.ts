@@ -63,7 +63,7 @@ function onlyFields(value: unknown, fields: string[]) {
 }
 
 // Both history and replay project only the original human prompt.
-function ownsCommandMaterials(source: Record<string, unknown>) {
+export function ownsHumanPrompt(source: Record<string, unknown>) {
   const origin = source.origin
   return !source.guideId && !source.scheduledTask && !source.collaboration &&
     !source.isMeta && !source.isVirtual && !source.isSynthetic && !source.isSidechain && !source.bodyTruncated &&
@@ -127,7 +127,7 @@ function commandAttachments(materials: HistoryEntry['commandMaterials'], images:
 /** WS carries labels only. Never accept inline data, a partial material list or an editable draft. */
 export function replayCommandFields(event: Extract<ServerEvent, { type: 'user_message_replay' }>) {
   const prompt = event.promptCommand
-  if (!prompt || !ownsCommandMaterials(event) ||
+  if (!prompt || !ownsHumanPrompt(event) ||
       (event.sessionReferences !== undefined && !Array.isArray(event.sessionReferences)) ||
       !onlyFields(prompt, ['xml', 'selectedCommand', 'commandMaterials']) ||
       typeof prompt.xml !== 'string' || prompt.xml.trim() !== prompt.xml) return
@@ -160,7 +160,7 @@ export function commandHistoryFields(entry: HistoryEntry, texts: string[], image
   if (!commandHistory) return
   const text = commandHistory.displayText
   const selection = readSelection(entry, texts, text)
-  const materials = entry.type === 'user' && ownsCommandMaterials(entry) ? selection?.materials : undefined
+  const materials = entry.type === 'user' && ownsHumanPrompt(entry) ? selection?.materials : undefined
   const attachments = commandAttachments(materials, images)
   return {
     commandHistory, text,

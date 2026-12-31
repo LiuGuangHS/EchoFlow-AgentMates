@@ -131,6 +131,8 @@ export type ChatItem = {
   sourceMessageId?: string
   /** Exact text-only record for rewind verification, including command XML. Absent for mixed material. */
   editableText?: string
+  /** Original prompt for a material rewind. Never send it as the edited body or use its paths for access. */
+  materialEditContent?: string
   attachments?: import('../../../src/server/ws/events').AttachmentRef[]
   type: 'user' | 'assistant' | 'thinking' | 'tool' | 'system' | 'error'
   text: string

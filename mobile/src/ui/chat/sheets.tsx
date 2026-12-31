@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { View } from 'react-native'
+import { attachmentName, formatBytes, type EditMaterial } from '../../core/chatComposer'
 import { Text } from '../Text'
 import {
   Button,
@@ -182,6 +183,10 @@ export function EditResendSheet({
   removed,
   busy,
   submitted,
+  retryOnly,
+  materials,
+  onReplace,
+  onReview,
   disabled,
   disabledReason,
   error,
@@ -194,26 +199,49 @@ export function EditResendSheet({
   removed: number
   busy: boolean
   submitted?: boolean
+  retryOnly?: boolean
+  materials?: EditMaterial[]
+  onReplace(index: number): void
+  onReview?(): void
   disabled: boolean
   disabledReason?: string
   error?: string
   onConfirm(): void
 }) {
+  const colors = useColors()
+  const rows = materials?.map(({ source, attachment }, index) => {
+    const label = attachmentName(attachment?.name || source.name || '') || (source.type === 'image' ? '图片' : '文件')
+    const title = `${index + 1}. ${label}`
+    return (
+      <View key={index} style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={2} style={{ ...type.sub, color: colors.ink }}>{title}</Text>
+          <Text style={{ ...type.meta, color: attachment ? colors.ink2 : colors.attn }}>
+            {attachment ? formatBytes(attachment.bytes) : '缺少内容，请重新选择'}
+          </Text>
+        </View>
+        {!submitted && <TextButton title="重新选择" accessibilityLabel={`重新选择 ${title}`}
+          disabled={busy} onPress={() => onReplace(index)} />}
+      </View>
+    )
+  })
   if (submitted) {
     return (
       <Sheet visible={visible} onClose={onClose} title="编辑后重新发送">
         {error ? <InlineError text={error} /> : <Footnote>已回退，正在同步会话。同步完成后将发送修改内容。</Footnote>}
         <Text selectable>{value}</Text>
+        {rows}
         <Button title={error ? '关闭并保留修改' : '取消发送并保留修改'} variant="secondary" onPress={onClose} />
       </Sheet>
     )
   }
   return (
     <Sheet visible={visible} onClose={onClose} dismissable={!busy}>
-      <SheetHeading title="编辑后重新发送" detail="只回退对话，保留已修改的文件。" />
-      <Callout>
+      {retryOnly ? <SheetHeading title="已回退，修改内容未送达" /> :
+        <SheetHeading title="编辑后重新发送" detail="只回退对话，保留已修改的文件。" />}
+      {!retryOnly && <Callout>
         {`会删掉从这条消息开始的 ${removed} 条对话记录，再发出修改后的内容。`}
-      </Callout>
+      </Callout>}
       <Input
         variant="card"
         value={value}
@@ -224,12 +252,14 @@ export function EditResendSheet({
         selectTextOnFocus={false}
         editable={!busy}
       />
+      {rows}
       {disabledReason ? <Footnote style={{ paddingTop: 0 }}>{disabledReason}</Footnote> : null}
       <InlineError text={error} />
+      {onReview && <Button title="重新核对回退范围" variant="secondary" disabled={busy} onPress={onReview} />}
       <SheetButtons
-        confirmLabel="回退并重新发送"
+        confirmLabel={retryOnly ? '发送修改内容' : '回退并重新发送'}
         busy={busy}
-        disabled={disabled || !value.trim()}
+        disabled={disabled || (!value.trim() && !materials?.length) || materials?.some(slot => !slot.attachment)}
         onCancel={onClose}
         onConfirm={onConfirm}
       />

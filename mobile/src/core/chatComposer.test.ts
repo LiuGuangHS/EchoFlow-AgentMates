@@ -4,12 +4,14 @@ import {
   attachmentFromBase64,
   buildComposerMessage,
   draftSkill,
+  editAttachment,
   editComposerCommand,
   forkTargetMessageId,
   formatBytes,
   materialsFootnote,
   persistedMessageId,
   restoreFileReferences,
+  sameEditMaterials,
   validateMessageSize,
   visibleMessageText,
   withSkill,
@@ -59,6 +61,24 @@ describe('native fork targets', () => {
 })
 
 describe('real mobile composition', () => {
+  test('a material correction keeps the selected bytes and slot identity without granting path access', () => {
+    const first = { type: 'file' as const, path: '/uploads/a/same.txt', name: 'same.txt' }
+    const second = { ...first, path: '/uploads/b/same.txt' }
+    const picked = { ...second, uri: 'file:///private', data: 'YQ==', bytes: 1, id: 'picked', mimeType: 'text/plain' }
+    const attachment = editAttachment(picked)
+    expect(attachment).toEqual({ id: 'picked', name: 'same.txt', type: 'file', data: 'YQ==', bytes: 1, mimeType: 'text/plain' })
+    const materials = [{ source: first }, { source: second, attachment }]
+    expect(sameEditMaterials(materials, [first, second])).toBe(true)
+    expect(sameEditMaterials(materials, [second, first])).toBe(false)
+    expect(sameEditMaterials(materials, [first])).toBe(false)
+    expect(sameEditMaterials(materials, [first, picked])).toBe(false)
+    for (const file of [first, { ...picked, isDirectory: true }, { ...picked, bytes: 2 },
+      { ...picked, data: 'YQ=' }, { ...picked, data: 'A' }, { ...picked, data: 'xx?=' },
+      { ...picked, type: 'image' as const, mimeType: 'image/svg+xml' }]) {
+      expect(editAttachment(file)).toBeUndefined()
+    }
+  })
+
   test('a picked command follows equivalent project paths on the same binding only', () => {
     const host = { id: 'h', name: 'fixture', auth: 'lan' as const, url: 'http://127.0.0.1:3456' }
     const original = new ApiClient(host, 'fixture')

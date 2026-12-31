@@ -2479,7 +2479,7 @@ function editFixture(teamRequest = false, teamsEnabled = true, previewToken?: st
 
 const editScenario = editFixture()
 
-const mutationSession = networkClock + `
+const mutationSetup = networkClock + `
   initialConnection = 'connecting'
   host.url = 'http://192.168.1.10:3457'
   route.id = '5c48c5e4-a8e3-4087-aecc-0d07649272e1'
@@ -2565,12 +2565,17 @@ const mutationSession = networkClock + `
     await enterChat()
     assert.equal(channel.connection, 'ready')
   }
+`
+
+const mountMutationSession = `
   await sync()
   const releases = focuses.map(start => start())
   const blur = () => releases.splice(0).forEach(release => release?.())
   const focus = () => releases.push(...focuses.map(start => start()))
   const { beginSessionMutation, takeSessionStale } = require('./src/core/sessionStale')
 `
+
+const mutationSession = mutationSetup + mountMutationSession
 
 test('从聊天活动面板点入成员详情时携带选中执行，旧成员保留原路由', () => {
   runChat(mutationSession + `
@@ -2977,7 +2982,7 @@ test.each(['own', 'other'])('a fresh native history reconciles an announced inpu
   `, 'android')
 })
 
-const mutationChat = mutationSession + `
+const mutationComposer = `
   socket.receive({ type: 'status', state: 'thinking' })
   const file = { type: 'file', id: 'queued', name: 'q.txt', data: 'YQ==', bytes: 1 }
   composer().onDraft('Q')
@@ -3029,6 +3034,495 @@ const mutationChat = mutationSession + `
     assert.deepEqual(writes, ['/api/sessions/' + route.id + '/rewind'])
   }
 `
+
+const mutationChat = mutationSession + mutationComposer
+
+const materialSetup = mutationSetup + `
+  const raw = '@"/uploads/first/same.txt" @"/uploads/second/same.txt" Compare'
+  const metadata = '[Image: source: /uploads/session/shot.png]'
+  const expectedContent = raw + '\\n' + metadata
+  const picture = { type: 'image', source: { type: 'base64', data: 'Yw==', media_type: 'image/png' } }
+  const record = { ...history[0], content: [{ type: 'text', text: raw }, picture, { type: 'text', text: metadata }] }
+  history = [record]
+  const previewToken = 'v1.conversation.' + 'a'.repeat(64) + '.' + 'b'.repeat(64)
+  receipt.target = { ...receipt.target, userMessageIndex: 0, userMessageCount: 1 }
+  receipt.lastUserMessageId = 'turn'
+  const requests = []
+  let preview = { target: receipt.target, lastUserMessageId: 'turn', previewToken, conversation: { messagesRemoved: 1 } }
+  client.post = async (path, body) => {
+    requests.push(body)
+    if (body.dryRun) return preview
+    writes.push(path)
+    return pending.promise
+  }
+  const pick = (id, data) => ({ id, type: 'file', name: 'same.txt', data, bytes: 1, mimeType: 'text/plain', uri: 'file:///private' })
+  const first = pick('one', 'YQ=='), second = pick('two', 'Yg==')
+  let choose = async () => []
+  mock.module(${JSON.stringify(import.meta.resolve('../chatMaterials'))}, () => ({
+    pickChatMaterial: (kind, signal) => choose(kind, signal),
+  }))
+  async function replace(index, file) {
+    choose = async kind => {
+      assert.equal(kind, index === 2 ? 'photos' : 'file')
+      return [file]
+    }
+    await editor().onReplace(index)
+  }
+  async function prepare() {
+    await openEdit()
+    assert.equal(editor().visible, true)
+    assert.equal(editor().value, 'Compare')
+    assert.deepEqual(requests, [{ targetUserMessageId: 'turn', mode: 'conversation', expectedContent, dryRun: true }])
+    await replace(1, second)
+    await replace(0, first)
+    assert.equal(editor().disabled, false)
+  }
+  const expectedFiles = [
+    { type: 'file', name: 'same.txt', data: 'YQ==', mimeType: 'text/plain' },
+    { type: 'file', name: 'same.txt', data: 'Yg==', mimeType: 'text/plain' },
+    { type: 'image', name: 'shot.png', data: 'Yw==', mimeType: 'image/png' },
+  ]
+`
+
+const materialChat = materialSetup + mountMutationSession + mutationComposer
+
+test('native material edit checks the original record and sends all same-name slots once after a confirmed rewind', () => {
+  runChat(materialChat + `
+    await prepare()
+    editor().onChange('')
+    const confirm = editor().onConfirm
+    confirm()
+    confirm()
+    assert.deepEqual(requests[1], { targetUserMessageId: 'turn', expectedContent, mode: 'conversation', previewToken })
+    assert.equal(writes.length, 1)
+    assert.deepEqual(messages(), [])
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.equal(messages().length, 1)
+    assert.equal(messages()[0].content, '')
+    assert.ok(messages()[0].clientMessageId)
+    assert.deepEqual(messages()[0].attachments, expectedFiles)
+    assert.ok(queued().paused)
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit blocks missing bytes, a cancelled pick and a partial or ambiguous replacement', () => {
+  runChat(materialChat + `
+    await openEdit()
+    assert.equal(editor().visible, true)
+    assert.match(editor().disabledReason, /材料内容缺失/)
+    await replace(1, second)
+    for (const invalid of [[], [first, second], [{ ...first, data: 'a' }], [{ ...first, bytes: 2 }],
+      [{ ...first, data: undefined, path: '/uploads/first/same.txt' }], [{ ...first, type: 'image', mimeType: 'image/png' }]]) {
+      choose = async () => invalid
+      await editor().onReplace(0)
+      assert.equal(editor().disabled, true)
+      editor().onConfirm()
+      assert.deepEqual(writes, [])
+      assert.equal(editor().materials[1].attachment.id, 'two')
+      assert.equal(editor().materials[0].attachment, undefined)
+    }
+    choose = async () => { throw new Error('cancelled') }
+    await editor().onReplace(0)
+    assert.ok(editor().error)
+    await replace(0, first)
+    editor().onChange('/audit')
+    editor().onConfirm()
+    assert.match(editor().error, /命令/)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(messages(), [])
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit ignores stale picks, replaced bytes under the same ID and a captured older confirmation', () => {
+  runChat(materialChat + `
+    await prepare()
+    const old = editor()
+    await replace(1, pick('manual', 'ZA=='))
+    old.onConfirm()
+    const response = Promise.withResolvers()
+    choose = async () => response.promise
+    const selecting = editor().onReplace(0)
+    await Bun.sleep(0)
+    editor().onConfirm()
+    editor().onClose()
+    await openEdit()
+    response.resolve([second])
+    await selecting
+    assert.equal(editor().materials[0].attachment, undefined)
+    await replace(0, first)
+    await replace(1, second)
+    const confirm = editor().onConfirm
+    channel.state.items[0].attachments[2].data = 'ZA=='
+    confirm()
+    assert.match(editor().error || editor().disabledReason, /目标已变化/)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(messages(), [])
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit requires a bound preview and a confirmed deletion list', () => {
+  runChat(materialChat + `
+    const valid = preview
+    for (const change of [{ previewToken: undefined }, { previewToken: '   ' }, { mode: 'code' }, { sessionId: 'elsewhere' }]) {
+      preview = { ...valid, ...change }
+      await openEdit()
+      assert.equal(editor().visible, false)
+      assert.deepEqual(writes, [])
+    }
+    requests.length = 0
+    preview = valid
+    await prepare()
+    editor().onChange('')
+    const confirm = editor().onConfirm
+    confirm()
+    history = []
+    pending.resolve({ ...receipt, conversation: { messagesRemoved: 1 } })
+    await Bun.sleep(0)
+    await sync()
+    confirm()
+    assert.equal(writes.length, 1)
+    assert.ok(editor().error)
+    assert.deepEqual(messages(), [])
+    editor().onClose()
+    const restored = queued().items[1]
+    assert.equal(restored.text, '')
+    assert.ok(restored.pausedFor === client)
+    assert.deepEqual(restored.message.attachments, expectedFiles)
+    assert.deepEqual(restored.attachments.map(file => file.data), ['YQ==', 'Yg==', 'Yw=='])
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test.each(['503', 'disconnect', 'replace', 'mismatch', 'unchanged', 'new turn'])('native material edit parks one full correction after %s', failure => {
+  runChat(materialChat + `
+    const failure = ${JSON.stringify(failure)}
+    await prepare()
+    await replace(1, pick('manual', 'ZA=='))
+    editor().onChange('E')
+    const confirm = editor().onConfirm
+    confirm()
+    if (failure === 'disconnect') {
+      listeners.get('change')('background')
+      listeners.get('change')('active')
+    }
+    if (failure === 'replace') {
+      client = { ...client }
+      await flushEffects()
+    }
+    if (failure !== 'unchanged') history = []
+    if (failure === 'new turn') history = [{ ...record, id: 'new', content: 'Someone else sent a message.' }]
+    if (failure === '503') pending.reject(new ApiError('rewind failed', 503))
+    else if (failure === 'mismatch') pending.resolve({ ...receipt, conversation: { messagesRemoved: 2, removedMessageIds: ['turn', 'other'] } })
+    else pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    confirm()
+    if (editor().visible) editor().onClose()
+    checkRecovery()
+    const correction = queued().items[1]
+    assert.deepEqual(correction.attachments.map(file => file.data), ['YQ==', 'ZA==', 'Yw=='])
+    assert.equal(correction.attachments[1].id, 'manual')
+    assert.equal(correction.message.attachments[1].data, 'ZA==')
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test('native material edit rejects an unseen tail or a changed retained prompt with matching counts', () => {
+  runChat(materialSetup + `
+    history.push({ id: 'later', type: 'user', timestamp: '', content: 'later' })
+    receipt.target.userMessageCount = 2
+    preview.conversation.messagesRemoved = 2
+  ` + mountMutationSession + mutationComposer + `
+    await openEdit()
+    if (editor().visible) {
+      await replace(0, first)
+      await replace(1, second)
+      editor().onConfirm()
+    }
+    assert.deepEqual(writes, [])
+    assert.deepEqual(messages(), [])
+    checkDraft()
+    blur()
+  `, 'android')
+  runChat(materialSetup + `
+    history.unshift({ id: 'earlier', type: 'user', timestamp: '', content: 'one' })
+    receipt.target.userMessageCount = 2
+    receipt.target.userMessageIndex = 1
+  ` + mountMutationSession + mutationComposer + `
+    complete()
+    const list = view('FlatList')
+    const row = list.data.find(item => item.item?.sourceMessageId === 'turn')
+    list.renderItem({ item: row }).props.onLongPress(row.item, {})
+    view('MessageMenu').onAction('edit')
+    await Bun.sleep(0)
+    await replace(0, first)
+    await replace(1, second)
+    editor().onConfirm()
+    assert.equal(writes.length, 1)
+    history = [{ ...history[0], id: 'replacement' }]
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.deepEqual(messages(), [])
+    assert.ok(editor().error)
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit retries the corrected attachments after a targeted refusal without a second rewind', () => {
+  runChat(materialChat + `
+    await prepare()
+    const prior = editor()
+    prior.onConfirm()
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    const refused = { type: 'error', code: 'CLI_NOT_RUNNING', message: 'stopped', clientMessageId: messages()[0].clientMessageId }
+    socket.receive({ ...refused, clientMessageId: 'other' })
+    assert.equal(editor().visible, false)
+    socket.receive(refused)
+    socket.receive({ type: 'status', state: 'idle' })
+    prior.onChange('obsolete')
+    prior.onClose()
+    assert.equal(editor().retryOnly, true)
+    assert.equal(editor().value, 'Compare')
+    await replace(0, pick('new', 'ZA=='))
+    editor().onChange('edited')
+    const retry = editor().onConfirm
+    retry()
+    retry()
+    socket.receive(refused)
+    assert.equal(editor().visible, false)
+    assert.equal(messages().length, 2)
+    assert.equal(messages()[1].content, 'edited')
+    assert.notEqual(messages()[0].clientMessageId, messages()[1].clientMessageId)
+    assert.deepEqual(messages()[1].attachments, [{ ...expectedFiles[0], data: 'ZA==' }, ...expectedFiles.slice(1)])
+    assert.equal(writes.length, 1)
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit retains a refused send and the manual photo selection when the picker suspends the socket', () => {
+  runChat(materialChat + `
+    await prepare()
+    editor().onConfirm()
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    socket.receive({ type: 'error', code: 'CLI_NOT_RUNNING', message: 'refused', clientMessageId: messages()[0].clientMessageId })
+    socket.receive({ type: 'status', state: 'idle' })
+    editor().onChange('corrected')
+    const result = Promise.withResolvers()
+    choose = kind => {
+      assert.equal(kind, 'photos')
+      return result.promise
+    }
+    const selecting = editor().onReplace(2)
+    await Bun.sleep(0)
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    result.resolve([{ ...pick('chosen-photo', 'ZA=='), type: 'image', name: 'shot.png', mimeType: 'image/png' }])
+    await selecting
+    const correction = queued().items[1]
+    assert.equal(correction.text, 'corrected')
+    assert.equal(correction.attachments[2].id, 'chosen-photo')
+    assert.equal(correction.message.attachments[2].data, 'ZA==')
+    assert.equal(correction.pausedFor, client)
+    checkDraft()
+    assert.equal(writes.length, 1)
+    assert.equal(messages().length, 1)
+    blur()
+  `, 'android')
+})
+
+test('native material edit reuses the same identified turn bytes from a live handset upload', () => {
+  runChat(materialSetup + `
+    history = []
+    host.id = route.host = app.registry.selectedId = '@phone'
+    app.phoneInstance = 'local'
+  ` + mountMutationSession + `
+    composer().onDraft('Compare')
+    composer().onAttachments([first, second])
+    assert.equal(composer().onSend(), true)
+    const { clientMessageId } = messages()[0]
+    socket.receive({ type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'turn' })
+    socket.receive({ type: 'user_message_replay', content: raw, messageUuid: 'turn' })
+    complete()
+    await enterChat()
+    const original = channel.state.items[0]
+    assert.equal(original.materialEditContent, raw)
+    const list = view('FlatList')
+    list.renderItem({ item: list.data.find(row => row.item === original) }).props.onLongPress(original, {})
+    const menu = view('MessageMenu')
+    assert.equal(menu.actions.find(action => action.key === 'edit').disabled, false)
+    menu.onAction('edit')
+    await Bun.sleep(0)
+    assert.equal(editor().disabled, false)
+    assert.equal(requests[0].expectedContent, raw)
+    editor().onChange('Compare again')
+    editor().onConfirm()
+    assert.equal(writes.length, 1)
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.equal(messages().length, 2)
+    assert.deepEqual(messages()[1].attachments, expectedFiles.slice(0, 2))
+    assert.equal(messages()[1].content, 'Compare again')
+    blur()
+  `, 'android')
+})
+
+test('native material edit cannot follow a replaced local instance even under the same route ID', () => {
+  runChat(materialSetup + `
+    host.id = route.host = app.registry.selectedId = '@phone'
+    app.phoneInstance = 'first'
+  ` + mountMutationSession + mutationComposer + `
+    await prepare()
+    const confirm = editor().onConfirm
+    app.phoneInstance = 'replacement'
+    await enterChat()
+    confirm()
+    editor().onConfirm()
+    assert.deepEqual(writes, [])
+    assert.deepEqual(messages(), [])
+    assert.match(editor().disabledReason, /连接/)
+    checkDraft()
+    blur()
+  `, 'android')
+})
+
+test.each(['lan', 'remote'])('native material edit counts the entire %s frame before rewind', auth => {
+  runChat(materialChat + `
+    host.auth = ${JSON.stringify(auth)}
+    await prepare()
+    const { MESSAGE_LIMIT_BYTES } = require('./src/core/chatComposer')
+    const clientMessageId = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
+    const message = buildComposerMessage('文', expectedFiles, false)
+    const used = new TextEncoder().encode(JSON.stringify({ cseq: Number.MAX_SAFE_INTEGER, ...message, clientMessageId })).length
+    const value = '文' + 'X'.repeat(MESSAGE_LIMIT_BYTES[host.auth] - used)
+    editor().onChange(value)
+    editor().onConfirm()
+    assert.match(editor().error, host.auth === 'lan' ? /8 MB/ : /1 MB/)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(messages(), [])
+    checkDraft()
+    editor().onChange(value.slice(0, -1))
+    editor().onConfirm()
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['available', 'missing', 'changed', 'interrupted'])('native material edit rechecks the referenced session and team when %s', outcome => {
+  runChat(materialSetup + `
+    const outcome = ${JSON.stringify(outcome)}
+    const reference = { sessionId: 'prior' }
+    record.sessionReferences = [reference]
+    record.content[0].text = buildComposerMessage('Compare', [], true).content
+    const ref = Promise.withResolvers()
+    let checks = 0
+    const read = client.get
+    client.get = async path => {
+      if (path === '/api/settings/user') return { agentTeamsEnabled: true }
+      if (path === '/api/sessions/prior/summary') {
+        checks++
+        return ref.promise
+      }
+      return read(path)
+    }
+  ` + mountMutationSession + mutationComposer + `
+    await openEdit()
+    await enterChat()
+    assert.equal(editor().value, 'Compare')
+    assert.equal(requests[0].expectedContent, record.content[0].text + '\\n' + metadata)
+    editor().onChange('Team correction')
+    const confirm = editor().onConfirm
+    confirm()
+    confirm()
+    assert.equal(checks, 1)
+    assert.deepEqual(writes, [])
+    if (outcome === 'interrupted') blur()
+    if (outcome === 'missing') ref.reject(new ApiError('gone', 404))
+    else ref.resolve({ id: outcome === 'changed' ? 'other' : 'prior' })
+    await Bun.sleep(0)
+    if (outcome === 'available') {
+      assert.equal(writes.length, 1)
+      history = []
+      pending.resolve(receipt)
+      await Bun.sleep(0)
+      await sync()
+      await enterChat()
+      assert.equal(messages().length, 1)
+      assert.equal(messages()[0].content, buildComposerMessage('Team correction', [], true).content)
+      assert.deepEqual(messages()[0].sessionReferences, [reference])
+      assert.deepEqual(messages()[0].attachments, [expectedFiles[2]])
+    } else {
+      if (outcome !== 'interrupted') assert.match(editor().error, /引用/)
+      assert.deepEqual(writes, [])
+      assert.deepEqual(messages(), [])
+    }
+    if (outcome === 'interrupted') {
+      // Before any mutation, leaving the chat restores the ordinary queue into the draft.
+      assert.equal(composer().draft, 'Q\\n\\nD')
+      assert.deepEqual(composer().attachments.map(file => file.id), ['queued', 'draft'])
+      assert.deepEqual(composer().references.map(ref => ref.id), ['computer-use'])
+      assert.equal(editor().value, 'Team correction')
+    } else checkDraft()
+    blur()
+  `, 'android')
+})
+
+test('native material edit requires a new dry run after a system picker backgrounds the chat', () => {
+  runChat(materialChat + `
+    await prepare()
+    const original = editor().onConfirm
+    const result = Promise.withResolvers()
+    choose = () => result.promise
+    const selecting = editor().onReplace(1)
+    await Bun.sleep(0)
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    result.resolve([pick('chosen', 'ZA==')])
+    await selecting
+    const attached = socket.attach()
+    socket.onopen()
+    socket.receive(attached)
+    for (const frame of socket.frames.splice(0)) socket.receive(frame)
+    await enterChat()
+    assert.equal(channel.connection, 'ready')
+    original()
+    editor().onConfirm()
+    assert.deepEqual(writes, [])
+    assert.equal(editor().materials[1].attachment.id, 'chosen')
+    const nextToken = previewToken.replaceAll('a'.repeat(64), 'c'.repeat(64))
+    preview = { ...preview, previewToken: nextToken }
+    editor().onReview()
+    await Bun.sleep(0)
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].dryRun, true)
+    assert.equal(editor().disabled, false)
+    editor().onConfirm()
+    assert.equal(requests[2].previewToken, nextToken)
+    assert.equal(writes.length, 1)
+    checkDraft()
+    blur()
+  `, 'android')
+})
 
 test('a late native rewind preview cannot reopen an editor in a later visit', () => {
   runChat(mutationChat + `

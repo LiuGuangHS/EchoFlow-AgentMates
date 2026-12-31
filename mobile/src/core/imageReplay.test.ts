@@ -89,3 +89,61 @@ test('resize-only generated metadata is hidden, but similar malformed text stays
   const ordinary = [textBlock('Look'), imageBlock(), textBlock(malformed)]
   expect(history(ordinary)[0].text).toBe(`Look\n${malformed}`)
 })
+
+test('material edits verify the saved text blocks, including file labels, placeholders and image metadata', () => {
+  const prefix = '@"/uploads/a/same.txt" @"/uploads/b/same.txt" '
+  const metadata = `[Image: source: ${source}]`
+  const original = prefix + 'Please analyze the attached files.'
+  const [item] = history([textBlock(original), imageBlock(), textBlock(metadata)])
+  expect(item.materialEditContent).toBe(original + '\n' + metadata)
+  expect(item.text).toBe('')
+  expect(item.editableText).toBeUndefined()
+  expect(item.attachments?.map(file => file.name)).toEqual(['same.txt', 'same.txt', 'photo.png'])
+  const [file] = history([textBlock(prefix + 'Read')])
+  expect(file.materialEditContent).toBe(prefix + 'Read')
+  expect(file.editableText).toBeUndefined()
+  const multiple = history([textBlock(prefix + 'Read'), textBlock('all')])
+  expect(multiple.every(row => row.editableText === undefined)).toBe(true)
+  expect(multiple[0].materialEditContent).toBe(prefix + 'Read\nall')
+  expect(multiple[0].text).toBe('Read\nall')
+  const [mixed] = history([textBlock('Read'), textBlock(prefix + 'all'), imageBlock()])
+  expect(mixed.text).toBe('Read\nall')
+  expect(mixed.materialEditContent).toBe('Read\n' + prefix + 'all')
+  expect(mixed.attachments).toHaveLength(3)
+})
+
+test('material edits reject partial, synthetic and command records even when they have displayable images', () => {
+  const content = [textBlock('See this'), imageBlock()]
+  const record = { id: 'turn', type: 'user' as const, content, timestamp: '' }
+  for (const change of [
+    { bodyTruncated: true }, { isSidechain: true }, { scheduledTask: {} }, { parentToolUseId: 'child' },
+    { collaboration: {} }, { origin: { kind: 'agent' } }, { expertise: {} }, { isMeta: true },
+    { sessionReferences: [{ sessionId: 'bad/id' }] }, { commandMaterials: { context: 'hidden' } },
+    { content: [imageBlock()] }, { content: ['missing original', imageBlock()] },
+    { content: [textBlock('<command-name>/review</command-name>'), imageBlock()] },
+    { content: [textBlock('@"/uploads/session/file.txt" <command-name>/review</command-name>'), imageBlock()] },
+    { content: [textBlock('/review report'), imageBlock()] },
+  ]) {
+    const [row] = normalizeHistory([{ ...record, ...change }])
+    expect(row.materialEditContent).toBeUndefined()
+    expect(row.editableText).toBeUndefined()
+  }
+})
+
+test('only an identified local turn can use its own file bytes with a matching raw replay', () => {
+  const file = { type: 'file' as const, name: 'notes.txt', data: 'Zg==', mimeType: 'text/plain' }
+  const raw = '@"/uploads/session/notes.txt" Read'
+  const pending = appendPendingUserMessage(createChatState('session'), 'Read', [file])
+  const event = { type: 'user_message_replay' as const, content: raw, messageUuid: 'turn' }
+  expect(chatReducer(pending, event).items[0].materialEditContent).toBeUndefined()
+  pending.items[0].expectedReplayUuid = 'turn'
+  const [own] = chatReducer(pending, event).items
+  expect(own.materialEditContent).toBe(raw)
+  expect(own.attachments).toEqual([file])
+  expect(own.editableText).toBeUndefined()
+  const scheduledTask = { taskId: 'task', taskName: 'Daily', runId: 'run', scheduledFor: '2026-12-30T00:00:00Z' }
+  for (const change of [{ messageUuid: 'other' }, { content: 'Read' }, { scheduledTask },
+    { content: '@"/uploads/extra.txt" ' + raw }]) {
+    expect(chatReducer(pending, { ...event, ...change }).items.some(row => row.materialEditContent)).toBe(false)
+  }
+})

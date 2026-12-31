@@ -21,8 +21,11 @@ import {
   commandHistoryFields,
   commandReplayAttachments,
   displayedSessionReferences,
+  ownsHumanPrompt,
+  readCommandHistory,
   replayCommandFields,
 } from './commandHistory'
+import { validSessionTarget } from './composerReferences'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
 import { antigravityView, applyRuntimeFrame, runtimeApproval, runtimeFrame, type RuntimeView } from './chatRuntime'
@@ -360,6 +363,27 @@ function sameTool(item: ChatItem, toolUseId: string, parentToolUseId?: string) {
   return item.type === 'tool' && item.toolUseId === toolUseId && item.parentToolUseId === parentToolUseId
 }
 
+// The rewind endpoint checks every original text block, including generated labels.
+// The composer receives the separate, visible body and the ordered attachments.
+function materialEditFields(source: Record<string, unknown>, original: string, body: string) {
+  const refs = source.sessionReferences
+  if (!original.trim() || !ownsHumanPrompt(source) || source.expertise !== undefined ||
+      source.selectedCommand !== undefined || source.commandMaterials !== undefined ||
+      body.trimStart().startsWith('/') || isTeammateEnvelope(body) || readCommandHistory([body]) ||
+      (refs !== undefined && (!Array.isArray(refs) || refs.length > 20 ||
+        refs.some(ref => !validSessionTarget(ref?.sessionId)) ||
+        new Set(refs.map(ref => ref.sessionId)).size !== refs.length))) return
+  return { materialEditContent: original }
+}
+
+function restoreMaterialBlocks(texts: string[]) {
+  const parts = texts.map(restoreFileReferences)
+  return {
+    text: parts.map(part => part.text).join('\n'),
+    attachments: parts.flatMap(part => part.attachments),
+  }
+}
+
 /** Normalizes real transcript blocks; never synthesizes an assistant answer. */
 export function normalizeHistory(
   entries: readonly HistoryEntry[],
@@ -413,6 +437,18 @@ export function normalizeHistory(
         )
       continue
     }
+    if (userText?.some(text => text.startsWith('@"'))) {
+      const { text, attachments } = restoreMaterialBlocks(userText)
+      if (attachments.length) {
+        items.push({
+          ...entryFields,
+          id: `${entry.id}:0`, type: 'user', text, attachments,
+          ...((string(entry.content) || !blocks.some(string)) &&
+            materialEditFields(entry, userText.join('\n'), text)),
+        })
+        continue
+      }
+    }
     if (
       entry.type === 'user' &&
       blocks.some((block) => record(block)?.type === 'image') &&
@@ -422,6 +458,7 @@ export function normalizeHistory(
       )
     ) {
       const text: string[] = []
+      const original: string[] = []
       const images: NonNullable<ChatItem['attachments']> = []
       const metadata: { path?: string }[] = []
       let seenImage = false
@@ -446,6 +483,7 @@ export function normalizeHistory(
               ? block.text
               : undefined
           if (value === undefined) continue
+          if (!string(content)) original.push(value)
           // buildUserContent appends metadata after the image blocks; the
           // original first text block remains intact even if it quotes this format.
           const generated =
@@ -462,9 +500,11 @@ export function normalizeHistory(
         items.push({ ...entryFields, id: `${entry.id}:0`, type: 'user', ...imageCommand })
         continue
       }
-      const restored = restoreFileReferences(text.join('\n'))
+      const restored = restoreMaterialBlocks(text)
       items.push({
         ...entryFields,
+        ...(original.length + images.length === blocks.length &&
+          materialEditFields(entry, original.join('\n'), restored.text)),
         id: `${entry.id}:0`,
         type: 'user',
         text: attachmentOnlyPlaceholder(restored.text.trim())
@@ -1188,6 +1228,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           ...(previous.delivery === 'confirmed' && { sessionReferences: undefined }),
           ...(attachments.length && { attachments }),
           editableText: undefined,
+          materialEditContent: undefined,
         })
       }
       if (event.guideId && state.items.some(item => item.type === 'user' && !item.awaitingReplay &&
@@ -1255,6 +1296,15 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       const confirmed = {
         ...replay,
         ...(attachments.length && { attachments }),
+        // A same-text echo is insufficient to bind local bytes to an upload.
+        // Only the turn announced for this exact submission can supply its ID.
+        ...(legacy && matched?.attachments?.length && requestId(event.messageUuid) &&
+          matched.expectedReplayUuid === event.messageUuid &&
+          matched.attachments.every(file => !file.path && !file.isDirectory) &&
+          restored.attachments.length === matched.attachments.filter(file => file.type === 'file').length &&
+          restored.attachments.every(file => file.type === 'file') &&
+          metadata.length === matched.attachments.filter(file => file.type === 'image').length &&
+          materialEditFields(event, event.content, matched.text)),
         delivery: 'confirmed' as const,
       }
       return matched
