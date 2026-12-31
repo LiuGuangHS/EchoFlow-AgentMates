@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildChangePlan } from './change-policy'
@@ -53,6 +53,30 @@ describe('specifier extraction', () => {
       'src/cli/launch.js',
       'src/types/model.js',
     ])
+  })
+
+  test('reports missing CLI imports even inside a statically false command registration', () => {
+    const file = 'src/main.tsx'
+    const root = fixtureRepo({
+      [file]: `
+        if ("external" === 'ant') {
+          program.command('example').action(async () => {
+            await import('src/cli/up.js')
+            await import('src/cli/rollback.js')
+            await import('src/cli/missing.js')
+          })
+        }
+      `,
+    })
+    try {
+      expect(buildModuleGraph(root, ['src']).unresolved).toEqual([
+        { file, specifier: 'src/cli/up.js' },
+        { file, specifier: 'src/cli/rollback.js' },
+        { file, specifier: 'src/cli/missing.js' },
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 
@@ -213,6 +237,20 @@ describe('degraded resolution', () => {
 
 describe('this repository', () => {
   const graph = buildModuleGraph(process.cwd())
+
+  test('the CLI entry resolves public commands and excludes missing internal imports', () => {
+    const file = 'src/main.tsx'
+    const source = readFileSync(file, 'utf8')
+    const specifiers = extractRelativeSpecifiers(source, file)
+    expect(specifiers).toContain('src/cli/update.js')
+    expect(specifiers).toContain('./cli/handlers/util.js')
+    expect(graph.imports.get(file)?.has('src/cli/update.ts')).toBe(true)
+    expect(graph.imports.get(file)?.has('src/cli/handlers/util.tsx')).toBe(true)
+    for (const command of ['src/cli/up.js', 'src/cli/rollback.js']) {
+      expect(specifiers).not.toContain(command)
+      expect(extractRelativeSpecifiers(`${source}\nawait import('${command}')`, file)).toContain(command)
+    }
+  })
 
   test('a ripgrep-only change selects both sidecar launchers and the compiled phone smoke', () => {
     const plan = buildChangePlan(['src/utils/ripgrep.ts'], [])
