@@ -18,11 +18,13 @@ import {
   takeNotificationApproval,
 } from '../core/approvalHandoff'
 import {
+  hasDutyTap,
   isResultNotification,
   notificationData,
   notificationResponseKey,
   notificationTarget,
   routeNotificationResponse,
+  scheduledResponseKey,
   type NotificationRequestData,
   type NotificationTarget,
 } from '../core/notifications'
@@ -32,7 +34,9 @@ import { NotificationFallback } from '../core/notificationFallback'
 import { openWorkspaceTarget } from '../ui/navigation'
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
 
-type DutyResultHandler = (hostId: string, sessionId: string, protocol: string) => boolean
+type DutyResultHandler = (
+  hostId: string, sessionId: string, protocol: string, eventType: string, runId?: string,
+) => boolean
 export let openDutyResult: DutyResultHandler | undefined
 
 type Response = Notifications.NotificationResponse
@@ -101,18 +105,22 @@ export function NotificationBridge() {
   const deferredTap = useRef<{ key: string; decision?: Response } | null>(null)
   const selection = useRef<string | null | undefined>(undefined)
   const pendingLocation = useRef<Omit<NotificationTarget, 'action'> | null>(null)
+  const appProtocol = startPhone ? 'agentmates-standalone:' : 'codemobile:'
   const recovery = useRef(recoverAddress)
   useEffect(() => { recovery.current = recoverAddress }, [recoverAddress])
   useEffect(() => {
     if (Platform.OS !== 'android' || !resultHostId || resultHostId === phoneId) return
     // Android can deliver ACTION_VIEW before AppState resumes. Never queue it across a device change.
-    const appProtocol = startPhone ? 'agentmates-standalone:' : 'codemobile:'
-    return bindDutyResult((hostId, sessionId, protocol) => {
-      if (protocol !== appProtocol) return false
-      if (hostId !== resultHostId || pendingNotificationHost() || pendingLocation.current) return false
+    return bindDutyResult((hostId, sessionId, protocol, eventType, runId) => {
+      if (protocol !== appProtocol || hostId !== resultHostId) return false
+      if (runId) {
+        fallback.current.recordScheduledReceipt({ hostId, sessionId, runId, eventType })
+        if (handled.current.has(scheduledResponseKey(hostId, sessionId, runId))) return true
+      }
+      if (pendingNotificationHost() || pendingLocation.current) return false
       return openWorkspaceTarget(hostId, { type: 'session', sessionId })
     })
-  }, [resultHostId, startPhone])
+  }, [resultHostId, appProtocol])
   useEffect(() => {
     if (Platform.OS === 'web' || !ready) return
     let lifetime = new AbortController()
@@ -313,6 +321,12 @@ export function NotificationBridge() {
       const hadPendingTap = pendingNotificationHost() || pendingLocation.current
       const target = tapTarget(response)
       const liveResult = live && isResultNotification(data, response.notification.request.content.categoryIdentifier)
+      if (Platform.OS === 'android' && target && data?.runId && hasDutyTap(appProtocol, key)) {
+        discard(key)
+        if (deferredTap.current?.key === key) deferredTap.current = null
+        clearIfLatest(key)
+        return
+      }
       if (target && !handled.current.has(key)) {
         const latest = Notifications.getLastNotificationResponse()
         const latestKey = latest && notificationResponseKey(latest)
@@ -375,7 +389,7 @@ export function NotificationBridge() {
       listener.remove()
       subscription.remove()
     }
-  }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, resultHostId])
+  }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, resultHostId, appProtocol])
   useEffect(() => {
     const currentFallback = fallback.current
     const host = registry.hosts.find((item) => item.id === snapshot?.hostId)

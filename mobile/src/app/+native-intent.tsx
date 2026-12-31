@@ -1,26 +1,29 @@
 import { parseConnectionInput, queueIncomingConnection } from '../core/connection'
 import { queueNotificationApproval } from '../core/approvalHandoff'
+import { hasDutyTap, rememberDutyTap, scheduledResponseKey } from '../core/notifications'
 import { isPhoneWorkspaceSession } from '../../../src/shared/phoneWorkspace'
 
 // Live Activity and Android duty buttons enter through the native URL, outside Expo Notifications.
 const notificationLinks = new Map<string, string>()
-const dutyLinks = new Set<string>()
 
-function dutyResultPath(path: string, initial: boolean, hostId: string, sessionId: string, protocol: string) {
+function dutyResultPath(
+  path: string, initial: boolean, hostId: string, sessionId: string, protocol: string,
+  eventType: string, runId?: string,
+) {
   const native = `/chat/${sessionId}?host=${hostId}`
   if (!isPhoneWorkspaceSession(sessionId)) return native
   // The same delivery can be read at launch and then arrive as a URL event.
   // A falsy live redirect stops Expo Router from also pushing the native chat.
   const live = initial === false
-  if (dutyLinks.has(path)) return live ? '' : native
-  dutyLinks.add(path)
-  if (dutyLinks.size > 256) dutyLinks.delete(dutyLinks.values().next().value!)
+  const key = runId ? scheduledResponseKey(hostId, sessionId, runId) : path
+  if (hasDutyTap(protocol, key)) return live ? '' : native
+  rememberDutyTap(protocol, key)
   if (!live) return native
   try {
     // Resolve the current owner synchronously. Cold links must work before native modules load.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { openDutyResult } = require('../state/NotificationBridge') as typeof import('../state/NotificationBridge')
-    return openDutyResult?.(hostId, sessionId, protocol) ? '' : native
+    return openDutyResult?.(hostId, sessionId, protocol, eventType, runId) ? '' : native
   } catch {
     // Keep the native chat destination if the workspace closes mid-handoff.
     return native
@@ -32,9 +35,9 @@ function notificationPath(url: URL, path: string, initial: boolean) {
   const params = url.searchParams
   if (!chat || url.host) return path
   // URL parsing can normalize a different path into /chat/. Match the original DutyService URI too.
-  const result = /^\?host=([\w-]{1,100})&dutyResult=(?:completed|error)&dutyId=[\w-]{1,100}$/.exec(url.search)
+  const result = /^\?host=([\w-]{1,100})&dutyResult=(completed|error)&dutyId=[\w-]{1,100}(?:&dutyRun=([\w-]{1,200}))?$/.exec(url.search)
   if (result && path === `${url.protocol}//${url.pathname}${url.search}`) {
-    return dutyResultPath(path, initial, result[1], chat[1], url.protocol)
+    return dutyResultPath(path, initial, result[1], chat[1], url.protocol, result[2], result[3])
   }
   if (!params.has('notificationAction') && !params.has('notificationTap') && !params.has('requestInstanceId')) return path
   const hostId = params.get('host')

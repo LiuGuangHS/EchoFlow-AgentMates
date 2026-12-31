@@ -60,6 +60,12 @@ fun main() {
   }
   val mixed = snapshot(rows)
   check(mixed.hosts == listOf(previous, office))
+  check(mixed.changedBindings(listOf(moved, office)).isEmpty())
+  check(mixed.changedBindings(listOf(pairedAgain, office)) == setOf("laptop"))
+  check(mixed.changedBindings(listOf(previous.copy(token = "new"), office)) == setOf("laptop"))
+  check(mixed.changedBindings(listOf(office)) == setOf("laptop"))
+  check(mixed.changedBindings(listOf(previous.copy(hostName = "renamed"), office)).isEmpty())
+  check(snapshot(emptyList()).changedBindings(listOf(previous)) == setOf("laptop"))
   val kept = mixed.rewrite(listOf(office)) { error("unexpected registration") }
   check(kept == rows.drop(1))
   val restarted = snapshot(kept)

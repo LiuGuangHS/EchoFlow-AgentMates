@@ -189,7 +189,10 @@ class DutyService : Service() {
         stale
       }
       if (registeredId != null) workers[registeredId]?.registration?.renew()
-      for (host in hosts) if (host.hostId !in workers) workers[host.hostId] = Worker(host).also { it.start() }
+      for (host in hosts) if (host.hostId !in workers) {
+        postedRuns.restore(host.hostId, DutyStore.postedRuns(this, host.hostId))
+        workers[host.hostId] = Worker(host).also { it.start() }
+      }
     }
     refreshOngoing()
   }
@@ -317,12 +320,13 @@ class DutyService : Service() {
     val event = data.opt("eventType") as? String
     val plain = data.length() == 3 && data.opt("hostId") == host.hostId && data.opt("sessionId") is String
     // The delivery ID stays in Intent.data so even colliding request codes keep distinct taps.
-    // The router accepts only the existing host, dutyResult and dutyId query.
+    // Scheduled results can switch transports and receive a different delivery ID.
     val result = if (resultCategory && (event == "completed" || event == "error") &&
       (plain || runTag != null) &&
       !deliveryId.isNullOrBlank()) "&dutyResult=$event&dutyId=${enc(deliveryId)}" else ""
+    val scheduled = if (runTag != null) "&dutyRun=${enc(data.getString("runId"))}" else ""
     val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" +
-      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance + result }
+      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance + result + scheduled }
     val requested = item.optString("channelId")
     val channel = if (requested.isNotEmpty() && (Build.VERSION.SDK_INT < 26 || getSystemService(NotificationManager::class.java).getNotificationChannel(requested) != null)) requested else FALLBACK_CHANNEL
     val body = item.optString("body")
@@ -351,7 +355,10 @@ class DutyService : Service() {
     val tag = runTag ?: "agentmates:${host.hostId}:${sessionId ?: "test"}"
     try {
       manager.notify(tag, 1, builder.build())
-      if (runTag != null) postedRuns.record(host.hostId, runTag)
+      if (runTag != null) {
+        val saved = postedRuns.record(host.hostId, runTag)
+        DutyStore.keepPostedRuns(this, host.hostId, saved)
+      }
     } catch (_: SecurityException) {}
   }
 

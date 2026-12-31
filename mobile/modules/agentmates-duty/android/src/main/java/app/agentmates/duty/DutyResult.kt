@@ -1,5 +1,8 @@
 package app.agentmates.duty
 
+import java.math.BigInteger
+import java.security.MessageDigest
+
 private val scheduledRunId = Regex("[A-Za-z0-9_-]{1,200}")
 
 /** A null target rejects the whole packet. Only an accepted ordinary alert has a null tag. */
@@ -45,19 +48,36 @@ internal fun scheduledDutyResultTag(
   return "agentmates-run:${hostId.length}:$hostId:$sessionId:$runId"
 }
 
-/** Process-local, under the DutyStore lock. Keep only posted run tags, scoped to a pairing. */
+/** Under the DutyStore lock. Persist bounded fingerprints, never session IDs or notification content. */
 internal class DutyRunReceipts {
   private val posted = mutableMapOf<String, LinkedHashSet<String>>()
+  private val limit = 64
+  private val fingerprint = Regex("[a-f0-9]{64}")
+
+  private fun key(tag: String): String {
+    val bytes = MessageDigest.getInstance("SHA-256").digest(tag.toByteArray(Charsets.UTF_8))
+    return BigInteger(1, bytes).toString(16).padStart(64, '0')
+  }
+
+  fun restore(hostId: String, saved: String?) {
+    if (hostId in posted || saved.isNullOrEmpty() || saved.length > limit * 65) return
+    val keys = saved.split(',')
+    if (keys.size <= limit && keys.all { fingerprint.matches(it) }) {
+      posted[hostId] = LinkedHashSet(keys)
+    }
+  }
 
   // A replacement may update a visible result, but a tap or dismissal must stay final.
   fun canPost(hostId: String, tag: String?, visible: (String) -> Boolean): Boolean =
-    tag == null || posted[hostId]?.contains(tag) != true || visible(tag)
+    tag == null || posted[hostId]?.contains(key(tag)) != true || visible(tag)
 
-  fun record(hostId: String, tag: String) {
+  fun record(hostId: String, tag: String): String {
     val recent = posted.getOrPut(hostId) { linkedSetOf() }
-    recent.remove(tag)
-    recent.add(tag)
-    if (recent.size > 64) recent.remove(recent.first())
+    val id = key(tag)
+    recent.remove(id)
+    recent.add(id)
+    if (recent.size > limit) recent.remove(recent.first())
+    return recent.joinToString(",")
   }
 
   fun forget(hostId: String) {

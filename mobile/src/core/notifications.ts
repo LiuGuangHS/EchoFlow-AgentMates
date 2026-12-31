@@ -281,10 +281,29 @@ type NotificationResponse = {
   actionIdentifier: string
 }
 
+export function scheduledResponseKey(hostId: string, sessionId: string, runId: string) {
+  return JSON.stringify(['scheduled', hostId, sessionId, runId])
+}
+
+// Android may deliver the launch URL before the bridge mounts. Keep its identity
+// available for a later Expo response even when the two delivery IDs differ.
+const dutyLinks = new Set<string>()
+
+export function hasDutyTap(protocol: string, key: string) {
+  return dutyLinks.has(protocol + key)
+}
+
+export function rememberDutyTap(protocol: string, key: string) {
+  dutyLinks.add(protocol + key)
+  if (dutyLinks.size > 256) dutyLinks.delete(dutyLinks.values().next().value!)
+}
+
 export function notificationResponseKey(response: NotificationResponse) {
   const { request } = response.notification
   const data = notificationData(request)
-  if (data?.runId) return JSON.stringify(['scheduled', data.hostId, data.sessionId, data.runId])
+  if (typeof data?.runId === 'string' && typeof data.hostId === 'string' && typeof data.sessionId === 'string') {
+    return scheduledResponseKey(data.hostId, data.sessionId, data.runId)
+  }
   return JSON.stringify([request.identifier, response.actionIdentifier, data?.hostId, data?.sessionId, data?.requestId, data?.requestInstanceId])
 }
 

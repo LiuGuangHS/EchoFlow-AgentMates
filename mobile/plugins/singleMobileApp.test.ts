@@ -78,6 +78,8 @@ test('Android duty marks plain result bodies from the pulling host in both apps,
   expect(post).toContain('!deliveryId.isNullOrBlank()')
   expect(post).toContain('"&dutyResult=$event&dutyId=${enc(deliveryId)}" else ""')
   expect(post).toContain('+ instance + result')
+  expect(post).toContain('if (runTag != null) "&dutyRun=${enc(data.getString("runId"))}" else ""')
+  expect(post).toContain('+ instance + result + scheduled')
 })
 
 test('Duty notification action links keep the Android instance through cold launch and legacy links stay usable', () => {

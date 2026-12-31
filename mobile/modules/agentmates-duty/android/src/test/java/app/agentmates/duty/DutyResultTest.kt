@@ -77,7 +77,20 @@ fun main() {
   fun canPost(tag: String?, shown: Set<String> = emptySet()) = receipts.canPost("desk", tag, shown::contains)
   check(receipts.canPost("desk", null) { error("ordinary alerts must not inspect the tray") })
   check(receipts.canPost("desk", firstTag) { error("first delivery must not inspect the tray") })
-  receipts.record("desk", firstTag)
+  val saved = receipts.record("desk", firstTag)
+  check(!saved.contains(firstTag) && !saved.contains("desk") && !saved.contains("chat"))
+  // A result was dismissed after notify(), and the service died before sending its next ACK.
+  val restarted = DutyRunReceipts()
+  restarted.restore("desk", saved)
+  check(!restarted.canPost("desk", firstTag) { false })
+  check(restarted.canPost("desk", firstTag) { it == firstTag })
+  check(restarted.canPost("desk", secondTag) { false })
+  check(restarted.canPost("other", firstTag) { false })
+  check(restarted.canPost("desk", null) { error("ordinary alert") })
+  val secondSaved = restarted.record("desk", secondTag)
+  restarted.restore("desk", saved)
+  check(!restarted.canPost("desk", secondTag) { false })
+  check(restarted.record("desk", secondTag) == secondSaved)
   for (delivery in listOf("delivery-1", "replacement")) {
     val sameRun = checkNotNull(target(first, id = delivery)).runTag
     check(canPost(sameRun, setOf(firstTag, secondTag)))
@@ -93,4 +106,12 @@ fun main() {
   check(canPost(firstTag))
   repeat(65) { receipts.record("desk", "tag-$it") }
   check(canPost("tag-0") && !canPost("tag-1") && !canPost("tag-64"))
+  val recent = receipts.record("desk", "tag-64")
+  val fresh = DutyRunReceipts()
+  fresh.restore("desk", recent)
+  check(fresh.canPost("desk", "tag-0") { false })
+  check(!fresh.canPost("desk", "tag-1") { false })
+  check(!fresh.canPost("desk", "tag-64") { false })
+  fresh.restore("bad", "not a receipt")
+  check(fresh.canPost("bad", firstTag) { false })
 }

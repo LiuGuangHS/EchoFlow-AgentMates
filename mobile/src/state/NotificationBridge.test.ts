@@ -239,6 +239,70 @@ test('Android duty result bodies go through Expo Router once, even before the ac
   `)
 })
 
+test('scheduled results open once across Android duty and Expo delivery IDs in either order', () => {
+  runBridge(dutySetup + `
+    const release = bind('lan')
+    const link = run => resultLink('lan') + '&dutyRun=' + run
+    const expo = run => {
+      response = notice('push-' + ++delivery, { sessionId, runId: run })
+      deliver(response)
+      assert.equal(response, null)
+    }
+    render(NotificationBridge)
+    assert.equal(route(link('run_A')), '')
+    assert.equal(route(link('run_A')), '')
+    expo('run_A')
+    assert.deepEqual(targets.splice(0), [{ type: 'session', sessionId }])
+    expo('run_B')
+    assert.equal(route(link('run_B')), '')
+    assert.deepEqual(targets.splice(0), [{ type: 'session', sessionId }])
+    assert.deepEqual(opened.splice(0), ['/', '/'])
+    const other = 'fc419cc5-eb9f-4f0d-9495-24282b06cc93'
+    assert.equal(route(resultLink('lan', 'error', other) + '&dutyRun=run_A'), '')
+    assert.deepEqual(targets.splice(0), [{ type: 'session', sessionId: other }])
+    release()
+  `)
+})
+
+test('a cold duty tap consumes only its exact scheduled result and cannot forward an action', () => {
+  runBridge(dutySetup + `
+    const release = bind('lan')
+    const link = resultLink('lan') + '&dutyRun=run_1'
+    nativeChat(link, 'lan', sessionId, true)
+    response = notice('cached', { sessionId, runId: 'run_1' })
+    render(NotificationBridge)
+    assert.equal(response, null)
+    assert.deepEqual(opened, [])
+    for (const tail of ['', 'bad/id', 'Z'.repeat(201), 'other&dutyRun=run_1', 'other&notificationAction=allow']) {
+      const path = resultLink('lan') + '&dutyRun=' + tail
+      assert.notEqual(route(path), '')
+    }
+    const wrongApp = (resultLink('lan') + '&dutyRun=other').replace('agentmates-standalone', 'codemobile')
+    nativeChat(wrongApp)
+    assert.deepEqual(targets, [])
+    const current = notice('now', { sessionId, runId: 'other' })
+    deliver(current)
+    assert.deepEqual(targets, [{ type: 'session', sessionId }])
+    release()
+  `)
+})
+
+test('a tapped Android duty result stays consumed when local notification delivery takes over', () => {
+  runBridge(dutySetup + `
+    const release = bind('lan')
+    pushRegistration = { status: 'registered' }
+    await observe(NotificationBridge, 'lan', [])
+    assert.equal(route(resultLink('lan') + '&dutyRun=opened'), '')
+    const scheduledRuns = ['opened', 'new'].map(runId => ({
+      runId, completedAt: Date.now(), status: 'completed', notify: true,
+    }))
+    pushRegistration = { status: 'notConfigured' }
+    await observe(NotificationBridge, 'lan', [{ id: sessionId, activityState: 'idle', scheduledRuns }])
+    assert.deepEqual(scheduled.map(request => request.content.data.runId), ['new'])
+    release()
+  `)
+})
+
 test('Android duty keeps cold starts, legacy links and explicit approval buttons on their native route', () => {
   runBridge(dutySetup + `
     const release = bind('lan')

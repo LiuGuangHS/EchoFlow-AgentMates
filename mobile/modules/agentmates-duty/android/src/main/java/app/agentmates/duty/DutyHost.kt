@@ -30,6 +30,14 @@ internal class DutyRecords<T>(private val rows: List<T>, parse: (T) -> DutyHost?
   val hosts = parsed.filterNotNull()
   val complete = hosts.size == rows.size
 
+  fun changedBindings(next: List<DutyHost>): Set<String> {
+    val previous = hosts.associateBy { it.hostId }
+    val current = next.associateBy { it.hostId }
+    return (previous.keys + current.keys).filterTo(mutableSetOf()) { id ->
+      current[id]?.sameBinding(previous[id]) != true
+    }
+  }
+
   fun rewrite(next: List<DutyHost>, encode: (DutyHost) -> T): List<T> {
     // An opaque row could own the same ID as a new registration. Only prune known bindings.
     val added = next.filterNot { it in hosts }

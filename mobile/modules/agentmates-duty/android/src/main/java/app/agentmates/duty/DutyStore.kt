@@ -22,6 +22,7 @@ internal object DutyStore {
   private const val PREFS = "agentmates_duty"
   private const val LEGACY_PREFS = "cchaha_duty"
   private const val CONFIG = "config"
+  private const val RUN_RECEIPTS = "posted-runs:v1:"
   const val ADDRESS_PREFIX = "address:"
   private const val KEY_ALIAS = "agentmates_duty_config"
   private const val LEGACY_KEY_ALIAS = "cchaha_duty_config"
@@ -64,6 +65,14 @@ internal object DutyStore {
   }
 
   fun preferences(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+  fun postedRuns(context: Context, id: String): String? =
+    preferences(context).all[RUN_RECEIPTS + id] as? String
+
+  fun keepPostedRuns(context: Context, id: String, saved: String) {
+    // A pull acknowledges only after the receipt survives service restart.
+    check(preferences(context).edit().putString(RUN_RECEIPTS + id, saved).commit())
+  }
 
   @Synchronized
   fun retireAddress(context: Context, id: String, matches: (DutyHost, String?) -> Boolean): List<DutyHost>? {
@@ -131,23 +140,33 @@ internal object DutyStore {
         .put("headers", JSONObject(host.headers)).put("token", host.token)
     }
     // Keep the legacy ciphertext intact. An encrypted [] prevents re-import after the last removal.
+    val changed = snapshot.changedBindings(hosts)
     if (rows.isEmpty() && readLegacy(context) == null) {
-      commitConfig(context, null)
+      commitConfig(context, null, changed)
       return
     }
     val json = JSONArray(rows).toString()
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, key(KEY_ALIAS, create = true))
     val sealed = cipher.iv + cipher.doFinal(json.toByteArray(Charsets.UTF_8))
-    commitConfig(context, Base64.encodeToString(sealed, Base64.NO_WRAP))
+    commitConfig(context, Base64.encodeToString(sealed, Base64.NO_WRAP), changed)
   }
 
-  private fun commitConfig(context: Context, value: String?) {
+  private fun commitConfig(context: Context, value: String?, changed: Set<String>) {
     val prefs = preferences(context)
     val original = prefs.getString(CONFIG, null)
-    if (!prefs.edit().putString(CONFIG, value).commit()) {
+    // Discard old receipts in the same transaction as removing or replacing a pairing.
+    val previous = prefs.all
+    val edit = prefs.edit().putString(CONFIG, value)
+    for (id in changed) edit.remove(RUN_RECEIPTS + id)
+    if (!edit.commit()) {
       // A failed commit can still change the memory cache. A retry must see the original binding.
-      prefs.edit().putString(CONFIG, original).apply()
+      val restore = prefs.edit().putString(CONFIG, original)
+      for (id in changed) {
+        val key = RUN_RECEIPTS + id
+        (previous[key] as? String)?.let { restore.putString(key, it) }
+      }
+      restore.apply()
       error("Could not persist duty configuration")
     }
   }
