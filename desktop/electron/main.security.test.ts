@@ -1,3 +1,4 @@
+import { Blob } from 'node:buffer'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { ScriptTarget, transpile } from 'typescript'
@@ -56,6 +57,54 @@ describe('Electron preview security boundary', () => {
     expect(source()).toEqual({ epoch: 2 })
     expect(context.app.once).toHaveBeenCalledWith('will-quit', dispose)
   })
+  it('decodes bounded pet WebP bytes in an isolated app renderer, including when only the pet remains', async () => {
+    const start = mainSource.indexOf('function getPetWindowController()')
+    const source = mainSource.slice(start, mainSource.indexOf('function activeWorkspaceBrowserUrl()', start))
+    const data = readFileSync(path.join(desktopRoot, 'src/assets/pets/bubu-fix/spritesheet.webp'))
+    const close = vi.fn()
+    const decode = vi.fn(async (blob: Blob) => {
+      expect(blob.type).toBe('image/webp')
+      if (!Buffer.from(await blob.arrayBuffer()).equals(data)) throw new Error('Invalid WebP')
+      return { width: 1536, height: 2288, close }
+    })
+    const executeJavaScriptInIsolatedWorld = vi.fn((world: number, scripts: { code: string }[]) => {
+      expect(world).toBeGreaterThan(999)
+      return runInNewContext(scripts[0]!.code, {
+        Blob,
+        Uint8Array: { fromBase64: (value: string) => Buffer.from(value, 'base64') },
+        createImageBitmap: decode,
+      })
+    })
+    const mainWindow = { isDestroyed: vi.fn(() => false), webContents: { executeJavaScriptInIsolatedWorld } }
+    const pet = { isDestroyed: () => false, webContents: { executeJavaScriptInIsolatedWorld } }
+    const guest = { isDestroyed: () => false, webContents: { executeJavaScriptInIsolatedWorld: vi.fn() } }
+    const context = {
+      mainWindow,
+      BrowserWindow: { getAllWindows: vi.fn(() => [guest, pet]) },
+      petWindowController: { owns: (window: unknown) => window === pet },
+      nativeImage: { createFromBuffer: vi.fn(() => ({ getSize: () => ({ width: 0, height: 0 }) })) },
+      createCustomPetCatalogLoader: (load: unknown) => load,
+      loadCustomPets: (options: { inspectImageSize: unknown }) => options.inspectImageSize,
+    }
+    const inspect = runInNewContext(transpile(source + '\nloadCustomPetCatalog()', {
+      target: ScriptTarget.ES2022,
+    }), context)
+    await expect(inspect({ data, mimeType: 'image/webp' })).resolves.toEqual({ width: 1536, height: 2288 })
+    expect(context.BrowserWindow.getAllWindows).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledOnce()
+    mainWindow.isDestroyed.mockReturnValue(true)
+    await expect(inspect({ data, mimeType: 'image/webp' })).resolves.toEqual({ width: 1536, height: 2288 })
+    expect(close).toHaveBeenCalledTimes(2)
+    await expect(inspect({ data: data.subarray(0, 120), mimeType: 'image/webp' })).rejects.toThrow('Invalid WebP')
+    expect(guest.webContents.executeJavaScriptInIsolatedWorld).not.toHaveBeenCalled()
+    expect(context.nativeImage.createFromBuffer).not.toHaveBeenCalled()
+    context.BrowserWindow.getAllWindows.mockReturnValue([guest])
+    expect(() => inspect({ data, mimeType: 'image/webp' })).toThrow('No application renderer')
+    const png = Buffer.from('fixture')
+    inspect({ data: png, mimeType: 'image/png' })
+    expect(context.nativeImage.createFromBuffer).toHaveBeenCalledWith(png)
+  })
+
   it('keeps packaged login and application badge actions on the live main frame', () => {
     const start = mainSource.indexOf('function desktopSettingsWindow(')
     const handlers = mainSource.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.runtimeGetLaunchAtLogin,')

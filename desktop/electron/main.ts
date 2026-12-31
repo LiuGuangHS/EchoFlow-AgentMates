@@ -151,6 +151,7 @@ import {
   createCustomPetFromImage,
   ensureCustomPetsRoot,
   getPetPackageErrorCode,
+  type ImageSizeInspector,
   loadCustomPets,
   readCustomPetSourceImage,
 } from './services/pets'
@@ -1079,9 +1080,27 @@ function getPetWindowController() {
   return petWindowController
 }
 
-const loadCustomPetCatalog = createCustomPetCatalogLoader(() => loadCustomPets({
-    inspectImageSize: ({ data }) => nativeImage.createFromBuffer(data).getSize(),
-  }))
+const inspectCustomPetImage: ImageSizeInspector = ({ data, mimeType }) => {
+  if (mimeType === 'image/png') return nativeImage.createFromBuffer(data).getSize()
+
+  // nativeImage returns an empty image for WebP. Decode the same bounded bytes
+  // in Chromium, isolated from both page scripts and the app preload.
+  const renderer = mainWindow && !mainWindow.isDestroyed()
+    ? mainWindow
+    : BrowserWindow.getAllWindows().find(window => petWindowController?.owns(window))
+  if (!renderer) throw new Error('No application renderer available for WebP decoding')
+  const code = `(async () => {
+    const bytes = Uint8Array.fromBase64("${data.toString('base64')}")
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/webp' }))
+    const { width, height } = bitmap
+    bitmap.close()
+    return { width, height }
+  })()`
+  return renderer.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code }])
+}
+
+const loadCustomPetCatalog = createCustomPetCatalogLoader(() =>
+  loadCustomPets({ inspectImageSize: inspectCustomPetImage }))
 
 function activeWorkspaceBrowserUrl() {
   if (isQuitting || remoteHosts?.activeId !== 'local' || dataMigration?.running || areStorageWritesFrozen() ||
@@ -1435,7 +1454,7 @@ function registerIpcHandlers() {
           description: input.description,
           imagePath,
         }, {
-          inspectImageSize: ({ data }) => nativeImage.createFromBuffer(data).getSize(),
+          inspectImageSize: inspectCustomPetImage,
         }))
       return { id: pet.id }
     } catch (error) {
@@ -1463,7 +1482,7 @@ function registerIpcHandlers() {
           description: input.description,
           atlasPath,
         }, {
-          inspectImageSize: ({ data }) => nativeImage.createFromBuffer(data).getSize(),
+          inspectImageSize: inspectCustomPetImage,
         }))
       return { id: pet.id }
     } catch (error) {
@@ -1508,7 +1527,7 @@ function registerIpcHandlers() {
           atlasData: input.atlasData,
           mimeType: input.mimeType,
         }, {
-          inspectImageSize: ({ data }) => nativeImage.createFromBuffer(data).getSize(),
+          inspectImageSize: inspectCustomPetImage,
         }))
       return { id: pet.id }
     } catch (error) {
