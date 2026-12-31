@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { buildChangePlan } from './change-policy'
 import {
   buildModuleGraph,
   dependentFilesForChangeSet,
@@ -212,6 +213,16 @@ describe('degraded resolution', () => {
 
 describe('this repository', () => {
   const graph = buildModuleGraph(process.cwd())
+
+  test('a ripgrep-only change selects both sidecar launchers and the compiled phone smoke', () => {
+    const plan = buildChangePlan(['src/utils/ripgrep.ts'], [])
+    expect(plan.dependency.degraded).toBe(false)
+    expect(plan.dependency.dependents).toContain('desktop/sidecars/agentmates-sidecar.ts')
+    expect(plan.dependency.dependents).toContain('scripts/mobile-runtime.ts')
+    expect(plan.result.checks).toMatchObject({ desktopNative: true, mobile: true })
+    expect(plan.selectedBy).toMatchObject({ desktopNative: 'importer', mobile: 'importer' })
+    expect(plan.mobileRuntimeSmoke).toBe(true)
+  })
 
   test('links the CLI remote transport to both launchers and the phone client to its smoke', () => {
     expect(graph.imports.get('src/main.tsx')?.has('src/cli/print.ts')).toBe(true)

@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as childProcess from 'node:child_process'
 import * as fs from 'node:fs'
-import { rm, writeFile } from 'fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { envNamesWithLegacy } from '../../shared/brandCompatibility.js'
 import * as bundled from '../bundledMode.js'
+import { isMobileSidecar, mobileInstanceId } from '../desktopBundledCli.js'
+import * as executables from '../findExecutable.js'
 import {
   RIPGREP_PATH_ENV,
   getBundledRipgrepPath,
@@ -102,6 +105,100 @@ test('embedded ripgrep retains output on exit and reports a spawn error without 
   expect(await ripGrep(['partial'], missing, signal)).toEqual(['retained'])
   await expect(ripGrep(['none'], missing, signal)).rejects.toMatchObject({ code: 'ENOENT' })
   expect(children).toHaveBeenCalledTimes(2)
+})
+
+describe('mobile sidecar history search', () => {
+  const originalExec = process.execPath
+  const embedded = Bun.embeddedFiles
+  const keys = [
+    'CLAUDE_CONFIG_DIR', 'ECHOFLOW_MOBILE_INSTANCE', 'ECHOFLOW_LOCAL_INDEX',
+    'USE_BUILTIN_RIPGREP', ...envNamesWithLegacy('RIPGREP_PATH'),
+  ]
+  const previous = keys.map(key => [key, process.env[key]] as const)
+  const instance = crypto.randomUUID()
+  const query = '已写入 tasks.md'
+  let root: string
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'mobile-rg-'))
+    const project = join(root, 'projects', 'phone')
+    await mkdir(project, { recursive: true })
+    const reply = {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: query + '。' }] },
+    }
+    await writeFile(join(project, 'session.jsonl'), JSON.stringify(reply) + '\n')
+    for (const key of keys) delete process.env[key]
+    process.env.CLAUDE_CONFIG_DIR = root
+    process.env.ECHOFLOW_LOCAL_INDEX = 'off'
+    process.env.ECHOFLOW_MOBILE_INSTANCE = instance
+    process.execPath = join(root, 'libagentmates-sidecar.so')
+    const asset = new File(['fixture'], 'whatsapp.wasm', { type: 'application/wasm' })
+    Object.assign(Bun, { embeddedFiles: [asset] })
+    resetRipgrepStateForTests()
+    expect(isMobileSidecar()).toBe(true)
+    expect(mobileInstanceId()).toBe(instance)
+  })
+
+  afterEach(async () => {
+    process.execPath = originalExec
+    Object.assign(Bun, { embeddedFiles: embedded })
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await rm(root, { recursive: true, force: true })
+  })
+
+  async function expectPhoneReply() {
+    const { SearchService } = await import('../../server/services/searchService.js')
+    const result = await new SearchService().searchSessions(query, { matchesPerSession: 1 })
+    expect(result.results.map(row => row.sessionId)).toEqual(['session'])
+    expect(result.results[0]?.matches).toMatchObject([{ role: 'assistant', snippet: query + '。' }])
+  }
+
+  test('an explicit standalone rg takes priority over the mobile bundle', async () => {
+    const executable = join(root, process.platform === 'win32' ? 'provided-rg.exe' : 'provided-rg')
+    await writeFile(executable, '', { mode: 0o755 })
+    process.env[RIPGREP_PATH_ENV] = executable
+    expect(getRipgrepStatus()).toMatchObject({ mode: 'builtin', path: executable })
+    expect(ripgrepCommand()).toEqual({ rgPath: executable, rgArgs: ['--no-config'] })
+  })
+
+  test('missing rg leaves the phone reply searchable through the file scan', async () => {
+    {
+      using missing = spyOn(fs, 'existsSync').mockReturnValue(false)
+      expect(getRipgrepStatus()).toMatchObject({ mode: 'unavailable', path: '' })
+      expect(ripgrepCommand()).toEqual({ rgPath: '', rgArgs: [] })
+    }
+    await expect(ripGrep([query], root, new AbortController().signal)).rejects.toThrow('ripgrep is not available')
+    await expectPhoneReply()
+  })
+
+  test.skipIf(process.platform === 'win32')('a verified external rg handles both history search phases', async () => {
+    const external = join(root, 'external-rg')
+    await writeFile(external, [
+      '#!/bin/sh',
+      'echo "$1" >> "$0.calls"',
+      'file="$CLAUDE_CONFIG_DIR/projects/phone/session.jsonl"',
+      'case "$1" in',
+      '  --version) echo "ripgrep fixture" ;;',
+      '  -l) echo "$file" ;;',
+      '  --line-number) echo "$file:1:" ;;',
+      '  *) exit 2 ;;',
+      'esac',
+    ].join('\n'), { mode: 0o755 })
+    {
+      // Expose just the fixture to the resolver, independent of the host PATH and vendor tree.
+      const exists = fs.existsSync
+      using files = spyOn(fs, 'existsSync').mockImplementation(path => path === external && exists(path))
+      using lookup = spyOn(executables, 'findExecutable').mockReturnValue({ cmd: external, args: [] })
+      expect(getRipgrepStatus()).toMatchObject({ mode: 'system', path: external })
+      expect(ripgrepCommand()).toEqual({ rgPath: external, rgArgs: [] })
+    }
+    await expectPhoneReply()
+    expect(await readFile(external + '.calls', 'utf8')).toBe('--version\n-l\n--line-number\n')
+  })
 })
 
 describe('packaged ripgrep resolution', () => {
