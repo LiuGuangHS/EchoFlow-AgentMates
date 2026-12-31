@@ -16,11 +16,15 @@ export async function runBrowserMcpStdio() {
   })
   let finish!: () => void
   const done = new Promise<void>(resolve => { finish = resolve })
-  const fail = () => {
-    process.exitCode = 1
+  const stop = () => {
+    // The SDK can keep parsing a buffered batch after reporting an error.
+    local.onmessage = undefined
     finish()
   }
-  const stop = () => finish()
+  const fail = () => {
+    process.exitCode = 1
+    stop()
+  }
   local.onmessage = message => { void remote.send(message).catch(fail) }
   remote.onmessage = message => { void local.send(message).catch(fail) }
   remote.onerror = fail
