@@ -324,7 +324,7 @@ function ShellOutputContent(t0: ShellOutputContentProps) {
   let isIncomplete;
   let rendered;
   if ($[1] !== bytesTotal || $[2] !== content) {
-    const starts = [];
+    const starts: number[] = [];
     let pos = content.length;
     for (let i = 0; i < 10 && pos > 0; i++) {
       const prev = content.lastIndexOf("\n", pos - 1);

@@ -1,4 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
+import type { BetaToolUseBlock } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs';
 import React, { useMemo, useState } from 'react';
 import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js';
 import type { ToolUseContext } from 'src/Tool.js';
@@ -78,7 +79,7 @@ const AGENT_VERB = {
   needs_input: 'waiting',
   plan_ready: 'done'
 } as const;
-function UltraplanSessionDetail(t0) {
+function UltraplanSessionDetail(t0: Omit<Props, 'toolUseContext'>) {
   const $ = _c(70);
   const {
     session,
@@ -92,7 +93,7 @@ function UltraplanSessionDetail(t0) {
   const elapsedTime = useElapsedTime(session.startTime, running, 1000, 0, session.endTime);
   let spawns = 0;
   let calls = 0;
-  let lastBlock = null;
+  let lastBlock: DeepImmutable<BetaToolUseBlock> | null = null;
   for (const msg of session.log) {
     if (msg.type !== "assistant") {
       continue;

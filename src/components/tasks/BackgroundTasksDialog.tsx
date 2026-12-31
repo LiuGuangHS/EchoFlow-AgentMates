@@ -231,7 +231,7 @@ export function BackgroundTasksDialog({
     }
     if (!itemId) return listSelection(allSelectableItems[0]);
     const task = tasks?.[itemId];
-    if (task && !canShowDetails(task.type)) {
+    if (!canShowDetails(task?.type)) {
       return listSelection(allSelectableItems.find(item => item.id === itemId));
     }
     skippedListOnMount.current = true;

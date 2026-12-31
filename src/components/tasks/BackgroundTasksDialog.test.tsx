@@ -10,6 +10,7 @@ import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import { createTaskStateBase } from '../../Task.js'
 import { registerWorkflowTask } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
+import type { RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js'
 import type { MonitorMcpTaskState, TaskState } from '../../tasks/types.js'
 import type { LocalJSXCommandContext } from '../../types/command.js'
 import { BackgroundTasksDialog } from './BackgroundTasksDialog.js'
@@ -45,6 +46,64 @@ function monitor(): MonitorMcpTaskState {
     status: 'running',
   }
 }
+
+test('/tasks keeps an empty list free of detail and stop actions', async () => {
+  const { context, frame } = panel()
+  const text = frame(await tasks(mock(), context))
+  expect(text).toContain('No tasks currently running')
+  expect(text).not.toContain('Enter to view')
+  expect(text).not.toContain('x to stop')
+})
+
+test('a task removed before the dialog opens leaves the remaining run unselected', () => {
+  const run = registerWorkflowTask({
+    taskId: 'remaining', workflowRunId: 'wf_remaining', workflowName: 'remaining-run', script: '',
+  })
+  const { context, frame } = panel(run)
+  const onDone = mock()
+  const text = frame(
+    <BackgroundTasksDialog toolUseContext={context} onDone={onDone} initialDetailTaskId="removed" />,
+  )
+  expect(text).toContain('Background tasks')
+  expect(text).toContain('remaining-run')
+  expect(text).not.toContain('Enter to view')
+  expect(text).not.toContain('x to stop')
+  expect(onDone).not.toHaveBeenCalled()
+})
+
+test('remote plan detail skips empty blocks and summarizes only the last tool call', async () => {
+  const session: RemoteAgentTaskState = {
+    ...createTaskStateBase('remote-plan', 'remote_agent', 'Plan'),
+    type: 'remote_agent', status: 'pending', remoteTaskType: 'ultraplan', isUltraplan: true,
+    sessionId: 'session_fixture', command: 'Plan', title: 'Plan', pollStartedAt: 1, todoList: [],
+    log: [{
+      type: 'assistant', session_id: 'session_fixture', parent_tool_use_id: null,
+      uuid: '11111111-1111-4111-8111-111111111111',
+      message: { role: 'assistant', content: [] },
+    }],
+  }
+  const empty = panel(session)
+  const initial = empty.frame(await tasks(mock(), empty.context))
+  expect(initial).toContain('1 agent working · 0 tool calls')
+  expect(initial).not.toContain('Stop ultraplan')
+
+  session.log.push({
+    type: 'assistant', session_id: 'session_fixture', parent_tool_use_id: null,
+    uuid: '22222222-2222-4222-8222-222222222222',
+    message: { role: 'assistant', content: [
+      { type: 'tool_use', id: 'first', name: 'Agent', input: { description: 'earlier call' } },
+      { type: 'tool_use', id: 'last', name: 'Read', input: { file_path: 'notes.md' } },
+      { type: 'text', text: 'after the tool', citations: null },
+    ] },
+  })
+  const running = panel({ ...session, status: 'running' })
+  const detail = running.frame(await tasks(mock(), running.context))
+  expect(detail).toContain('2 agents working · 2 tool calls')
+  expect(detail).toContain('Read notes.md')
+  expect(detail).not.toContain('earlier call')
+  expect(detail).not.toContain('after the tool')
+  expect(detail).toContain('Stop ultraplan')
+})
 
 test('/tasks keeps a lone monitor visible when its detail and stop actions are unavailable', async () => {
   const task = monitor()
