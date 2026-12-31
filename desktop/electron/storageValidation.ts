@@ -1,9 +1,10 @@
-import { app, BrowserWindow, session } from 'electron'
+import { app, BrowserWindow, session, type Session } from 'electron'
 import fs from 'node:fs/promises'
 import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { createHmac } from 'node:crypto'
 import { ECHOFLOW_LOGIN_PROFILES } from './services/echoFlowLogin'
+import { LEGACY_WORKSPACE_BROWSER_PARTITION } from '../src/lib/workspace/browserGuestContract'
 import type { NativeStorageSnapshot, StorageValidationRequest } from './services/desktopStorageValidation'
 
 // Packaged Electron always loads package.main, regardless of the script argv.
@@ -36,7 +37,10 @@ if (!process.argv.some(value => value.startsWith('--echoflow-storage-validation'
     const login = endpoint && Object.hasOwn(ECHOFLOW_LOGIN_PROFILES, endpoint) ? ECHOFLOW_LOGIN_PROFILES[endpoint] : undefined
     if (request.login !== undefined && (!login || url.href !== login.url ||
       typeof request.login.proofKey !== 'string' || !/^[a-f0-9]{64}$/.test(request.login.proofKey))) throw new Error('Invalid login storage request')
-    if (!login && url.protocol !== 'file:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new Error('Invalid renderer origin')
+    const { workspaceCookieKey } = request
+    if (workspaceCookieKey !== undefined && (process.platform !== 'linux' || request.login !== undefined || request.url !== 'about:blank' ||
+      typeof workspaceCookieKey !== 'string' || !/^[a-f0-9]{64}$/.test(workspaceCookieKey))) throw new Error('Invalid workspace cookie request')
+    if (!workspaceCookieKey && !login && url.protocol !== 'file:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new Error('Invalid renderer origin')
     app.setPath('userData', request.profile)
     app.setPath('sessionData', request.profile)
     app.setPath('crashDumps', path.join(request.directory, 'crashes'))
@@ -45,11 +49,23 @@ if (!process.argv.some(value => value.startsWith('--echoflow-storage-validation'
     app.commandLine.appendSwitch('disable-component-update')
     app.commandLine.appendSwitch('disable-sync')
     app.commandLine.appendSwitch('disable-features', 'ServiceWorker,SharedWorker')
+    const expected = workspaceCookieKey ? await workspaceCookieRows(request.profile) : undefined
     await app.whenReady()
-    const storage = login ? session.fromPartition(login.partition) : session.defaultSession
+    const partition = workspaceCookieKey ? LEGACY_WORKSPACE_BROWSER_PARTITION : login?.partition
+    const storage = partition ? session.fromPartition(partition) : session.defaultSession
     storage.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     storage.setPermissionCheckHandler(() => false)
     storage.on('will-download', event => event.preventDefault())
+    if (workspaceCookieKey) {
+      // Never navigate to a saved site or instantiate a renderer for cookie proofs.
+      storage.webRequest.onBeforeRequest((_details, callback) => callback({ cancel: true }))
+      const browserCookies = await readCookieProof(storage, Buffer.from(workspaceCookieKey, 'hex'), expected)
+      const result: NativeStorageSnapshot = { localStorage: {}, indexedDB: [], browserCookies }
+      await fs.writeFile(path.join(request.directory, 'result.json'), JSON.stringify(result), { flag: 'wx', mode: 0o600 })
+      clearTimeout(timeout)
+      app.quit()
+      return
+    }
     // Serve only a constant blank document at the REAL origin. Never fetch a dev
     // server or execute the app's renderer, even when the URL is a packaged file.
     storage.webRequest.onBeforeRequest((details, callback) => callback({ cancel: details.url !== request.url }))
@@ -68,16 +84,10 @@ if (!process.argv.some(value => value.startsWith('--echoflow-storage-validation'
     if (login && request.login) {
       const proofKey = Buffer.from(request.login.proofKey, 'hex')
       const saved = Object.entries(snapshot.localStorage).sort(([a], [b]) => a.localeCompare(b))
-      // A URL filter would hide saved cookies for other paths and OAuth hosts.
-      const cookies = (await storage.cookies.get({})).filter(cookie => !cookie.session)
-      const savedCookies = cookies.map(cookie => JSON.stringify([
-        cookie.domain, cookie.path, cookie.name, cookie.value, cookie.secure, cookie.httpOnly, cookie.sameSite, cookie.expirationDate,
-      ])).sort()
       const digest = (value: unknown) => createHmac('sha256', proofKey).update(JSON.stringify(value)).digest('hex')
       result = { localStorage: {}, indexedDB: [], login: {
         storageDigest: digest([saved, snapshot.indexedDB]), localCount: saved.length, indexedCount: snapshot.indexedDB.length,
-        cookieDigest: digest(savedCookies), cookieCount: cookies.length,
-        cookieExpiryDigest: digest(cookies.map(cookie => cookie.expirationDate).sort()),
+        ...await readCookieProof(storage, proofKey),
       } }
     }
     await fs.writeFile(path.join(request.directory, 'result.json'), JSON.stringify(result), { flag: 'wx', mode: 0o600 })
@@ -92,6 +102,64 @@ if (!process.argv.some(value => value.startsWith('--echoflow-storage-validation'
     // Do not expose saved values or credentials in diagnostics.
     app.exit(1)
   })
+}
+
+// Snapshot only the staged family before Chromium can recover or rewrite its private copy.
+async function workspaceCookieRows(profile: string) {
+  const { DatabaseSync } = await import('node:sqlite')
+  const partitions = path.join(profile, 'Partitions')
+  const browser = path.join(partitions, LEGACY_WORKSPACE_BROWSER_PARTITION.slice('persist:'.length))
+  const network = path.join(browser, 'Network')
+  for (const directory of [partitions, browser, network]) {
+    const stat = lstatSync(directory, { throwIfNoEntry: false })
+    if (stat && !stat.isDirectory()) throw new Error('Invalid browser cookie directory')
+  }
+  const files = [browser, network].map(dir => path.join(dir, 'Cookies')).filter(file => lstatSync(file, { throwIfNoEntry: false }))
+  if (files.length !== 1) throw new Error('Missing or conflicting browser cookie stores')
+  const file = files[0]!
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const item = lstatSync(file + suffix, { throwIfNoEntry: false })
+    if (item && (!item.isFile() || item.nlink !== 1)) throw new Error('Linked browser cookie store')
+  }
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const expected = new Map<string, string | null>()
+    const rows = db.prepare(
+      'SELECT host_key, path, name, value, length(encrypted_value) AS encrypted, is_secure, is_httponly, ' +
+      'samesite, expires_utc / 1000000 - 11644473600 AS expiry FROM cookies',
+    ).all()
+    for (const row of rows) {
+      const sameSite = ['unspecified', 'no_restriction', 'lax', 'strict'][Number(row.samesite) + 1]
+      const key = JSON.stringify([row.host_key, row.path, row.name, !!row.is_secure, !!row.is_httponly, sameSite, row.expiry])
+      if (!sameSite || expected.has(key) || typeof row.value !== 'string' || typeof row.encrypted !== 'number' || (row.encrypted && row.value)) {
+        throw new Error('Ambiguous browser cookie')
+      }
+      expected.set(key, row.encrypted ? null : row.value)
+    }
+    return expected
+  } finally { db.close() }
+}
+
+async function readCookieProof(storage: Session, proofKey: Buffer, expected?: Map<string, string | null>) {
+  // A URL filter would hide saved cookies for other paths and OAuth hosts.
+  const cookies = (await storage.cookies.get({})).filter(cookie => !cookie.session)
+  if (expected) {
+    for (const cookie of cookies) {
+      const key = JSON.stringify([cookie.domain, cookie.path, cookie.name, cookie.secure, cookie.httpOnly, cookie.sameSite, cookie.expirationDate])
+      if (!cookie.domain || cookie.hostOnly !== !cookie.domain.startsWith('.')) throw new Error('Invalid browser cookie domain')
+      const value = expected.get(key)
+      if (!expected.delete(key) || (value === null ? !cookie.value : value !== cookie.value)) throw new Error('Browser cookie read mismatch')
+    }
+    if (expected.size) throw new Error('Incomplete browser cookie read')
+  }
+  const savedCookies = cookies.map(cookie => JSON.stringify([
+    cookie.domain, cookie.hostOnly, cookie.path, cookie.name, cookie.value, cookie.secure, cookie.httpOnly, cookie.sameSite, cookie.expirationDate,
+  ])).sort()
+  const digest = (value: unknown) => createHmac('sha256', proofKey).update(JSON.stringify(value)).digest('hex')
+  return {
+    cookieDigest: digest(savedCookies), cookieCount: cookies.length,
+    cookieExpiryDigest: digest(cookies.map(cookie => cookie.expirationDate).sort()),
+  }
 }
 
 async function readNativeStorage(): Promise<NativeStorageSnapshot> {

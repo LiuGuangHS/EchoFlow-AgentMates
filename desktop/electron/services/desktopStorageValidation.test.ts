@@ -1,11 +1,13 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
 import { completeStorageMigration, executeStorageMigration } from '../../../src/services/storageMigration'
 import * as inventory from '../../../src/server/migrationInventory'
 import { createStorageMigrationHooks } from '../../../src/services/storageMigrationValidation'
@@ -13,6 +15,7 @@ import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION } from '../../../src/server/servi
 import { APP_ZOOM_STORAGE_KEY, LEGACY_UI_ZOOM_STORAGE_KEY } from '../../src/lib/appZoomLevel'
 import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../../src/lib/persistenceMigrations'
 import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from '../../src/lib/workspace/storageKey'
+import { discoverDesktopStorage, initializeDesktopStorage } from './desktopStorageStartup'
 import { assertDesktopStoragePreserved, createDesktopStorageHooks, runRestrictedStorageChild, validateDesktopSQLite, validateDesktopStorageSnapshot, validateRestrictedDesktopStorage, type NativeStorageSnapshot } from './desktopStorageValidation'
 
 const directories: string[] = []
@@ -346,6 +349,139 @@ describe('production desktop storage validators', () => {
     }
     expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
   })
+
+  const invalidCookies: Record<string, string> = {
+    'null expiry': 'expires_utc = NULL',
+    'text expiry': "expires_utc = 'invalid'",
+    'fractional expiry': 'expires_utc = 1.5',
+    'zero expiry': 'expires_utc = 0',
+    'negative expiry': 'expires_utc = -1',
+    'expired session': 'is_persistent = 0',
+    'unknown persistence': 'has_expires = 2',
+    'unknown same site': 'samesite = 3',
+    'ambiguous value': "encrypted_value = X'01'",
+  }
+  it.skipIf(process.platform !== 'linux').each([
+    'retained', 'missing row', 'changed value', 'changed expiry', 'partitioned', 'paired', 'explicit', 'wrong source',
+    'mixed expiry', 'all expired', 'bad empty proof', 'expired partitioned', 'expired duplicate', ...Object.keys(invalidCookies),
+  ])(
+    'proves saved 0.7.7 workspace browser cookies on independent copies: %s', { timeout: 20_000 }, async variant => {
+      const home = await fixture()
+      const env = { XDG_DATA_HOME: home, XDG_CONFIG_HOME: path.join(home, 'config') }
+      const binding = resolveStorageBinding({ env, platform: 'linux', homeDir: home })
+      const source = variant === 'paired' ? path.join(env.XDG_CONFIG_HOME, PRODUCT_IDENTITY.storageName) : path.join(home, 'source')
+      const relative = path.join('Partitions', 'cc-haha-browser-app', 'Cookies')
+      const file = path.join(source, relative)
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      if (variant === 'paired') {
+        await fs.mkdir(binding.root)
+        await fs.writeFile(path.join(binding.root, 'app.json'), JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1 }))
+        for (const name of ['echoflow-site-login', 'echoflow-dedicated-login']) await fs.mkdir(path.join(source, 'Partitions', name))
+      } else await fs.writeFile(path.join(source, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      const cutoff = Date.now()
+      const db = new DatabaseSync(file)
+      try {
+        db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES ('version','24'),('last_compatible_version','24')")
+        db.exec(`CREATE TABLE cookies(
+          creation_utc INTEGER, host_key TEXT, top_frame_site_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+          path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, last_access_utc INTEGER,
+          has_expires INTEGER, is_persistent INTEGER, priority INTEGER, samesite INTEGER, source_scheme INTEGER,
+          source_port INTEGER, last_update_utc INTEGER, source_type INTEGER, has_cross_site_ancestor INTEGER
+        )`)
+        const boundary = (BigInt(cutoff) + 11_644_473_600_000n) * 1000n
+        let expires = boundary + 60_000_000n
+        if (variant === 'mixed expiry') expires = boundary
+        if (['all expired', 'bad empty proof', 'expired duplicate'].includes(variant)) expires = boundary - 1n
+        const insert = db.prepare("INSERT INTO cookies VALUES (1, ?, ?, ?, 'fixture', X'', ?, ?, 1, 1, 1, 1, 1, 1, 1, 2, 443, 1, 1, 0)")
+        insert.run('anonymous.invalid', '', 'visitor', '/', expires)
+        insert.run('login.invalid', variant === 'partitioned' ? 'https://fixture.invalid' : '', 'auth', '/api', expires + 1n)
+        if (variant === 'expired duplicate') db.exec("INSERT INTO cookies SELECT * FROM cookies WHERE name = 'visitor'")
+        if (variant === 'expired partitioned' || invalidCookies[variant]) {
+          insert.run('old.invalid', variant === 'expired partitioned' ? 'https://fixture.invalid' : '', 'old', '/', boundary - 1n)
+          if (invalidCookies[variant]) db.exec(`UPDATE cookies SET ${invalidCookies[variant]} WHERE name = 'old'`)
+        }
+      } finally { db.close() }
+      const before = await digest(file)
+      const hooks = { ...createDesktopStorageHooks(binding), assertQuiescent: async () => {} }
+      const childEntry = path.join(home, 'reader.cjs')
+      // Exercise the private-copy protocol with a fixture in place of Electron.
+      await fs.writeFile(childEntry, `
+        const fs = require('node:fs'), path = require('node:path')
+        const { profile, workspaceCookieKey, login } = JSON.parse(fs.readFileSync('request.json', 'utf8'))
+        const result = { localStorage: {}, indexedDB: [] }
+        if (login) result.login = {
+          cookieCount: 0, localCount: 0, indexedCount: 0, cookieDigest: 'empty', storageDigest: 'empty',
+          cookieExpiryDigest: require('node:crypto').createHmac('sha256', Buffer.from(login.proofKey, 'hex')).update('[]').digest('hex')
+        }
+        if (workspaceCookieKey) {
+          const file = path.join(profile, ${JSON.stringify(relative)})
+          const db = new (require('node:sqlite').DatabaseSync)(file, { readOnly: true })
+          const rows = db.prepare('SELECT name, value, expires_utc / 1000000 - 11644473600 AS expiry FROM cookies ORDER BY name').all()
+          db.close()
+          const marker = path.join(__dirname, 'copies')
+          const variant = ${JSON.stringify(variant)}
+          if (variant === 'mixed expiry' && (rows.length !== 1 || rows[0].name !== 'auth')) process.exit(1)
+          if (variant === 'all expired' && rows.length) process.exit(1)
+          if (fs.existsSync(marker) && variant === 'changed value') rows[0].value = 'changed'
+          if (variant === 'missing row') rows.pop()
+          if (variant === 'changed expiry') rows[0].expiry++
+          fs.appendFileSync(marker, profile + '\\n')
+          const digest = data => require('node:crypto').createHmac('sha256', Buffer.from(workspaceCookieKey, 'hex')).update(JSON.stringify(data)).digest('hex')
+          result.browserCookies = { cookieCount: rows.length, cookieDigest: digest(rows), cookieExpiryDigest: digest(rows.map(row => row.expiry).sort()) }
+          if (variant === 'bad empty proof') result.browserCookies.cookieDigest = digest(['unexpected'])
+        }
+        fs.writeFileSync('result.json', JSON.stringify(result))
+      `)
+      const reader = { executable: process.execPath, childEntry }
+      if (variant === 'paired') {
+        vi.stubEnv('XDG_CONFIG_HOME', env.XDG_CONFIG_HOME)
+        vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
+        try {
+          const launch = discoverDesktopStorage({
+            getPath: name => name === 'userData' ? source : name === 'home' ? home : path.join(home, 'install', 'echo'),
+            commandLine: { hasSwitch: name => name === 'user-data-dir', getSwitchValue: () => source },
+          }, env, 'linux', home)
+          const lease = await initializeDesktopStorage(structuredClone(launch), hooks, async (selected, options) => {
+            expect(selected.selection).toBe('explicit')
+            await validateRestrictedDesktopStorage(selected, { ...options, ...reader })
+            expect(await digest(file)).toBe(before)
+            expect(await digest(path.join(binding.root, relative))).toBe(before)
+          })
+          await lease.release()
+          expect((await fs.readFile(path.join(home, 'copies'), 'utf8')).trim().split('\n')).toHaveLength(2)
+        } finally { vi.unstubAllEnvs() }
+        return
+      }
+      const result = await executeStorageMigration({ binding, sources: [{ directory: source, markerRoot: source }], hooks })
+      expect(result.state, result.issues.join('\n')).toBe('validation-required')
+      const explicit = variant === 'explicit' || variant === 'wrong source'
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => existsSync(path.join(home, 'copies')) ? cutoff + 1 : cutoff)
+      const validation = validateRestrictedDesktopStorage(explicit ? { ...binding, selection: 'explicit' } : binding, {
+        ...reader, pairedLinuxProfile: variant === 'wrong source' ? path.join(home, 'other') : undefined,
+      }).finally(() => clock.mockRestore())
+      if (['retained', 'mixed expiry', 'all expired'].includes(variant)) {
+        await validation
+        const copies = (await fs.readFile(path.join(home, 'copies'), 'utf8')).trim().split('\n')
+        expect(new Set(copies).size).toBe(2)
+        for (const copy of copies) expect(await fs.stat(copy).catch(() => null)).toBeNull()
+      } else {
+        const reasons: Record<string, RegExp> = {
+          'changed value': /browser cookies changed/i,
+          'missing row': /read all saved browser cookies/i,
+          'changed expiry': /browser cookie expiry/i,
+          partitioned: /partitioned/i,
+          'expired partitioned': /partitioned/i,
+          'expired duplicate': /ambiguous browser cookie/i,
+          'bad empty proof': /browser cookie/i,
+          explicit: /restricted Chromium consumer/,
+          'wrong source': /restricted Chromium consumer/,
+        }
+        await expect(validation).rejects.toThrow(invalidCookies[variant] ? /Invalid browser cookie|consumer for this schema/i : reasons[variant]!)
+      }
+      expect(await digest(file)).toBe(before)
+      expect(await digest(path.join(binding.root, relative))).toBe(before)
+    },
+  )
 
   it.each(['unchanged', 'changed leaf', 'missing companion', 'missing empty directory', 'extra leaf', 'missing source leaf', 'saved cookie', 'saved site data', 'unknown partition'])('checks complete named browser partitions across roots: %s', async variant => {
     const home = await fixture()

@@ -49,10 +49,13 @@ export function createDesktopStorageHooks(binding: StorageBinding) {
   return hooks
 }
 
+type CookieProof = { cookieDigest: string; cookieCount: number; cookieExpiryDigest: string }
+
 export type NativeStorageSnapshot = {
   localStorage: Record<string, string>
   indexedDB: { name: string; version: number; stores: { name: string; keyPath: string | string[] | null; autoIncrement: boolean; indexes: unknown[]; records: unknown[] }[] }[]
-  login?: { storageDigest: string; localCount: number; indexedCount: number; cookieDigest: string; cookieCount: number; cookieExpiryDigest: string }
+  login?: CookieProof & { storageDigest: string; localCount: number; indexedCount: number }
+  browserCookies?: CookieProof
 }
 
 export type StorageValidationRequest = {
@@ -61,6 +64,7 @@ export type StorageValidationRequest = {
   profile: string
   url: string
   login?: { endpoint: EchoFlowLoginEndpoint; proofKey: string }
+  workspaceCookieKey?: string
 }
 
 function retained(before: unknown, after: unknown): boolean {
@@ -334,11 +338,49 @@ async function emptyBrowserRuntimeFile(directory: string, relative: string, work
   return true
 }
 
-async function validateBrowserPartitions(root: string, journal: DesktopValidationJournal, work: string): Promise<void> {
+// Limit populated stores to the Chromium layout that the restricted reader can prove.
+function assertBrowserCookieSchema(db: DatabaseSync): void {
+  const columns = db.prepare("PRAGMA main.table_xinfo('cookies')").all().map(row => row.name)
+  if (!isDeepStrictEqual(columns, [
+    'creation_utc', 'host_key', 'top_frame_site_key', 'name', 'value', 'encrypted_value', 'path', 'expires_utc',
+    'is_secure', 'is_httponly', 'last_access_utc', 'has_expires', 'is_persistent', 'priority', 'samesite',
+    'source_scheme', 'source_port', 'last_update_utc', 'source_type', 'has_cross_site_ancestor',
+  ]) || db.prepare("PRAGMA main.table_list('meta')").get()?.type !== 'table' ||
+    db.prepare("SELECT value FROM main.meta WHERE key = 'version'").get()?.value !== '24' ||
+    db.prepare("SELECT value FROM main.meta WHERE key = 'last_compatible_version'").get()?.value !== '24' ||
+    db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type IN ('trigger', 'view') OR (type = 'table' AND name NOT IN ('meta', 'cookies')) LIMIT 1").get() ||
+    db.prepare('SELECT 1 FROM main.cookies WHERE has_expires IS NOT 1 OR is_persistent IS NOT 1 LIMIT 1').get()) {
+    throw new Error('Saved browser cookies require a restricted Chromium consumer for this schema')
+  }
+  // Expired rows must pass the same format checks before leaving either private copy.
+  if (db.prepare("SELECT 1 FROM main.cookies WHERE top_frame_site_key IS NOT '' LIMIT 1").get()) {
+    throw new Error('Restricted validation cannot verify partitioned browser cookies')
+  }
+  if (db.prepare(`SELECT 1 FROM main.cookies WHERE (
+    typeof(expires_utc) = 'integer' AND expires_utc > 0 AND
+    typeof(has_expires) = 'integer' AND typeof(is_persistent) = 'integer' AND
+    typeof(creation_utc) = 'integer' AND typeof(last_access_utc) = 'integer' AND typeof(last_update_utc) = 'integer' AND
+    typeof(host_key) = 'text' AND host_key <> '' AND typeof(path) = 'text' AND substr(path, 1, 1) = '/' AND
+    typeof(name) = 'text' AND typeof(value) = 'text' AND typeof(encrypted_value) = 'blob' AND
+    (length(encrypted_value) = 0 OR value = '') AND is_secure IN (0, 1) AND is_httponly IN (0, 1) AND
+    samesite IN (-1, 0, 1, 2) AND priority IN (0, 1, 2) AND has_cross_site_ancestor IN (0, 1) AND
+    source_scheme IN (0, 1, 2) AND source_type IN (0, 1, 2, 3) AND
+    typeof(source_port) = 'integer' AND source_port BETWEEN -1 AND 65535
+  ) IS NOT TRUE LIMIT 1`).get()) throw new Error('Invalid browser cookie record')
+  // Match workspaceCookieRows' identity before expired duplicates can disappear.
+  if (db.prepare(`SELECT 1 FROM main.cookies
+    GROUP BY host_key, path, name, is_secure, is_httponly, samesite, expires_utc
+    HAVING COUNT(*) > 1 LIMIT 1`).get()) throw new Error('Ambiguous browser cookie')
+}
+
+async function validateBrowserPartitions(binding: StorageBinding, journal: DesktopValidationJournal, work: string, pairedLinuxProfile?: string) {
+  const { root } = binding
+  const copies: { directory: string; profile: string; partition: string; count: number }[] = []
   for (const name of browserPartitions) {
     const relative = path.join('Partitions', name)
     const prefix = relative + path.sep
     const directory = path.join(root, relative)
+    const sources: string[] = []
     let target: VerifiedMigrationFile[] | undefined
     for (const [index, source] of journal.sources.entries()) {
       if (source.destination || source.ownership === 'legacy-internal' || source.layout || source.archive) continue
@@ -361,10 +403,11 @@ async function validateBrowserPartitions(root: string, journal: DesktopValidatio
       if (!recorded || !matchesBrowserManifest(original, expected) || !matchesBrowserManifest(target, expected)) {
         throw new Error(`Browser partition ${name} changed or is missing from the migration`)
       }
+      sources.push(source.directory)
     }
     if (!target) continue
 
-    // shortcut: arbitrary-origin stores and saved cookies need a restricted consumer before they can be admitted.
+    // Every non-cookie store still needs its own lossless consumer.
     const databases = new Set<string>()
     for (const item of target) {
       if (item.kind !== 'file') continue
@@ -379,56 +422,85 @@ async function validateBrowserPartitions(root: string, journal: DesktopValidatio
     for (const database of databases) {
       const members = target.filter(item => item.kind === 'file' && path.dirname(item.relative) === path.dirname(database) && cookieFamily.test(path.basename(item.relative)))
       if (!members.some(item => item.relative === database)) throw new Error('Incomplete browser cookie database')
-      const copy = await fs.mkdtemp(path.join(work, 'browser-cookies-'))
-      for (const item of members) await fs.copyFile(path.join(directory, item.relative), path.join(copy, path.basename(item.relative)))
-      await validateDesktopSQLite(path.join(copy, 'Cookies'), file => {
-        const db = new DatabaseSync(file, { readOnly: true })
-        try {
-          if (db.prepare("PRAGMA main.table_list('cookies')").get()?.type !== 'table') throw new Error('Unsupported browser cookie database schema')
-          if (db.prepare('SELECT 1 FROM main.cookies LIMIT 1').get()) throw new Error('Saved browser cookies require a restricted Chromium consumer')
-        } finally { db.close() }
-      })
+      const eligible = process.platform === 'linux' && sources.length === 1 &&
+        (binding.selection === 'default' || sources[0] === pairedLinuxProfile) &&
+        databases.size === 1 && name === partitionDirectory(LEGACY_WORKSPACE_BROWSER_PARTITION)
+      const stage = async (base: string) => {
+        const directory = await fs.mkdtemp(path.join(work, 'browser-cookies-'))
+        const profile = path.join(directory, 'profile')
+        const partition = path.join(profile, relative)
+        const file = path.join(partition, database)
+        await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+        for (const item of members) await fs.copyFile(path.join(base, relative, item.relative), path.join(partition, item.relative))
+        let count = 0
+        await validateDesktopSQLite(file, checked => {
+          const db = new DatabaseSync(checked, { readOnly: true })
+          try {
+            if (db.prepare("PRAGMA main.table_list('cookies')").get()?.type !== 'table') throw new Error('Unsupported browser cookie database schema')
+            count = Number(db.prepare('SELECT COUNT(*) AS n FROM main.cookies').get()!.n)
+            if (!count) return
+            if (!eligible || resolveWorkspaceBrowserPartition(base) !== LEGACY_WORKSPACE_BROWSER_PARTITION) {
+              throw new Error('Saved browser cookies require a restricted Chromium consumer')
+            }
+            assertBrowserCookieSchema(db)
+          } finally { db.close() }
+        })
+        return { directory, profile, partition, count }
+      }
+      const published = await stage(root)
+      if (published.count) copies.push(published, await stage(sources[0]!))
     }
   }
+  return copies
 }
 
-async function prepareLoginCookieRead(copy: string, cutoff: number, expiryMarkers: Map<bigint, number>): Promise<number[]> {
+async function prepareCookieRead(copy: string, cutoff: number, expiryMarkers: Map<bigint, number>, scope: 'login' | { browserCount: number }): Promise<number[]> {
+  const owner = scope === 'login' ? 'login' : 'browser'
   const files = [path.join(copy, 'Cookies'), path.join(copy, 'Network', 'Cookies')]
   const databases: string[] = []
   for (const file of files) if (await exists(file)) databases.push(file)
   if (!databases.length) return []
-  if (databases.length !== 1) throw new Error('Conflicting login cookie databases')
+  if (databases.length !== 1) throw new Error(`Conflicting ${owner} cookie databases`)
   // The caller has integrity-checked this private profile copy. Never rewrite a published database.
   const db = new DatabaseSync(databases[0]!, { enableForeignKeyConstraints: false })
   try {
     if (db.prepare("PRAGMA main.table_list('cookies')").get()?.type !== 'table' ||
       db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type = 'trigger' AND tbl_name = 'cookies' COLLATE NOCASE LIMIT 1").get()) {
-      throw new Error('Unsupported login cookie database schema')
+      throw new Error(`Unsupported ${owner} cookie database schema`)
     }
     // Chromium stores expiry in microseconds since 1601-01-01; Electron reports Unix seconds.
     const chromiumTime = (ms: bigint) => (ms + 11_644_473_600_000n) * 1000n
     const active = 'is_persistent = 1 AND expires_utc > ?'
     const since = chromiumTime(BigInt(cutoff))
     // shortcut: reject partitioned cookies until the native reader can prove their partition keys.
-    if (db.prepare("SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'top_frame_site_key'").get() &&
+    if (scope === 'login' && db.prepare("SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'top_frame_site_key'").get() &&
       db.prepare(`SELECT 1 FROM main.cookies WHERE ${active} AND top_frame_site_key IS NOT '' LIMIT 1`).get(since)) {
-      throw new Error('Restricted validation cannot verify partitioned login cookies')
+      throw new Error(`Restricted validation cannot verify partitioned ${owner} cookies`)
     }
+    db.exec('BEGIN')
     const select = db.prepare(`SELECT rowid, expires_utc FROM main.cookies WHERE ${active}`)
     select.setReadBigInts(true)
     const rows = select.all(since)
+    if (scope !== 'login') {
+      // Keep Chromium's clock out of the proof, including when every saved row has expired.
+      const expired = db.prepare(`DELETE FROM main.cookies WHERE is_persistent = 1 AND has_expires = 1
+        AND typeof(expires_utc) = 'integer' AND expires_utc > 0 AND expires_utc <= ?`).run(since)
+      if (!scope.browserCount || rows.length + Number(expired.changes) !== scope.browserCount ||
+        db.prepare('SELECT COUNT(*) AS n FROM main.cookies').get()?.n !== rows.length) {
+        throw new Error('Cannot verify all saved browser cookies')
+      }
+    }
     const expirations: number[] = []
     const update = db.prepare('UPDATE main.cookies SET expires_utc = ? WHERE rowid = ?')
-    db.exec('BEGIN')
     for (const { rowid, expires_utc } of rows) {
-      if (typeof rowid !== 'bigint' || typeof expires_utc !== 'bigint') throw new Error('Invalid login cookie expiry')
+      if (typeof rowid !== 'bigint' || typeof expires_utc !== 'bigint') throw new Error(`Invalid ${owner} cookie expiry`)
       let marker = expiryMarkers.get(expires_utc)
       if (marker === undefined) {
         // A shared, injective mapping preserves exact original expiry in Chromium's per-cookie proof.
         marker = Math.floor(cutoff / 1000) + 86_400 + expiryMarkers.size
         expiryMarkers.set(expires_utc, marker)
       }
-      if (update.run(chromiumTime(BigInt(marker) * 1000n), rowid).changes !== 1) throw new Error('Could not prepare saved login cookie expiry')
+      if (update.run(chromiumTime(BigInt(marker) * 1000n), rowid).changes !== 1) throw new Error(`Could not prepare saved ${owner} cookie expiry`)
       expirations.push(marker)
     }
     db.exec('COMMIT')
@@ -622,7 +694,7 @@ export async function runRestrictedStorageChild(request: StorageValidationReques
   return JSON.parse(await fs.readFile(path.join(request.directory, 'result.json'), 'utf8')) as NativeStorageSnapshot
 }
 
-export async function validateRestrictedDesktopStorage(binding: StorageBinding, options: { executable?: string; childEntry?: string } = {}): Promise<void> {
+export async function validateRestrictedDesktopStorage(binding: StorageBinding, options: { executable?: string; childEntry?: string; pairedLinuxProfile?: string } = {}): Promise<void> {
   const status = await readStorageMigrationStatus(binding)
   if (status?.state !== 'validation-required' || !status.id || !/^[a-f0-9-]{36}$/.test(status.id)) throw new Error('Native validation requires the current published migration transaction')
   const transaction = path.join(binding.internalDir, 'migrations', status.id)
@@ -633,12 +705,30 @@ export async function validateRestrictedDesktopStorage(binding: StorageBinding, 
   await fs.chmod(work, 0o700)
   try {
     const journal = JSON.parse(await fs.readFile(path.join(transaction, 'journal.json'), 'utf8')) as DesktopValidationJournal
-    await validateBrowserPartitions(binding.root, journal, work)
+    const browserCopies = await validateBrowserPartitions(binding, journal, work, options.pairedLinuxProfile)
     resolveWorkspaceBrowserPartition(binding.root)
     // Executed via the installed Electron binary, not a user-supplied script or renderer.
     const validatorModule = './storage-validation.cjs'
     const childEntry = options.childEntry ?? require.resolve(validatorModule)
     if (!await exists(childEntry)) throw new Error('Packaged restricted storage validator is missing')
+    if (browserCopies.length) {
+      const workspaceCookieKey = randomBytes(32).toString('hex')
+      const browserExpiries = new Map<bigint, number>()
+      let published: string | undefined
+      for (const { directory, profile, partition, count } of browserCopies) {
+        const expirations = await prepareCookieRead(partition, cutoff, browserExpiries, { browserCount: count })
+        const request = { version: 1 as const, directory, profile, url: 'about:blank', workspaceCookieKey }
+        const proof = (await runRestrictedStorageChild(request, options.executable ?? process.execPath, childEntry)).browserCookies
+        if (!proof || proof.cookieCount !== expirations.length || typeof proof.cookieDigest !== 'string' || !/^[a-f0-9]{64}$/.test(proof.cookieDigest)) {
+          throw new Error('Chromium could not read all saved browser cookies')
+        }
+        const expiryDigest = createHmac('sha256', Buffer.from(workspaceCookieKey, 'hex')).update(JSON.stringify(expirations.sort())).digest('hex')
+        if (proof.cookieExpiryDigest !== expiryDigest) throw new Error('Chromium could not read saved browser cookie expiry')
+        if (!expirations.length && proof.cookieDigest !== expiryDigest) throw new Error('Invalid empty browser cookie proof')
+        if (published && proof.cookieDigest !== published) throw new Error('Native browser cookies changed during migration')
+        published = proof.cookieDigest
+      }
+    }
     const desktopRoot = path.dirname(path.dirname(childEntry))
     const entry = resolveRendererEntry({ isPackaged: desktopRoot.endsWith('.asar'), appRoot: desktopRoot, env: process.env })
     const url = /^http:/.test(entry) ? new URL(entry).toString() : pathToFileURL(entry).toString()
@@ -667,7 +757,7 @@ export async function validateRestrictedDesktopStorage(binding: StorageBinding, 
         const profile = path.join(directory, 'profile')
         const partition = await copyProfile(source, profile, login.endpoint)
         const disk = await validateProfileFiles(partition, login.url)
-        const expirations = await prepareLoginCookieRead(partition, cutoff, expiryMarkers)
+        const expirations = await prepareCookieRead(partition, cutoff, expiryMarkers, 'login')
         const result = (await runRestrictedStorageChild({ version: 1, directory, profile, url: login.url, login: { endpoint: login.endpoint, proofKey } }, options.executable ?? process.execPath, childEntry)).login
         if (!result) throw new Error('Missing restricted login storage proof')
         if (result.cookieCount !== expirations.length) throw new Error('Chromium could not read all saved login cookies')

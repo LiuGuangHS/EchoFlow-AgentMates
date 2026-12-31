@@ -36,7 +36,7 @@ export type DesktopStorageLaunch = {
   move?: DesktopMoveLaunch
   adoption?: DesktopStorageAdoptionLaunch
   /** The worker must rediscover after recovery; callbacks cannot cross workerData. */
-  discovery?: { profileDirectories: string[]; homeDir: string; defaultRoot?: string; executable?: string; platform?: NodeJS.Platform; windowsEnv?: Pick<NodeJS.ProcessEnv, 'LOCALAPPDATA' | 'APPDATA'> }
+  discovery?: { profileDirectories: string[]; homeDir: string; defaultRoot?: string; pairedLinuxProfile?: string; executable?: string; platform?: NodeJS.Platform; windowsEnv?: Pick<NodeJS.ProcessEnv, 'LOCALAPPDATA' | 'APPDATA'> }
   recovery?: { protectedDirectories: string[]; archiveDirectories: string[]; controls: ControlSnapshot[] }
 }
 export type DesktopStorageApp = AppModeAppLike & {
@@ -169,12 +169,15 @@ export function discoverDesktopStorage(
   })
   for (const directory of portable) candidates.add(directory)
   const hasReceipt = [...candidates].some(directory => existsSync(path.join(directory, 'data-migration-v1.json')))
+  let pairedProfile: string | undefined
   if (platform === 'linux' && !activeRoot && !hasReceipt && !portable.length && roots[0] === userData &&
       userData === path.join(profileParents[0]!, PRODUCT_IDENTITY.storageName) &&
       [controls.environmentRoot, controls.runtimeConfig, controls.webView, controls.diskCache, controls.mediaCache].every(value => value === undefined) &&
       pairedLinuxProfile(userData, defaultRoot, candidates)) {
     normalizedCustomDir(app, userData)
     controls.roots = [defaultRoot]
+    // A relocation receipt also resolves the old switch, but only a live source can be verified.
+    if (existsSync(userData)) pairedProfile = userData
   }
   const selections = [...(activeRoot ? [activeRoot] : []), ...controls.roots, ...portable]
   const root = selections[0] ?? defaultRoot
@@ -187,7 +190,8 @@ export function discoverDesktopStorage(
   candidates.add(root)
   const binding = { ...resolveStorageBinding({ env: {}, roots: [root] }), selection: selections.length ? 'explicit' as const : 'default' as const }
   const windowsEnv = platform === 'win32' ? { LOCALAPPDATA: env.LOCALAPPDATA, APPDATA: env.APPDATA } : undefined
-  const discovery = { profileDirectories: [...candidates], homeDir, defaultRoot, executable: app.getPath('exe'), platform, windowsEnv }
+  const discovery = { profileDirectories: [...candidates], homeDir, defaultRoot, executable: app.getPath('exe'), platform, windowsEnv,
+    ...(pairedProfile && { pairedLinuxProfile: pairedProfile }) }
   return { binding, ...discoverDesktopStorageSources(binding, discovery), discovery, controls, locationFile }
 }
 
@@ -293,6 +297,9 @@ async function resolveDesktopStorageLaunch(launch: DesktopStorageLaunch, options
     ...(launch.locationFile ? { location: { file: launch.locationFile } } : {}) }
   assertDesktopStorageControls(binding, launch.controls)
   directories.add(root)
+  const profile = discovery.pairedLinuxProfile
+  if (profile && (activeRoot || required || portable.length || plans.length || root !== discovery.defaultRoot ||
+    !existsSync(profile) || !pairedLinuxProfile(profile, root, directories))) delete discovery.pairedLinuxProfile
   discovery.profileDirectories = [...directories]
   const recovery = { protectedDirectories: [...protectedDirectories], archiveDirectories: [...archiveDirectories], controls }
   const plan = plans.find(item => item.requiredRoot && desktopStorageIdentity(item.requiredRoot) === root)
@@ -404,7 +411,7 @@ async function initializeDesktopMove(
 export async function initializeDesktopStorage(
   initial: DesktopStorageLaunch,
   createHooks: StorageMigrationHooks | ((binding: StorageBinding) => StorageMigrationHooks),
-  validateRestrictedStartup: (binding: StorageBinding) => Promise<void>,
+  validateRestrictedStartup: (binding: StorageBinding, options?: { pairedLinuxProfile?: string }) => Promise<void>,
   options: { platform?: NodeJS.Platform; credentialStore?: MigrationCredentialStore } = {},
 ): Promise<{ binding: StorageBinding; release(): Promise<void> }> {
   if (initial.issues.length) throw new Error(initial.issues.join('; '))
@@ -453,9 +460,13 @@ export async function initializeDesktopStorage(
     // Ordinary startup shares R with other leased writers; only recovery needs exclusion.
     if (!status || status.state === 'ready') return await admit(status?.sessionIndexPending)
   }
+  const pairedLinuxProfile = launch.discovery?.pairedLinuxProfile
+  const validate = pairedLinuxProfile
+    ? (binding: StorageBinding) => validateRestrictedStartup(binding, { pairedLinuxProfile })
+    : validateRestrictedStartup
   let result = await recoverStorageMigration(launch.binding, hooks)
   if (result.state === 'validation-required') {
-    result = await completeStorageMigration(launch.binding, result.id!, hooks, validateRestrictedStartup)
+    result = await completeStorageMigration(launch.binding, result.id!, hooks, validate)
   }
   if (result.state === 'ready') {
     for (const plan of plans) await cleanupLegacyDataMigrationRecovery(plan, roots => hooks.assertQuiescent(roots), { ...options, platform: options.platform ?? hooks.platform })
@@ -469,7 +480,7 @@ export async function initializeDesktopStorage(
     }
   }
   if (result.state === 'validation-required') {
-    result = await completeStorageMigration(launch.binding, result.id!, hooks, validateRestrictedStartup)
+    result = await completeStorageMigration(launch.binding, result.id!, hooks, validate)
   }
   if (result.state !== 'ready') throw new Error(result.issues.join('; ') || `Storage migration is ${result.state}`)
   return await admit((await readStorageMigrationStatus(launch.binding))?.sessionIndexPending)

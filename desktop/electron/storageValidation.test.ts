@@ -12,8 +12,9 @@ import { promisify } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../src/utils/echoFlowConfigRoot'
 import { completeStorageMigration, executeStorageMigration } from '../../src/services/storageMigration'
+import { LEGACY_WORKSPACE_BROWSER_PARTITION } from '../src/lib/workspace/browserGuestContract'
 import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY } from '../src/lib/persistenceMigrations'
-import { createDesktopStorageHooks, validateRestrictedDesktopStorage } from './services/desktopStorageValidation'
+import { createDesktopStorageHooks, validateDesktopSQLite, validateRestrictedDesktopStorage } from './services/desktopStorageValidation'
 import { DEDICATED_LOGIN_PROFILE, MAIN_LOGIN_PROFILE } from './services/echoFlowLogin'
 
 const directories: string[] = []
@@ -274,4 +275,60 @@ validateRestrictedDesktopStorage(JSON.parse(process.argv[2]), { executable: proc
     else process.env.ELECTRON_RENDERER_URL = previous
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
   }
+}, 180_000)
+
+// Seed real Linux cookies without navigating to a website.
+const nativeWorkspace = process.platform === 'linux' ? native : it.skip
+nativeWorkspace('reads 0.7.7 workspace cookies at different hosts and paths on private profiles', async () => {
+  const directory = await fixture()
+  const source = path.join(directory, 'source')
+  const seedHome = path.join(directory, 'seed-home')
+  const seed = path.join(directory, 'seed.cjs')
+  const entry = path.join(directory, 'electron-dist', 'storage-validation.cjs')
+  const electron = path.join(import.meta.dirname, '..', 'node_modules', 'electron', 'dist', 'electron')
+  await fs.mkdir(seedHome)
+  await fs.mkdir(path.dirname(entry))
+  execFileSync('bun', ['build', path.join(import.meta.dirname, 'storageValidation.ts'), '--target=node', '--format=cjs', '--external=electron', '--outfile', entry], { stdio: 'pipe' })
+  await fs.writeFile(seed, `
+    const { app, session } = require('electron')
+    app.setPath('userData', process.env.HOME)
+    app.setPath('sessionData', process.env.HOME)
+    app.commandLine.appendSwitch('disable-background-networking')
+    app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND')
+    app.whenReady().then(async () => {
+      const storage = session.fromPartition(${JSON.stringify(LEGACY_WORKSPACE_BROWSER_PARTITION)})
+      storage.webRequest.onBeforeRequest((_request, callback) => callback({ cancel: true }))
+      const saved = { secure: true, httpOnly: true, expirationDate: Math.floor(Date.now() / 1000) + 3600 }
+      await storage.cookies.set({ ...saved, url: 'https://anonymous.invalid/', name: 'visitor', value: 'fixture-a' })
+      await storage.cookies.set({ ...saved, url: 'https://login.invalid/api/', name: 'auth', path: '/api', value: 'fixture-b' })
+      await storage.cookies.flushStore()
+      app.quit()
+    }).catch(() => app.exit(1))
+  `)
+  const env = { HOME: seedHome, XDG_CONFIG_HOME: seedHome, XDG_DATA_HOME: seedHome, XDG_CACHE_HOME: seedHome,
+    TMPDIR: directory, PATH: process.env.PATH, DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY }
+  await promisify(execFile)(electron, [seed, '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic'], { cwd: directory, env, timeout: 30_000 })
+  const partition = path.join('Partitions', LEGACY_WORKSPACE_BROWSER_PARTITION.slice('persist:'.length))
+  const files = (await fs.readdir(path.join(seedHome, partition), { recursive: true })).filter(file => /^Cookies(?:-wal|-shm|-journal)?$/.test(path.basename(file)))
+  expect(files.filter(file => path.basename(file) === 'Cookies')).toHaveLength(1)
+  for (const file of files) {
+    const destination = path.join(source, partition, file)
+    await fs.mkdir(path.dirname(destination), { recursive: true })
+    await fs.copyFile(path.join(seedHome, partition, file), destination)
+  }
+  const database = files.find(file => path.basename(file) === 'Cookies')!
+  await validateDesktopSQLite(path.join(source, partition, database), file => {
+    const db = new DatabaseSync(file, { readOnly: true })
+    try { expect(db.prepare('SELECT COUNT(*) AS n FROM cookies').get()?.n).toBe(2) } finally { db.close() }
+  })
+  await fs.writeFile(path.join(source, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+  const binding = resolveStorageBinding({ env: { XDG_DATA_HOME: directory }, platform: 'linux', homeDir: directory })
+  const hooks = { ...createDesktopStorageHooks(binding), assertQuiescent: async () => {} }
+  const result = await executeStorageMigration({ binding, sources: [{ directory: source, markerRoot: source }], hooks })
+  expect(result.state, result.issues.join('\n')).toBe('validation-required')
+  const before = await tree(path.join(source, partition))
+  await validateRestrictedDesktopStorage(binding, { executable: electron, childEntry: entry })
+  expect(await tree(path.join(source, partition))).toEqual(before)
+  expect(await tree(path.join(binding.root, partition))).toEqual(before)
+  expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
 }, 180_000)
