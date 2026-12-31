@@ -1047,6 +1047,10 @@ export function REPL({
     setToolJSXInternal(args);
   }, []);
   const [toolUseConfirmQueue, setToolUseConfirmQueue] = useState<ToolUseConfirm[]>([]);
+  const shownPermission = toolUseConfirmQueue[0]
+  // Each prompt owns its callbacks. Keep feedback across classifier patches,
+  // but remount the editor when the next prompt reuses the same tool ID.
+  const permissionKey = useMemo(() => randomUUID(), [shownPermission?.onAbort])
   // Sticky footer JSX registered by permission request components (currently
   // only ExitPlanModePermissionRequest). Renders in FullscreenLayout's `bottom`
   // slot so response options stay visible while the user scrolls a long plan.
@@ -4281,16 +4285,15 @@ export function REPL({
   // agent — displayedMessages is a different array there, and onAgentSubmit
   // doesn't use the placeholder anyway.
   const placeholderText = userInputOnProcessing && !viewedAgentTask && displayedMessages.length <= userInputBaselineRef.current ? userInputOnProcessing : undefined;
-  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' ? <PermissionRequest key={`${toolUseConfirmQueue[0]?.assistantMessage.uuid}:${toolUseConfirmQueue[0]?.toolUseID}`} onDone={() => setToolUseConfirmQueue(queue => {
-    // Remote decisions can remove this prompt first. Classifier updates can
-    // replace a local queue item while preserving its message and tool use.
-    const shown = toolUseConfirmQueue[0]
+  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' && shownPermission ? <PermissionRequest key={permissionKey} onDone={() => setToolUseConfirmQueue(queue => {
+    // A recheck or remote decision may have already advanced the queue.
     const head = queue[0]
-    if (!shown || !head || head.assistantMessage !== shown.assistantMessage || head.toolUseID !== shown.toolUseID) {
+    if (!head || head.assistantMessage !== shownPermission.assistantMessage ||
+        head.toolUseID !== shownPermission.toolUseID || head.onAbort !== shownPermission.onAbort) {
       return queue
     }
     return queue.slice(1)
-  })} onReject={handleQueuedCommandOnCancel} toolUseConfirm={toolUseConfirmQueue[0]!} toolUseContext={getToolUseContext(messages, messages, abortController ?? createAbortController(), mainLoopModel)} verbose={verbose} workerBadge={toolUseConfirmQueue[0]?.workerBadge} setStickyFooter={isFullscreenEnvEnabled() ? setPermissionStickyFooter : undefined} /> : null;
+  })} onReject={handleQueuedCommandOnCancel} toolUseConfirm={shownPermission} toolUseContext={getToolUseContext(messages, messages, abortController ?? createAbortController(), mainLoopModel)} verbose={verbose} workerBadge={shownPermission.workerBadge} setStickyFooter={isFullscreenEnvEnabled() ? setPermissionStickyFooter : undefined} /> : null;
 
   // Narrow terminals: companion collapses to a one-liner that REPL stacks
   // on its own row (above input in fullscreen, below in scrollback) instead

@@ -60,8 +60,8 @@ type ClassifierUpdate = Pick<ToolUseConfirm,
 // In the REPL, these are backed by React state.
 type PermissionQueueOps = {
   push(item: ToolUseConfirm): void
-  remove(toolUseID: string, owner: AssistantMessage): void
-  update(toolUseID: string, owner: AssistantMessage, patch: ClassifierUpdate): void
+  remove(toolUseID: string, owner: AssistantMessage, request?: ToolUseConfirm): void
+  update(toolUseID: string, owner: AssistantMessage, patch: ClassifierUpdate, request?: ToolUseConfirm): void
 }
 
 type ResolveOnce<T> = {
@@ -107,6 +107,7 @@ function createPermissionContext(
   queueOps?: PermissionQueueOps,
 ) {
   const messageId = assistantMessage.message.id
+  let queuedRequest: ToolUseConfirm | undefined
   const ctx = {
     tool,
     input,
@@ -339,19 +340,37 @@ function createPermissionContext(
       })
     },
     pushToQueue(item: ToolUseConfirm) {
+      queuedRequest = item
       queueOps?.push(item)
     },
     removeFromQueue() {
-      queueOps?.remove(toolUseID, assistantMessage)
+      if (queuedRequest) queueOps?.remove(toolUseID, assistantMessage, queuedRequest)
     },
     updateQueueItem(patch: ClassifierUpdate) {
-      queueOps?.update(toolUseID, assistantMessage, patch)
+      if (queuedRequest) queueOps?.update(toolUseID, assistantMessage, patch, queuedRequest)
     },
   }
   return Object.freeze(ctx)
 }
 
 type PermissionContext = ReturnType<typeof createPermissionContext>
+
+function findLocalRequest(
+  queue: ToolUseConfirm[],
+  toolUseID: string,
+  owner: AssistantMessage,
+  request?: ToolUseConfirm,
+) {
+  // Each local prompt owns a recheck closure. Classifier patches copy the
+  // queue item but retain that closure, even for identical calls in one row.
+  const matches = queue.filter(item =>
+    item.toolUseID === toolUseID &&
+    item.assistantMessage === owner &&
+    item.recheckPermission &&
+    (!request || item.recheckPermission === request.recheckPermission),
+  )
+  return matches.length === 1 ? matches[0] : undefined
+}
 
 /**
  * Create a PermissionQueueOps backed by a React state setter.
@@ -367,17 +386,17 @@ function createPermissionQueueOps(
     push(item: ToolUseConfirm) {
       setToolUseConfirmQueue(queue => [...queue, item])
     },
-    remove(toolUseID, owner) {
-      setToolUseConfirmQueue(queue =>
-        queue.filter(item => item.toolUseID !== toolUseID || item.assistantMessage !== owner),
-      )
+    remove(toolUseID, owner, request) {
+      setToolUseConfirmQueue(queue => {
+        const target = findLocalRequest(queue, toolUseID, owner, request)
+        return target ? queue.filter(item => item !== target) : queue
+      })
     },
-    update(toolUseID, owner, patch) {
-      setToolUseConfirmQueue(queue =>
-        queue.map(item =>
-          item.toolUseID === toolUseID && item.assistantMessage === owner ? { ...item, ...patch } : item,
-        ),
-      )
+    update(toolUseID, owner, patch, request) {
+      setToolUseConfirmQueue(queue => {
+        const target = findLocalRequest(queue, toolUseID, owner, request)
+        return target ? queue.map(item => item === target ? { ...item, ...patch } : item) : queue
+      })
     },
   }
 }

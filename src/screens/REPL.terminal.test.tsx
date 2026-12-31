@@ -341,6 +341,15 @@ function watchChoices() {
     get stop() { return choice('stop') },
     get approve() { return choice('yes') },
     get deny() { return choice('no') },
+    async amendApproval(feedback: string) {
+      const before = menu?.onChange
+      menu?.onInputModeToggle?.('yes')
+      const editing = await this.waitForPrompt(before)
+      const option = menu?.options.find(item => item.value === 'yes')
+      if (option?.type !== 'input') throw new Error('Missing approval feedback field')
+      option.onChange(feedback)
+      await this.waitForPrompt(editing)
+    },
     cancel() {
       if (!menu?.onCancel || menu.isDisabled) throw new Error('Missing permission cancellation')
       menu.onCancel()
@@ -724,6 +733,55 @@ test('a permanently closed remote session invalidates its pending approvals', as
     await setImmediate()
     expect(socket.sent).toEqual([])
     expect(dialog.visible).toBe(false)
+  })
+})
+
+test.each(['late choice', 'draft feedback'])('a local %s cannot carry over to another same-ID prompt in one message', async scenario => {
+  using dialog = watchChoices()
+  await openSession({
+    async run() {
+      const setQueue = getLeaderToolUseConfirmQueue()
+      if (!setQueue) throw new Error('Missing REPL permission queue')
+      const queue = createPermissionQueueOps(update =>
+        setQueue(items => typeof update === 'function' ? update(items) : update),
+      )
+      using pushed = spyOn(queue, 'push')
+      const tool = permissionTool({ permissionDecision: { behavior: 'allow', updatedInput: {} } })
+      const block = { type: 'tool_use', caller: { type: 'direct' }, id: 'shared', name: tool.name, input: {} } as const
+      const owner = createAssistantMessage({ content: [block, { ...block }] })
+      const context = createToolUseContext(getDefaultAppState(), { isNonInteractiveSession: false })
+      function ask() {
+        const decide = mock()
+        handleInteractivePermission({
+          ctx: createPermissionContext(tool, {}, context, owner, block.id, () => {}, queue),
+          description: 'Local request', result: { behavior: 'ask', message: 'Confirm' },
+          awaitAutomatedChecksBeforeDialog: true,
+        }, decide)
+        return decide
+      }
+      const first = ask()
+      const next = ask()
+      await dialog.waitForPrompt()
+      if (scenario === 'draft feedback') await dialog.amendApproval('For the first request only')
+      const original = await dialog.waitForPrompt()
+      const lateApproval = dialog.approve
+      const prompt = pushed.mock.calls[0]?.[0]
+      if (!prompt?.recheckPermission) throw new Error('Expected a local approval')
+      await prompt.recheckPermission()
+      await dialog.waitForPrompt(original)
+      expect(first).toHaveBeenCalledTimes(1)
+      if (scenario === 'late choice') {
+        lateApproval()
+        await setImmediate()
+      }
+      expect(dialog.visible).toBe(true)
+      expect(next).not.toHaveBeenCalled()
+      dialog.approve()
+      await dialog.waitForDismissal()
+      expect(first).toHaveBeenCalledTimes(1)
+      expect(next).toHaveBeenCalledTimes(1)
+      expect(next).toHaveBeenCalledWith({ behavior: 'allow', updatedInput: {}, userModified: false })
+    },
   })
 })
 

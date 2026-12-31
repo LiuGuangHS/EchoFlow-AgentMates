@@ -266,15 +266,25 @@ function createInProcessCanUseTool(
           onPermissionWaitMs?.(Date.now() - permissionStartMs)
         }
 
+        const onAbort = () => {
+          if (decisionMade) return
+          decisionMade = true
+          abortController.signal.removeEventListener('abort', onAbortListener)
+          reportPermissionWait()
+          resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+        }
+
+        // One message may contain multiple calls with the same tool ID.
         const removePrompt = () => setToolUseConfirmQueue(queue =>
-          queue.filter(item => item.assistantMessage !== assistantMessage || item.toolUseID !== toolUseID),
+          queue.filter(item =>
+            item.assistantMessage !== assistantMessage ||
+            item.toolUseID !== toolUseID ||
+            item.onAbort !== onAbort,
+          ),
         )
 
         const onAbortListener = () => {
-          if (decisionMade) return
-          decisionMade = true
-          reportPermissionWait()
-          resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+          onAbort()
           removePrompt()
         }
 
@@ -299,16 +309,7 @@ function createInProcessCanUseTool(
             onUserInteraction() {
               // No-op for teammates (no classifier auto-approval)
             },
-            onAbort() {
-              if (decisionMade) return
-              decisionMade = true
-              abortController.signal.removeEventListener(
-                'abort',
-                onAbortListener,
-              )
-              reportPermissionWait()
-              resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-            },
+            onAbort,
             async onAllow(
               updatedInput: Record<string, unknown>,
               permissionUpdates: PermissionUpdate[],

@@ -20,6 +20,7 @@ import {
 import * as runAgentModule from '../../tools/AgentTool/runAgent.js'
 import { toAgentId } from '../../types/ids.js'
 import type { Message } from '../../types/message.js'
+import type { PermissionDecision } from '../../types/permissions.js'
 import { AbortError } from '../errors.js'
 import { createFileStateCacheWithSizeLimit } from '../fileStateCache.js'
 import {
@@ -27,8 +28,10 @@ import {
   createAssistantMessage,
   createCompactBoundaryMessage,
   createUserMessage,
+  SUBAGENT_REJECT_MESSAGE,
 } from '../messages.js'
 import { drainSdkEvents } from '../sdkEventQueue.js'
+import { withTimeout } from '../sleep.js'
 import { jsonStringify } from '../slowOperations.js'
 import { createTeammateContext } from '../teammateContext.js'
 import {
@@ -49,7 +52,7 @@ const TEAM = 'runtime-team'
 const NAME = 'worker'
 const TASK_ID = 'in-process-worker'
 const TRANSCRIPT_ID = toAgentId('aworker-0123456789abcdef')
-if (!TRANSCRIPT_ID) throw new Error('Invalid teammate transcript fixture ID')
+  ?? expect.unreachable('Invalid teammate transcript fixture ID')
 
 type RunAgentInput = Parameters<typeof runAgentModule.runAgent>[0]
 type Turn = (input: RunAgentInput) => Promise<Message[]> | Message[]
@@ -273,6 +276,54 @@ test('stopping an in-process teammate leaves another executor’s approval with 
   }
 })
 
+test('rechecking one teammate prompt preserves the same-message sibling until worker exit', async () => {
+  const previous = getLeaderToolUseConfirmQueue()
+  const ready = Promise.withResolvers<void>()
+  const decisions: PermissionDecision[] = []
+  let pending: ToolUseConfirm[] = []
+  const tool = permissionTool({ permissionDecision: { behavior: 'allow', updatedInput: {} } })
+  const block = { type: 'tool_use', caller: { type: 'direct' }, id: 'shared', name: tool.name, input: {} } as const
+  const owner = createAssistantMessage({ content: [block, { ...block }] })
+  const fixture = createFixture([
+    async ({ canUseTool, toolUseContext }) => {
+      const ask = () => canUseTool(tool, block.input, toolUseContext, owner, block.id, {
+        behavior: 'ask', message: 'Confirm',
+      })
+      decisions.push(...await Promise.all([ask(), ask()]))
+      return []
+    },
+  ])
+  registerLeaderToolUseConfirmQueue(update => {
+    pending = update(pending)
+    if (pending.length === 2) ready.resolve()
+  })
+  const running = fixture.run()
+  try {
+    await withTimeout(ready.promise, 2_000, 'Missing teammate prompts')
+    const [first, second] = pending
+    if (!first?.recheckPermission || !second) throw new Error('Expected two local prompts')
+    await first.recheckPermission()
+    expect(pending).toHaveLength(1)
+    expect(pending[0]).toBe(second)
+    first.onAbort()
+    await first.recheckPermission()
+    expect(pending[0]).toBe(second)
+    fixture.abortController.abort()
+    await running
+    expect(pending).toEqual([])
+    await second.onAllow(second.input, [])
+    expect(decisions).toEqual([
+      { behavior: 'allow', updatedInput: {}, userModified: false },
+      { behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE },
+    ])
+  } finally {
+    fixture.abortController.abort()
+    if (previous) registerLeaderToolUseConfirmQueue(previous)
+    else unregisterLeaderToolUseConfirmQueue()
+    await running
+  }
+})
+
 describe('in-process teammate compaction', () => {
   function fakeCompaction() {
     const boundary = createCompactBoundaryMessage('auto', 100)
@@ -300,8 +351,9 @@ describe('in-process teammate compaction', () => {
     let compactArgs: Parameters<typeof compactModule.compactConversation> | undefined
     spyOn(compactModule, 'compactConversation').mockImplementation(
       async (...args: Parameters<typeof compactModule.compactConversation>) => {
-        compactArgs = [args[0], args[1], { ...args[2], forkContextMessages: [...args[2].forkContextMessages] }, ...args.slice(3)] as never
-        return result as never
+        const [messages, context, cache, ...rest] = args
+        compactArgs = [messages, context, { ...cache, forkContextMessages: [...cache.forkContextMessages] }, ...rest]
+        return result
       },
     )
     const firstAnswer = text('Found the failing test in parser.ts')
@@ -325,7 +377,8 @@ describe('in-process teammate compaction', () => {
 
     expect(outcome.success).toBe(true)
     expect(compactArgs).toBeDefined()
-    const [, context, cacheSafeParams] = compactArgs!
+    if (!compactArgs) throw new Error('Expected teammate compaction to run')
+    const [, context, cacheSafeParams] = compactArgs
     // Never the lead's (already aborted) per-turn controller
     expect(context.abortController).toBe(fixture.abortController)
     expect(context.agentId).toBe(TRANSCRIPT_ID)
@@ -625,12 +678,13 @@ describe('in-process teammate transcript', () => {
 
     expect(fixture.calls).toHaveLength(2)
     const [first, second] = fixture.calls
-    expect(first!.override?.agentId).toBe(TRANSCRIPT_ID)
-    expect(second!.override?.agentId).toBe(TRANSCRIPT_ID)
+    if (!first || !second) throw new Error('Expected both teammate turns')
+    expect(first.override?.agentId).toBe(TRANSCRIPT_ID)
+    expect(second.override?.agentId).toBe(TRANSCRIPT_ID)
     // runAgent appends to the same transcript instead of re-recording it
-    expect(first!.recordedUuids).toBeInstanceOf(Set)
-    expect(second!.recordedUuids).toBe(first!.recordedUuids)
-    expect(first!.extraMetadata).toEqual({
+    expect(first.recordedUuids).toBeInstanceOf(Set)
+    expect(second.recordedUuids).toBe(first.recordedUuids)
+    expect(first.extraMetadata).toEqual({
       taskKind: 'in_process_teammate',
       teamName: TEAM,
       name: NAME,
