@@ -102,13 +102,16 @@ if ($env:SKIP_INSTALL -ne '1') {
   }
 }
 
-Push-Location $desktopDir
-try {
+function Assert-ElectronOutputsIdle {
   & bun run ./scripts/assert-electron-output-idle.ts $electronOutputDir $canonicalOutputDir
   if ($LASTEXITCODE -ne 0) {
     throw "[build-windows-x64] Electron output check failed (exit $LASTEXITCODE)"
   }
+}
 
+Push-Location $desktopDir
+try {
+  Assert-ElectronOutputsIdle
   Write-Step "Preparing tools for $targetTriple..."
   $env:SIDECAR_TARGET_TRIPLE = $targetTriple
   & bun run prepare:ripgrep
@@ -120,6 +123,7 @@ try {
     throw "[build-windows-x64] prepare:cloudflared failed (exit $LASTEXITCODE)"
   }
 
+  Assert-ElectronOutputsIdle
   Write-Step 'Cleaning stale Electron outputs...'
   Remove-Item -LiteralPath (Join-Path $desktopDir 'dist') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath (Join-Path $desktopDir 'electron-dist') -Recurse -Force -ErrorAction SilentlyContinue
@@ -166,6 +170,7 @@ try {
   if ($LASTEXITCODE -ne 0) {
     throw "[build-windows-x64] electron-builder failed (exit $LASTEXITCODE)"
   }
+  Assert-ElectronOutputsIdle
 } finally {
   Pop-Location
 }

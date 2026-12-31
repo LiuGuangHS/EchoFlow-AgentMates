@@ -37,6 +37,12 @@ bun() {
   if [[ "$*" == "run prepare:ripgrep" ]]; then
     echo "ripgrep target $SIDECAR_TARGET_TRIPLE"
   fi
+  if [[ "$TEST_FAIL_STEP" == busy-after-prepare ]]; then
+    if [[ "$*" == "run prepare:cloudflared" ]]; then touch "$FIXTURE_ROOT/prepared"; fi
+    if [[ "$2" == ./scripts/assert-electron-output-idle.ts && -f "$FIXTURE_ROOT/prepared" ]]; then
+      return 45
+    fi
+  fi
   if [[ "$1" == install && "$PWD" == "$FIXTURE_ROOT/adapters" ]]; then
     return "$ADAPTER_EXIT"
   fi
@@ -62,6 +68,19 @@ bunx() {
 }
 
 describe.skipIf(process.platform !== 'linux')('local Linux packaging', () => {
+  it('rechecks both outputs when a directory package starts during tool preparation', () => {
+    const { result, artifacts } = runBuild('linux-unpacked', { TEST_FAIL_STEP: 'busy-after-prepare' })
+    expect(result.status, result.stderr).toBe(45)
+    expect(result.stdout).toContain('bun run prepare:cloudflared')
+    expect(result.stdout).not.toContain('bun run build:sidecars')
+    const checks = result.stdout.split('\n').filter(line => line.includes('assert-electron-output-idle.ts'))
+    expect(checks).toHaveLength(2)
+    for (const dir of ['electron', 'linux-x64']) {
+      expect(checks[1]).toContain(join(artifacts, dir))
+      expect(readFileSync(join(artifacts, dir, 'previous'), 'utf8')).toBe('last good build')
+    }
+  })
+
   it.each(['./scripts/assert-electron-output-idle.ts', 'prepare:ripgrep', 'prepare:cloudflared'])(
     'preserves both outputs when %s fails', step => {
       const { result, artifacts } = runBuild('linux-unpacked', { TEST_FAIL_STEP: step })

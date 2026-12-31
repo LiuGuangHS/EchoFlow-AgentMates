@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { assertElectronOutputIdle } from './electron-output-guard'
+import { assertElectronOutputIdle, readProcessSnapshots } from './electron-output-guard'
 
 const outputDirs = process.argv.slice(2)
 if (outputDirs.length === 0) {
@@ -8,8 +8,9 @@ if (outputDirs.length === 0) {
 }
 
 try {
+  const processes = readProcessSnapshots()
   for (const outputDir of outputDirs) {
-    assertElectronOutputIdle(outputDir)
+    assertElectronOutputIdle(outputDir, processes)
   }
 } catch (error) {
   console.error(`[electron-output-guard] ${error instanceof Error ? error.message : String(error)}`)

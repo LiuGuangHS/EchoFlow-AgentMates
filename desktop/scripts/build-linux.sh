@@ -82,11 +82,16 @@ if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then
   (cd "${REPO_ROOT}/mobile" && bun install --frozen-lockfile)
 fi
 
-(cd "${DESKTOP_DIR}" && bun run ./scripts/assert-electron-output-idle.ts "${ELECTRON_OUTPUT_DIR}" "${CANONICAL_OUTPUT_DIR}")
+assert_outputs_idle() {
+  (cd "${DESKTOP_DIR}" && bun run ./scripts/assert-electron-output-idle.ts "${ELECTRON_OUTPUT_DIR}" "${CANONICAL_OUTPUT_DIR}")
+}
+
+assert_outputs_idle
 echo "[build-linux] Preparing tools for ${TARGET_TRIPLE}..."
 (cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run prepare:ripgrep)
 (cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run prepare:cloudflared)
 
+assert_outputs_idle
 echo "[build-linux] Cleaning stale Electron outputs..."
 rm -rf "${DESKTOP_DIR}/dist"
 rm -rf "${DESKTOP_DIR}/electron-dist"
@@ -115,6 +120,7 @@ fi
 echo "[build-linux] Packaging Electron app..."
 (cd "${DESKTOP_DIR}" && "${BUILDER_ARGS[@]}")
 
+assert_outputs_idle
 mkdir -p "${CANONICAL_OUTPUT_DIR}"
 find "${CANONICAL_OUTPUT_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 

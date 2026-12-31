@@ -60,4 +60,15 @@ describe('Windows x64 package-smoke installer contract', () => {
     )
     expect(buildScript).not.toContain('EchoFlow-Code-$version-win-x64.exe')
   })
+
+  it('rechecks for a running package after tool preparation and before replacing the canonical output', () => {
+    const steps = buildScript.slice(buildScript.indexOf('Push-Location $desktopDir'))
+    const calls = [...steps.matchAll(/^\s*Assert-ElectronOutputsIdle\s*$/gm)].map(match => match.index)
+    expect(calls).toHaveLength(3)
+    expect(calls[0]).toBeLessThan(steps.indexOf('& bun run prepare:ripgrep'))
+    expect(calls[1]).toBeGreaterThan(steps.indexOf('& bun run prepare:cloudflared'))
+    expect(calls[1]).toBeLessThan(steps.indexOf('Remove-Item'))
+    expect(calls[2]).toBeGreaterThan(steps.indexOf('& bunx @args'))
+    expect(calls[2]).toBeLessThan(steps.indexOf('Clear-Directory -Path $canonicalOutputDir'))
+  })
 })
