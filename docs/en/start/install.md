@@ -15,6 +15,17 @@ The product is now called **EchoFlow AgentMates**. You can upgrade the desktop a
 Desktop v0.8.0 has been withdrawn. If it fails to start, keep the original installation and data directories and back up important files. Quit the app completely, then upgrade in place using the stable v0.9.1 or later installer for your processor. Do not downgrade to v0.7.7. Reopen an existing chat to check its messages, attachments and project directory.
 :::
 
+### Recover files from the old shared directory
+
+The v0.7.7 default directory could be shared with other tools. On first launch, the app copies conversations it can verify against the old index, including their subagent histories. The original transcripts stay in place. If you used a custom directory, check the actual path under **Settings → Data & Storage**.
+
+If skills, agents or project memories are missing, quit the app and find your files under `.claude` in your home directory. Review their source and contents, then copy the individual items to the same relative paths under the app's data directory. If a name already exists, compare the files and keep both copies.
+
+- For a skill, copy `skills/<name>/` with its `SKILL.md` and resources. For an agent, copy `agents/<name>.md`.
+- For a project memory, copy `projects/<old-project-directory>/memory/`. Restart and verify the project under **Settings → Memory**. To use that memory in new chats, see [Memory](../internals/memory.md).
+
+Leave the shared `settings.json` and other tools' files in place. Avoid replacing the entire app data directory.
+
 ## Pick the right package
 
 Choose your OS and CPU on the [download page](https://agentmates.echoflow.cn/en/download). You can also expand **Assets** on [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). If a release contains only source archives, look for a release with a desktop installer. Older builds may use a different filename prefix.
