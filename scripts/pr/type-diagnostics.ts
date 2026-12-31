@@ -88,6 +88,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const candidateDirectory = resolve(import.meta.dirname, '../..')
+const harnessPatch = 'scripts/patch-gaxios.mjs'
 const runtime = [process.version, process.platform, process.arch].join('/')
 const nativePackage = '@typescript/typescript-' + process.platform + '-' + process.arch
 
@@ -131,6 +132,19 @@ function checkInstalledPackages(
   const directory = dirname(resolve(root, lock))
   const prefix = directory === root ? '' : relativePath(directory) + '/'
   const installed = new Map<string, string>()
+  if (lock === 'harness/package-lock.json' && isRecord(manifest.scripts) &&
+      manifest.scripts.postinstall === 'node ' + harnessPatch) {
+    // B uses the candidate installation on historical sources. Check both builds
+    // without executing lifecycle scripts from the checkout being compared.
+    installed.set('node_modules/gaxios', 'gaxios')
+    const patched = 'aeea22ce693baa80854776666610ea69010dec13066148998741e9cc5fd509e1'
+    for (const format of ['cjs', 'esm']) {
+      const file = resolve(directory, 'node_modules/gaxios/build', format, 'src/gaxios.d.ts')
+      if (!existsSync(file) || hash(readFileSync(checkedInputPath(file))) !== patched) {
+        throw new Error(`Missing Harness declaration patch in ${relativePath(file)}. Run npm --prefix harness ci`)
+      }
+    }
+  }
   for (const path of unchecked) {
     if (!path.startsWith(prefix + 'node_modules/')) continue
     const match = /^.*node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(path.slice(prefix.length))
@@ -223,6 +237,13 @@ function loadInstallation(directory: string) {
     }
     // Object order and unrelated package scripts do not affect dependency selection.
     const selected = Object.fromEntries(fields.map(field => [field, manifest[field]]))
+    if (path === 'harness/package.json') {
+      if (isRecord(manifest.scripts)) selected.postinstall = manifest.scripts.postinstall
+      const patch = resolve(dirname(file), harnessPatch)
+      if (existsSync(patch) || selected.postinstall === 'node ' + harnessPatch) {
+        inputs[checkedInputPath(patch, directory)] = hash(readFileSync(patch))
+      }
+    }
     inputs[path] = hash(JSON.stringify(selected, (_key, value: unknown) => {
       if (!isRecord(value)) return value
       return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))

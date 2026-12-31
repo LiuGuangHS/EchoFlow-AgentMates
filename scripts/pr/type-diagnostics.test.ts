@@ -249,6 +249,45 @@ test('candidate install inputs invalidate reuse across checkouts even with uncha
   expect(compare()).toMatchObject({ code: 1, output: expect.stringContaining('a.patch') })
 })
 
+test('Harness postinstall command and patch bytes are candidate installation inputs', () => {
+  const { record, compare } = candidateComparison()
+  const harness = join(candidate, 'harness')
+  const file = join(harness, 'scripts/patch-gaxios.mjs')
+  mkdirSync(join(harness, 'scripts'), { recursive: true })
+  writeFileSync(file, '// original')
+  const manifest = join(harness, 'package.json')
+  writeFileSync(manifest, JSON.stringify({ scripts: { test: 'vitest' } }))
+  const recorded = record()
+  expect(recorded.code, recorded.output).toBe(0)
+  writeFileSync(manifest, JSON.stringify({ scripts: { test: 'vitest run' } }))
+  expect(compare().code).toBe(0)
+  writeFileSync(manifest, JSON.stringify({ scripts: { postinstall: 'node scripts/patch-gaxios.mjs' } }))
+  expect(compare()).toMatchObject({ code: 1, output: expect.stringContaining('candidate install inputs') })
+  writeFileSync(manifest, '{}')
+  writeFileSync(file, '// changed')
+  expect(compare()).toMatchObject({ code: 1, output: expect.stringContaining('candidate install inputs') })
+})
+
+test('candidate Harness patch must be present in the actual baseline installation', () => {
+  const { history, baseline, record } = candidateComparison()
+  const harness = join(candidate, 'harness')
+  mkdirSync(join(harness, 'scripts'), { recursive: true })
+  writeFileSync(join(harness, 'scripts/patch-gaxios.mjs'), 'throw new Error("do not execute")')
+  writeFileSync(join(harness, 'package.json'), JSON.stringify({ scripts: { postinstall: 'node scripts/patch-gaxios.mjs' } }))
+  writeFileSync(join(harness, 'package-lock.json'), JSON.stringify({ packages: { 'node_modules/gaxios': { version: '7.3.1' } } }))
+  const gaxios = writePackageVersion(join(history, 'harness'), 'gaxios', '7.3.1')
+  for (const format of ['cjs', 'esm']) {
+    const dir = join(gaxios, 'build', format, 'src')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'gaxios.d.ts'), 'interface FetchCompliance { fetch: typeof fetch }')
+  }
+  const result = record()
+  expect(result.code, result.output).toBe(1)
+  expect(result.output).toContain('gaxios.d.ts')
+  expect(result.output).toContain('npm --prefix harness ci')
+  expect(existsSync(baseline)).toBe(false)
+})
+
 test('candidate TypeScript pin must match the loaded compiler before recording a baseline', () => {
   const { baseline, record } = candidateComparison()
   for (const typescript of ['5.9.3', '^' + typescriptVersion]) {

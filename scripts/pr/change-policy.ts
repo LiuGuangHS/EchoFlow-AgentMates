@@ -245,6 +245,7 @@ const nativeWorkerExactPaths = new Set([
   'harness/src/nativeWorker.js',
   'harness/package.json',
   'harness/package-lock.json',
+  'harness/scripts/patch-gaxios.mjs',
   'harness/egress-blocklist.json',
   'harness/profile/native/package.json',
   'harness/profile/native/cordis.patch.yml',
