@@ -16,6 +16,32 @@ function findRowId(diff: string, text: string) {
 }
 
 describe('workspaceDiffHighlighter', () => {
+  // Run before the first successful load. Oniguruma keeps the WASM promise
+  // for this test file's lifetime, even across vi.resetModules().
+  it('recovers a failed WASM instantiation once for concurrent code and diff previews', async () => {
+    const instantiate = vi.spyOn(WebAssembly, 'instantiate').mockRejectedValueOnce(new Error('transient startup failure'))
+    try {
+      const value = 'const count = 42'
+      const files = parseWorkspaceDiff([
+        '--- a/count.ts', '+++ b/count.ts', '@@ -1 +1 @@', '-const count = 41', '+' + value,
+      ].join('\n'))
+      const [code, diff] = await Promise.all([
+        highlightWorkspaceCode({ value, language: 'ts' }),
+        highlightWorkspaceDiff({ files, path: 'count.ts' }),
+      ])
+      expect(instantiate).toHaveBeenCalledTimes(2)
+      expect(code.engine).toBe('shiki')
+      expect(code.tokensByLine.flat().map(token => token.content).join('')).toBe(value)
+      expect(diff.engine).toBe('shiki')
+      expect(Object.keys(diff.wordRangesByRowId)).toHaveLength(2)
+      const next = await highlightWorkspaceCode({ value: 'let ready = true', language: 'js' })
+      expect(next.engine).toBe('shiki')
+      expect(instantiate).toHaveBeenCalledTimes(2)
+    } finally {
+      instantiate.mockRestore()
+    }
+  })
+
   it.each(['engine', 'language'])('recovers from a shared %s failure on the next preview', async (failure) => {
     vi.resetModules()
     let core: Awaited<ReturnType<typeof createHighlighterCore>> | undefined

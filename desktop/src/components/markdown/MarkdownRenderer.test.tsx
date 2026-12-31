@@ -1,6 +1,9 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
+import DOMPurify from 'dompurify'
+import katex from 'katex'
+import { Parser } from 'marked'
 
 vi.mock('../chat/CodeViewer', () => ({
   CodeViewer: ({ code, language }: { code: string; language?: string }) => (
@@ -16,7 +19,7 @@ vi.mock('../chat/MermaidRenderer', () => ({
   ),
 }))
 
-import { MarkdownRenderer, __markdownParseCacheInternals } from './MarkdownRenderer'
+import { MarkdownRenderer, __markdownParseCacheInternals, extractResolvedMarkdownImageSources } from './MarkdownRenderer'
 import { CODE_LINK_CLASS } from '../../lib/markdownAutolink'
 import { useSettingsStore } from '../../stores/settingsStore'
 
@@ -723,6 +726,94 @@ describe('MarkdownRenderer image clicks', () => {
 describe('MarkdownRenderer parse cache', () => {
   beforeEach(() => {
     __markdownParseCacheInternals.reset()
+  })
+
+  it.each([true, false])('keeps parser failures as inert text and retries the original source (streaming=%s)', streaming => {
+    const content = [
+      '**原文** & <img src="x" onerror="alert(1)">',
+      '[link](https://example.invalid) ![picture](picture.png)',
+      '$x+2$',
+      '~~~js',
+      'const value = 1',
+      '~~~',
+    ].join('\n')
+    const resolveImageSrc = vi.fn(() => null)
+    const onLinkClick = vi.fn()
+    const view = render(<MarkdownRenderer content="**before**" streaming={streaming} />)
+    const failure = vi.spyOn(Parser, 'parse').mockImplementation(() => { throw new Error('parse failed') })
+    try {
+      view.rerender(<MarkdownRenderer content={content} streaming={streaming} resolveImageSrc={resolveImageSrc} onLinkClick={onLinkClick} />)
+      const fallback = view.container.firstElementChild!
+      expect(fallback.textContent).toBe(content)
+      expect(fallback.children).toHaveLength(0)
+      expect(fallback).toHaveClass('whitespace-pre-wrap')
+      fireEvent.click(fallback)
+      expect(onLinkClick).not.toHaveBeenCalled()
+      expect(extractResolvedMarkdownImageSources(content, resolveImageSrc)).toEqual([])
+      expect(resolveImageSrc).not.toHaveBeenCalled()
+      expect(__markdownParseCacheInternals.hasStreaming(content)).toBe(false)
+      expect(__markdownParseCacheInternals.hasFinalized(content)).toBe(false)
+    } finally {
+      failure.mockRestore()
+    }
+    view.rerender(<MarkdownRenderer content="next" streaming={streaming} />)
+    view.rerender(<MarkdownRenderer content={content} streaming={streaming} />)
+    expect(view.container.querySelector('strong')).toHaveTextContent('原文')
+    expect(view.container.querySelector('.katex')).toBeInTheDocument()
+    expect(view.container.querySelector('img, [onerror]')).toBeNull()
+    expect(screen.getByTestId('code-viewer')).toHaveTextContent('const value = 1')
+  })
+
+  it('never inserts partially processed HTML if sanitization fails without caching', () => {
+    const content = '<img src="unsafe.png" onerror="alert(1)">\n\n**hello**'
+    const resolveImageSrc = vi.fn(() => 'blob:test')
+    const failure = vi.spyOn(DOMPurify, 'sanitize').mockImplementation(() => { throw new Error('sanitize failed') })
+    try {
+      const { container } = render(<MarkdownRenderer content={content} cache={false} resolveImageSrc={resolveImageSrc} />)
+      expect(container.textContent).toBe(content)
+      expect(container.querySelector('img, strong, [onerror]')).toBeNull()
+      expect(extractResolvedMarkdownImageSources(content, resolveImageSrc)).toEqual([])
+      expect(resolveImageSrc).not.toHaveBeenCalled()
+    } finally {
+      failure.mockRestore()
+    }
+    expect(extractResolvedMarkdownImageSources(content, resolveImageSrc)).toEqual(['blob:test'])
+  })
+
+  it('keeps failed TeX literal without losing the surrounding Markdown or creating media', () => {
+    const tex = 'x+<strong>symbol</strong> &amp; <img src="x.png"> src/inside.ts'
+    const content = '**before** $' + tex + '$ after src/outside.ts'
+    const failure = vi.spyOn(katex, 'renderToString').mockImplementation(() => { throw new Error('math failed') })
+    try {
+      const { container } = render(<MarkdownRenderer content={content} onLinkClick={vi.fn()} />)
+      expect(container.querySelector('strong')).toHaveTextContent('before')
+      const formula = container.querySelector('.md-math-inline')!
+      expect(formula.textContent).toBe(tex)
+      expect(formula.children).toHaveLength(0)
+      expect(container.querySelector('a')).toHaveTextContent('src/outside.ts')
+      expect(extractResolvedMarkdownImageSources(content, () => 'blob:test')).toEqual([])
+    } finally {
+      failure.mockRestore()
+    }
+  })
+
+  it('confines a streaming failure to the live segment and resumes on the next update', () => {
+    const intro = '**settled** ' + 'word '.repeat(400) + '\n\n'
+    const view = render(<MarkdownRenderer streaming content={intro + 'tail'} />)
+    const settled = view.container.querySelector('strong')
+    expect(settled).toHaveTextContent('settled')
+    const failure = vi.spyOn(Parser, 'parse').mockImplementation(() => { throw new Error('live parse failed') })
+    try {
+      view.rerender(<MarkdownRenderer streaming content={intro + '**tail** <img src="x">'} />)
+      expect(view.container.querySelector('strong')).toBe(settled)
+      expect(view.container.lastElementChild?.textContent).toBe('**tail** <img src="x">')
+      expect(view.container.querySelector('img')).toBeNull()
+    } finally {
+      failure.mockRestore()
+    }
+    view.rerender(<MarkdownRenderer streaming content={intro + '**tail** finished'} />)
+    expect(view.container.querySelector('strong')).toBe(settled)
+    expect(view.container.querySelectorAll('strong')).toHaveLength(2)
   })
 
   it('uses the finalized cache for non-streaming content and hits on the second render', () => {

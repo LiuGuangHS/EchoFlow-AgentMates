@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createOnigurumaEngine } from 'shiki/engine/oniguruma'
 import * as clipboard from '@/lib/clipboard'
 import { CodeViewer } from './CodeViewer'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -38,6 +39,33 @@ describe('CodeViewer', () => {
     expect(copy.className.split(/\s+/)).not.toContain('border')
     // The card is a code block, so it takes the 8px block radius.
     expect((container.firstElementChild as HTMLElement).className).toContain('rounded-[var(--radius-md)]')
+  })
+
+  it('keeps Prism after a runtime failure and retries Shiki on the next mount', async () => {
+    vi.stubEnv('MODE', 'development')
+    vi.resetModules()
+    const create = vi.fn(createOnigurumaEngine).mockRejectedValueOnce(new Error('engine unavailable'))
+    vi.doMock('shiki/engine/oniguruma', () => ({ createOnigurumaEngine: create }))
+    try {
+      const { CodeViewer: Viewer } = await import('./CodeViewer')
+      const code = 'const first = "原文 🧭"'
+      const first = render(<Viewer code={code} language="ts" />)
+      await waitFor(() => expect(create).toHaveBeenCalledOnce())
+      expect(first.container.querySelector('[data-highlight-engine="prism"]')?.textContent).toBe(code)
+      expect(first.container.querySelector('[data-highlight-engine="shiki"]')).toBeNull()
+      first.unmount()
+
+      const next = 'const next = 42'
+      const { container } = render(<Viewer code={next} language="ts" />)
+      await waitFor(() => {
+        const body = container.querySelector('[data-highlight-engine="shiki"][aria-hidden="false"] code')
+        expect(body?.textContent).toBe(next)
+      }, { timeout: 3000 })
+      expect(create).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.doUnmock('shiki/engine/oniguruma')
+      vi.resetModules()
+    }
   })
 
   it.each([

@@ -341,15 +341,27 @@ const shikiLanguageAliases: Record<string, string> = {
 let workspaceDiffHighlighterPromise: Promise<HighlighterCore> | null = null
 const workspaceDiffLanguagePromises = new Map<string, Promise<void>>()
 
-function getWorkspaceDiffHighlighter() {
-  workspaceDiffHighlighterPromise ??= createHighlighterCore({
-    themes: [workspaceDiffShikiTheme, workspaceCodeShikiTheme],
-    langs: [],
-    engine: createOnigurumaEngine(import('shiki/wasm')),
-  }).catch((error) => {
-    workspaceDiffHighlighterPromise = null
-    throw error
+export async function createShikiEngine() {
+  // Oniguruma caches even a rejected initialization for the module's lifetime.
+  // Load the bundled module first and retry its instantiation once inside that
+  // shared initialization, before a transient failure can stick.
+  const { default: instantiate } = await import('shiki/wasm')
+  return createOnigurumaEngine({
+    instantiator: imports => instantiate(imports).catch(() => instantiate(imports)),
   })
+}
+
+function getWorkspaceDiffHighlighter() {
+  workspaceDiffHighlighterPromise ??= createShikiEngine()
+    .then(engine => createHighlighterCore({
+      themes: [workspaceDiffShikiTheme, workspaceCodeShikiTheme],
+      langs: [],
+      engine,
+    }))
+    .catch((error) => {
+      workspaceDiffHighlighterPromise = null
+      throw error
+    })
   return workspaceDiffHighlighterPromise
 }
 

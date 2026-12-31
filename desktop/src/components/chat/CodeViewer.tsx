@@ -110,15 +110,18 @@ function canUseShikiRuntime(): boolean {
 
 function loadShikiRuntime(): Promise<ShikiRuntime | null> {
   if (!canUseShikiRuntime()) return Promise.resolve(null)
-  shikiRuntimePromise ??= Promise.all([import('react-shiki'), import('shiki/engine/oniguruma')])
-    .then(async ([mod, { createOnigurumaEngine }]) => {
+  shikiRuntimePromise ??= Promise.all([import('react-shiki'), import('../workspace/workspaceDiffHighlighter')])
+    .then(async ([mod, { createShikiEngine }]) => {
       const shiki = mod as unknown as ReactShikiModule
       return {
         Highlighter: shiki.ShikiHighlighter as ComponentType<ShikiHighlighterProps>,
-        engine: await createOnigurumaEngine(import('shiki/wasm')),
+        engine: await createShikiEngine(),
       }
     })
-    .catch(() => null)
+    .catch(() => {
+      shikiRuntimePromise = null
+      return null
+    })
   return shikiRuntimePromise
 }
 

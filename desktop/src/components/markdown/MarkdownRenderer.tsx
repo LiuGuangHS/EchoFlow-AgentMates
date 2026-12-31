@@ -86,6 +86,7 @@ type MathBlock = {
 type HtmlPart = { content: string; guessedFilePaths: string[] }
 type MathToken = Tokens.HTML & { tex: string; displayMode: boolean }
 
+const NO_FILE_PATHS: string[] = []
 const MERMAID_LANGUAGE = 'mermaid'
 const PLAINTEXT_LANGUAGES = new Set(['', 'text', 'plaintext', 'plain'])
 const MERMAID_DIAGRAM_START = /^(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|journey|gantt|pie|gitGraph|mindmap|timeline|requirementDiagram|quadrantChart|xychart-beta|sankey-beta|block-beta|packet-beta|architecture|kanban)\b/i
@@ -266,7 +267,7 @@ const markdown = new Marked({
   ],
 }, cjkAwareAutolink)
 
-function renderMath(block: MathBlock): string {
+function renderMath(block: MathBlock): string | null {
   const cacheKey = `${block.displayMode ? 'block' : 'inline'}\0${block.tex}`
   const cached = mathRenderCache.get(cacheKey)
   if (cached) return cached
@@ -286,7 +287,7 @@ function renderMath(block: MathBlock): string {
     }
     return rendered
   } catch {
-    return DOMPurify.sanitize(block.tex)
+    return null
   }
 }
 
@@ -377,16 +378,6 @@ function enhanceMarkdownHtml(
     }
   })
 
-  const mathById = new Map(mathBlocks.map((block) => [block.id, block]))
-  container.querySelectorAll<HTMLElement>('[data-math-id]').forEach((placeholder) => {
-    const block = mathById.get(placeholder.dataset.mathId ?? '')
-    placeholder.removeAttribute('data-math-id')
-    if (!block) return
-
-    placeholder.className = block.displayMode ? 'md-math-display' : 'md-math-inline'
-    placeholder.innerHTML = renderMath(block)
-  })
-
   container.querySelectorAll('table').forEach((table) => {
     if (table.parentElement?.classList.contains('md-table-wrap')) return
     const wrapper = document.createElement('div')
@@ -400,10 +391,23 @@ function enhanceMarkdownHtml(
     link.setAttribute('rel', 'noreferrer noopener')
   })
 
-  // Last, so it only ever sees text that is not already inside an anchor — and
-  // so the `target="_blank"` pass above cannot reach the file links it creates.
+  // Add file links after the target="_blank" pass on ordinary anchors.
   if (wantsFilePathLinks) linkifyFilePaths(container as unknown as HTMLElement)
   else if (wantsFileLinkStripping) unwrapFileLinks(container as unknown as HTMLElement)
+
+  // Keep TeX out of prose link detection. On failure the source stays literal,
+  // including markup and paths that would otherwise become active elements.
+  const mathById = new Map(mathBlocks.map((block) => [block.id, block]))
+  container.querySelectorAll<HTMLElement>('[data-math-id]').forEach((placeholder) => {
+    const block = mathById.get(placeholder.dataset.mathId ?? '')
+    placeholder.removeAttribute('data-math-id')
+    if (!block) return
+
+    placeholder.className = block.displayMode ? 'md-math-display' : 'md-math-inline'
+    const rendered = renderMath(block)
+    if (rendered === null) placeholder.textContent = block.tex
+    else placeholder.innerHTML = rendered
+  })
 
   return { content: template.innerHTML, guessedFilePaths: guessedFileLinkPaths(container) }
 }
@@ -415,6 +419,16 @@ function filterGuessedFileLinks(part: HtmlPart, keep: (path: string) => boolean)
   template.innerHTML = part.content
   unwrapGuessedFileLinks(template.content, keep)
   return { ...part, content: template.innerHTML }
+}
+
+// A failed transform has no usable markup. Only React text may display the
+// source, and a later render must be able to retry the original parse.
+function tryMarkdown<T>(transform: () => T): T | null {
+  try {
+    return transform()
+  } catch {
+    return null
+  }
 }
 
 function parseMarkdown(content: string, fileActions: boolean) {
@@ -504,14 +518,16 @@ export function extractResolvedMarkdownImageSources(
   // Most transcript rows have no pictures. Avoid parsing and sanitizing their
   // entire text when opening a conversation gallery over a long history.
   if ((!content.includes('![') && !/<(?:img|image)\b/i.test(content)) || typeof document === 'undefined') return []
-  const parsed = getCachedMarkdownParse(content, false)
-  const part = enhanceMarkdownHtml(parsed, { bare: false, inlineCode: false }, resolveImageSrc)
-  const template = document.createElement('template')
-  template.innerHTML = part.content
-  return Array.from(template.content.querySelectorAll('img')).flatMap((image) => {
-    const src = image.getAttribute('src')
-    return src ? [src] : []
-  })
+  return tryMarkdown(() => {
+    const parsed = getCachedMarkdownParse(content, false)
+    const part = enhanceMarkdownHtml(parsed, { bare: false, inlineCode: false }, resolveImageSrc)
+    const template = document.createElement('template')
+    template.innerHTML = part.content
+    return Array.from(template.content.querySelectorAll('img')).flatMap((image) => {
+      const src = image.getAttribute('src')
+      return src ? [src] : []
+    })
+  }) ?? []
 }
 
 export const __markdownParseCacheInternals = {
@@ -641,7 +657,9 @@ export const MarkdownRenderer = memo(function MarkdownRenderer(props: Props) {
 
 const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'default', className, cache = true, streaming = false, onLinkClick, fileActions = false, resolveImageSrc, resolveAudioSrc, onImageClick, fileLinkVerifier }: Props) {
   const parsed = useMemo(
-    () => cache ? getCachedMarkdownParse(content, streaming, fileActions) : parseMarkdown(content, fileActions),
+    () => tryMarkdown(() => cache
+      ? getCachedMarkdownParse(content, streaming, fileActions)
+      : parseMarkdown(content, fileActions)),
     [cache, content, streaming, fileActions],
   )
   const proseClasses = useMemo(
@@ -650,6 +668,7 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
   )
 
   const part = useMemo(() => {
+    if (!parsed) return null
     // A reference may only become a link where a click can actually be handled.
     // Most of this component's callers (release notes, agent prompts, thinking
     // blocks, plan previews, the markdown file preview) pass no handler at all,
@@ -670,15 +689,18 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
 
     // Keep the entire list/quote tree intact through sanitization. The viewers
     // mount inside that tree, including when several blocks share one item.
-    return enhanceMarkdownHtml(parsed, references, resolveImageSrc, resolveAudioSrc)
+    return tryMarkdown(() => enhanceMarkdownHtml(parsed, references, resolveImageSrc, resolveAudioSrc))
   }, [parsed, streaming, onLinkClick, resolveImageSrc, resolveAudioSrc])
 
   // A guessed link is a promise the file is there. Ask once the markup is final;
   // the guesses look like plain code until then, and stay so if the file is not.
-  const missingFilePaths = useFileLinkVerification(fileLinkVerifier, part.guessedFilePaths)
+  const missingFilePaths = useFileLinkVerification(fileLinkVerifier, part?.guessedFilePaths ?? NO_FILE_PATHS)
   const visible = useMemo(() => {
-    if (!fileLinkVerifier || part.guessedFilePaths.length === 0) return part
-    return filterGuessedFileLinks(part, (path) => missingFilePaths !== null && !missingFilePaths.has(path))
+    if (!part || !fileLinkVerifier || part.guessedFilePaths.length === 0) return part
+    return tryMarkdown(() => filterGuessedFileLinks(
+      part,
+      (path) => missingFilePaths !== null && !missingFilePaths.has(path),
+    ))
   }, [fileLinkVerifier, missingFilePaths, part])
 
   const handleClick = useCallback(async (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -715,6 +737,10 @@ const MarkdownSegment = memo(function MarkdownSegment({ content, variant = 'defa
       button.textContent = original
     }, 1500)
   }, [onImageClick, onLinkClick])
+
+  if (!parsed || !visible) {
+    return <div className={`${proseClasses} whitespace-pre-wrap`}>{content}</div>
+  }
 
   const codeBlocks = parsed.codeBlocks.map((block, index) => {
     if (shouldRenderAsMermaid(block)) {
