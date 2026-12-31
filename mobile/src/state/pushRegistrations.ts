@@ -2,6 +2,7 @@ import { ApiClient, ApiError } from '../core/client'
 import { phoneId } from '../core/localRuntime'
 import type { Storage } from './storage'
 import type { PushProvider } from './pushProvider'
+import { parseStoredJson, stringifyStoredJson, updateStoredEntries, updateStoredRecord } from './workspaceStorage'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 
 type PushClient = Pick<ApiClient, 'host' | 'request'>
@@ -111,7 +112,7 @@ export const pushProofKey = (hostId: string) => `agentmates.push.${hostId}`
 /** This record belongs in SecureStore, never the public host metadata or AsyncStorage. */
 export function migratePushProofs(raw: string | null): PushRegistrationProofs {
   if (raw === null) return { version: 1, tokens: [] }
-  const value = JSON.parse(raw)
+  const value = parseStoredJson(raw)
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('通知登记凭据无法读取，原始数据已保留')
   if (value.version !== undefined && value.version !== 0 && value.version !== 1)
@@ -125,11 +126,11 @@ export function migratePushProofs(raw: string | null): PushRegistrationProofs {
     )
   )
     throw new Error('通知登记凭据无法读取，原始数据已保留')
-  return {
-    ...(value.version === 1 ? value : {}),
-    version: 1,
+  // Older proofs authorize token revocation only. Their other fields are not v1 receipts.
+  return updateStoredRecord(value.version === 1 ? value : {}, {
+    version: 1 as const,
     tokens: [...new Set<string>(value.tokens)],
-  }
+  })
 }
 
 const cancelled = () => new ApiError('通知登记已取消', 0, 'ABORTED')
@@ -182,15 +183,14 @@ export class PushRegistrationCoordinator {
       // Re-pairing can overwrite the same token-derived ID even if the PUT reply
       // is lost. Keep the old proof, but stop using it for automatic retirement.
       const entries = previous.lanNotifications
-      const next = JSON.stringify({
-        ...previous,
+      const next = stringifyStoredJson(updateStoredRecord(previous, {
         tokens: [...new Set([...previous.tokens, deviceToken])],
         lanNotifications: lan && binding !== undefined && entries
-          ? entries.map(item => isLanNotification(item) && item.binding !== binding
-              ? { ...item, detached: true }
+          ? updateStoredEntries(entries, item => isLanNotification(item) && item.binding !== binding
+              ? updateStoredRecord(item, { detached: true })
               : item)
           : entries,
-      })
+      }))
       const changed = raw !== next
       if (changed) await this.secrets.setItem(pushProofKey(hostId), next)
       try {
@@ -323,13 +323,13 @@ export class PushRegistrationCoordinator {
     if (!proof.tokens.includes(current.token)) throw cancelled()
     const entries = proof.lanNotifications ?? []
     const existing = entries.find((item): item is LanNotification => isLanNotification(item) && sameReceipt(item, current))
-    const next = JSON.stringify({
-      ...proof,
-      lanNotifications: [
-        ...entries.filter(item => item !== existing),
-        { ...existing, ...current, receipt: { ...existing?.receipt, ...current.receipt } },
-      ],
+    const renewed = updateStoredRecord(existing ?? {}, {
+      ...current,
+      receipt: updateStoredRecord(existing?.receipt ?? {}, current.receipt),
     })
+    const lanNotifications = updateStoredEntries(entries, item => item === existing ? undefined : item)
+    lanNotifications.push(renewed)
+    const next = stringifyStoredJson(updateStoredRecord(proof, { lanNotifications }))
     if (next !== raw) await this.secrets.setItem(key, next)
   }
 
@@ -337,9 +337,12 @@ export class PushRegistrationCoordinator {
     const key = pushProofKey(hostId)
     const proof = migratePushProofs(await this.secrets.getItem(key))
     const entries = proof.lanNotifications ?? []
-    const remaining = entries.filter(item => !isLanNotification(item) || !sameReceipt(item, removed))
-    if (remaining.length !== entries.length)
-      await this.secrets.setItem(key, JSON.stringify({ ...proof, lanNotifications: remaining }))
+    const remaining = updateStoredEntries(entries, item =>
+      isLanNotification(item) && sameReceipt(item, removed) ? undefined : item)
+    if (remaining.length !== entries.length) {
+      const next = updateStoredRecord(proof, { lanNotifications: remaining })
+      await this.secrets.setItem(key, stringifyStoredJson(next))
+    }
   }
 
   unregister(client: PushClient, id: string, token: string) {

@@ -421,6 +421,61 @@ test.each(['queue file', 'manifest'])('a failed %s write keeps the old drafts un
   expect([...records.values()]).not.toContain('[{"id":"old"}]')
 })
 
+test('numeric extensions survive preference changes, draft transfers, deletion and restart', async () => {
+  const { records, open } = fixture()
+  const composer = JSON.stringify({ input: 'quoted "9007199254740993" and \\1e400' })
+  records.set('desk', `{
+    "version":1,"sequence":0,"preferences":{"futureId":9007199254740993},
+    "drafts":{"project":{"composer":"old","futureId":9007199254740995}},
+    "sessionDrafts":{"other":{"composer":"discard","futureId":9007199254740992}},
+    "extra":{"values":[1e400,-0,0.1234567890123456789,1e-400],"2":9007199254740997}
+  }`)
+  records.set('@ui', '{"version":1,"sequence":0,"preferences":{},"drafts":{},"sessionDrafts":{},"extra":9007199254740993}')
+  const page = await open()
+  page.update({ type: 'preference', key: 'agentmates-theme', value: 'dark' })
+  page.update({ type: 'preference', key: 'agentmates-sidebar-pinned-projects', value: '[]' })
+  page.update({ ...session, composer, fromProject: 'project' })
+  page.update({ ...session, sessionId: 'other', composer: null })
+  expect(await page.flushDrafts!()).toBe(true)
+  const next = await open()
+  expect(next.snapshot()).toEqual({
+    preferences: { 'agentmates-theme': 'dark', 'agentmates-sidebar-pinned-projects': '[]' },
+    sessionDrafts: { chat: { composer } },
+  })
+  next.update({ ...session, sessionId: 'moved', composer, fromSession: 'chat' })
+  expect(await next.flushDrafts!()).toBe(true)
+  expect(records.get('@ui')).toContain('"extra":9007199254740993')
+  const saved = records.get('desk')!
+  expect(saved).toContain('"futureId":9007199254740993')
+  expect(saved).toContain('"futureId":9007199254740995')
+  expect(saved).not.toContain('9007199254740992')
+  expect(saved).toContain('"2":9007199254740997')
+  expect(saved).toContain('[1e400,-0,0.1234567890123456789,1e-400]')
+  expect((await open()).snapshot().sessionDrafts).toEqual({ moved: { composer } })
+})
+
+test('numeric extensions survive a native attachment failure and the next successful commit', async () => {
+  const { records, storage } = fixture()
+  records.set('desk', `{
+    "version":1,"sequence":0,"preferences":{},"drafts":{},"sessionDrafts":{},
+    "nativeDrafts":{"old":{"composer":"original","futureId":9007199254740993}}
+  }`)
+  const set = storage.setItem
+  storage.setItem = async (key, value) => {
+    if (key === 'desk.1') throw Error('disk full')
+    await set(key, value)
+  }
+  const native = (await new WorkspaceStorage(storage).loadNative('desk'))!
+  native.update('new', first, 'new', 'old')
+  expect(await native.flush('new')).toBe(false)
+  expect(records.get('desk')).toContain('"futureId":9007199254740993')
+  expect(JSON.parse(records.get('desk')!).nativeDrafts.new.file).toBeUndefined()
+  storage.setItem = set
+  expect(await native.flush('new')).toBe(true)
+  expect(records.get('desk')).toContain('"futureId":9007199254740993')
+  expect((await new WorkspaceStorage(storage).loadNative('desk'))?.entries).toEqual({ new: first })
+})
+
 test('a version 1 manifest without follow-ups retains existing fields when typing and promoting a new draft', async () => {
   const { open, records } = fixture()
   const legacy = {

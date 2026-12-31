@@ -190,6 +190,47 @@ describe('host registry migration', () => {
     expect(await repository.credential(hostA.id)).toBeNull()
   })
 
+  test('legacy host migration keeps private fields out of public metadata across edits and restart', async () => {
+    for (const source of [registryKey, LEGACY_MOBILE_STORAGE_KEYS.hosts]) {
+      const { repository, metadata, secrets } = setup()
+      const raw = JSON.stringify({
+        version: source === registryKey ? 0 : undefined,
+        hosts: [{ ...hostA, extra: { apiKey: 'private-fixture' }, page: true }, hostB],
+        selectedId: hostA.id, private: { token: 'private-fixture' },
+      })
+      metadata.values.set(source, raw)
+      await repository.load()
+      await repository.select(hostB.id)
+      const expected = { version: 1, hosts: [hostA, hostB], selectedId: hostB.id }
+      expect(await new HostRepository(metadata, secrets).load()).toEqual(expected)
+      expect(persisted(metadata)).toEqual(expected)
+      expect(metadata.calls.filter(call => call.operation === 'setItem').every(call =>
+        call.key === registryKey && !call.value!.includes('private-fixture'))).toBe(true)
+      if (source !== registryKey) expect(metadata.values.get(source)).toBe(raw)
+      expect(secrets.calls).toEqual([])
+    }
+  })
+
+  test('v1 extensions stay in storage when migrating an old key and returning public hosts', async () => {
+    const { repository, metadata, secrets } = setup()
+    const host = { ...hostB, addressUpdatedAt: 100 }
+    const raw = JSON.stringify({
+      version: 1, selectedId: hostB.id, extension: { id: 'large-id' }, claimSecret: 'private-fixture',
+      hosts: [{ ...host, future: { enabled: true }, page: true, pairSecret: 'private-fixture' }],
+    }).replace('"large-id"', '9007199254740993')
+    metadata.values.set(LEGACY_MOBILE_STORAGE_KEYS.hosts, raw)
+    const expected = { version: 1, selectedId: hostB.id, hosts: [host] }
+    expect(await repository.load()).toEqual(expected)
+    expect(await repository.select(hostB.id)).toEqual(expected)
+    expect(await new HostRepository(metadata, secrets).load()).toEqual(expected)
+    expect(metadata.values.get(LEGACY_MOBILE_STORAGE_KEYS.hosts)).toBe(raw)
+    const saved = metadata.values.get(registryKey)!
+    expect(saved).toContain('"extension":{"id":9007199254740993}')
+    expect(saved).toContain('"future":{"enabled":true}')
+    expect(saved).not.toContain('private-fixture')
+    expect(saved).not.toContain('"page"')
+  })
+
   test('an invalid selected ID falls back to the first retained host or null', () => {
     expect(
       migrateRegistry(
@@ -200,6 +241,18 @@ describe('host registry migration', () => {
       migrateRegistry(JSON.stringify({ hosts: [], selectedId: hostA.id }))
         .selectedId
     ).toBeNull()
+  })
+
+  test('rounding cannot turn an unknown version into a v0 or v1 host migration', async () => {
+    for (const version of ['1.0000000000000001', '1e-400']) {
+      const raw = '{"version":' + version + ',"hosts":[],"extra":9007199254740993}'
+      const { repository, metadata } = setup(raw)
+      await expect(repository.load()).rejects.toThrow('版本')
+      expect(metadata.values.get(registryKey)).toBe(raw)
+      expect(metadata.calls.filter(call => call.operation !== 'getItem')).toEqual([])
+    }
+    for (const version of ['-0', '1.0', '10e-1'])
+      expect(migrateRegistry('{"version":' + version + ',"hosts":[]}').version).toBe(1)
   })
 
   test('rejects future versions and preserves the complete original data', async () => {
@@ -284,6 +337,45 @@ describe('host registry migration', () => {
 })
 
 describe('host repository isolation and transactions', () => {
+  test('v1 numeric extensions follow the surviving host through migration, edits and restart', async () => {
+    const raw = JSON.stringify({
+      version: 1, futureId: 'root', hosts: [
+        { ...hostA, futureId: 'first' },
+        { ...hostB, url: hostB.url + '/', futureId: 'second', extra: { ratio: 'precise' }, token: 'private-fixture' },
+      ], selectedId: hostA.id,
+    }).replace('"root"', '9007199254740995').replace('"first"', '9007199254740992')
+      .replace('"second"', '9007199254740993').replace('"precise"', '0.1234567890123456789')
+    const { repository, metadata, secrets } = setup(raw)
+    secrets.values.set(credentialKey(hostB.id), tokenB)
+    const loaded = await repository.load()
+    expect(loaded.hosts[1].url).toBe(hostB.url)
+    expect(JSON.stringify(loaded)).not.toContain('private-fixture')
+    expect(metadata.values.get(registryKey)).toContain('"futureId":9007199254740993')
+    await repository.select(hostB.id)
+    await repository.remove(hostA.id)
+    const before = metadata.values.get(registryKey)
+    const pause = metadata.pauseAfterNext('setItem')
+    const controller = new AbortController()
+    const cancelled = repository.add(hostA, tokenA, controller.signal)
+    await pause.reached
+    controller.abort()
+    pause.release()
+    await expect(cancelled).rejects.toThrow('连接已取消')
+    expect(metadata.values.get(registryKey)).toBe(before)
+    await repository.add(hostA, tokenA)
+    await repository.move(hostB.id, tokenB, { url: 'https://new.fixture.invalid', issuedAt: 200 })
+    const restarted = new HostRepository(metadata, secrets)
+    expect((await restarted.load()).hosts.map(host => host.id)).toEqual([hostB.id, hostA.id])
+    const saved = metadata.values.get(registryKey)!
+    expect(saved).toContain('"futureId":9007199254740995')
+    expect(saved).toContain('"futureId":9007199254740993')
+    expect(saved).toContain('"ratio":0.1234567890123456789')
+    expect(saved).not.toContain('9007199254740992')
+    expect(saved).not.toContain('private-fixture')
+    expect(persisted(metadata).hosts[0].addressUpdatedAt).toBe(200)
+    expect(persisted(metadata).hosts[1]).toEqual(hostA)
+  })
+
   test('current host metadata and other fields survive select/add/remove without accepting page auth', async () => {
     const previous: Host = { ...hostB, future: { hint: 1 }, page: true, token: 'do-not-copy', addressUpdatedAt: 200 } as Host
     const { repository, metadata } = setup(JSON.stringify({ version: 1, hosts: [previous], selectedId: hostB.id, extra: 42 }))

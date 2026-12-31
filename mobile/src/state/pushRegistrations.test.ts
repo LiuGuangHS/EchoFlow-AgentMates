@@ -275,6 +275,56 @@ test('a renewal preserves extensions on the stored LAN notification and its rece
   expect(JSON.parse(store.values.get(key)!)).toEqual(saved)
 })
 
+test('numeric extensions stay with paired LAN receipts through renewal, reordering and retirement', async () => {
+  const api = server()
+  const store = memory()
+  const key = pushProofKey('a')
+  const register = (body: PushRegistrationInput) => new PushRegistrationCoordinator(store).register(
+    api.client('a'), body, undefined, undefined, lanBinding
+  )
+  const android = await register(directAndroid)
+  const ios = await register(input('a'))
+  const saved = JSON.parse(store.values.get(key)!)
+  saved.futureId = 'root-id'
+  saved.lanNotifications[0].futureId = 'android-id'
+  saved.lanNotifications[0].receipt.extension = { id: 'receipt-id' }
+  saved.lanNotifications[1].futureId = 'ios-id'
+  store.values.set(key, JSON.stringify(saved).replace('"root-id"', '9007199254740995')
+    .replace('"android-id"', '9007199254740993').replace('"receipt-id"', '9007199254740997')
+    .replace('"ios-id"', '9007199254740992'))
+  await register(directAndroid)
+  const reordered = store.values.get(key)!
+  expect(JSON.parse(reordered).lanNotifications.map((row: { receipt: { id: string } }) => row.receipt.id))
+    .toEqual([ios.id!, android.id!])
+  expect(reordered).toContain('"futureId":9007199254740993')
+  await register(expo)
+  const remaining = store.values.get(key)!
+  expect(remaining).toContain('"futureId":9007199254740995')
+  expect(remaining).toContain('"futureId":9007199254740993')
+  expect(remaining).toContain('"extension":{"id":9007199254740997}')
+  expect(remaining).not.toContain('9007199254740992')
+  expect(api.records.has(ios.id!)).toBe(false)
+  expect(api.records.get(android.id!)).toEqual(directAndroid)
+})
+
+test('unknown numeric entries survive detaching and removing adjacent LAN receipts', async () => {
+  const api = server()
+  const store = memory()
+  const key = pushProofKey('a')
+  const register = (body: PushRegistrationInput, binding: string) => new PushRegistrationCoordinator(store)
+    .register(api.client('a'), body, undefined, undefined, binding)
+  await register(directAndroid, lanBinding)
+  const saved = JSON.parse(store.values.get(key)!)
+  saved.lanNotifications.push('unknown-number')
+  store.values.set(key, JSON.stringify(saved).replace('"unknown-number"', '9007199254740993'))
+  await register(directAndroid, lanBinding)
+  await register(directAndroid, 'b'.repeat(64))
+  expect(store.values.get(key)).toContain('"lanNotifications":[9007199254740993,')
+  await register(desktop, 'b'.repeat(64))
+  expect(store.values.get(key)).toContain('"lanNotifications":[9007199254740993,')
+  expect(JSON.parse(store.values.get(key)!).lanNotifications[1].detached).toBe(true)
+})
+
 test('legacy-only revocation proofs work before a fresh PUT and future records stay untouched', async () => {
   const legacy = LEGACY_MOBILE_STORAGE_KEYS.pushProof('a')
   for (const action of ['clear', 'remove', 'future']) {
@@ -483,6 +533,28 @@ test('registering an old fixture saves the forward migration without leaking ext
     version: 1,
     tokens: [token],
   })
+})
+
+test('old proof migration only carries tokens across renewal and restart on either storage key', async () => {
+  const key = pushProofKey('a')
+  for (const source of [key, LEGACY_MOBILE_STORAGE_KEYS.pushProof('a')]) {
+    const store = memory()
+    const api = server()
+    const raw = JSON.stringify({
+      version: source === key ? 0 : undefined, tokens: [token, token],
+      extra: { secret: 'private-fixture' }, lanNotifications: [{ token: 'private-fixture' }],
+    })
+    store.values.set(source, raw)
+    const requests: PushRegistrationInput[] = []
+    api.before(async (_, body) => { requests.push(body) })
+    for (const body of [input('a'), directAndroid]) {
+      await new PushRegistrationCoordinator(store).register(api.client('a'), body)
+      expect(store.values.get(key)).not.toContain('private-fixture')
+    }
+    expect(JSON.parse(store.values.get(key)!)).toEqual({ version: 1, tokens: [token, directAndroid.token] })
+    expect(requests).toEqual([input('a'), directAndroid])
+    if (source !== key) expect(store.values.get(source)).toBe(raw)
+  }
 })
 
 test('revoke proof is durable before PUT and prevents a write if SecureStore fails', async () => {

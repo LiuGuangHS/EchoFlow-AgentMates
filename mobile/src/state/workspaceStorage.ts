@@ -3,6 +3,88 @@ import {
 } from '../../../src/shared/phoneWorkspace'
 import type { Storage } from '../core/types'
 
+// Keep numeric text on the owning record so reads still produce ordinary JS numbers on Hermes and Bun.
+const numberSources = new WeakMap<object, Map<string, string>>()
+
+function rememberNumber(owner: object, key: string, source: string) {
+  const fields = numberSources.get(owner) ?? new Map<string, string>()
+  fields.set(key, source)
+  numberSources.set(owner, fields)
+}
+
+// Only scan validated JSON. Quoted keys and strings (including embedded composer JSON) are opaque.
+function mapNumbers(json: string, replace: (source: string) => string) {
+  return json.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+    token => token[0] === '"' ? token : replace(token))
+}
+
+export function parseStoredJson(raw: string) {
+  const value = JSON.parse(raw)
+  // Index tokens before parsing so numeric property names and duplicate keys cannot shift them.
+  const sources: string[] = []
+  let lossy = false
+  const indexed = mapNumbers(raw, source => {
+    if (JSON.stringify(Number(source)) !== source) lossy = true
+    return String(sources.push(source) - 1)
+  })
+  if (!lossy) return value
+  const parsed = JSON.parse(indexed, function (key, index) {
+    if (typeof index !== 'number') return index
+    const source = sources[index]
+    const number = Number(source)
+    if (JSON.stringify(number) !== source) rememberNumber(this, key, source)
+    return number
+  })
+  // Only an exact 0 or 1 can authorize these migrations. Among numbers rounded to 1,
+  // only powers of ten (e.g. 10e-1) can have a single significant digit of 1.
+  const version = numberSources.get(parsed)?.get('version')
+  if (version && (parsed.version === 0 || parsed.version === 1)) {
+    const digits = version.split(/[eE]/)[0].replace(/[-.]/g, '')
+    const exact = parsed.version === 0 ? /^0+$/.test(digits) : /^0*10*$/.test(digits)
+    if (!exact) throw new Error('存储版本无法识别，原始数据已保留')
+  }
+  return parsed
+}
+
+export function updateStoredRecord<T extends object, U extends object>(record: T, changes: U) {
+  const next = { ...record, ...changes }
+  const fields = numberSources.get(record)
+  if (fields) numberSources.set(next, fields)
+  return next
+}
+
+// A mixed array can also contain opaque numbers directly. Move their source with each retained slot.
+export function updateStoredEntries(entries: unknown[], edit: (entry: unknown) => unknown) {
+  const sources = numberSources.get(entries)
+  const next: unknown[] = []
+  for (const [index, entry] of entries.entries()) {
+    const updated = edit(entry)
+    if (updated === undefined) continue
+    const source = sources?.get(String(index))
+    if (source !== undefined) rememberNumber(next, String(next.length), source)
+    next.push(updated)
+  }
+  return next
+}
+
+export function stringifyStoredJson(value: object) {
+  const originals = new Map<number, string>()
+  let position = 0
+  const json = JSON.stringify(value, function (key, field) {
+    if (typeof field !== 'number') return field
+    const source = numberSources.get(this)?.get(key)
+    if (source !== undefined && Object.is(Number(source), field)) {
+      originals.set(position++, source)
+      return 0 // Emit one numeric token even for exponents that overflow to Infinity.
+    }
+    if (Number.isFinite(field)) position++
+    return field
+  })
+  if (!originals.size) return json
+  position = 0
+  return mapNumbers(json, token => originals.get(position++) ?? token)
+}
+
 type SavedDraft = { composer: string; file?: number }
 export type WorkspaceStorageIssue = 'attachment' | 'save'
 type DraftMessage = Extract<WorkspaceRequest, { type: 'draft' | 'sessionDraft' | 'sessionQueue' }>
@@ -51,7 +133,7 @@ class WorkspaceDocument {
   private async restore(storage: Storage) {
     const raw = await storage.getItem(this.id)
     if (raw === null) return
-    const data: Document = JSON.parse(raw)
+    const data: Document = parseStoredJson(raw)
     if (!data || data.version !== 1 || !Number.isSafeInteger(data.sequence) || data.sequence < 0 ||
         ![data.preferences, data.drafts, data.sessionDrafts, data.followupDrafts ?? {}, data.queues ?? {}, data.nativeDrafts ?? {}].every(record =>
           record && typeof record === 'object' && !Array.isArray(record))) {
@@ -111,7 +193,7 @@ class WorkspaceDocument {
     if (from) delete entries[from]
     if (value) {
       const file = this.updateFile(previous?.file, value.attachments)
-      entries[key] = { ...previous, composer: value.composer, file }
+      entries[key] = updateStoredRecord(previous ?? {}, { composer: value.composer, file })
     } else {
       if (previous?.file !== undefined) this.files.delete(previous.file)
       delete entries[key]
@@ -197,7 +279,7 @@ class WorkspaceDocument {
       const file = this.updateFile(source?.file, typeof attachments === 'string' ? attachments : undefined)
       // Project paths are data, including names such as "__proto__".
       Object.defineProperty(drafts, key, {
-        value: { ...source, composer, file }, writable: true, configurable: true, enumerable: true,
+        value: updateStoredRecord(source ?? {}, { composer, file }), writable: true, configurable: true, enumerable: true,
       })
       if (message.type === 'draft') this.value.activeDraft = key
       if (message.type === 'sessionQueue' && message.settleFirst === true && file !== undefined) this.settleFirst(key)
@@ -214,7 +296,7 @@ class WorkspaceDocument {
     const write = this.pending.then(async () => {
       if (!this.queued) return // Removed before the write started.
       this.queued = false
-      const snapshot = JSON.stringify(this.value)
+      const snapshot = stringifyStoredJson(this.value)
       const files = new Map(this.files)
       let incomplete: Document | undefined
       for (const [id, contents] of files) {
@@ -224,7 +306,7 @@ class WorkspaceDocument {
         } catch (error) {
           // A failed native attachment must not take its text or receipt with it. Never
           // publish a pointer to an uncommitted file or acknowledge this as a full save.
-          const fallback: Document = incomplete ?? JSON.parse(snapshot)
+          const fallback: Document = incomplete ?? parseStoredJson(snapshot)
           const draft = Object.values(fallback.nativeDrafts ?? {}).find(entry => entry.file === id)
           if (!draft) throw error
           delete draft.file
@@ -234,7 +316,7 @@ class WorkspaceDocument {
         // Keep this file accounted for even if the manifest cannot be committed.
         this.saved.add(id)
       }
-      await storage.setItem(this.id, incomplete ? JSON.stringify(incomplete) : snapshot)
+      await storage.setItem(this.id, incomplete ? stringifyStoredJson(incomplete) : snapshot)
       if (incomplete && !this.nativeIncomplete) this.reportError?.('attachment')
       this.nativeIncomplete = !!incomplete
       this.saveFailed = false
