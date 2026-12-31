@@ -6,6 +6,7 @@ import fs from 'node:fs/promises'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
 import { discoverDesktopStorage, initializeDesktopStorage } from '../../desktop/electron/services/desktopStorageStartup'
+import { buildSimpleArchive } from '../server/services/expertMarket/testTarBuilder'
 import { migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
 import { migrateScheduledRunIndexDatabase } from '../server/services/localIndex/scheduledRunMigrations'
 import { migrateSearchContentDatabase } from '../server/services/localIndex/searchContentMigrations'
@@ -108,6 +109,27 @@ test('cold JSON migration preserves BOM and extensions in a published 0.7.7 devi
   expect(result.state, result.issues.join()).toBe('validation-required')
   expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
   expect(await fs.readFile(join(f.binding.internalDir, 'public-access-devices.json'))).toEqual(raw)
+})
+
+const emptyVocabulary = { version: 1, terms: [], suggestions: [], dismissed: [], history: null }
+const voiceTime = '2026-11-01T00:00:00.000Z'
+const voiceTerm = { term: 'EchoFlow', aliases: ['echo flow'], source: 'history', addedAt: voiceTime, future: true }
+const voiceSuggestion = { term: 'TypeScript', heardAs: ['type script'], count: 1, lastSeenAt: voiceTime }
+
+test.each(['empty', 'saved'])('0.7.7 migrates the %s voice vocabulary byte-for-byte', async kind => {
+  const f = await fixture()
+  const name = 'voice-vocabulary.json'
+  const bytes = JSON.stringify(kind === 'empty' ? emptyVocabulary : {
+    version: 1, terms: [voiceTerm], suggestions: [voiceSuggestion], dismissed: ['vite', 'İ'.repeat(64).toLowerCase()],
+    history: { lastRunAt: voiceTime, addedCount: 1, future: true }, extension: { keep: true },
+  }, null, 2) + '\n'
+  await fs.writeFile(join(f.directory, name), bytes, { mode: 0o600 })
+  const result = await migrateStartupStorage(f)
+  expect(result.state, result.issues.join(' ')).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  const copy = join(f.binding.internalDir, name)
+  expect(await fs.readFile(copy, 'utf8')).toBe(bytes)
+  if (process.platform !== 'win32') expect((await fs.stat(copy)).mode & 0o777).toBe(0o600)
 })
 
 const desktopPreferences = {
@@ -311,6 +333,17 @@ test.each(['empty', 'registered'])('0.7.7 archive, pet position, team history an
 test.each([
   ['session-archives.json', '{"schemaVersion":2,"sessions":{}}'],
   ['session-archives.json', '{"schemaVersion":1,"sessions":{"old":{"archived":0}}}'],
+  ['voice-vocabulary.json', '{"version":1,"terms":[]}'],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, version: 2 })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, schemaVersion: 1 })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, terms: [{ ...voiceTerm, source: 'other' }] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, terms: [voiceTerm, { ...voiceTerm, term: 'echoflow' }] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, terms: [{ ...voiceTerm, aliases: [1] }] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, suggestions: [{ ...voiceSuggestion, count: 0 }] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, suggestions: [{ ...voiceSuggestion, term: 'x'.repeat(41) }] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, dismissed: [null] })],
+  ['voice-vocabulary.json', JSON.stringify({ ...emptyVocabulary, history: { lastRunAt: voiceTime, addedCount: -1 } })],
+  ['voice-vocabulary.json.corrupt-1', JSON.stringify(emptyVocabulary)],
   ['pet-window.json', '{"x":1,"y":2,"region":{"width":0}}'],
   ['pet-window.json', '{"x":0,"y":2,"schemaVersion":1}'],
   [workbench, '{"schemaVersion":1,"sessionId":"different","teams":[]}'],
@@ -1040,6 +1073,67 @@ test.each(['unselected', 'shared', 'future marker', 'no log', 'bad port', 'forei
   },
 )
 
+const corruptIndexBackup = '2026-07-15T02-03-04-005Z-sqlite_corrupt-39412c84'
+
+test('0.7.7 preserves local index backups as opaque files after recovery and manual rebuild', async () => {
+  const f = await fixture()
+  const root = join(f.directory, 'db', 'backups')
+  const files = [
+    [join(corruptIndexBackup, 'index-v1.sqlite'), Buffer.from('SQLite format 3\0\xff', 'latin1')],
+    [join(corruptIndexBackup, 'index-v1.sqlite-wal'), Buffer.from([1, 2])],
+    [join(corruptIndexBackup, 'index-v1.sqlite-shm'), Buffer.from([3, 4])],
+    [join('2026-07-15T02-03-04-006Z-manual_rebuild-ac6f0e67', 'index-v1.sqlite-wal'), Buffer.from([5])],
+  ] as const
+  for (const [name, bytes] of files) {
+    const file = join(root, name)
+    await fs.mkdir(dirname(file), { recursive: true })
+    await fs.writeFile(file, bytes)
+    await fs.chmod(file, 0o640)
+  }
+  const result = await migrateStartupStorage(f)
+  expect(result.state, result.issues.join()).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  for (const [name, bytes] of files) {
+    const target = join(f.binding.internalDir, 'db', 'backups', name)
+    expect(await fs.readFile(target)).toEqual(bytes)
+    if (process.platform !== 'win32') expect((await fs.stat(target)).mode & 0o777).toBe(0o640)
+  }
+})
+
+test('0.7.7 accepts the empty local index backup root left by a rebuild with no files', async () => {
+  const f = await fixture()
+  await fs.mkdir(join(f.directory, 'db', 'backups'))
+  expect((await prepareStorageMigration(f)).files).toBe(3)
+})
+
+test.each([
+  'foreign/index-v1.sqlite',
+  '.pending-2026-07-15T02-03-04-005Z-39412c84/index-v1.sqlite',
+  '2026-02-30T02-03-04-005Z-sqlite_corrupt-39412c84/index-v1.sqlite',
+  '2026-07-15T02-03-04-005Z-other-39412c84/index-v1.sqlite',
+  '2026-07-15T02-03-04-005Z-sqlite_corrupt-39412c8g/index-v1.sqlite',
+  `${corruptIndexBackup}/search-index-v1.sqlite`,
+  `${corruptIndexBackup}/index-v1.sqlite-journal`,
+  `${corruptIndexBackup}/nested/index-v1.sqlite`,
+])('0.7.7 rejects unexpected local index backup paths: %s', async name => {
+  const f = await fixture()
+  const file = join(f.directory, 'db', 'backups', name)
+  await fs.mkdir(dirname(file), { recursive: true })
+  await fs.writeFile(file, 'foreign')
+  await expect(prepareStorageMigration(f)).rejects.toThrow('unexpected 0.7.7 layout')
+  expect(await fs.readFile(file, 'utf8')).toBe('foreign')
+  expect(await fs.exists(f.binding.root)).toBe(false)
+})
+
+test('0.7.7 rejects a linked local index backup directory', async () => {
+  const f = await fixture()
+  const root = join(f.directory, 'db', 'backups')
+  await fs.mkdir(root)
+  await fs.symlink(join(f.directory, 'diagnostics'), join(root, corruptIndexBackup), 'junction')
+  await expect(prepareStorageMigration(f)).rejects.toThrow('Linked product data')
+  expect(await fs.exists(f.binding.root)).toBe(false)
+})
+
 test('macOS 0.7.7 checkpointed sidecars survive ownership preview, migration and cleanup', async () => {
   const f = await fixture()
   await checkpointedPair(f.index)
@@ -1054,6 +1148,107 @@ test('macOS 0.7.7 checkpointed sidecars survive ownership preview, migration and
     expect(await fs.readFile(join(f.binding.internalDir, 'db', name))).toEqual(originals[i])
   }
   expect(await fs.readdir(f.shared)).toEqual(['settings.json'])
+})
+
+const cliSegment077 = 'cli-diagnostics.jsonl.1234.current.jsonl'
+const cliEvent077 = '{"timestamp":"2026-01-02T03:04:05.006Z","level":"info","event":"init_started","data":{}}\n'
+const corruption077 = {
+  corruptLineCount: 1, sourceBytes: 2, sourceDigest: createHash('sha256').update('{\n').digest('hex'),
+}
+const export077 = 'echoflow-code-diagnostics-2026-01-02T03-04-05-006Z.tar.gz'
+const diagnosticFiles077 = [
+  { path: 'README.txt', content: 'EchoFlow Code diagnostics bundle\n\n' },
+  { path: 'app-info.json', content: '{"appVersion":"0.7.7"}\n' },
+  { path: 'diagnostics.jsonl', content: '' },
+  { path: 'recent-errors.md', content: '# EchoFlow Code recent diagnostics\n' },
+  { path: 'runtime-errors.log', content: '' },
+  { path: 'cli-diagnostics.jsonl', content: cliEvent077 },
+  { path: 'electron-host.log', content: 'opened\n' },
+  { path: 'providers-summary.json', content: '{}\n' },
+  { path: 'sessions-summary.json', content: '{}\n' },
+  { path: 'local-index-status.json', content: '{"available":false}\n' },
+]
+const bundle077 = buildSimpleArchive(diagnosticFiles077)
+
+for (const [relative, bytes] of [
+  [cliSegment077, cliEvent077.repeat(2)],
+  ['cli-diagnostics.jsonl.1234.1767323045006-1.jsonl', cliEvent077],
+  ['cli-diagnostics.jsonl.1234.reclaimed.52da373b-02e1-4404-a668-54d63da4f668.jsonl', cliEvent077],
+  ['cli-diagnostics.jsonl.reclaimed.fba7aedc-754d-4af8-8fb7-75b863aabbee.jsonl', cliEvent077],
+  ['corruption-evidence.json', JSON.stringify(corruption077) + '\n'],
+  ['corruption-evidence.pending.json', JSON.stringify(corruption077) + '\n'],
+  [join('exports', export077), bundle077],
+] as const) {
+  test('0.7.7 diagnostics preserve ' + relative, async () => {
+    const f = await fixture()
+    const file = join(f.directory, 'diagnostics', relative)
+    await fs.mkdir(dirname(file), { recursive: true })
+    await fs.writeFile(file, bytes)
+    const result = await migrateStartupStorage(f)
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+    expect(await fs.readFile(join(f.binding.internalDir, 'diagnostics', relative))).toEqual(Buffer.from(bytes))
+    expect(await fs.readdir(f.shared)).toEqual(['settings.json'])
+  })
+}
+
+for (const [reason, relative, bytes] of [
+  ['foreign PID', 'cli-diagnostics.jsonl.other.current.jsonl', cliEvent077],
+  ['zero sequence', 'cli-diagnostics.jsonl.1234.1767323045006-0.jsonl', cliEvent077],
+  ['invalid reclamation ID', 'cli-diagnostics.jsonl.1234.reclaimed.other.jsonl', cliEvent077],
+  ['non-v4 UUID', 'cli-diagnostics.jsonl.reclaimed.52da373b-02e1-1404-a668-54d63da4f668.jsonl', cliEvent077],
+  ['misplaced segment', join('exports', cliSegment077), cliEvent077],
+  ['foreign second line', cliSegment077, cliEvent077 + '{"event":"foreign"}\n'],
+  ['bad digest', 'corruption-evidence.json', JSON.stringify({ ...corruption077, sourceDigest: 'bad' })],
+  ['negative size', 'corruption-evidence.pending.json', JSON.stringify({ ...corruption077, sourceBytes: -1 })],
+  ['fractional count', 'corruption-evidence.json', JSON.stringify({ ...corruption077, corruptLineCount: 1.5 })],
+  ['future evidence', 'corruption-evidence.json', JSON.stringify({ ...corruption077, schemaVersion: 2 })],
+  ['misplaced export', export077, bundle077],
+  ['invalid date', join('exports', export077.replace('01-02', '02-30')), bundle077],
+  ['foreign archive', join('exports', export077), buildSimpleArchive([{ path: 'other', content: 'foreign' }])],
+  ['foreign title', join('exports', export077), buildSimpleArchive([
+    { path: 'README.txt', content: 'foreign' }, ...diagnosticFiles077.slice(1),
+  ])],
+  ['invalid gzip', join('exports', export077), 'not an archive'],
+] as const) {
+  test('0.7.7 diagnostics reject ' + reason, async () => {
+    const f = await fixture()
+    const file = join(f.directory, 'diagnostics', relative)
+    await fs.mkdir(dirname(file), { recursive: true })
+    await fs.writeFile(file, bytes)
+    await expect(prepareStorageMigration(f)).rejects.toThrow()
+    expect(await fs.readFile(file)).toEqual(Buffer.from(bytes))
+    expect(await fs.exists(f.binding.root)).toBe(false)
+  })
+}
+
+test('0.7.7 diagnostics reject a linked CLI segment', async () => {
+  const f = await fixture()
+  const file = join(f.directory, 'diagnostics', cliSegment077)
+  await fs.writeFile(file, cliEvent077)
+  await fs.link(file, join(home, 'other'))
+  await expect(prepareStorageMigration(f)).rejects.toThrow('independent regular file')
+  expect(await fs.readFile(file, 'utf8')).toBe(cliEvent077)
+})
+
+test('0.7.7 diagnostics reject a same-byte export replacement during inspection', async () => {
+  const f = await fixture()
+  const file = join(f.directory, 'diagnostics', 'exports', export077)
+  await fs.mkdir(dirname(file))
+  await fs.writeFile(file, bundle077)
+  const read = fs.readFile
+  const swap = spyOn(fs, 'readFile').mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
+    const bytes = await read(...args)
+    if (args[0] === file) {
+      await fs.rename(file, join(home, 'original'))
+      await fs.writeFile(file, bundle077)
+    }
+    return bytes
+  }) as typeof fs.readFile)
+  try {
+    await expect(prepareStorageMigration(f)).rejects.toThrow('identity or bytes changed')
+  } finally { swap.mockRestore() }
+  expect(await fs.exists(f.binding.root)).toBe(false)
 })
 
 test.each(['checkpointed', 'foreign table', 'future version', 'unknown export'])('macOS 0.7.7 scheduled history and diagnostics with %s', async kind => {

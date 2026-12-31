@@ -10,6 +10,7 @@ import { captureSourceFingerprint, deserializeSourceFingerprint } from '../serve
 import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations'
 import { migrateMobilePushStore } from '../server/services/mobilePushStore'
 import { migrateCollaborationStore } from '../server/services/sessionCollaborationStore'
+import { readTarGz } from '../server/services/expertMarket/targz'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
@@ -2085,6 +2086,23 @@ async function assertWhatsAppSource(receipt: StorageApprovalReceipt, files: read
 
 const collaborationFile = path.join('session-collaboration', 'state.json')
 
+const diagnosticExportFiles = [
+  'README.txt', 'app-info.json', 'diagnostics.jsonl', 'recent-errors.md', 'runtime-errors.log',
+  'cli-diagnostics.jsonl', 'electron-host.log', 'providers-summary.json', 'sessions-summary.json', 'local-index-status.json',
+]
+
+function isPublishedCliSegment(name: string): boolean {
+  if (/^cli-diagnostics\.jsonl\.[1-9]\d{0,9}\.(?:current|[1-9]\d{12}-[1-9]\d*)\.jsonl$/.test(name)) return true
+  // Retention renamed both the original single log and retired per-process segments.
+  const id = /^cli-diagnostics\.jsonl(?:\.[1-9]\d{0,9})?\.reclaimed\.([a-f0-9-]{36})\.jsonl$/.exec(name)?.[1]
+  return !!id && uuidPattern.test(id) && id[14] === '4' && /[89ab]/.test(id[19]!)
+}
+
+function isDiagnosticTimestamp(value: unknown): boolean {
+  return typeof value === 'string' && value.length === 24 && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+}
+
 // The shared 0.7.7 store gains UI preferences on the first opened conversation.
 // Only an exact reference from a recognised record can claim an image.
 async function provePublishedDesktopFiles(
@@ -2128,6 +2146,33 @@ async function provePublishedDesktopFiles(
       await includeImage(path.normalize(avatar), 2_000_000)
     }
     directories.add('profile')
+  }
+  if (path.basename(directory) === LEGACY_INTERNAL_DIR && identities.has('voice-vocabulary.json')) {
+    // The runtime reader drops malformed rows. Only the 0.7.7 writer's complete v1 format proves ownership.
+    const vocabulary = await read('voice-vocabulary.json', 1)
+    const { terms, suggestions, dismissed, history } = vocabulary
+    const isTimestamp = (value: unknown) => typeof value === 'string' && new Date(value).toJSON() === value
+    const isTerm = (value: unknown): value is string => typeof value === 'string' && value.length > 0 &&
+      value.length <= 128 && [...value].length <= 64 && value === value.trim().replace(/\s+/gu, ' ')
+    const uniqueKeys = (values: string[]) => new Set(values.map(value => value.toLowerCase())).size === values.length
+    const validAliases = (name: string, values: unknown, limit: number) => Array.isArray(values) &&
+      values.length <= limit && values.every(isTerm) && uniqueKeys([name, ...values])
+    if ('schemaVersion' in vocabulary || !Array.isArray(terms) || terms.length > 500 ||
+      !terms.every(item => storedObject(item) && isTerm(item.term) && validAliases(item.term, item.aliases, 10) &&
+        (item.source === 'manual' || item.source === 'history' || item.source === 'correction') && isTimestamp(item.addedAt)) ||
+      !uniqueKeys(terms.map(item => item.term))) throw invalid()
+    if (!Array.isArray(suggestions) || suggestions.length > 100 ||
+      !suggestions.every(item => storedObject(item) && isTerm(item.term) && /[A-Za-z]/.test(item.term) &&
+        [...item.term].length <= 40 && item.term.split(' ').length <= 4 && validAliases(item.term, item.heardAs, 5) &&
+        Number.isSafeInteger(item.count) && Number(item.count) > 0 && isTimestamp(item.lastSeenAt)) ||
+      !uniqueKeys(suggestions.map(item => item.term))) throw invalid()
+    // The writer checked length before lowercasing, which expands İ into i plus a combining dot.
+    const isDismissedKey = (key: unknown) => typeof key === 'string' && key === key.toLowerCase() &&
+      isTerm(key.replace(/i\u0307/g, 'İ'))
+    if (!Array.isArray(dismissed) || dismissed.length > 1000 ||
+      !dismissed.every(isDismissedKey) || !uniqueKeys(dismissed)) throw invalid()
+    if (history !== null && (!storedObject(history) || !isTimestamp(history.lastRunAt) ||
+      !Number.isSafeInteger(history.addedCount) || Number(history.addedCount) < 0)) throw invalid()
   }
   if (identities.has('pet-window.json')) {
     const state = await read('pet-window.json')
@@ -2179,6 +2224,48 @@ async function provePublishedDesktopFiles(
     }
   }
   for (const { relative, identity } of files) {
+    const folder = path.dirname(relative)
+    const filename = path.basename(relative)
+    if (folder === 'diagnostics' && (filename === 'corruption-evidence.json' || filename === 'corruption-evidence.pending.json')) {
+      if (identity.size > 1024) throw invalid()
+      // The pending record is renamed intact after compaction. Its digest describes the pre-compaction bytes.
+      const record = await read(relative)
+      if (Object.keys(record).length !== 3 || !Number.isSafeInteger(record.corruptLineCount) || Number(record.corruptLineCount) < 1 ||
+        !Number.isSafeInteger(record.sourceBytes) || Number(record.sourceBytes) < 1 ||
+        typeof record.sourceDigest !== 'string' || !/^[a-f0-9]{64}$/.test(record.sourceDigest)) throw invalid()
+      continue
+    }
+    if (folder === 'diagnostics' && isPublishedCliSegment(filename)) {
+      if (!identity.size || identity.size > 5 * 1024 * 1024) throw invalid()
+      const file = path.join(directory, relative)
+      const text = await readVerifiedJsonText(file, identity.digest)
+      if (!text.endsWith('\n')) throw invalid()
+      for (const line of text.slice(0, -1).split('\n')) {
+        const entry = parseStoredJson(line)
+        if (!storedObject(entry) || Object.keys(entry).length !== 4 || !isDiagnosticTimestamp(entry.timestamp) ||
+          typeof entry.level !== 'string' || !['debug', 'info', 'warn', 'error'].includes(entry.level) ||
+          typeof entry.event !== 'string' || !entry.event || !storedObject(entry.data)) throw invalid()
+      }
+      await checkFile(file, identity)
+      allowed.add(relative)
+      continue
+    }
+    if (folder === path.join('diagnostics', 'exports')) {
+      const stamp = /^echoflow-code-diagnostics-(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3}Z)\.tar\.gz$/.exec(filename)
+      if (!stamp || !isDiagnosticTimestamp(`${stamp[1]}:${stamp[2]}:${stamp[3]}.${stamp[4]}`) ||
+        identity.size > 14 * 1024 * 1024) throw invalid()
+      const file = path.join(directory, relative)
+      const bytes = await fs.readFile(file)
+      if (createHash('sha256').update(bytes).digest('hex') !== identity.digest) throw invalid()
+      const bundle = readTarGz(bytes)
+      const title = Buffer.from(PRODUCT_IDENTITY.storageName + ' diagnostics bundle\n')
+      if (bundle.length !== diagnosticExportFiles.length ||
+        bundle.some((entry, i) => entry.kind !== 'file' || entry.path !== diagnosticExportFiles[i]) ||
+        !bundle[0]!.body.subarray(0, title.length).equals(title)) throw invalid()
+      await checkFile(file, identity)
+      allowed.add(relative)
+      continue
+    }
     if (path.dirname(relative) === 'agent-teams' && relative.endsWith('.json')) {
       const archive = await read(relative)
       if (archive.schemaVersion !== 1 || typeof archive.sessionId !== 'string' || !archive.sessionId ||
@@ -2347,6 +2434,14 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
         allowed.add(base + '-shm')
       }
     }
+    if (!collaborationSibling) {
+      directories.add(indexBackupRoot)
+      for (const { relative } of files) {
+        if (!isPublishedIndexBackup(relative)) continue
+        directories.add(path.dirname(relative))
+        allowed.add(relative)
+      }
+    }
     await provePublishedDesktopFiles(source.directory, files, allowed, directories)
     if (snapshot.directories.some(item => !directories.has(item.relative)) ||
         files.some(file => !allowed.has(file.relative)) || (!collaborationSibling && !files.some(file => file.relative === hostLog))) {
@@ -2436,7 +2531,24 @@ function destinationFor(source: StorageMigrationSource, relative: string, global
   return parts.join(path.sep)
 }
 
+const indexBackupRoot = path.join('db', 'backups')
+
+// 0.7.7 recovery.ts moved whichever family members existed, even after corruption.
+function isPublishedIndexBackup(relative: string): boolean {
+  const directory = path.dirname(relative)
+  if (path.dirname(directory) !== indexBackupRoot ||
+      !/^index-v1\.sqlite(?:-wal|-shm)?$/.test(path.basename(relative))) return false
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3}Z)-(?:sqlite_corrupt|manual_rebuild)-[0-9a-f]{8}$/
+    .exec(path.basename(directory))
+  if (!match) return false
+  const iso = `${match[1]}:${match[2]}:${match[3]}.${match[4]}`
+  const time = Date.parse(iso)
+  return Number.isFinite(time) && new Date(time).toISOString() === iso
+}
+
 function historicalMaterial(destination: string): boolean {
+  const internal = INTERNAL_DIR + path.sep
+  if (destination.startsWith(internal) && isPublishedIndexBackup(destination.slice(internal.length))) return true
   return destination.startsWith(path.join('echoflow-code', 'migration-history') + path.sep)
 }
 
