@@ -137,6 +137,7 @@ export const checks: Check[] = [
       'bun', 'run', 'test', '--', '--run', '--maxWorkers=1', '--no-file-parallelism',
       'electron/services/desktopStorageStartup.test.ts',
       'electron/services/desktopStorageColdRecovery.test.ts',
+      'electron/services/desktopStorageMove.test.ts',
       'electron/services/desktopStorageAdoption.test.ts',
       'electron/services/desktopStorageProvenance.test.ts',
       'electron/services/appMode.test.ts',

@@ -1075,6 +1075,36 @@ test.each(['unselected', 'shared', 'future marker', 'no log', 'bad port', 'forei
 
 const corruptIndexBackup = '2026-07-15T02-03-04-005Z-sqlite_corrupt-39412c84'
 
+test.each(['wal', 'shm'])('Windows 0.7.7 retains an isolated %s in a local index backup', async suffix => {
+  const f = await selectedDesktop()
+  const relative = join('db', 'backups', corruptIndexBackup, `index-v1.sqlite-${suffix}`)
+  const source = join(f.directory, relative)
+  const bytes = Buffer.from([0, 255, 1])
+  await fs.mkdir(dirname(source), { recursive: true })
+  await fs.writeFile(source, bytes)
+  const input = { ...f, hooks: windows }
+  expect((await migrateStartupStorage(input)).state).toBe('ready')
+  const history = join(f.binding.internalDir, 'migration-history', 'windows-split-v1', 'sources')
+  expect(await fs.readFile(join(history, LEGACY_INTERNAL_DIRNAMES[0], relative))).toEqual(bytes)
+  expect(await fs.readFile(source)).toEqual(bytes)
+  expect(await fs.exists(join(f.binding.internalDir, relative))).toBe(false)
+  expect((await migrateStartupStorage(input)).state).toBe('ready')
+})
+
+test.each([
+  'trace-index-v1.sqlite-wal',
+  'scheduled-runs-v1.sqlite-shm',
+  'backups/foreign/index-v1.sqlite-wal',
+  `backups/${corruptIndexBackup}/index-v1.sqlite-journal`,
+])('Windows 0.7.7 rejects an unpaired SQLite sidecar at %s', async name => {
+  const f = await selectedDesktop()
+  const file = join(f.directory, 'db', name)
+  await fs.mkdir(dirname(file), { recursive: true })
+  await fs.writeFile(file, 'original')
+  await expect(migrateStartupStorage({ ...f, hooks: windows })).rejects.toThrow('Incomplete Windows SQLite snapshot')
+  expect(await fs.readFile(file, 'utf8')).toBe('original')
+})
+
 test('0.7.7 preserves local index backups as opaque files after recovery and manual rebuild', async () => {
   const f = await fixture()
   const root = join(f.directory, 'db', 'backups')

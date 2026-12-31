@@ -2886,7 +2886,10 @@ async function splitInventory(input: StorageMigrationInput): Promise<SplitFile[]
       if (entry.kind !== 'file') continue
       const relative = path.join(path.basename(source.directory), entry.relative)
       const base = sqliteSidecarBase(entry.relative)
-      if (base !== entry.relative && !entries.some(other => other.relative === base)) throw new Error('Incomplete Windows SQLite snapshot')
+      if (base !== entry.relative && !entries.some(other => other.relative === base)) {
+        const legacyBackup = path.basename(source.directory) === LEGACY_INTERNAL_DIR && isPublishedIndexBackup(entry.relative)
+        if (!legacyBackup) throw new Error('Incomplete Windows SQLite snapshot')
+      }
       files.push({ relative, identity: await regularIdentity(entry.source) })
     }
   }
