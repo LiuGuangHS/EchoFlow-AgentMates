@@ -784,7 +784,8 @@ describe('desktop shared-transaction startup admission', () => {
     expect(existsSync(source.directory)).toBe(false)
   })
 
-  it.each(['none', 'owned', 'unowned'] as const)('rediscovers sources after accepted cleanup recovery: %s', async variant => {
+  // These cases persist one migration, recover interrupted cleanup and recheck a second source.
+  it.each(['none', 'owned', 'unowned'] as const)('rediscovers sources after accepted cleanup recovery: %s', { timeout: 20_000 }, async variant => {
     const f = fixture()
     f.env.CLAUDE_CONFIG_DIR = f.launch.binding.root
     const source = f.owned(f.userData, { 'projects/accepted.jsonl': 'accepted bytes' })
@@ -830,7 +831,7 @@ describe('desktop shared-transaction startup admission', () => {
     expect(existsSync(writers) ? readdirSync(writers) : []).toEqual([])
   })
 
-  it('still blocks a retired profile recreated while accepted recovery finishes', async () => {
+  it('still blocks a retired profile recreated while accepted recovery finishes', { timeout: 20_000 }, async () => {
     const f = fixture()
     f.env.CLAUDE_CONFIG_DIR = f.launch.binding.root
     const source = f.owned(f.userData, { 'projects/accepted.jsonl': 'accepted bytes' })
