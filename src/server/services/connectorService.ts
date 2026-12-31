@@ -437,12 +437,14 @@ export class ConnectorService {
         ? { installation: publishing, installed: true, installedVersion: def.version, pluginId: def.pluginId, connection: 'needs-auth' }
         : removed ? { installed: false, connection: 'disconnected', verification: undefined, accountLabel: undefined } : {}
       // Never surface CLI output here: it can contain tokens or credential material.
-      const rollbackNeeded = identityResolved && action === 'prepare' && !!previous.installed && !!previous.installation
+      const rollbackInstallation = identityResolved && action === 'prepare' && previous.installed
+        ? previous.installation
+        : undefined
       let restored = false
-      if (rollbackNeeded) {
+      if (rollbackInstallation) {
         try {
           const oldDefinition = this.installedDefinition(def, previous)
-          await bridge.installConnectorPlugin(oldDefinition, previous.installation)
+          await bridge.installConnectorPlugin(oldDefinition, rollbackInstallation)
           if (!lease.isCurrent()) return
           await bridge.setConnectorPluginEnabled(oldDefinition, previous.enabled ?? false)
           if (!lease.isCurrent()) return
@@ -480,7 +482,7 @@ export class ConnectorService {
       if (cancelled && !persistenceFailed && !cleanupFailed) {
         if (firstPublication) {
           this.patch(id, { ...registration, enabled: false, runtime: 'missing', status: 'needs-auth', error: undefined, failedPhase: undefined })
-        } else if (action === 'prepare' && (restored || (!rollbackNeeded && !published))) {
+        } else if (action === 'prepare' && (restored || (!rollbackInstallation && !published))) {
           // Cancelling an upgrade keeps the previous installation and its
           // state, including a previously ready connection. Cancelling a first
           // install that never published anything leaves no failure behind.

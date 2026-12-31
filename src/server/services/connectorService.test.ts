@@ -769,19 +769,24 @@ test('catalog upgrades retain the old installation on failure and commit the new
     f.deps.definitions = [{ ...definition, version: '2.0.0' }]
     const adapterVersions: string[] = []
     const bridgeVersions: string[] = []
+    const installations: string[] = []
     const baseAdapter = f.deps.createAdapter
     f.deps.createAdapter = (def, root) => {
       adapterVersions.push(def.version)
       return { ...baseAdapter(def, root), prepare: async () => ({ directory: join(root, 'v2'), command: 'new-binary', args: [], env: {} }) }
     }
     let failUpgrade = true
-    f.deps.bridge.installConnectorPlugin = async def => {
+    f.deps.bridge.installConnectorPlugin = async (def, installation) => {
       bridgeVersions.push(def.version)
+      installations.push(installation.command)
       if (failUpgrade && def.version === '2.0.0') throw new Error('simulated bridge failure')
     }
     expect(f.service.get('feishu')).toMatchObject({ version: '2.0.0', installedVersion: '1.0.0', updateAvailable: true })
     f.service.action('feishu', 'prepare'); await settled(f.service)
     expect(bridgeVersions).toEqual(['2.0.0', '1.0.0'])
+    expect(installations).toEqual(['new-binary', 'fake'])
+    const restored = JSON.parse(readFileSync(join(f.deps.root, 'state.json'), 'utf8')).connectors.feishu
+    expect(restored.installation).toMatchObject({ directory: f.deps.root, command: 'fake' })
     expect(f.service.get('feishu')).toMatchObject({ installedVersion: '1.0.0', updateAvailable: true, status: 'error', enabled: true })
     f.service.action('feishu', 'check'); await settled(f.service)
     expect(adapterVersions.at(-1)).toBe('1.0.0')
@@ -789,6 +794,7 @@ test('catalog upgrades retain the old installation on failure and commit the new
     failUpgrade = false
     f.service.action('feishu', 'prepare'); await settled(f.service)
     expect(f.service.get('feishu')).toMatchObject({ version: '2.0.0', installedVersion: '2.0.0', updateAvailable: false, status: 'needs-auth', enabled: false })
+    expect(installations).toEqual(['new-binary', 'fake', 'new-binary'])
     f.service.action('feishu', 'check'); await settled(f.service)
     expect(adapterVersions.at(-1)).toBe('2.0.0')
   } finally { f.cleanup() }
