@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { copyMigrationCredentials, removeMigrationCredentials, verifyMigrationCredentials, type MigrationCredentialReceipt, type MigrationCredentialStore } from './migrationCredentials'
 
@@ -19,6 +20,24 @@ describe('macOS migration credential copy', () => {
     expect(values.get('Claude Code-credentials')).toBe('{"fakeOauth":"token"}')
     await removeMigrationCredentials(created, api)
     expect(values.size).toBe(2)
+  })
+
+  it('propagates the native abort and allows rollback when cancelled before the second write', async () => {
+    const { values, api } = store()
+    const original = new Map(values)
+    const created: MigrationCredentialReceipt[] = []
+    const controller = new AbortController()
+    const copy = copyMigrationCredentials('/home/.claude', true, '/new/data', api, async receipt => {
+      created.push(receipt)
+      if (created.length === 2) controller.abort()
+    }, controller.signal)
+
+    await expect(copy).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(copy).rejects.toBeInstanceOf(DOMException)
+    await expect(copy).rejects.toBe(controller.signal.reason)
+    expect(created.map(({ service }) => values.has(service))).toEqual([true, false])
+    await removeMigrationCredentials(created, api)
+    expect(values).toEqual(original)
   })
 
   it('rejects conflicting target credentials without overwriting either namespace', async () => {
