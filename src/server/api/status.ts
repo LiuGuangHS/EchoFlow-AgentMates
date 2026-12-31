@@ -8,6 +8,8 @@
  */
 
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { mobileInstanceId } from '../../utils/desktopBundledCli.js'
+import { constants, lstatSync } from 'node:fs'
 import * as path from 'path'
 import * as fs from 'fs/promises'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
@@ -89,6 +91,126 @@ function localRssBytes() {
   } catch {
     // 采样不可用时仍须允许本机校验启动实例。
     return undefined
+  }
+}
+
+// scripts/mobile-runtime.ts validates these launch paths before starting the listener.
+// An ordinary health check must still work when storage cannot be inspected.
+function mobileStoragePath() {
+  const root = process.env.CLAUDE_APP_ROOT
+  if (!root || !path.isAbsolute(root) || root === path.parse(root).root ||
+      process.env.HOME !== root || process.env.CLAUDE_CONFIG_DIR !== path.join(root, '.claude')) return
+  return root
+}
+
+type MobileRoot = { root: string; dev: bigint; ino: bigint }
+
+function captureMobileRoot(): MobileRoot | undefined {
+  const root = mobileStoragePath()
+  if (!root) return
+  try {
+    const stat = lstatSync(root, { bigint: true })
+    if (stat.isDirectory()) return { root, dev: stat.dev, ino: stat.ino }
+  } catch {
+    return
+  }
+}
+
+type DirectorySize = number | 'limit' | 'unavailable'
+
+// Keep the parent open while reading its children. O_NOFOLLOW alone on a full
+// pathname would still follow an ancestor replaced between lstat and open.
+const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+
+async function directorySize(directory: string, signal: AbortSignal): Promise<DirectorySize> {
+  const deadline = performance.now() + 1500
+  let remaining = 4096
+  async function visit(folder: string | Buffer, depth: number): Promise<DirectorySize> {
+    if (depth > 24 || performance.now() >= deadline) return 'limit'
+    signal.throwIfAborted()
+    const handle = await fs.open(folder, directoryFlags)
+    try {
+      // Bun's opendir also materializes a whole directory. Bound large listings
+      // before readdir, then charge every name (including links) to this root.
+      if ((await handle.stat()).size > 128 * 1024) return 'limit'
+      const pinned = '/proc/self/fd/' + handle.fd
+      const names = await fs.readdir(pinned, { encoding: 'buffer' })
+      remaining -= names.length
+      if (remaining < 0) return 'limit'
+      const parent = Buffer.from(pinned + '/')
+      let bytes = 0
+      for (const name of names) {
+        signal.throwIfAborted()
+        if (performance.now() >= deadline) return 'limit'
+        const child = Buffer.concat([parent, name])
+        const stat = await fs.lstat(child)
+        if (stat.isFile()) bytes += stat.size
+        else if (stat.isDirectory()) {
+          const nested = await visit(child, depth + 1)
+          if (typeof nested !== 'number') return nested
+          bytes += nested
+        }
+        if (!Number.isSafeInteger(bytes)) return 'unavailable'
+      }
+      return performance.now() >= deadline ? 'limit' : bytes
+    } finally {
+      await handle.close()
+    }
+  }
+  try {
+    return await visit(directory, 0)
+  } catch {
+    return 'unavailable'
+  }
+}
+
+async function readMobileStorage(launch: MobileRoot, signal: AbortSignal): Promise<{
+  project: DirectorySize
+  config: DirectorySize
+}> {
+  const unavailable = { project: 'unavailable', config: 'unavailable' } as const
+  if ((process.platform !== 'linux' && process.platform !== 'android') ||
+      !constants.O_DIRECTORY || !constants.O_NOFOLLOW) return unavailable
+  const root = await fs.open(launch.root, directoryFlags)
+  try {
+    const pinned = '/proc/self/fd/' + root.fd
+    const stat = await root.stat({ bigint: true })
+    if (stat.dev !== launch.dev || stat.ino !== launch.ino || await fs.realpath(pinned) !== launch.root)
+      return unavailable
+    return {
+      project: await directorySize(pinned + '/project', signal),
+      config: await directorySize(pinned + '/.claude', signal),
+    }
+  } finally {
+    await root.close()
+  }
+}
+
+/** Only the phone listener invokes this handler, after checking the peer and launch bearer. */
+export function createMobileStatusHandler(instanceId: string) {
+  const launch = captureMobileRoot()
+  let scanning = false
+  return async (req: Request, url: URL): Promise<Response> => {
+    if (!url.search) return handleHealthCheck(instanceId)
+    if (url.searchParams.size !== 1 || !url.searchParams.has('storagePreview') || req.body ||
+        req.headers.has('transfer-encoding') || Number(req.headers.get('content-length')) !== 0)
+      return Response.json({ error: 'Invalid preview request' }, { status: 400 })
+    if (url.searchParams.get('storagePreview') !== instanceId || mobileInstanceId() !== instanceId)
+      return Response.json({ error: 'Instance changed' }, { status: 409 })
+    if (!launch || mobileStoragePath() !== launch.root)
+      return Response.json({ error: 'Storage unavailable' }, { status: 503 })
+    if (scanning) return Response.json({ error: 'Preview busy' }, { status: 429 })
+
+    scanning = true
+    try {
+      const storagePreview = await readMobileStorage(launch, req.signal)
+      return Response.json({ status: 'ok', instanceId, storagePreview }, { headers: { 'Cache-Control': 'no-store' } })
+    } catch {
+      // No path-based fallback if the runtime cannot pin the private root.
+      return Response.json({ error: 'Storage unavailable' }, { status: 503 })
+    } finally {
+      scanning = false
+    }
   }
 }
 

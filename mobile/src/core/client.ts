@@ -1,5 +1,6 @@
 import { bytesToBase64 } from './base64'
 import { connectionHeaders, hostOrigin } from './connection'
+import { phoneId } from './localRuntime'
 import type { RemoteHostHello, RemoteImPlatform } from '../../../src/server/services/remoteHostProtocol'
 import type {
   CreateSessionInput,
@@ -33,6 +34,13 @@ export type LocalRuntimeStatus = {
   version?: string
   uptime?: number
   rssBytes?: number
+}
+type DirectorySize = number | 'limit' | 'unavailable'
+export type LocalStoragePreview = { project: DirectorySize; config: DirectorySize }
+
+function validSize(value: unknown): value is DirectorySize {
+  return value === 'limit' || value === 'unavailable' ||
+    (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 }
 
 // Metro only bundles mobile and shared sources. Keep the wire types tied to the host protocol.
@@ -356,15 +364,21 @@ export class ApiClient {
   delete<T>(path: string) {
     return this.request<T>(path, { method: 'DELETE' })
   }
-  /** 只读取原生启动器绑定的实例。旧核心只需提供成功状态和实例 ID。 */
-  async localStatus(instanceId: string, options?: RequestControlOptions): Promise<LocalRuntimeStatus> {
-    const result = this.#localInstanceId && this.#localInstanceId === instanceId
-      ? await this.get<LocalRuntimeStatus & { status: string; instanceId: string }>('/api/status', options)
-      : undefined
+  async #localReceipt(instanceId: string, preview: boolean, options?: RequestControlOptions) {
+    if (!this.#localInstanceId || this.#localInstanceId !== instanceId || (preview && this.host.id !== phoneId))
+      throw new ApiError('本机服务已更换，请重新连接本机。', 0, 'LOCAL_INSTANCE_MISMATCH')
+    const path = preview ? '/api/status?storagePreview=' + encodeURIComponent(instanceId) : '/api/status'
+    const result = await this.get<LocalRuntimeStatus & { status: string; instanceId: string; storagePreview?: unknown }>(
+      path, { signal: options?.signal, timeoutMs: options?.timeoutMs }
+    )
     if (result?.status !== 'ok' || result.instanceId !== instanceId)
       throw new ApiError('本机服务已更换，请重新连接本机。', 0, 'LOCAL_INSTANCE_MISMATCH')
+    return result
+  }
 
-    const { version, uptime, rssBytes } = result
+  /** 只读取原生启动器绑定的实例。旧核心只需提供成功状态和实例 ID。 */
+  async localStatus(instanceId: string, options?: RequestControlOptions): Promise<LocalRuntimeStatus> {
+    const { version, uptime, rssBytes } = await this.#localReceipt(instanceId, false, options)
     // 仅接受正式发布使用的三段数字，忽略开发占位符和任意构建标记。
     const released = typeof version === 'string' && version.length <= 32 && version !== '0.0.0' &&
       /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
@@ -374,6 +388,18 @@ export class ApiClient {
       rssBytes: typeof rssBytes === 'number' && Number.isSafeInteger(rssBytes) && rssBytes > 0 ? rssBytes : undefined,
     }
   }
+  async localStoragePreview(instanceId: string, options?: RequestControlOptions): Promise<LocalStoragePreview | undefined> {
+    const { storagePreview } = await this.#localReceipt(instanceId, true, options)
+    // 旧核心忽略查询参数，只返回健康状态。
+    if (storagePreview === undefined) return
+    if (!storagePreview || typeof storagePreview !== 'object' ||
+        !('project' in storagePreview) || !validSize(storagePreview.project) ||
+        !('config' in storagePreview) || !validSize(storagePreview.config)) {
+      throw new ApiError('本机返回的存储用量无效。', 0, 'INVALID_RESPONSE')
+    }
+    return { project: storagePreview.project, config: storagePreview.config }
+  }
+
   async verify(
     options?: RequestControlOptions
   ): Promise<{ ok: true }> {

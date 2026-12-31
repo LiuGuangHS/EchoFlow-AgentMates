@@ -188,6 +188,98 @@ test('only the authenticated mobile status receipt adds process RSS and a sampli
   }
 })
 
+test('mobile storage preview requires a local launch receipt and accepts no paths', async () => {
+  const url = new URL('/api/status?storagePreview=' + instanceId, base)
+  const ordinary = await handleStatusApi(new Request(url), url, ['api', 'status'])
+  expect(await ordinary.json()).toEqual({ status: 'ok', version: expect.any(String), uptime: expect.any(Number) })
+  const { token } = await new H5AccessService().enable()
+  for (const authorization of ['', 'Bearer model-key', 'Bearer pet-key', 'Bearer ' + token]) {
+    expect((await fetch(url, { headers: { Authorization: authorization } })).status).toBe(401)
+  }
+  for (const extra of forwardedHeaders) {
+    expect((await fetch(url, { headers: { ...headers, ...extra } })).status).toBe(403)
+  }
+  expect((await fetch(url, { method: 'POST', headers })).status).toBe(404)
+  expect((await fetch(url.href + '&localToken=' + credential, { headers })).status).toBe(401)
+  for (const query of ['path=/tmp', 'root=project', 'storagePreview=' + instanceId]) {
+    expect((await fetch(url.href + '&' + query, { headers })).status).toBe(400)
+  }
+  expect((await fetch(base + '/api/status?path=/tmp', { headers })).status).toBe(400)
+  expect((await fetch(base + '/api/status?storagePreview=' + crypto.randomUUID(), { headers })).status).toBe(409)
+  try {
+    process.env.ECHOFLOW_MOBILE_INSTANCE = crypto.randomUUID()
+    expect((await fetch(url, { headers })).status).toBe(409)
+    process.env.ECHOFLOW_MOBILE_INSTANCE = instanceId
+    process.env.CLAUDE_APP_ROOT = project
+    expect((await fetch(url, { headers })).status).toBe(503)
+    expect(await (await fetch(base + '/api/status', { headers })).json()).toMatchObject({ status: 'ok', instanceId })
+  } finally {
+    process.env.ECHOFLOW_MOBILE_INSTANCE = instanceId
+    process.env.CLAUDE_APP_ROOT = sandbox.home
+  }
+})
+
+test('mobile storage preview counts only managed regular files and leaves old data intact', async () => {
+  const url = base + '/api/status?storagePreview=' + instanceId
+  const initial = await fetch(url, { headers })
+  expect(initial.headers.get('Cache-Control')).toBe('no-store')
+  const first = await initial.json()
+  if (process.platform !== 'linux' && process.platform !== 'android') {
+    expect(first.storagePreview).toEqual({ project: 'unavailable', config: 'unavailable' })
+    return
+  }
+  expect(first).toEqual({ status: 'ok', instanceId, storagePreview: { project: 0, config: expect.any(Number) } })
+  const notes = join(project, '预览')
+  const history = join(sandbox.configDir, 'projects', 'preview-fixture')
+  const outside = join(sandbox.home, 'unmanaged')
+  await mkdir(join(notes, '.claude'), { recursive: true })
+  await mkdir(history, { recursive: true })
+  await mkdir(outside)
+  const settings = '{"theme":"dark","future":{"unknown":true}}' + '\n'
+  const chat = '{"type":"user","message":{"content":"旧消息"}}' + '\n'
+  const settingsPath = join(notes, '.claude', 'settings.json')
+  const chatPath = join(history, 'legacy.jsonl')
+  await writeFile(settingsPath, settings)
+  await writeFile(chatPath, chat)
+  await writeFile(join(outside, 'unrelated'), 'outside the managed trees')
+  await symlink(outside, join(notes, 'external'))
+  await symlink(chatPath, join(notes, 'file-link'))
+  await symlink(project, join(notes, 'loop'))
+  try {
+    const receipt = await (await fetch(url, { headers })).json()
+    expect(receipt).toEqual({
+      status: 'ok', instanceId,
+      storagePreview: { project: Buffer.byteLength(settings), config: first.storagePreview.config + Buffer.byteLength(chat) },
+    })
+    expect(await readFile(settingsPath, 'utf8')).toBe(settings)
+    expect(await readFile(chatPath, 'utf8')).toBe(chat)
+    expect(await readFile(join(outside, 'unrelated'), 'utf8')).toBe('outside the managed trees')
+    expect((await lstat(join(notes, 'external'))).isSymbolicLink()).toBe(true)
+
+    await mkdir(join(notes, ...Array(30).fill('deep')), { recursive: true })
+    const limited = await (await fetch(url, { headers })).json()
+    expect(limited.storagePreview).toEqual({ project: 'limit', config: receipt.storagePreview.config })
+  } finally {
+    await rename(notes, join(sandbox.home, 'preview-notes'))
+    await rename(history, join(sandbox.home, 'preview-history'))
+  }
+
+  const saved = join(sandbox.home, 'preview-original')
+  await rename(project, saved)
+  try {
+    await symlink(outside, project)
+    try {
+      const linked = await (await fetch(url, { headers })).json()
+      expect(linked.storagePreview).toEqual({ project: 'unavailable', config: first.storagePreview.config })
+      expect((await lstat(project)).isSymbolicLink()).toBe(true)
+    } finally {
+      await rename(project, join(sandbox.home, 'preview-link'))
+    }
+  } finally {
+    await rename(saved, project)
+  }
+})
+
 test('the mobile API requires the process bearer and excludes desktop routes before dispatch', async () => {
   const status = await fetch(base + '/api/status', { headers })
   expect(await status.json()).toMatchObject({ status: 'ok', instanceId })

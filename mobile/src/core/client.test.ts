@@ -220,6 +220,44 @@ describe('host-scoped API transport', () => {
     expect(() => new ApiClient(local, 'fixture', { localInstanceId: '' })).toThrow()
   })
 
+  test('storage preview requires the native phone binding and projects only verified directory sizes', async () => {
+    const host: Host = { ...lan, id: '@phone', url: 'http://127.0.0.1:43210' }
+    const health = { status: 'ok', instanceId: 'launch' }
+    let result: unknown = health
+    const calls: string[] = []
+    const fetch: FetchAdapter = async (url, init) => {
+      calls.push(url)
+      expect(init.method).toBe('GET')
+      expect(init.body).toBeUndefined()
+      expect(init.headers.Authorization).toBe('Bearer fixture')
+      expect(init.credentials).toBe('omit')
+      return response(result)
+    }
+    const options = { fetch, localInstanceId: 'launch' }
+    const client = new ApiClient(host, 'fixture', options)
+    for (const other of [
+      new ApiClient(host, 'fixture', { fetch }),
+      new ApiClient({ ...host, id: 'paired' }, 'fixture', options),
+      new ApiClient(remote, 'paired', { fetch }),
+    ]) {
+      await expect(other.localStoragePreview('launch')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+    }
+    await expect(client.localStoragePreview('stale')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+    expect(calls).toHaveLength(0)
+    expect(await client.localStoragePreview('launch')).toBeUndefined()
+    expect(calls).toEqual([host.url + '/api/status?storagePreview=launch'])
+
+    const storagePreview = { project: 0, config: 256 }
+    result = { ...health, storagePreview: { ...storagePreview, path: '/hidden' }, token: 'hidden' }
+    expect(await client.localStoragePreview('launch')).toEqual(storagePreview)
+    result = { ...health, storagePreview, instanceId: 'other' }
+    await expect(client.localStoragePreview('launch')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+    for (const value of [null, {}, { project: 0 }, ...[-1, 1.5, 2 ** 53, '0', 'partial', {}].map(config => ({ project: 0, config }))]) {
+      result = { ...health, storagePreview: value }
+      await expect(client.localStoragePreview('launch')).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    }
+  })
+
   test('the H5 page sends same-origin cookies and no Authorization when it has no token', async () => {
     const calls: { url: string; init: Parameters<FetchAdapter>[1] }[] = []
     const fetch: FetchAdapter = async (url, init) => {

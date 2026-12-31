@@ -197,7 +197,7 @@ const phoneRuntime = "route.host = '@phone'\n" + setup + `
         const path = new URL(url).pathname
         if (path !== '/api/status') return Response.json(await client.get(path))
         requests.push({ url, init })
-        const reply = await result
+        const reply = await (typeof result === 'function' ? result(new URL(url)) : result)
         return reply instanceof Response ? reply : Response.json(reply)
       },
     })
@@ -296,6 +296,103 @@ test('本机核心拒绝旧实例、未绑定客户端和失败回执，断开�
       assert.equal(row('模型').value, '测试模型')
       assert.doesNotMatch(JSON.stringify(page.render()), /private failure|hidden/)
     }
+    page.dispose()
+  `)
+})
+
+const phoneStorage = phoneRuntime + `
+  const platform = require('react-native').Platform
+  platform.OS = 'android'
+  let locale = 'zh-CN'
+  Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
+  let preview = receipt
+  connect('first', url => url.search ? preview : receipt)
+  page.render()
+  await tick()
+`
+
+test('Android 本机存储按需预览，兼容旧核心，只展示受管目录和五语只读反馈', () => {
+  phoneScreen(phoneStorage + `
+    assert.equal(requests.length, 1)
+    assert.equal(row('数据与配置'), undefined)
+    row('预览占用').onPress()
+    await tick()
+    assert.match(JSON.stringify(page.render()), /当前核心未提供存储预览/)
+    assert.equal(row('数据与配置'), undefined)
+    preview = { ...receipt, storagePreview: { project: 0, config: 2048, path: '/hidden' } }
+    row('预览占用').onPress()
+    await tick()
+    assert.equal(requests.at(-1).url, host.url + '/api/status?storagePreview=first')
+    assert.equal(row('项目文件').value, '0 B')
+    assert.equal(row('数据与配置').value, '2 KB')
+    assert.equal(row('数据与配置').onPress, undefined)
+    const rendered = JSON.stringify(page.render())
+    assert.ok(rendered.includes('/private/项目/project'))
+    assert.ok(rendered.includes('/private/项目/.claude'))
+    assert.doesNotMatch(rendered, /hidden|fixture-bearer|storagePreview=first/)
+    preview = { ...receipt, storagePreview: { project: 'limit', config: 'unavailable' } }
+    row('预览占用').onPress()
+    await tick()
+    assert.equal(row('项目文件').value, '超出扫描上限')
+    assert.equal(row('数据与配置').value, '无法读取')
+    for (const [language, action, note] of [
+      ['zh-CN', '预览占用', '不会删除文件'],
+      ['zh-TW', '預覽用量', '不會刪除檔案'],
+      ['en-US', 'Preview usage', 'No files are deleted'],
+      ['ja-JP', '使用量を確認', 'ファイルは削除されません'],
+      ['ko-KR', '사용량 미리 보기', '파일을 삭제하지 않습니다'],
+    ]) {
+      locale = language
+      assert.ok(row(action))
+      assert.ok(JSON.stringify(page.render()).includes(note))
+    }
+    assert.ok(requests.every(({init}) => init.method === 'GET' && init.body === undefined))
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test('存储预览挡住重复点击，切换设备或启动实例后丢弃旧回执，失败可重试', () => {
+  phoneScreen(phoneStorage + `
+    let finish
+    preview = new Promise(resolve => { finish = resolve })
+    const read = row('预览占用').onPress
+    read()
+    read()
+    assert.equal(requests.length, 2)
+    assert.equal(row('统计中…').disabled, true)
+    const pending = requests.at(-1)
+    app.registry.selectedId = 'desk'
+    assert.equal(row('统计中…'), undefined)
+    assert.ok(pending.init.signal.aborted)
+    app.registry.selectedId = host.id
+    app.phoneInstance = 'second'
+    const current = { ...receipt, instanceId: 'second' }
+    preview = Response.json({ error: 'private /hidden' }, { status: 503 })
+    connect('second', url => url.search ? preview : current)
+    page.render()
+    await tick()
+    row('预览占用').onPress()
+    await tick()
+    assert.match(JSON.stringify(page.render()), /无法读取存储用量/)
+    assert.doesNotMatch(JSON.stringify(page.render()), /hidden/)
+    preview = { ...current, storagePreview: { project: 123, config: 456 } }
+    row('预览占用').onPress()
+    await tick()
+    finish({ ...receipt, storagePreview: { project: 999, config: 999 } })
+    await tick()
+    assert.equal(row('项目文件').value, '123 B')
+    assert.equal(row('数据与配置').value, '456 B')
+    app.registry.selectedId = 'desk'
+    assert.equal(row('数据与配置'), undefined)
+    assert.equal(row('预览占用'), undefined)
+    app.registry.selectedId = host.id
+    page.render()
+    await tick()
+    assert.equal(row('数据与配置'), undefined)
+    platform.OS = 'ios'
+    assert.equal(row('预览占用'), undefined)
+    assert.deepEqual(writes, [])
     page.dispose()
   `)
 })

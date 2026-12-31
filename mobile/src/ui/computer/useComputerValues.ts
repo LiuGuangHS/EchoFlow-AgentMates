@@ -1,6 +1,6 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
-import type { ApiClient, LocalRuntimeStatus } from '../../core/client'
+import type { ApiClient, LocalRuntimeStatus, LocalStoragePreview } from '../../core/client'
 import { runningTaskCount } from '../../core/hostActivity'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
@@ -52,7 +52,10 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
     client: ApiClient
     instanceId: string
     status: LocalRuntimeStatus | null
+    signal: AbortSignal
+    storage?: LocalStoragePreview | 'loading' | 'unsupported' | 'failed'
   }>()
+  const pendingStorage = useRef<AbortSignal | undefined>(undefined)
   const hostId = client?.host.id
 
   useFocusEffect(
@@ -85,7 +88,7 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
         void client.localStatus(phoneInstance, { signal, timeoutMs: 6000 })
           .catch(() => null)
           .then(status => {
-            if (!signal.aborted) setSnapshot({ client, instanceId: phoneInstance, status })
+            if (!signal.aborted) setSnapshot({ client, instanceId: phoneInstance, status, signal })
           })
       }
       void read('model', currentModelName(client, signal), (model) => ({ model }))
@@ -136,7 +139,24 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
     [hostId]
   )
   // 重启后仍使用同一个 @phone，渲染时先排除旧连接的快照。
-  const runtime = snapshot && snapshot.client === client && snapshot.instanceId === phoneInstance
-    ? snapshot.status : undefined
-  return { values: state && state.hostId === hostId ? state.values : empty, patch, runtime }
+  const current = snapshot && snapshot.client === client && snapshot.instanceId === phoneInstance
+    ? snapshot : undefined
+  async function previewStorage() {
+    if (!current?.status || current.signal.aborted || pendingStorage.current === current.signal) return
+    const { signal, client, instanceId } = current
+    pendingStorage.current = signal
+    setSnapshot({ ...current, storage: 'loading' })
+    try {
+      const storage = await client.localStoragePreview(instanceId, { signal, timeoutMs: 6000 })
+      if (!signal.aborted) setSnapshot({ ...current, storage: storage ?? 'unsupported' })
+    } catch {
+      if (!signal.aborted) setSnapshot({ ...current, storage: 'failed' })
+    } finally {
+      if (pendingStorage.current === signal) pendingStorage.current = undefined
+    }
+  }
+  return {
+    values: state && state.hostId === hostId ? state.values : empty,
+    patch, runtime: current?.status, storage: current?.storage, previewStorage,
+  }
 }

@@ -2,6 +2,7 @@ import { useState, type PropsWithChildren } from 'react'
 import { Alert, Platform, Pressable, ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { Text } from '../Text'
+import { brandCopy } from '../brandCopy'
 import { radius, type } from '../palette'
 import { useApp } from '../../state/AppContext'
 import { isH5 } from '../../state/h5'
@@ -61,7 +62,13 @@ export function DeviceSettings({
   const { phoneProject, phoneInstance, registry } = useApp()
   const activeInstance = local && !isH5 && registry.selectedId === phoneId && client?.host.id === phoneId && !error
     ? phoneInstance : undefined
-  const { values, patch, runtime } = useComputerValues(client, activeInstance)
+  const { values, patch, runtime, storage, previewStorage } = useComputerValues(client, activeInstance)
+  const storageCopy = Platform.OS === 'android' && activeInstance && runtime ? brandCopy().storagePreview : undefined
+  const storageSize = (key: 'project' | 'config') => {
+    if (typeof storage !== 'object') return
+    const size = storage[key]
+    return typeof size === 'number' ? formatBytes(size) : storageCopy?.[size]
+  }
   const [permissionOpen, setPermissionOpen] = useState(false)
   const [autoOpen, setAutoOpen] = useState(false)
 
@@ -251,12 +258,41 @@ export function DeviceSettings({
         )}
         {local && phoneProject && (
           <>
-            <SectionHeader title="本机项目目录" />
+            <SectionHeader title={storageCopy?.title ?? '本机项目目录'} />
             <Group>
+              {storageCopy && <SettingRow title={storageCopy.projects} value={storageSize('project')} />}
               <Mono selectable style={{ padding: 14, fontSize: 14, lineHeight: 20, color: colors.ink2 }}>
                 {phoneProject}
               </Mono>
+              {storageCopy && typeof storage === 'object' && (
+                <>
+                  <Separator />
+                  <SettingRow title={storageCopy.data} value={storageSize('config')} />
+                  {storage.config !== 'unavailable' && phoneProject.endsWith('/project') && (
+                    <Mono selectable style={{ padding: 14, fontSize: 14, lineHeight: 20, color: colors.ink2 }}>
+                      {phoneProject.slice(0, -'project'.length) + '.claude'}
+                    </Mono>
+                  )}
+                </>
+              )}
+              {storageCopy && (
+                <>
+                  <Separator />
+                  <SettingRow
+                    title={storage === 'loading' ? storageCopy.loading : storageCopy.preview}
+                    disabled={storage === 'loading'}
+                    onPress={previewStorage}
+                  />
+                </>
+              )}
             </Group>
+            {storageCopy && (
+              <>
+                {storage === 'failed' && <InlineError text={storageCopy.failed} style={{ marginTop: 8 }} />}
+                {storage === 'unsupported' && <Footnote>{storageCopy.unsupported}</Footnote>}
+                <Footnote>{storageCopy.note}</Footnote>
+              </>
+            )}
           </>
         )}
         {children}
