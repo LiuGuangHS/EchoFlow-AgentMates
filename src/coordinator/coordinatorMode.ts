@@ -50,14 +50,26 @@ export class CoordinatorUnavailableError extends Error {
   }
 }
 
-function loadWorkerAgents(
+export function loadWorkerAgents(
   source: { getCoordinatorAgents(): AgentDefinition[] } | { __stubMissing: true },
 ): AgentDefinition[] | undefined {
   // A generated stub can expose callable proxies. Check its marker first.
   if (!source || '__stubMissing' in source || typeof source.getCoordinatorAgents !== 'function') {
     return undefined
   }
-  return source.getCoordinatorAgents()
+  const agents = source.getCoordinatorAgents()
+  if (!Array.isArray(agents)) return undefined
+  // A second worker can shadow the first during lookup. Check the entire
+  // roster, including sparse slots, before publishing a session mode.
+  let foundWorker = false
+  for (const agent of agents) {
+    if (typeof agent?.agentType !== 'string' || !agent.agentType.trim() ||
+        typeof agent.getSystemPrompt !== 'function') return undefined
+    if (agent.agentType !== 'worker') continue
+    if (foundWorker || agent.source !== 'built-in') return undefined
+    foundWorker = true
+  }
+  return foundWorker ? agents : undefined
 }
 
 export function requireCoordinatorAgents(): AgentDefinition[] {
@@ -71,16 +83,7 @@ export function requireCoordinatorAgents(): AgentDefinition[] {
   } catch (cause) {
     throw new CoordinatorUnavailableError({ cause })
   }
-  if (
-    !Array.isArray(agents) ||
-    !agents.some(agent =>
-      agent?.agentType === 'worker' &&
-      agent.source === 'built-in' &&
-      typeof agent.getSystemPrompt === 'function',
-    )
-  ) {
-    throw new CoordinatorUnavailableError()
-  }
+  if (!agents) throw new CoordinatorUnavailableError()
   return agents
 }
 

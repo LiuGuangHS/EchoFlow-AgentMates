@@ -103,5 +103,7 @@ export function getBuiltInAgentsWithoutOverrides(): AgentDefinition[] {
  * these overrides are not addressed to.
  */
 export function getBuiltInAgents(): AgentDefinition[] {
-  return applyBuiltInAgentOverrides(getBuiltInAgentsWithoutOverrides())
+  const agents = getBuiltInAgentsWithoutOverrides()
+  if (agents.length === 0) return agents
+  return applyBuiltInAgentOverrides(agents)
 }

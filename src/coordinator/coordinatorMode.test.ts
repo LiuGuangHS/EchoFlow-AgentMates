@@ -1,3 +1,4 @@
+import { feature } from 'bun:bundle'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -9,6 +10,38 @@ import { validateUuid } from '../utils/uuid.js'
 const forkPath = process.env.COORDINATOR_RESUME_TEST_PATH
 
 if (!forkPath) {
+  test('coordinator capability accepts exactly one valid worker alongside other agents', async () => {
+    const mode = await import('./coordinatorMode.js')
+    const original = { ...await import('./workerAgent.js') }
+    const path = require.resolve('./workerAgent.js')
+    const worker = {
+      agentType: 'worker', source: 'built-in', baseDir: 'built-in',
+      whenToUse: 'fixture', getSystemPrompt: () => 'worker fixture',
+    } satisfies BuiltInAgentDefinition
+    const companion = { ...worker, agentType: 'companion' }
+    const roster = [companion, worker]
+    const factory = mock(() => roster)
+    expect(mode.loadWorkerAgents({ getCoordinatorAgents: factory })).toBe(roster)
+    expect(mode.loadWorkerAgents({ getCoordinatorAgents: () => [worker, worker] })).toBeUndefined()
+    expect(mode.loadWorkerAgents({ getCoordinatorAgents: () => [companion] })).toBeUndefined()
+    factory.mockClear()
+    try {
+      delete require.cache[path]
+      mock.module('./workerAgent.js', () => ({ getCoordinatorAgents: factory }))
+      if (feature('COORDINATOR_MODE')) {
+        expect(mode.requireCoordinatorAgents()).toBe(roster)
+        roster.push(worker)
+        expect(mode.requireCoordinatorAgents).toThrow(mode.CoordinatorUnavailableError)
+      } else {
+        expect(mode.requireCoordinatorAgents).toThrow(mode.CoordinatorUnavailableError)
+        expect(factory).not.toHaveBeenCalled()
+      }
+    } finally {
+      delete require.cache[path]
+      mock.module('./workerAgent.js', () => original)
+    }
+  })
+
   // Bun folds feature() on import. Reopen the persisted fork in a fresh process.
   test.each(['off', 'on'])('cold fork resume with COORDINATOR_MODE %s', async flag => {
     const { createSessionBranch } = await import('../utils/sessionBranching.js')
@@ -76,17 +109,19 @@ if (!forkPath) {
     const loaded = await loadConversationForResume(parsed.sessionId, parsed.jsonlFile!)
     const forkId = validateUuid(basename(forkPath, '.jsonl'))
     expect(forkId).not.toBeNull()
+    if (!forkId || !loaded) throw new Error('Expected a persisted fork with a valid session ID')
     expect(loaded?.sessionId).toBe(forkId)
     expect(loaded?.mode).toBe('normal')
     expect(process.env.CLAUDE_CODE_COORDINATOR_MODE).toBe('1')
     using match = spyOn(modeApi, 'matchSessionMode')
-    const resumed = await processResumedConversation(loaded!, { forkSession: true }, {
+    const resumed = await processResumedConversation(loaded, { forkSession: true }, {
       modeApi, initialState, currentCwd: process.cwd(), cliAgents: [],
       agentDefinitions: initialState.agentDefinitions, mainThreadAgentDefinition: undefined,
       hasExplicitCliEffort: false,
     })
     expect(match).toHaveBeenCalledTimes(enabled ? 1 : 0)
-    expect(process.env.CLAUDE_CODE_COORDINATOR_MODE).toBe(enabled ? undefined : '1')
+    if (enabled) expect(process.env.CLAUDE_CODE_COORDINATOR_MODE).toBeUndefined()
+    else expect(process.env.CLAUDE_CODE_COORDINATOR_MODE).toBe('1')
     expect(resumed.messages.filter(message => message.type === 'system')).toHaveLength(enabled ? 1 : 0)
   })
 
@@ -361,6 +396,9 @@ if (!forkPath) {
         for (const agents of [
           null, [], [{ ...worker, agentType: 'general-purpose' }],
           [{ ...worker, source: 'plugin' }], [{ ...worker, getSystemPrompt: undefined }],
+          [worker, null], [worker, worker], [worker, { ...worker, source: 'plugin' }],
+          [worker, { ...worker, agentType: '', getSystemPrompt: undefined }],
+          Object.assign(new Array(2), { 1: worker }),
         ]) {
           mock.module('./workerAgent.js', () => ({ getCoordinatorAgents: () => agents }))
           expect(() => modeApi.matchSessionMode('coordinator')).toThrow(unavailable)

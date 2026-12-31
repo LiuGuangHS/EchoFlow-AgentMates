@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import * as overrides from './builtInAgentOverrides.js'
 import {
   setIsInteractive,
 } from '../../bootstrap/state.js'
@@ -42,9 +43,14 @@ describe('built-in agents', () => {
   })
 
   test('preserves SDK opt-out in noninteractive sessions', () => {
+    using apply = spyOn(overrides, 'applyBuiltInAgentOverrides')
     setIsInteractive(false)
     process.env.CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS = 'true'
 
     expect(getBuiltInAgents()).toEqual([])
+    expect(apply).not.toHaveBeenCalled()
+    setIsInteractive(true)
+    expect(getBuiltInAgents().map(agent => agent.agentType)).toContain('Explore')
+    expect(apply).toHaveBeenCalledTimes(1)
   })
 })
