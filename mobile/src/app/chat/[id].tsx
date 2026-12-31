@@ -1981,7 +1981,8 @@ function ChatSession({
         !channel || !focused.current || !mounted.current || draftOwner.aborted || deleted.current ||
         edit.owner !== currentEditOwner.current || edit.client !== client || channel.state.sessionId !== id) return
     const request = beginEditRequest(index !== undefined)
-    const current = () => editRequest.current === request && activeEdit.current === edit &&
+    const ownsRequest = () => editRequest.current === request
+    const current = () => ownsRequest() && activeEdit.current === edit &&
       mounted.current && focused.current && !draftOwner.aborted && !deleted.current && channel === transport.current
     try {
       if (index === undefined) {
@@ -2007,7 +2008,7 @@ function ChatSession({
     } catch (error) {
       if (current()) setSheetError(errorText(error))
     } finally {
-      if (editRequest.current === request) {
+      if (ownsRequest()) {
         cancelEditRequest()
         if (request.parkOnReturn && handoff.current.edit?.target === edit.target) recoverEdit()
       }
