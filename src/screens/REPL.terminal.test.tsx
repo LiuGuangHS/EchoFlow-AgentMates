@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
 import stripAnsi from 'strip-ansi'
+import { actOnTerminal } from '../../tests/fixtures/terminal.js'
 import { createToolUseContext, permissionTool } from '../../tests/fixtures/toolUseContext.js'
 import * as activity from '../bootstrap/state.js'
 import * as costCommand from '../commands/cost/cost.js'
@@ -646,7 +647,7 @@ test('reconnection and late echoes do not replay a remote submission or warn for
     const echo = { type: 'user', uuid, session_id: 'session', message: { role: 'user', content: 'unconfirmed' } }
     replacement.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(echo) }))
     replacement.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(echo) }))
-    await submit('accepted')
+    await actOnTerminal(() => submit('accepted'))
   }, true)
   expect(post.mock.calls.map(([text]) => text)).toEqual(['unconfirmed', 'accepted'])
   expect(session.messages).toHaveLength(3)

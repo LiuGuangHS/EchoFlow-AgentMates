@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test, vi } from 'bun:test'
 import { PassThrough, Writable } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
+import { actOnTerminal } from '../../../tests/fixtures/terminal.js'
 import {
   type PromptOverlayData,
   useSetPromptOverlay,
@@ -138,15 +139,7 @@ test('fullscreen switches sticky prompts and clears suggestion and dialog overla
       </Box>
     )
     // The overlay effects update their provider in a second commit, which may yield.
-    const env: typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean } = globalThis
-    const previous = env.IS_REACT_ACT_ENVIRONMENT
-    env.IS_REACT_ACT_ENVIRONMENT = true
-    try {
-      await React.act(() => view.render(node))
-    } finally {
-      if (previous === undefined) delete env.IS_REACT_ACT_ENVIRONMENT
-      else env.IS_REACT_ACT_ENVIRONMENT = previous
-    }
+    await actOnTerminal(() => view.render(node))
   }
   await layout(<Overlays data={data} dialog={null} />)
   expect(view.frame()).toContain('/first')
