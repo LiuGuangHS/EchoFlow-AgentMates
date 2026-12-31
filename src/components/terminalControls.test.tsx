@@ -564,6 +564,90 @@ test('a remote server with working tools shows effective authentication', async 
   expect(tools).toHaveBeenCalledTimes(1)
 })
 
+test('remote MCP keeps the manual callback editable across narrow resizes and ignores a cancelled attempt', async () => {
+  const server = remoteServer('http', 'needs-auth')
+  const first = Promise.withResolvers<void>()
+  const retry = Promise.withResolvers<void>()
+  const oldSubmit = mock()
+  const submit = mock()
+  using oauth = spyOn(mcpAuth, 'performMCPOAuthFlow')
+    .mockImplementationOnce((_name, _config, showUrl, _signal, options) => {
+      showUrl('https://old.invalid/')
+      options?.onWaitingForCallback?.(oldSubmit)
+      return first.promise
+    })
+    .mockImplementation((_name, _config, showUrl, _signal, options) => {
+      showUrl('https://new.invalid/')
+      options?.onWaitingForCallback?.(submit)
+      return retry.promise
+    })
+  const reconnect = mock(async (name: string) => ({
+    client: mcpMenuServer(name, 'connected', server.client.config).client,
+    tools: [],
+    commands: [],
+  }))
+  using connection = spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
+  using toggle = spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
+  const complete = mock()
+  const cancel = mock()
+  using view = terminal(<MCPRemoteServerMenu server={server} serverToolsCount={0}
+    onViewTools={noop} onCancel={cancel} onComplete={complete} />, undefined, 40)
+  try {
+    await view.press('\r')
+    await view.waitFor('https://old.invalid/')
+    await view.press('old')
+    expect(view.text()).toContain('URL > old')
+    for (const width of [20, 10, 9, 8, 7, 6]) {
+      view.resize(width)
+      const frame = view.text().replace(/\s/g, '')
+      expect(frame).toContain('URL>old')
+      expect(frame).toContain('PressEsctogoback.')
+    }
+    await view.press('\x1b')
+    const [previous] = oauth.mock.calls
+    expect(previous[3]?.aborted).toBe(true)
+    expect(cancel).not.toHaveBeenCalled()
+
+    view.resize(40)
+    await view.waitFor('Authenticate')
+    await view.press('\r')
+    await view.waitFor('https://new.invalid/')
+    view.resize(6)
+    await view.press('\x1b[200~https://app.invalid/?code=12\x1b[201~')
+    expect(view.text().replace(/\s/g, '')).toContain('URL>https://app.invalid/?code=12')
+    await view.press('\x1b[D')
+    expect(oauth).toHaveBeenCalledTimes(2)
+    const [, current] = oauth.mock.calls
+    previous[2]('https://late.invalid/')
+    previous[4]?.onWaitingForCallback?.(oldSubmit)
+    first.resolve()
+    view.resize(8)
+    await view.press('3')
+    const editedUrl = 'https://app.invalid/?code=132'
+    for (const width of [8, 9, 10, 20, 40]) {
+      view.resize(width)
+      expect(view.text().replace(/\s/g, '')).toContain('URL>' + editedUrl)
+    }
+    expect(current[3]?.aborted).toBe(false)
+    expect(reconnect).not.toHaveBeenCalled()
+    expect(complete).not.toHaveBeenCalled()
+    expect(view.text()).toContain('https://new.invalid/')
+    expect(view.text()).toContain('URL > ' + editedUrl)
+    view.resize(6)
+    await view.press('\r')
+    expect(oldSubmit).not.toHaveBeenCalled()
+    expect(submit.mock.calls).toEqual([[editedUrl]])
+    retry.resolve()
+    view.resize(40)
+    await view.waitFor('Authenticate')
+    expect(reconnect.mock.calls).toEqual([['docs']])
+    expect(complete.mock.calls).toEqual([['Authentication successful. Connected to docs.']])
+  } finally {
+    first.resolve()
+    retry.resolve()
+  }
+})
+
 test('MCP clear authentication keeps the connection and resources after failure and allows retry', async () => {
   using reconnect = spyOn(connections, 'useMcpReconnect').mockReturnValue(mock())
   using toggle = spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())

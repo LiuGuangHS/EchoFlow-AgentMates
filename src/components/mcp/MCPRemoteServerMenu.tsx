@@ -363,11 +363,16 @@ export function MCPRemoteServerMenu({
     }
   };
   if (isAuthenticating) {
+    const callbackPrompt = 'URL > '
+    const inlineColumns = terminalColumns - 2 - callbackPrompt.length // one column of padding on each side
+    // TextInput reserves one column for the cursor. Keep room for text as well.
+    const stackCallback = inlineColumns < 2
+    const callbackColumns = stackCallback ? Math.max(2, terminalColumns) : inlineColumns
     // XAA: silent exchange (cached id_token → no browser), so don't claim
     // one will open. If IdP login IS needed, authorizationUrl populates and
     // the URL fallback block below still renders.
     const authCopy = server.config.type !== 'claudeai-proxy' && server.config.oauth?.xaa ? ' Authenticating via your identity provider' : ' A browser window will open for authentication';
-    return <Box flexDirection="column" gap={1} padding={1}>
+    return <Box flexDirection="column" gap={1} paddingY={1} paddingX={stackCallback ? 0 : 1}>
         <Text color="claude">Authenticating with {server.name}…</Text>
         <Box>
           <Spinner />
@@ -390,15 +395,22 @@ export function MCPRemoteServerMenu({
               If the redirect page shows a connection error, paste the URL from
               your browser&apos;s address bar:
             </Text>
-            <Box>
-              <Text dimColor>URL {'>'} </Text>
-              <TextInput value={callbackUrlInput} onChange={setCallbackUrlInput} onSubmit={(value: string) => {
-            manualCallbackSubmit(value.trim());
-            setCallbackUrlInput('');
-          }} cursorOffset={callbackUrlCursorOffset} onChangeCursorOffset={setCallbackUrlCursorOffset} columns={terminalColumns - 8} />
+            <Box flexDirection={stackCallback ? 'column' : 'row'}>
+              <Text dimColor>{callbackPrompt}</Text>
+              <TextInput
+                value={callbackUrlInput}
+                onChange={setCallbackUrlInput}
+                onSubmit={(value: string) => {
+                  manualCallbackSubmit(value.trim())
+                  setCallbackUrlInput('')
+                }}
+                cursorOffset={callbackUrlCursorOffset}
+                onChangeCursorOffset={setCallbackUrlCursorOffset}
+                columns={callbackColumns}
+              />
             </Box>
           </Box>}
-        <Box marginLeft={3}>
+        <Box paddingLeft={stackCallback ? 0 : 3}>
           <Text dimColor>
             Return here after authenticating in your browser. Press Esc to go
             back.
