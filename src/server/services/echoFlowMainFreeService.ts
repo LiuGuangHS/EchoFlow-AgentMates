@@ -127,6 +127,7 @@ const storedStateSchema = z.object({
 
 type StoredState = z.infer<typeof storedStateSchema>
 type StoredAttest = NonNullable<StoredState['attest']>
+type TokenCreation = { promise?: Promise<void> }
 
 export function mainFreeAttestHeaders(key: string): Record<string, string> {
   return { [MAIN_FREE_ATTEST_HEADER]: key }
@@ -169,7 +170,7 @@ function inactiveStatus(): EchoFlowFreeTierSummary {
 export class EchoFlowMainFreeService {
   private readonly writes = new Map<string, Promise<void>>()
   private inflightAttest?: { force: boolean; signal: AbortSignal; result: Promise<StoredAttest> }
-  private tokenCreation?: Promise<void>
+  private tokenCreation: TokenCreation = {}
   private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number }
   private inflightStatus?: { signal: AbortSignal; promise: Promise<EchoFlowFreeTierSummary> }
   private deliveryCache?: { delivery: EchoFlowModelDelivery; at: number }
@@ -180,7 +181,7 @@ export class EchoFlowMainFreeService {
   private invalidate() {
     this.session?.lifetime.abort()
     this.inflightAttest = undefined
-    this.tokenCreation = undefined
+    this.tokenCreation = {}
     this.inflightStatus = undefined
     this.statusCache = undefined
     this.deliveryCache = undefined
@@ -383,18 +384,18 @@ export class EchoFlowMainFreeService {
     return candidates.filter(candidate => !isDisabledToken(candidate.status))
   }
 
-  private async candidateTokensWithAutoCreate(signal: AbortSignal): Promise<{ id: string; status?: string }[]> {
+  private async candidateTokensWithAutoCreate(signal: AbortSignal, creation: TokenCreation) {
     const candidates = await this.candidateTokens()
     if (candidates.length) return candidates
     signal.throwIfAborted()
     try {
-      // A lost reply can still mean a token was issued. Share one attempt per
-      // login and re-read the account on retry instead of issuing another.
-      this.tokenCreation ??= this.accounts.createAccountToken('main', PRODUCT_CLI_COMMAND).then(() => {})
-      await this.tokenCreation
+      creation.promise ??= this.accounts.createAccountToken('main', PRODUCT_CLI_COMMAND).then(() => {})
+      await creation.promise
     } catch (error) {
-      if (error instanceof EchoFlowApiError && error.code === 'token_invalid') {
-        throw new EchoFlowMainFreeError('session_required', error.status)
+      if (error instanceof EchoFlowApiError) {
+        if (error.code === 'token_invalid') throw new EchoFlowMainFreeError('session_required', error.status)
+        // A lost reply or failed refresh can still mean a token was issued.
+        if (error.rejectedOperation === 'create_token' && this.tokenCreation === creation) this.tokenCreation = {}
       }
       throw new EchoFlowMainFreeError('token_unavailable', undefined, error instanceof Error ? error.message : String(error))
     }
@@ -431,12 +432,16 @@ export class EchoFlowMainFreeService {
     const session = this.accounts.liveSessionCredential('main')
     if (!session) throw new EchoFlowMainFreeError('session_required')
     signal = this.requestSignal(session.userId, signal)
+    // Capture the attempt before I/O so a slower concurrent caller cannot retry a refusal.
+    const creation = this.tokenCreation
     const account = await this.accounts.getAccount('main')
     signal.throwIfAborted()
     if (!account || account.live === false || account.userId !== session.userId) throw new EchoFlowMainFreeError('session_required')
     await this.ensureAttest(false, signal)
     signal.throwIfAborted()
-    const candidates = input.tokenId ? await this.candidateTokens(input.tokenId) : await this.candidateTokensWithAutoCreate(signal)
+    const candidates = input.tokenId
+      ? await this.candidateTokens(input.tokenId)
+      : await this.candidateTokensWithAutoCreate(signal, creation)
     signal.throwIfAborted()
     if (!candidates.length) throw new EchoFlowMainFreeError('token_unavailable', undefined, 'no enabled call token is available')
 

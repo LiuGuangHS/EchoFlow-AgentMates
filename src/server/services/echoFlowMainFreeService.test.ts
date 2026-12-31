@@ -6,6 +6,7 @@ import { EchoFlowApiError, EchoFlowApiService } from './echoflowApiService.js'
 import { EchoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { EchoFlowMainFreeSourceSchema, ProvidersIndexSchema } from '../types/provider.js'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 
 let configDir: string
 let oldConfigDir: string | undefined
@@ -110,6 +111,34 @@ function stubDelivery(models: string[], delivery?: { chatModels?: string[]; inte
   return calls
 }
 
+async function setupTokenGateway(
+  create: (attempt: number) => Response | Promise<Response>,
+  list: unknown = { success: true, data: [] },
+) {
+  const accounts = new EchoFlowApiService()
+  const tokenRequests: string[] = []
+  const started = Promise.withResolvers<void>()
+  let posts = 0
+  globalThis.fetch = offlineFetch(async (input, init) => {
+    const { pathname } = new URL(String(input))
+    if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: 851842 } })
+    if (pathname === '/api/status') return Response.json({ success: true, data: {} })
+    if (pathname === '/api/desktop/attest') return Response.json({ success: true, data: { key: attestKey() } })
+    if (pathname === '/api/token/') {
+      tokenRequests.push(init?.method ?? 'GET')
+      if (init?.method !== 'POST') return Response.json(list)
+      started.resolve()
+      return create(++posts)
+    }
+    if (pathname === '/api/desktop-config/model-delivery') {
+      return Response.json({ success: true, data: { free_models: ['model-free-a'] } })
+    }
+    throw new Error(`Unexpected request: ${pathname}`)
+  })
+  await accounts.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=fixture' })
+  return { service: new EchoFlowMainFreeService(accounts), accounts, tokenRequests, started: started.promise }
+}
+
 describe('main free-tier service', () => {
   test('free setup waits for device approval before creating a missing call token', async () => {
     const { service, accounts } = createService({ emptyAccount: true, attestStatus: 503 })
@@ -152,6 +181,69 @@ describe('main free-tier service', () => {
     account.tokens.push({ id: 'confirmed', name: 'confirmed', keyPreview: 'sk-••••test', status: 'enabled' })
     expect((await service.prepareProvider({})).source.tokenId).toBe('confirmed')
     expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([
+    [200, { success: false }],
+    [200, { code: 17, message: 'group unavailable' }],
+    [400, { success: false }],
+    [422, { code: 17 }],
+  ] as const)('free setup retries a create refusal (HTTP %i, case %#) only on a new request', async (status, refusal) => {
+    const reply = Promise.withResolvers<Response>()
+    const { service, tokenRequests, started } = await setupTokenGateway(attempt =>
+      attempt === 1 ? reply.promise : Response.json({ success: true, data: { id: 9, key: 'sk-created' } }),
+    )
+    const first = service.prepareProvider({})
+    await started
+    const overlapping = service.prepareProvider({})
+    reply.resolve(Response.json(refusal, { status }))
+    const failure = { status: 'rejected', reason: { code: 'token_unavailable' } }
+    expect(await Promise.allSettled([first, overlapping])).toMatchObject([failure, failure])
+    expect(tokenRequests).toEqual(['POST'])
+    expect((await service.prepareProvider({})).source.tokenId).toBe('9')
+    expect(tokenRequests).toEqual(['POST', 'POST', 'GET'])
+  })
+
+  test('free setup never replays an accepted create when the following list is refused', async () => {
+    const { service, tokenRequests } = await setupTokenGateway(
+      () => Response.json({ success: true, data: { id: 9 } }),
+      { success: false, message: 'group unavailable' },
+    )
+    for (let i = 0; i < 2; i++) {
+      await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    }
+    expect(tokenRequests).toEqual(['POST', 'GET'])
+  })
+
+  test.each([
+    () => new Response('{'),
+    () => Response.json({ success: true, code: 17 }),
+    () => Response.json({ success: false, data: { id: 9, key: 'sk-created' } }),
+    () => new Response('bad request', { status: 400 }),
+    () => { throw new DOMException('timeout', 'TimeoutError') },
+    () => Response.json({ success: false }, { status: 408 }),
+    () => Response.json({ success: false }, { status: 503 }),
+  ])('free setup never replays an ambiguous create response %#', async create => {
+    const { service, tokenRequests } = await setupTokenGateway(create)
+    for (let i = 0; i < 2; i++) {
+      await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    }
+    expect(tokenRequests).toEqual(['POST'])
+  })
+
+  test('a late refusal cannot release an uncertain create from a newer login', async () => {
+    const reply = Promise.withResolvers<Response>()
+    const { service, accounts, tokenRequests, started } = await setupTokenGateway(attempt =>
+      attempt === 1 ? reply.promise : new Response('', { status: 502 }),
+    )
+    const previous = service.prepareProvider({})
+    await started
+    await accounts.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=renewed' })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    reply.resolve(Response.json({ success: false }, { status: 400 }))
+    await expect(previous).rejects.toMatchObject({ code: 'token_unavailable' })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(tokenRequests).toEqual(['POST', 'POST'])
   })
 
   test('a missing explicit token never causes automatic free setup', async () => {

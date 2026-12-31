@@ -9,12 +9,23 @@ import { getNetworkProxyFetchOptions, loadNetworkSettings } from './networkSetti
 
 export type EchoFlowApiErrorCode = 'token_invalid' | 'service_unavailable' | 'invalid_response' | 'invalid_request' | 'invalid_key_format' | 'token_key_mismatch'
 
+type ManagementRequest = {
+  method?: string
+  body?: string
+  headers?: Record<string, string>
+  operation?: 'create_token'
+}
+
+type GatewayEnvelope = { success?: boolean; code?: unknown; message?: unknown; data?: unknown }
+
 export class EchoFlowApiError extends Error {
   constructor(
     public readonly code: EchoFlowApiErrorCode,
     public readonly status?: number,
     /** The gateway's own message, kept so a rejected sign-in can be explained. */
     public readonly detail?: string,
+    /** Only the write response itself can confirm that the operation was refused. */
+    public readonly rejectedOperation?: ManagementRequest['operation'],
   ) {
     super(code)
     this.name = 'EchoFlowApiError'
@@ -349,7 +360,7 @@ export class EchoFlowApiService {
       if (status === 401 || status === 403) throw sessionFailure(status, text)
       if (status < 200 || status >= 300) {
         if (status === 503) {
-          const message = parseUpstreamMessage(text)
+          const { message } = parseUpstreamFailure(text)
           throw new EchoFlowApiError('service_unavailable', status, safeGatewayDetail(message, credential))
         }
         throw failureFromUpstream(status, text, credential)
@@ -375,7 +386,7 @@ export class EchoFlowApiService {
     if (response.status === 401 || response.status === 403) throw sessionFailure(response.status, text)
     if (!response.ok) {
       if (response.status === 503) {
-        const message = parseUpstreamMessage(text)
+        const { message } = parseUpstreamFailure(text)
         throw new EchoFlowApiError('service_unavailable', response.status, safeGatewayDetail(message, credential))
       }
       throw failureFromUpstream(response.status, text, credential)
@@ -568,7 +579,7 @@ export class EchoFlowApiService {
     let response: unknown
     try {
       response = await this.fetchManagementApi(endpoint === 'dedicated' ? '/api/v1/keys' : '/api/token/', credential, endpoint, {
-        method: 'POST', body: JSON.stringify(body),
+        method: 'POST', body: JSON.stringify(body), operation: 'create_token',
       })
     } catch (error) {
       if (!(error instanceof EchoFlowApiError)) throw error
@@ -578,9 +589,11 @@ export class EchoFlowApiService {
     }
     version.throwIfAborted()
     if (!response || typeof response !== 'object' || Array.isArray(response)) throw uncertainCreate()
-    const created: { success?: boolean; code?: unknown; message?: unknown; data?: unknown } = response
+    const created: GatewayEnvelope = response
     const refusal = gatewayRefusal(created)
-    if (refusal) throw gatewayError(refusal, credential)
+    if (refusal) {
+      throw gatewayError(refusal, credential, hasNoWriteResult(created) ? 'create_token' : undefined)
+    }
     // The gateway hands the key out once, right here; its token list never
     // repeats it, so this is the only chance to keep it.
     const data = created.data
@@ -1351,7 +1364,7 @@ export class EchoFlowApiService {
     pathname: string,
     credential: EchoFlowCredential,
     endpoint: EchoFlowEndpoint = 'main',
-    init: { method?: string; body?: string; headers?: Record<string, string> } = {},
+    init: ManagementRequest = {},
     timeoutMs = SESSION_TIMEOUT_MS,
   ): Promise<T> {
     const baseUrl = this.getBaseUrl(endpoint)
@@ -1388,7 +1401,9 @@ export class EchoFlowApiService {
           : {}),
       }).catch(() => { throw new EchoFlowApiError('service_unavailable') })
 
-      if (!response.ok) throw failureFromUpstream(response.status, await response.text().catch(() => ''), credential)
+      if (!response.ok) {
+        throw failureFromUpstream(response.status, await response.text().catch(() => ''), credential, init.operation)
+      }
 
       return await response.json().catch(() => { throw new EchoFlowApiError('invalid_response', response.status) }) as T
     } catch (error) {
@@ -1425,7 +1440,7 @@ async function fetchThroughSiteBridge<T>(
   bridge: { url: string; token: string },
   url: string,
   credential: EchoFlowCredential,
-  init: { method?: string; body?: string; headers?: Record<string, string> },
+  init: ManagementRequest,
 ): Promise<T> {
   const target = new URL(url)
   const response = await fetch(`${bridge.url}/fetch`, {
@@ -1456,7 +1471,7 @@ async function fetchThroughSiteBridge<T>(
   // The gateway's answer travels as a string; keep its status so a refused
   // sign-in still reports the reason the gateway gave.
   if (status < 200 || status >= 300) {
-    throw failureFromUpstream(status, text, credential)
+    throw failureFromUpstream(status, text, credential, init.operation)
   }
   try {
     return JSON.parse(text) as T
@@ -1465,13 +1480,17 @@ async function fetchThroughSiteBridge<T>(
   }
 }
 
-function failureFromUpstream(status: number, text: string, credential: EchoFlowCredential): EchoFlowApiError {
-  const message = parseUpstreamMessage(text)
+function failureFromUpstream(
+  status: number, text: string, credential: EchoFlowCredential, operation?: ManagementRequest['operation'],
+): EchoFlowApiError {
+  const { message, body } = parseUpstreamFailure(text)
   const detail = safeGatewayDetail(message, credential)
   const code = status === 401 || (status === 403 && isAuthFailure(message)) ? 'token_invalid'
     : status === 0 || status === 403 || status === 408 || status === 425 || status === 429 || status >= 500 ? 'service_unavailable'
     : 'invalid_response'
-  return new EchoFlowApiError(code, status, detail)
+  const rejected = operation && (status === 400 || status === 422) &&
+    body && gatewayRefusal(body) && hasNoWriteResult(body)
+  return new EchoFlowApiError(code, status, detail, rejected ? operation : undefined)
 }
 
 function sessionHeaders(
@@ -1509,18 +1528,19 @@ function safeGatewayDetail(message: unknown, credential: EchoFlowCredential): st
   return secrets.some(secret => secret && message.includes(secret)) ? undefined : message.trim() || undefined
 }
 
-function parseUpstreamMessage(text: string): string | undefined {
+function parseUpstreamFailure(text: string): { message?: string; body?: GatewayEnvelope } {
   try {
-    const body = JSON.parse(text) as { message?: unknown; error?: { message?: unknown } | unknown }
+    const body: unknown = JSON.parse(text)
+    if (!isPlainRecord(body)) return {}
     // Two envelopes on this gateway: management calls answer
     // `{success, message}`, OpenAI-compatible ones answer
     // `{error: {message, type}}`. Both carry the reason; neither is optional.
     const message = typeof body.error === 'object' && body.error !== null && 'message' in body.error
       ? body.error.message
       : body.message
-    return typeof message === 'string' ? message : undefined
+    return { message: typeof message === 'string' ? message : undefined, body }
   } catch {
-    return undefined
+    return {}
   }
 }
 
@@ -1689,12 +1709,22 @@ function normalizeToken(value: unknown): EchoFlowTokenOption | null {
   }
 }
 
-function gatewayError(message: string, credential: EchoFlowCredential) {
-  return new EchoFlowApiError(isAuthFailure(message) ? 'token_invalid' : 'invalid_response', undefined, safeGatewayDetail(message, credential))
+function gatewayError(message: string, credential: EchoFlowCredential, rejectedOperation?: ManagementRequest['operation']) {
+  return new EchoFlowApiError(
+    isAuthFailure(message) ? 'token_invalid' : 'invalid_response',
+    undefined,
+    safeGatewayDetail(message, credential),
+    rejectedOperation,
+  )
+}
+
+// A conflicting success flag or returned token data makes a refusal ambiguous.
+function hasNoWriteResult(body: GatewayEnvelope) {
+  return body.success !== true && body.data == null
 }
 
 /** A rejected create carries the gateway's own reason; keep it for the UI. */
-function gatewayRefusal(body: { success?: boolean; code?: unknown; message?: unknown }): string | undefined {
+function gatewayRefusal(body: GatewayEnvelope): string | undefined {
   const refused = body.success === false || (typeof body.code === 'number' && body.code !== 0)
   if (!refused) return undefined
   // A refusal with no reason is still a refusal: callers decide on the string,
