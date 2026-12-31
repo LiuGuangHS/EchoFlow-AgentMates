@@ -51,6 +51,7 @@ internal fun scheduledDutyResultTag(
 /** Under the DutyStore lock. Persist bounded fingerprints, never session IDs or notification content. */
 internal class DutyRunReceipts {
   private val posted = mutableMapOf<String, LinkedHashSet<String>>()
+  private val pending = mutableMapOf<String, String>()
   private val limit = 64
   private val fingerprint = Regex("[a-f0-9]{64}")
 
@@ -77,14 +78,24 @@ internal class DutyRunReceipts {
     recent.remove(id)
     recent.add(id)
     if (recent.size > limit) recent.remove(recent.first())
-    return recent.joinToString(",")
+    val saved = recent.joinToString(",")
+    pending[hostId] = saved
+    return saved
+  }
+
+  fun flush(hostId: String, persist: (String) -> Unit) {
+    val saved = pending[hostId] ?: return
+    persist(saved)
+    pending.remove(hostId)
   }
 
   fun forget(hostId: String) {
     posted.remove(hostId)
+    pending.remove(hostId)
   }
 
   fun retain(hostIds: Set<String>) {
     posted.keys.retainAll(hostIds)
+    pending.keys.retainAll(hostIds)
   }
 }

@@ -297,6 +297,12 @@ class DutyService : Service() {
   }
 
   private fun post(host: DutyHost, item: JSONObject) {
+    fun flushReceipts() = postedRuns.flush(host.hostId) { saved ->
+      DutyStore.keepPostedRuns(this, host.hostId, saved)
+    }
+    // A prior notify may have succeeded before storage failed. Retry the write
+    // before any early return can acknowledge a dismissed or disabled alert.
+    flushReceipts()
     val manager = NotificationManagerCompat.from(this)
     if (!manager.areNotificationsEnabled()) return
     val data = item.optJSONObject("data") ?: JSONObject()
@@ -355,11 +361,11 @@ class DutyService : Service() {
     val tag = runTag ?: "agentmates:${host.hostId}:${sessionId ?: "test"}"
     try {
       manager.notify(tag, 1, builder.build())
-      if (runTag != null) {
-        val saved = postedRuns.record(host.hostId, runTag)
-        DutyStore.keepPostedRuns(this, host.hostId, saved)
-      }
-    } catch (_: SecurityException) {}
+    } catch (_: SecurityException) { return }
+    if (runTag != null) {
+      postedRuns.record(host.hostId, runTag)
+      flushReceipts()
+    }
   }
 
   private fun enc(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")

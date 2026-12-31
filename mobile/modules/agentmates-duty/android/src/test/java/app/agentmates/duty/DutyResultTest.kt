@@ -79,6 +79,15 @@ fun main() {
   check(receipts.canPost("desk", firstTag) { error("first delivery must not inspect the tray") })
   val saved = receipts.record("desk", firstTag)
   check(!saved.contains(firstTag) && !saved.contains("desk") && !saved.contains("chat"))
+  // A failed preference commit can be retried after the user dismissed the result.
+  var persisted: String? = null
+  val denied = SecurityException("storage denied")
+  check(runCatching { receipts.flush("desk") { throw denied } }.exceptionOrNull() === denied)
+  check(!canPost(firstTag))
+  receipts.flush("other") { error("a different host cannot inherit a pending receipt") }
+  receipts.flush("desk") { persisted = it }
+  check(persisted == saved)
+  receipts.flush("desk") { error("a successful write is final") }
   // A result was dismissed after notify(), and the service died before sending its next ACK.
   val restarted = DutyRunReceipts()
   restarted.restore("desk", saved)
@@ -101,8 +110,11 @@ fun main() {
   val other = checkNotNull(tag(first + ("hostId" to "other"), host = "other"))
   receipts.record("other", other)
   receipts.retain(setOf("desk"))
+  receipts.flush("other") { error("removed pairing") }
   check(receipts.canPost("other", other) { false } && !canPost(firstTag))
+  receipts.record("desk", firstTag)
   receipts.forget("desk")
+  receipts.flush("desk") { error("replaced pairing") }
   check(canPost(firstTag))
   repeat(65) { receipts.record("desk", "tag-$it") }
   check(canPost("tag-0") && !canPost("tag-1") && !canPost("tag-64"))

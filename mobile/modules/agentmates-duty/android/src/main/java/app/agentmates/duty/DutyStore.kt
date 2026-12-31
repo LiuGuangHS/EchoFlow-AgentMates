@@ -70,8 +70,14 @@ internal object DutyStore {
     preferences(context).all[RUN_RECEIPTS + id] as? String
 
   fun keepPostedRuns(context: Context, id: String, saved: String) {
-    // A pull acknowledges only after the receipt survives service restart.
-    check(preferences(context).edit().putString(RUN_RECEIPTS + id, saved).commit())
+    val prefs = preferences(context)
+    val key = RUN_RECEIPTS + id
+    val original = prefs.getString(key, null)
+    if (!prefs.edit().putString(key, saved).commit()) {
+      // A failed commit still updates the cache. Force a real write on retry.
+      prefs.edit().putString(key, original).apply()
+      error("Could not persist duty receipts")
+    }
   }
 
   @Synchronized
