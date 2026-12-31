@@ -1381,7 +1381,9 @@ export function teamRuntimeView(plan: TeamPlanRecord) {
   const current = runtimeControl(team)
   const workers = controlledWorkers(plan)
   if (!workers.length) return undefined
-  const active = controlOperations.has(plan.incarnationId)
+  // A failed start can reach disk before applyTeamControl can accept another action.
+  const restarting = workers.some(({ worker }) => worker.starting)
+  const active = restarting || controlOperations.has(plan.incarnationId)
   const members = workers.flatMap(({ worker }) => {
     const raw = team.members.find(item => matchesWorker(worker, item))
     if (!raw) return []
@@ -1393,11 +1395,11 @@ export function teamRuntimeView(plan: TeamPlanRecord) {
     return [{
       id: worker.member.id, sessionId: worker.sessionId, name: worker.member.name,
       runtime: worker.member.runtime, state, requestIds,
-      selectable: !live && !entry.mailDelivery && (state === 'start_failed' || state === 'paused'),
+      selectable: !restarting && !live && !entry.mailDelivery && (state === 'start_failed' || state === 'paused'),
       startedAt: entry.startedAt, finishedAt: entry.finishedAt,
     }]
   })
-  const state = current?.state ?? 'running'
+  const state = restarting ? 'resuming' : current?.state ?? 'running'
   const needsReview = state === 'running' && members.some(member => member.selectable || member.state === 'unknown')
   const interrupted = !active && (state === 'pausing' || state === 'resuming')
   return {

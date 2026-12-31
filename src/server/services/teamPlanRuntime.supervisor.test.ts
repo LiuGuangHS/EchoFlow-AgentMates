@@ -763,6 +763,8 @@ test('interrupted end retries physical cleanup after the terminal receipt with t
 
 test('pause and cold recovery only restart a selected pre-delivery failure, keeping approvals and completed tasks frozen', async () => {
   const runtime = await import('./teamPlanRuntime.js')
+  const locks = await import('../../utils/lockfile.js')
+  const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
   const { readUnreadMessages, readMailboxHistory } = await import('../../utils/teammateMailbox.js')
   const { listTasks, updateTask, getCanonicalTeamTaskListId } = await import('../../utils/tasks.js')
   const h = await startHarness(['done', 'review', 'reader'])
@@ -778,8 +780,25 @@ test('pause and cold recovery only restart a selected pre-delivery failure, keep
     expect(h.service.getPendingPermissionRequests(h.parentId)).toMatchObject([{ requestId: 'approval-1' }])
     await h.service.stopSessionAndWait(h.memberIds.reader!)
     process.env.FIXTURE_EXIT_ON_SET_MODEL = 'reader'
-    await messageMember(h, 'reader', 'user', 'Unsent instruction')
-    await h.waitFor(async () => !!(await h.teamMember('reader'))?.lastError?.includes('Restart failed'), 'failed startup')
+    // The roster is visible before the restart finishes releasing its write lock.
+    const release = Promise.withResolvers<void>()
+    const replace = locks.replaceLockedFile
+    const writing = spyOn(locks, 'replaceLockedFile').mockImplementation(async (path, content) => {
+      await replace(path, content)
+      if (path === getTeamFilePath(h.teamName) && content.includes('Restart failed:')) await release.promise
+    })
+    try {
+      await messageMember(h, 'reader', 'user', 'Unsent instruction')
+      await h.waitFor(async () => !!(await h.teamMember('reader'))?.lastError?.includes('Restart failed'), 'failed startup')
+      const during = requireControl(await planRequest(h))
+      expect(during.state).toBe('resuming')
+      expect(during.members.find(member => member.id === 'reader')?.selectable).toBe(false)
+    } finally {
+      release.resolve()
+      writing.mockRestore()
+    }
+    await h.waitFor(async () => requireControl(await planRequest(h)).members.some(member =>
+      member.id === 'reader' && member.state === 'start_failed' && member.selectable), 'restart settled')
     const [unsent] = await readUnreadMessages('reader', h.teamName)
     if (!unsent?.id) throw new Error('Expected the queued instruction with its mailbox ID')
     expect(unsent).toMatchObject({ from: 'user', text: 'Unsent instruction' })
