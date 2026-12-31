@@ -90,6 +90,8 @@ export function ConsoleOAuthFlow({
   // copy the code from the browser and paste it in the terminal
   const [showPastePrompt, setShowPastePrompt] = useState(false);
   const [urlCopied, setUrlCopied] = useState(false);
+  const activeLogin = useRef<symbol | null>(null)
+  const activeCopy = useRef<symbol | null>(null)
   const textInputColumns = useTerminalSize().columns - PASTE_HERE_MSG.length - 1;
 
   // Log forced login method on mount
@@ -133,7 +135,9 @@ export function ConsoleOAuthFlow({
   // Handle Enter to retry on error state
   useKeybinding('confirm:yes', () => {
     if (oauthStatus.state === 'error' && oauthStatus.toRetry) {
-      setPastedCode('');
+      setPastedCode('')
+      setCursorOffset(0)
+      setUrlCopied(false)
       setOAuthStatus({
         state: 'about_to_retry',
         nextState: oauthStatus.toRetry
@@ -143,16 +147,36 @@ export function ConsoleOAuthFlow({
     context: 'Confirmation',
     isActive: oauthStatus.state === 'error' && !!oauthStatus.toRetry
   });
+
+  // Leaving the prompt invalidates its timers and any unfinished clipboard write.
+  useEffect(() => {
+    if (oauthStatus.state !== 'waiting_for_login') return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (!showPastePrompt) timer = setTimeout(setShowPastePrompt, 3000, true)
+    else if (urlCopied) timer = setTimeout(setUrlCopied, 2000, false)
+    return () => {
+      clearTimeout(timer)
+      activeCopy.current = null
+    }
+  }, [oauthStatus, showPastePrompt, urlCopied])
+
   useEffect(() => {
     if (pastedCode === 'c' && oauthStatus.state === 'waiting_for_login' && showPastePrompt && !urlCopied) {
-      void setClipboard(oauthStatus.url).then(raw => {
-        if (raw) process.stdout.write(raw);
-        setUrlCopied(true);
-        setTimeout(setUrlCopied, 2000, false);
-      });
-      setPastedCode('');
+      const copy = Symbol()
+      activeCopy.current = copy
+      void setClipboard(oauthStatus.url)
+        .then(raw => {
+          if (activeCopy.current !== copy) return
+          if (raw) process.stdout.write(raw)
+          setUrlCopied(true)
+        })
+        .catch(error => {
+          if (activeCopy.current === copy) logError(error)
+        })
+      setPastedCode('')
+      setCursorOffset(0)
     }
-  }, [pastedCode, oauthStatus, showPastePrompt, urlCopied]);
+  }, [pastedCode, oauthStatus, showPastePrompt, urlCopied])
   async function handleSubmitCode(value: string, url: string) {
     try {
       // Expecting format "authorizationCode#state" from the authorization callback URL
@@ -187,17 +211,22 @@ export function ConsoleOAuthFlow({
       });
     }
   }
-  const startOAuth = useCallback(async () => {
+
+  const startOAuth = useCallback(async (attempt: symbol) => {
+    // The listener can finish before installation reaches its write checkpoints.
+    const assertCurrentLogin = () => {
+      if (activeLogin.current !== attempt) throw new Error('OAuth sign-in was cancelled')
+    }
     try {
+      assertCurrentLogin()
       logEvent('tengu_oauth_flow_start', {
         loginWithClaudeAi
       });
-      const result = await oauthService.startOAuthFlow(async url_0 => {
-        setOAuthStatus({
-          state: 'waiting_for_login',
-          url: url_0
-        });
-        setTimeout(setShowPastePrompt, 3000, true);
+      let waitingForCode = true
+      const result = await oauthService.startOAuthFlow(async url => {
+        if (!waitingForCode || activeLogin.current !== attempt) return
+        setShowPastePrompt(false)
+        setOAuthStatus({ state: 'waiting_for_login', url })
       }, {
         loginWithClaudeAi,
         inferenceOnly: mode === 'setup-token',
@@ -205,6 +234,7 @@ export function ConsoleOAuthFlow({
         // 1 year for setup-token
         orgUUID
       }).catch(err_1 => {
+        assertCurrentLogin()
         const isTokenExchangeError = err_1.message.includes('Token exchange failed');
         // Enterprise TLS proxies (Zscaler et al.) intercept the token
         // exchange POST and cause cryptic SSL errors. Surface an
@@ -225,6 +255,8 @@ export function ConsoleOAuthFlow({
         });
         throw err_1;
       });
+      waitingForCode = false
+      assertCurrentLogin()
       if (mode === 'setup-token') {
         // For setup-token mode, return the OAuth access token directly (it can be used as an API key)
         // Don't save to keychain - the token is displayed for manual use with CLAUDE_CODE_OAUTH_TOKEN
@@ -233,8 +265,10 @@ export function ConsoleOAuthFlow({
           token: result.accessToken
         });
       } else {
-        await installOAuthTokens(result);
-        const orgResult = await validateForceLoginOrg();
+        await installOAuthTokens(result, assertCurrentLogin)
+        assertCurrentLogin()
+        const orgResult = await validateForceLoginOrg()
+        assertCurrentLogin()
         if (!orgResult.valid) {
           throw new Error(orgResult.message);
         }
@@ -247,6 +281,7 @@ export function ConsoleOAuthFlow({
         }, terminal);
       }
     } catch (err_0) {
+      if (activeLogin.current !== attempt) return
       const errorMessage = (err_0 as Error).message;
       const sslHint = getSSLErrorHint(err_0);
       setOAuthStatus({
@@ -260,18 +295,17 @@ export function ConsoleOAuthFlow({
         error: errorMessage as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         ssl_error: sslHint !== null
       });
+    } finally {
+      if (activeLogin.current === attempt) activeLogin.current = null
     }
-  }, [oauthService, setShowPastePrompt, loginWithClaudeAi, mode, orgUUID]);
-  const pendingOAuthStartRef = useRef(false);
+  }, [oauthService, loginWithClaudeAi, mode, orgUUID, terminal])
+
   useEffect(() => {
-    if (oauthStatus.state === 'ready_to_start' && !pendingOAuthStartRef.current) {
-      pendingOAuthStartRef.current = true;
-      process.nextTick((startOAuth_0: () => Promise<void>, pendingOAuthStartRef_0: React.MutableRefObject<boolean>) => {
-        void startOAuth_0();
-        pendingOAuthStartRef_0.current = false;
-      }, startOAuth, pendingOAuthStartRef);
-    }
-  }, [oauthStatus.state, startOAuth]);
+    if (oauthStatus.state !== 'ready_to_start' || activeLogin.current) return
+    const attempt = Symbol()
+    activeLogin.current = attempt
+    process.nextTick(() => void startOAuth(attempt))
+  }, [oauthStatus.state, startOAuth])
 
   // Auto-exit for setup-token mode
   useEffect(() => {
@@ -291,7 +325,8 @@ export function ConsoleOAuthFlow({
   // Cleanup OAuth service when component unmounts
   useEffect(() => {
     return () => {
-      oauthService.cleanup();
+      activeLogin.current = null
+      oauthService.cleanup()
     };
   }, [oauthService]);
   return <Box flexDirection="column" gap={1}>
