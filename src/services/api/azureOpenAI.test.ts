@@ -686,3 +686,144 @@ test("parseAzureOpenAIResponse prefers reported zero counts over legacy counts",
   expect(result.content).toEqual([])
   expect(result.stopReason).toBe("end_turn")
 })
+
+const lookup = { type: "function_call", call_id: "call_1", name: "Lookup", arguments: '{"id":34}' }
+
+test("requestAzureOpenAI keeps text and cache usage but discards token-limited calls", async () => {
+  const { request, restore } = mockAzureEndpoint()
+  try {
+    request.mockResolvedValueOnce(Response.json({
+      id: "resp_partial",
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [
+        { type: "message", content: [{ type: "output_text", text: "partial" }] },
+        lookup,
+        { type: "tool_call", id: "legacy", function: { name: "Lookup", arguments: '{"id":' } },
+      ],
+      usage: { input_tokens: 18, input_tokens_details: { cached_tokens: 5 }, output_tokens: 7 },
+    }))
+    expect(await requestAzureOpenAI({ ...azureOptions(), tools: [] })).toEqual({
+      responseId: "resp_partial",
+      stopReason: "max_tokens",
+      content: [{ type: "text", text: "partial", citations: null }],
+      usage: { ...EMPTY_USAGE, input_tokens: 13, cache_read_input_tokens: 5, output_tokens: 7 },
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally {
+    restore()
+  }
+})
+
+test.each(["failed", "cancelled", "in_progress"])("parseAzureOpenAIResponse rejects %s output before collecting calls", status => {
+  expect(() => parseAzureOpenAIResponse({ status, output: [lookup] })).toThrow(status)
+})
+
+test("parseAzureOpenAIResponse distinguishes content filtering and completed refusals from token limits", () => {
+  expect(() => parseAzureOpenAIResponse({
+    status: "incomplete",
+    incomplete_details: { reason: "content_filter" },
+    output: [lookup],
+  })).toThrow("content_filter")
+  const result = parseAzureOpenAIResponse({
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "refusal", refusal: "declined" }] }],
+  })
+  expect(result.stopReason).toBe("end_turn")
+  expect(result.content).toEqual([{ type: "text", text: "declined", citations: null }])
+})
+
+test("parseAzureOpenAIResponse never turns unfinished or broken calls into executable empty inputs", () => {
+  const raw = '{"id":'
+  expect(() => parseAzureOpenAIResponse({
+    status: "completed", output: [{ ...lookup, status: "incomplete" }],
+  })).toThrow("incomplete")
+  expect(() => parseAzureOpenAIResponse({
+    status: "completed", output: [{ ...lookup, arguments: null }],
+  })).toThrow("tool arguments")
+  const result = parseAzureOpenAIResponse({ status: "completed", output: [{ ...lookup, arguments: raw }] })
+  expect(result.stopReason).toBe("tool_use")
+  expect(result.content).toEqual([{
+    type: "tool_use", id: "call_1", name: "Lookup",
+    input: { __unparsedToolInput: { raw, len: raw.length } },
+  }])
+})
+
+test("parseAzureOpenAIResponse requires a complete function identity and arguments while accepting legacy no-arg tools", () => {
+  const completed = (call: Partial<typeof lookup>) =>
+    parseAzureOpenAIResponse({ status: "completed", output: [{ ...lookup, ...call }] })
+  expect(() => completed({ name: undefined })).toThrow("name")
+  expect(() => completed({ call_id: " " })).toThrow("missing call_id")
+  expect(() => completed({ arguments: undefined })).toThrow("tool arguments")
+  const legacy = parseAzureOpenAIResponse({
+    output: [{ type: "tool_call", id: "legacy", function: { name: "Ping" } }],
+  })
+  expect(legacy.content).toEqual([{ type: "tool_use", id: "legacy", name: "Ping", input: {} }])
+})
+
+test.each([200, 429])("requestAzureOpenAI rejects errors on HTTP %i and redacts echoed credentials", async status => {
+  const { request, restore } = mockAzureEndpoint()
+  try {
+    const error = { code: "insufficient_quota", message: "quota offline-fixture-key token=fixture-token" }
+    const body = status === 200 ? { status: "completed", error, output: [lookup] } : { error }
+    request.mockResolvedValueOnce(Response.json(body, { status }))
+    const message = "quota [REDACTED] token=[REDACTED]"
+    await expect(requestAzureOpenAI({ ...azureOptions(), tools: [] })).rejects.toMatchObject(
+      status === 200
+        ? { message, type: "invalid_request_error" }
+        : { message: `Azure OpenAI request failed (429): ${JSON.stringify({ error: { ...error, message } })}` },
+    )
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally {
+    restore()
+  }
+})
+
+test("requestAzureOpenAI redacts transport and body failures while retaining the error class and code", async () => {
+  const { request, restore } = mockAzureEndpoint()
+  try {
+    const detail = "connection reset offline-fixture-key token=fixture-token"
+    const network = Object.assign(new TypeError(detail), { code: "ECONNRESET" })
+    request.mockRejectedValueOnce(network)
+    const failure = await requestAzureOpenAI({ ...azureOptions(), tools: [] }).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(TypeError)
+    expect(failure).toMatchObject({ message: "connection reset [REDACTED] token=[REDACTED]", code: "ECONNRESET" })
+    expect(failure).not.toHaveProperty("stack", expect.stringContaining("offline-fixture-key"))
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.error(new Error(detail)) },
+    })
+    request.mockResolvedValueOnce(new Response(stream))
+    await expect(requestAzureOpenAI({ ...azureOptions(), tools: [] })).rejects.toThrow(
+      "connection reset [REDACTED] token=[REDACTED]",
+    )
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    restore()
+  }
+})
+
+test("requestAzureOpenAI preserves abort identity and discards a response that arrives after cancellation", async () => {
+  const { request, restore } = mockAzureEndpoint()
+  try {
+    const abort = new DOMException("user stopped", "AbortError")
+    request.mockRejectedValueOnce(abort)
+    await expect(requestAzureOpenAI({ ...azureOptions(), tools: [] })).rejects.toBe(abort)
+
+    const controller = new AbortController()
+    const reason = new Error("session closed")
+    const stream = new ReadableStream<Uint8Array>({
+      pull(body) {
+        controller.abort(reason)
+        body.enqueue(new TextEncoder().encode(JSON.stringify({ status: "completed", output: [lookup] })))
+        body.close()
+      },
+    }, { highWaterMark: 0 })
+    request.mockResolvedValueOnce(new Response(stream))
+    await expect(requestAzureOpenAI({ ...azureOptions(), tools: [], signal: controller.signal })).rejects.toBe(reason)
+    expect(request.mock.calls[1]?.[1]?.signal).toBe(controller.signal)
+    expect(request).toHaveBeenCalledTimes(2)
+  } finally {
+    restore()
+  }
+})

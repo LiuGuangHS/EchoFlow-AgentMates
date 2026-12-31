@@ -270,6 +270,37 @@ describe('cloud requests through the saved-provider proxy', () => {
   })
 
   for (const format of ['gemini', 'google_vertex']) {
+    test(format + ' excludes truncated calls and signatures while preserving surrounding text and usage', async () => {
+      const body = {
+        candidates: [{
+          finishReason: 'MAX_TOKENS',
+          content: { parts: [
+            { text: 'before' },
+            { functionCall: { name: 'Lookup', args: { id: 34 } }, thoughtSignature: 'call-signature' },
+            { functionCall: { name: 'Lookup', args: '{"id":' } },
+            { text: 'after' },
+          ] },
+        }],
+        usageMetadata: geminiReply.usageMetadata,
+      }
+      const usage = { input_tokens: 24, cache_read_input_tokens: 9, output_tokens: 8 }
+      respond = () => Response.json(body)
+      const plain = await request(format, 'https://gateway.invalid')
+      expect(await plain.json()).toMatchObject({
+        stop_reason: 'max_tokens', usage,
+        content: [{ type: 'text', text: 'before' }, { type: 'text', text: 'after' }],
+      })
+      respond = () => sse(body)
+      const output = await events(await request(format, 'https://gateway.invalid', { stream: true }))
+      expect(output.filter(event => event.content_block).map(event => [event.index, event.content_block.type]))
+        .toEqual([[0, 'text'], [1, 'text']])
+      expect(output.filter(event => event.type === 'content_block_delta').map(event => event.delta))
+        .toEqual([{ type: 'text_delta', text: 'before' }, { type: 'text_delta', text: 'after' }])
+      expect(output.at(-2)).toMatchObject({ delta: { stop_reason: 'max_tokens' }, usage })
+      expect(output.at(-1)?.type).toBe('message_stop')
+      expect(calls).toHaveLength(2)
+    })
+
     test(format + ' streams tool calls and cache-aware usage with a single credential', async () => {
       respond = () => sse(geminiReply)
       const vertex = format === 'google_vertex'

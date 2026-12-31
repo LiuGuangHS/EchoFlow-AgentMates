@@ -3,20 +3,24 @@ import type { Tools, ToolPermissionContext } from 'src/Tool.js'
 import { toolMatchesName } from 'src/Tool.js'
 import { TOOL_SEARCH_TOOL_NAME } from 'src/tools/ToolSearchTool/prompt.js'
 import { getUserAgent } from 'src/utils/http.js'
-import { safeParseJSON } from 'src/utils/json.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import { isAbortError } from 'src/utils/errors.js'
 import { getProxyFetchOptions } from 'src/utils/proxy.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { toolToAPISchema } from 'src/utils/api.js'
 import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { Message } from 'src/types/message.js'
+import { parseResponsesToolArguments, responsesTerminalStop } from '../../server/proxy/transform/openaiResponsesTerminal.js'
+import type { OpenAICompatibleUsage } from '../../server/proxy/transform/types.js'
+import { openaiUsageToAnthropic } from '../../server/proxy/transform/usage.js'
 import { normalizeUsage } from './emptyUsage.js'
+import { extractConnectionErrorDetails, sanitizeRetryDiagnosticText } from './errorUtils.js'
 
 const DEFAULT_API_VERSION = '2025-04-01-preview'
 
 function requireAssociationId(id: string | undefined, field: string): string {
-  if (!id) throw new Error(`${field} missing call_id`)
+  if (typeof id !== 'string' || !id.trim()) throw new Error(`${field} missing call_id`)
   return id
 }
 
@@ -40,14 +44,15 @@ type OpenAIInputItem =
 
 type OpenAIResponseOutputItem = {
   type?: string
+  status?: string
   role?: string
   id?: string
   call_id?: string
   tool_call_id?: string
   name?: string
-  arguments?: string
-  function?: { name?: string; arguments?: string }
-  content?: Array<{ type?: string; text?: string }>
+  arguments?: unknown
+  function?: { name?: string; arguments?: unknown }
+  content?: Array<{ type?: string; text?: string; refusal?: string }>
   output?: string
 }
 
@@ -56,12 +61,9 @@ type OpenAIResponse = {
   output?: OpenAIResponseOutputItem[]
   output_text?: string
   status?: string
-  usage?: {
-    input_tokens?: number
-    output_tokens?: number
-    prompt_tokens?: number
-    completion_tokens?: number
-  }
+  error?: unknown
+  incomplete_details?: { reason?: string } | null
+  usage?: OpenAICompatibleUsage
 }
 
 export function resolveAzureOpenAIEndpoint(): string {
@@ -438,7 +440,7 @@ export function buildAzureOpenAIInput(
   return inputs
 }
 
-function mapOutputItemToBlocks(item: OpenAIResponseOutputItem): BetaContentBlock[] {
+function mapOutputItemToBlocks(item: OpenAIResponseOutputItem, legacyResponse: boolean): BetaContentBlock[] {
   const blocks: BetaContentBlock[] = []
   if (!item) return blocks
 
@@ -448,26 +450,31 @@ function mapOutputItemToBlocks(item: OpenAIResponseOutputItem): BetaContentBlock
       if (content.type === 'output_text' || content.type === 'text') {
         const text = content.text ?? ''
         blocks.push({ type: 'text', text, citations: null })
+      } else if (content.type === 'refusal') {
+        blocks.push({ type: 'text', text: content.refusal || '[Refusal]', citations: null })
       }
     }
   }
 
   if (item.type === 'tool_call' || item.type === 'function_call') {
-    const name = item.name ?? item.function?.name
-    if (name) {
-      const rawArgs = item.arguments ?? item.function?.arguments ?? '{}'
-      const parsed =
-        typeof rawArgs === 'string' ? safeParseJSON(rawArgs) : rawArgs
-      blocks.push({
-        type: 'tool_use',
-        id: requireAssociationId(
-          item.call_id ?? item.tool_call_id ?? (item.type === 'tool_call' ? item.id : undefined),
-          'function_call',
-        ),
-        name,
-        input: parsed ?? {},
-      })
+    if (item.status !== undefined && item.status !== 'completed') {
+      throw new Error(`Azure OpenAI function call was ${item.status}`)
     }
+    const name = item.name ?? item.function?.name
+    if (typeof name !== 'string' || !name.trim()) {
+      throw new Error('Azure OpenAI function call missing name')
+    }
+    const { arguments: rawArgs = item.function?.arguments } = item
+    const legacy = item.type === 'tool_call' || (legacyResponse && item.status === undefined)
+    blocks.push({
+      type: 'tool_use',
+      id: requireAssociationId(
+        item.call_id ?? item.tool_call_id ?? (item.type === 'tool_call' ? item.id : undefined),
+        'function_call',
+      ),
+      name,
+      input: legacy && rawArgs === undefined ? {} : parseResponsesToolArguments(rawArgs),
+    })
   }
 
   return blocks
@@ -479,11 +486,18 @@ export function parseAzureOpenAIResponse(response: OpenAIResponse): {
   responseId?: string
   stopReason: 'end_turn' | 'tool_use' | 'max_tokens'
 } {
+  // Legacy Azure replies can omit the status or the reason for a token limit.
+  const terminal = responsesTerminalStop({
+    status: 'completed',
+    ...response,
+    incomplete_details: response.incomplete_details ?? { reason: 'max_output_tokens' },
+  })
   const contentBlocks: BetaContentBlock[] = []
 
   if (Array.isArray(response.output)) {
     for (const item of response.output) {
-      contentBlocks.push(...mapOutputItemToBlocks(item))
+      if (terminal === 'max_tokens' && item?.type !== 'message') continue
+      contentBlocks.push(...mapOutputItemToBlocks(item, response.status === undefined))
     }
   }
 
@@ -491,13 +505,10 @@ export function parseAzureOpenAIResponse(response: OpenAIResponse): {
     contentBlocks.push({ type: 'text', text: response.output_text, citations: null })
   }
 
-  const usage = normalizeUsage({
-    input_tokens: response.usage?.input_tokens ?? response.usage?.prompt_tokens,
-    output_tokens: response.usage?.output_tokens ?? response.usage?.completion_tokens,
-  })
+  const usage = normalizeUsage(openaiUsageToAnthropic(response.usage))
 
   const stopReason =
-    response.status === 'incomplete'
+    terminal === 'max_tokens'
       ? 'max_tokens'
       : contentBlocks.some(block => block.type === 'tool_use')
         ? 'tool_use'
@@ -557,27 +568,46 @@ export async function requestAzureOpenAI(params: {
     body.temperature = params.temperature
   }
 
+  const redact = (detail: string) => {
+    const key = headers['api-key']
+    return sanitizeRetryDiagnosticText(key ? detail.replaceAll(key, '[REDACTED]') : detail)
+  }
   logForDebugging(
-    `[AzureOpenAI] POST ${endpoint} model=${deployment} tools=${tools.length}`,
+    `[AzureOpenAI] POST ${redact(endpoint)} model=${deployment} tools=${tools.length}`,
   )
 
-  const fetchOptions = getProxyFetchOptions()
-  // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: params.signal,
-    ...fetchOptions,
-  })
+  try {
+    params.signal.throwIfAborted()
+    const fetchOptions = getProxyFetchOptions()
+    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: params.signal,
+      ...fetchOptions,
+    })
+    if (!response.ok) {
+      throw new Error(`Azure OpenAI request failed (${response.status}): ${await response.text()}`)
+    }
 
-  if (!response.ok) {
-    const errorBody = await response.text()
-    throw new Error(
-      `Azure OpenAI request failed (${response.status}): ${errorBody}`,
-    )
+    const data = (await response.json()) as OpenAIResponse
+    params.signal.throwIfAborted()
+    return parseAzureOpenAIResponse(data)
+  } catch (error) {
+    if (isAbortError(error) || (params.signal.aborted && error === params.signal.reason)) throw error
+    if (!(error instanceof Error)) throw new Error(redact(String(error)))
+    const message = redact(error.message)
+    if (message === error.message && !error.cause) throw error
+
+    // An existing stack or transport cause can still contain the original text.
+    const safe = error instanceof TypeError ? new TypeError(message) : new Error(message)
+    safe.name = error.name
+    const code = extractConnectionErrorDetails(error)?.code
+    throw Object.assign(safe, {
+      ...(code && { code }),
+      ...('type' in error && { type: error.type }),
+      ...('status' in error && { status: error.status }),
+    })
   }
-
-  const data = (await response.json()) as OpenAIResponse
-  return parseAzureOpenAIResponse(data)
 }

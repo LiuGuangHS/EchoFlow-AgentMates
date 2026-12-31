@@ -260,6 +260,77 @@ describe('provider request compatibility configuration', () => {
     }
   })
 
+  for (const apiFormat of ['gemini', 'google_vertex', 'bedrock_converse'] as const) {
+    test(`${apiFormat} stops the saved probe on a terminal failure and accepts a legacy connectivity reply`, async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider({ ...fixture, apiFormat })
+      const bedrock = apiFormat === 'bedrock_converse'
+      const failure = bedrock ? 'malformed_tool_use' : 'MALFORMED_FUNCTION_CALL'
+      const reply = (reason?: string, content: Array<{ text: string }> = []) => bedrock
+        ? { output: { message: { content } }, stopReason: reason }
+        : { candidates: [{ content: { parts: content }, finishReason: reason }] }
+      const failed = reply(failure, [{ text: 'partial' }])
+      const completed = reply(bedrock ? 'end_turn' : 'STOP', [{ text: 'ok' }])
+      const replies: unknown[] = [apiFormat === 'google_vertex' ? { response: failed } : failed]
+      const previousFetch = globalThis.fetch
+      const calls: string[] = []
+      globalThis.fetch = offlineFetch(async input => {
+        calls.push(String(input))
+        return Response.json(replies.shift() ?? completed)
+      })
+      try {
+        const rejected = await service.testProvider(provider.id)
+        expect(rejected.connectivity).toMatchObject({ success: false, httpStatus: 200 })
+        expect(rejected.connectivity.error).toContain(failure)
+        expect(rejected.proxy).toBeUndefined()
+        expect(calls).toHaveLength(1)
+
+        const legacyReasons = bedrock ? [undefined, ''] : [undefined, '', 'FINISH_REASON_UNSPECIFIED']
+        for (const reason of legacyReasons) {
+          const before = calls.length
+          replies.push({ ...reply(reason), modelVersion: 'reported-model' })
+          const accepted = await service.testProvider(provider.id)
+          expect(accepted.connectivity).toMatchObject({ success: true, modelUsed: 'reported-model' })
+          expect(accepted.proxy?.success).toBe(true)
+          expect(calls).toHaveLength(before + 2)
+        }
+        expect(new Set(calls).size).toBe(1)
+      } finally {
+        globalThis.fetch = previousFetch
+      }
+    })
+  }
+
+  test('Gemini connectivity checks wrapped errors before accepting candidates and leaves continuation to the proxy', async () => {
+    const service = new ProviderService()
+    const input = { ...fixture, apiFormat: 'gemini' as const, modelId: fixture.models.main }
+    const failure = { type: 'error', message: 'quota ' + fixture.apiKey, candidates: [] }
+    const replies = [
+      { response: failure },
+      { candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'first' }] },
+      { candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'second' }] },
+      { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'ok' }] } }] },
+    ]
+    const tokens: unknown[] = []
+    const previousFetch = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (_input, init) => {
+      tokens.push(JSON.parse(String(init?.body)).continuationToken)
+      return Response.json(replies.shift())
+    })
+    try {
+      const rejected = await service.testProviderConfig(input)
+      expect(rejected.connectivity).toMatchObject({ success: false, error: 'quota [redacted]', httpStatus: 200 })
+      expect(rejected.proxy).toBeUndefined()
+      expect(tokens).toEqual([undefined])
+      const accepted = await service.testProviderConfig(input)
+      expect(accepted.connectivity.success).toBe(true)
+      expect(accepted.proxy?.success).toBe(true)
+      expect(tokens).toEqual([undefined, undefined, undefined, 'second'])
+    } finally {
+      globalThis.fetch = previousFetch
+    }
+  })
+
   for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
     test(`${apiFormat} stops on failed or cancelled HTTP 200 responses from a non-Azure gateway`, async () => {
       const service = new ProviderService()

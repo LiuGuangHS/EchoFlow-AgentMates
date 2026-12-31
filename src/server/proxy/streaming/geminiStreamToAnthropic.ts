@@ -61,12 +61,60 @@ function tokens(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 }
 
+function geminiError(body: Record<string, unknown> | undefined): GeminiUpstreamError | undefined {
+  const value = body?.error ?? (body?.type === 'error' ? body : undefined)
+  if (value == null) return undefined
+  const error = record(value)
+  const message = [error?.message, error?.status, value].find(
+    (item): item is string => typeof item === 'string' && item.length > 0,
+  )
+  return new GeminiUpstreamError(
+    message ?? 'Gemini upstream reported an error',
+    typeof error?.code === 'number' ? error.code : undefined,
+  )
+}
+
 /** The message Gemini puts in `{ error: { code, message, status } }`. */
 export function geminiErrorMessage(body: unknown): string | undefined {
-  const error = record(record(body)?.error)
-  if (!error) return undefined
-  if (typeof error.message === 'string' && error.message) return error.message
-  return typeof error.status === 'string' && error.status ? error.status : 'Gemini upstream reported an error'
+  return geminiError(record(body))?.message
+}
+
+function geminiBody(chunk: unknown): Record<string, unknown> {
+  const envelope = record(chunk)
+  if (!envelope) throw new GeminiUpstreamError('Gemini upstream sent a malformed response')
+  const response = record(envelope.response)
+  const failure = geminiError(envelope) ?? geminiError(response)
+  if (failure) throw failure
+  return response ?? envelope
+}
+
+function hasFinishReason(reason: unknown): boolean {
+  return reason != null && reason !== '' && reason !== 'FINISH_REASON_UNSPECIFIED'
+}
+
+/** Only the connectivity probe accepts a candidate before the terminal reply. */
+export function isPendingGeminiReply(chunk: unknown): boolean {
+  const body = geminiBody(chunk)
+  if (!Array.isArray(body.candidates)) return false
+  const candidate = record(body.candidates[0])
+  if (!candidate || !hasFinishReason(candidate.finishReason)) return true
+  return candidate.finishReason === CONTINUATION &&
+    typeof candidate.continuationToken === 'string' && candidate.continuationToken.length > 0
+}
+
+function validateFunctionCall(value: unknown): void {
+  const call = record(value)
+  if (typeof call?.name !== 'string' || !call.name.trim()) {
+    throw new GeminiUpstreamError('Gemini function call is missing its name')
+  }
+  if (call.id !== undefined && (typeof call.id !== 'string' || !call.id.trim())) {
+    throw new GeminiUpstreamError('Gemini function call has an invalid ID')
+  }
+  // A no-argument function can omit args. Fragments and malformed values
+  // cannot be treated as a complete empty object.
+  if (call.willContinue || call.partialArgs !== undefined || (call.args !== undefined && !record(call.args))) {
+    throw new GeminiUpstreamError('Gemini function call has invalid or incomplete arguments')
+  }
 }
 
 export class GeminiToAnthropicConverter {
@@ -75,7 +123,7 @@ export class GeminiToAnthropicConverter {
   private openBlock: { type: 'text' | 'thinking'; index: number; signature?: string } | undefined
   private nextIndex = 0
   private emittedContent = false
-  private hasToolCalls = false
+  private readonly deferredParts: Record<string, unknown>[] = []
   private readonly seenCallIds = new Set<string>()
   private finishReason: string | undefined
   private continuationToken: string | undefined
@@ -91,14 +139,7 @@ export class GeminiToAnthropicConverter {
   constructor(private readonly model: string) {}
 
   push(chunk: unknown): void {
-    const envelope = record(chunk)
-    const body = record(envelope?.response) ?? envelope
-    if (!body) throw new GeminiUpstreamError('Gemini upstream sent a malformed response')
-    const errorMessage = geminiErrorMessage(body)
-    if (errorMessage) {
-      const code = record(body.error)?.code
-      throw new GeminiUpstreamError(errorMessage, typeof code === 'number' ? code : undefined)
-    }
+    const body = geminiBody(chunk)
     this.ensureMessageStart(body.responseId)
 
     const usage = record(body.usageMetadata)
@@ -109,7 +150,23 @@ export class GeminiToAnthropicConverter {
     const candidate = record(Array.isArray(body.candidates) ? body.candidates[0] : undefined)
     if (!candidate) return
     const parts = record(candidate.content)?.parts
-    for (const part of Array.isArray(parts) ? parts : []) this.pushPart(part)
+    const content = Array.isArray(parts) ? parts : []
+    const conflictingReason = hasFinishReason(candidate.finishReason) && candidate.finishReason !== this.finishReason
+    if (hasFinishReason(this.finishReason) && (content.length || conflictingReason)) {
+      throw new GeminiUpstreamError(`Unexpected Gemini output after ${this.finishReason}`)
+    }
+    for (const value of content) {
+      const part = record(value)
+      if (!part) continue
+      // Hold the first call and everything after it in wire order. A continuation,
+      // transport failure or trailing error may still invalidate the whole batch.
+      if (this.deferredParts.length || 'functionCall' in part) {
+        this.closeBlock()
+        this.deferredParts.push(part)
+      } else {
+        this.pushPart(part)
+      }
+    }
     if (typeof candidate.finishReason === 'string' && candidate.finishReason) {
       this.finishReason = candidate.finishReason
       // Only the finishing chunk's token resumes the response.
@@ -138,8 +195,8 @@ export class GeminiToAnthropicConverter {
 
   /** Close the message, or throw when the upstream did not finish it usably. */
   finish(): void {
-    this.closeBlock()
     const reason = this.finishReason
+    const hasToolCalls = this.deferredParts.length > 0
     let stopReason: string
     if (reason === undefined) {
       if (!this.blockReason) throw new GeminiUpstreamError('Gemini upstream stream ended without a finish reason')
@@ -148,12 +205,13 @@ export class GeminiToAnthropicConverter {
     } else if (reason === CONTINUATION) {
       throw new GeminiUpstreamError('Gemini continued the response without a continuation token')
     } else if (reason === 'STOP') {
-      stopReason = this.hasToolCalls ? 'tool_use' : 'end_turn'
+      if (hasToolCalls && this.blockReason) throw new GeminiUpstreamError(`Gemini stopped with ${this.blockReason}`)
+      stopReason = hasToolCalls ? 'tool_use' : 'end_turn'
     } else if (reason === 'MAX_TOKENS') {
       stopReason = 'max_tokens'
-    } else if (REFUSAL_FINISH_REASONS.has(reason) && !this.emittedContent && !this.hasToolCalls) {
+    } else if (REFUSAL_FINISH_REASONS.has(reason) && !this.emittedContent && !hasToolCalls) {
       stopReason = 'refusal'
-    } else if (ERROR_FINISH_REASONS.has(reason) || !this.emittedContent || this.hasToolCalls) {
+    } else if (ERROR_FINISH_REASONS.has(reason) || !this.emittedContent || hasToolCalls) {
       // A safety or recitation stop keeps partial text, like OpenAI Chat's
       // content_filter, but never becomes a silent empty reply or a
       // half-committed tool turn.
@@ -161,6 +219,20 @@ export class GeminiToAnthropicConverter {
     } else {
       stopReason = 'end_turn'
     }
+    if (stopReason === 'tool_use') {
+      for (const part of this.deferredParts) {
+        if ('functionCall' in part) validateFunctionCall(part.functionCall)
+      }
+    }
+    for (const part of this.deferredParts) {
+      if ('functionCall' in part && stopReason !== 'tool_use') {
+        this.pendingSignature = undefined
+        continue
+      }
+      this.pushPart(part)
+    }
+    this.deferredParts.length = 0
+    this.closeBlock()
     this.ensureMessageStart(undefined)
     this.emit('message_delta', {
       type: 'message_delta',
@@ -175,9 +247,7 @@ export class GeminiToAnthropicConverter {
     return this.events.splice(0)
   }
 
-  private pushPart(value: unknown): void {
-    const part = record(value)
-    if (!part) return
+  private pushPart(part: Record<string, unknown>): void {
     const signature = typeof part.thoughtSignature === 'string' && part.thoughtSignature
       ? part.thoughtSignature : this.pendingSignature
     this.pendingSignature = undefined
@@ -205,9 +275,6 @@ export class GeminiToAnthropicConverter {
   }
 
   private pushFunctionCall(call: Record<string, unknown>, signature: string | undefined): void {
-    if (typeof call.name !== 'string' || !call.name) {
-      throw new GeminiUpstreamError('Gemini function call is missing its name')
-    }
     this.closeBlock()
     // A repeated id would replay as two identical calls, so only its first use keeps it.
     const supplied = typeof call.id === 'string' && call.id ? call.id : undefined
@@ -226,11 +293,9 @@ export class GeminiToAnthropicConverter {
     this.emit('content_block_delta', {
       type: 'content_block_delta',
       index,
-      delta: { type: 'input_json_delta', partial_json: JSON.stringify(record(call.args) ?? {}) },
+      delta: { type: 'input_json_delta', partial_json: JSON.stringify(call.args ?? {}) },
     })
     this.emit('content_block_stop', { type: 'content_block_stop', index })
-    this.hasToolCalls = true
-    this.emittedContent = true
   }
 
   private emitSignature(signature: string): void {
@@ -321,14 +386,15 @@ function formatSse(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 }
 
-/** Yield each SSE event's data, joined across its `data:` lines. */
-async function* readSseData(reader: ReadableStreamDefaultReader<Uint8Array>): AsyncGenerator<string> {
+/** Some gateways put the failure marker only in the SSE event name. */
+async function* readSseEvents(reader: ReadableStreamDefaultReader<Uint8Array>) {
   const decoder = new TextDecoder()
   let buffer = ''
   let data: string[] = []
+  let isError = false
   while (true) {
     const { done, value } = await reader.read()
-    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+    buffer += done ? decoder.decode() + '\n\n' : decoder.decode(value, { stream: true })
     while (true) {
       const newline = buffer.search(/[\r\n]/)
       if (newline < 0) break
@@ -338,17 +404,16 @@ async function* readSseData(reader: ReadableStreamDefaultReader<Uint8Array>): As
       const line = buffer.slice(0, newline)
       buffer = buffer.slice(newline + width)
       if (line === '') {
-        if (data.length > 0) yield data.join('\n')
+        if (data.length > 0 || isError) yield { data: data.join('\n'), isError }
         data = []
+        isError = false
+      } else if (line.startsWith('event:')) {
+        isError = line.slice(6).trim() === 'error'
       } else if (line.startsWith('data:')) {
         data.push(line.slice(line[5] === ' ' ? 6 : 5))
       }
     }
-    if (done) {
-      if (buffer.startsWith('data:')) data.push(buffer.slice(buffer[5] === ' ' ? 6 : 5))
-      if (data.length > 0) yield data.join('\n')
-      return
-    }
+    if (done) return
   }
 }
 
@@ -375,16 +440,17 @@ export function geminiStreamToAnthropic(
     async start(controller) {
       try {
         while (true) {
-          for await (const data of readSseData(reader)) {
+          for await (const { data, isError } of readSseEvents(reader)) {
             if (cancelled) return
-            if (data.trim() === '[DONE]') break
+            if (!isError && data.trim() === '[DONE]') break
             let chunk: unknown
             try {
               chunk = JSON.parse(data)
             } catch {
+              if (isError) throw new GeminiUpstreamError(data || 'Gemini upstream reported an error')
               throw new Error('Gemini upstream sent malformed SSE JSON')
             }
-            converter.push(chunk)
+            converter.push(isError ? { error: record(chunk)?.error ?? chunk ?? {} } : chunk)
             flush(controller)
           }
           if (cancelled) return

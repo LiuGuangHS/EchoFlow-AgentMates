@@ -4,6 +4,7 @@ import { cloudErrorRedactor } from '../proxy/cloudErrors.js'
 import { CloudAuthError } from '../proxy/cloudAuth.js'
 import { cloudResponseToAnthropic, openaiTarget, prepareCloudRequest, type CloudTarget } from '../proxy/cloudProtocol.js'
 import { isAzureOpenAIEndpoint } from '../proxy/openaiEndpoint.js'
+import { isPendingGeminiReply } from '../proxy/streaming/geminiStreamToAnthropic.js'
 import { anthropicToOpenaiChat } from '../proxy/transform/anthropicToOpenaiChat.js'
 import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenaiResponses.js'
 import { openaiChatToAnthropic } from '../proxy/transform/openaiChatToAnthropic.js'
@@ -32,6 +33,17 @@ async function prepareProbe(target: ProbeTarget, request: AnthropicRequest) {
     url, headers, transformed, serialized: JSON.stringify(transformed),
     protocol: responses ? 'openai_responses' as const : 'openai_chat' as const,
   }
+}
+
+// The connectivity check accepts older replies without a terminal reason and
+// leaves valid continuations to the full pipeline. Explicit results go through
+// the same converters as inference, including failures carried on HTTP 200.
+function isPartialProbeReply(protocol: string, data: Record<string, unknown>): boolean {
+  if (protocol === 'bedrock_converse') {
+    const output = data?.output as { message?: { content?: unknown } } | undefined
+    return (data?.stopReason == null || data.stopReason === '') && Array.isArray(output?.message?.content)
+  }
+  return protocol === 'gemini' && isPendingGeminiReply(data)
 }
 
 /** The two probe steps exercise the production wire contract with explicit, small budgets. */
@@ -65,19 +77,7 @@ export async function probeCloudProvider(
     }
     const { data, requestId } = await post(wire.serialized)
     let modelUsed = request.model
-    // Azure can return HTTP 200 and a failed/cancelled result with choices or
-    // output. Use the production converters before sending the second probe.
-    if (step === 'connectivity' && protocol !== 'openai_chat' && protocol !== 'openai_responses') {
-      const message = (data?.output as { message?: { content?: unknown } })?.message
-      const value = protocol === 'bedrock_converse' ? message?.content
-        : protocol === 'vertex_anthropic' ? data?.content
-        : data?.candidates ?? (data?.response as { candidates?: unknown })?.candidates
-      if (!Array.isArray(value) || (protocol === 'vertex_anthropic' && data.type !== 'message')) {
-        throw new Error('Invalid ' + protocol + ' response from cloud endpoint')
-      }
-      const reported = data.modelVersion ?? data.model
-      if (typeof reported === 'string' && reported) modelUsed = reported
-    } else {
+    if (step === 'proxy' || !isPartialProbeReply(protocol, data)) {
       const message = protocol === 'openai_chat'
         ? openaiChatToAnthropic(data as OpenAIChatResponse, request.model)
         : protocol === 'openai_responses'
@@ -87,6 +87,10 @@ export async function probeCloudProvider(
               return next.data
             })
       modelUsed = message.model || modelUsed
+    }
+    if (step === 'connectivity' && protocol !== 'openai_chat' && protocol !== 'openai_responses') {
+      const reported = data.modelVersion ?? data.model
+      if (typeof reported === 'string' && reported) modelUsed = reported
     }
     return { success: true, latencyMs: Date.now() - started, modelUsed, httpStatus }
   } catch (error) {

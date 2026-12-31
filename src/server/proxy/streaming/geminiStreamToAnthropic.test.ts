@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import { decodeGeminiThoughtSignature } from '../transform/anthropicToGemini.js'
-import { geminiResponseToAnthropic, geminiStreamToAnthropic } from './geminiStreamToAnthropic.js'
+import { GeminiToAnthropicConverter, geminiResponseToAnthropic, geminiStreamToAnthropic } from './geminiStreamToAnthropic.js'
 
 const MODEL = 'gemini-4-argon-contributor'
 
@@ -26,6 +26,12 @@ async function events(stream: ReadableStream<Uint8Array>): Promise<Array<Record<
 
 const noContinuation = async (): Promise<never> => {
   throw new Error('unexpected continuation')
+}
+
+const lookup = { functionCall: { id: 'c1', name: 'Lookup', args: { id: 34 } }, thoughtSignature: 'sig' }
+
+function candidate(parts: unknown[], finishReason?: string) {
+  return { candidates: [{ content: { parts }, finishReason }] }
 }
 
 describe('geminiStreamToAnthropic', () => {
@@ -176,6 +182,92 @@ describe('geminiStreamToAnthropic', () => {
       { candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'Read', args: {} } }] }, finishReason: 'SAFETY' }] },
     ), MODEL, noContinuation))
     expect(output.at(-1)).toMatchObject({ type: 'error', error: { message: expect.stringContaining('SAFETY') } })
+    expect(output.some(event => event.content_block?.type === 'tool_use' || event.delta?.type === 'input_json_delta')).toBe(false)
+  })
+
+  test('keeps text live but holds signed calls and later parts through continuation and the usage tail', () => {
+    const converter = new GeminiToAnthropicConverter(MODEL)
+    converter.push({
+      candidates: [{ content: { parts: [{ text: 'before' }, lookup] }, finishReason: 'CONTINUATION', continuationToken: 'more' }],
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 3 },
+    })
+    const prefix = converter.drain().map(event => event.data)
+    expect(prefix.map(event => event.type)).toEqual(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop'])
+    expect(prefix[2]?.delta).toEqual({ type: 'text_delta', text: 'before' })
+    expect(converter.pendingContinuation()).toBe('more')
+    converter.startContinuation()
+    converter.push(candidate([{ text: 'after' }, { functionCall: { id: 'c2', name: 'Ping' } }], 'STOP'))
+    expect(converter.drain()).toEqual([])
+    converter.push({ usageMetadata: { promptTokenCount: 23, candidatesTokenCount: 4 } })
+    expect(converter.drain()).toEqual([])
+    converter.finish()
+    const output = converter.drain().map(event => event.data)
+    expect(output.filter(event => event.type === 'content_block_start')).toMatchObject([
+      { index: 1, content_block: { type: 'redacted_thinking' } },
+      { index: 2, content_block: { type: 'tool_use', id: 'c1' } },
+      { index: 3, content_block: { type: 'text' } },
+      { index: 4, content_block: { type: 'tool_use', id: 'c2' } },
+    ])
+    expect(output).toContainEqual({ type: 'content_block_delta', index: 4, delta: { type: 'input_json_delta', partial_json: '{}' } })
+    expect(output.at(-2)).toMatchObject({ delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 20, output_tokens: 7 } })
+    expect(output.at(-1)?.type).toBe('message_stop')
+    expect(converter.drain()).toEqual([])
+  })
+
+  test('an interrupted or failed tool turn emits neither arguments nor success, even after STOP', async () => {
+    const stopped = candidate([lookup], 'STOP')
+    const interrupted = { candidates: [{ content: { parts: [lookup] }, finishReason: 'CONTINUATION', continuationToken: 'more' }] }
+    for (const stream of [
+      sse(candidate([lookup])),
+      sse(interrupted),
+      sse(stopped, { error: { code: 429, message: 'slow down' } }),
+      sse(stopped, { error: 'failed' }),
+      sse(stopped, { type: 'error', message: 'failed' }),
+      sse(stopped, { response: {}, error: { message: 'failed' } }),
+      sse(stopped, { promptFeedback: { blockReason: 'SAFETY' } }),
+      sse(candidate([lookup], 'MALFORMED_FUNCTION_CALL'), candidate([], 'STOP')),
+      sse(candidate([], 'STOP'), candidate([lookup])),
+    ]) {
+      const output = await events(geminiStreamToAnthropic(stream, MODEL, async () => { throw new Error('interrupted') }))
+      expect(output.map(event => event.type)).toEqual(['message_start', 'error'])
+    }
+  })
+
+  test('a named SSE error or a transport reset after STOP wins over a pending tool', async () => {
+    const encoder = new TextEncoder()
+    for (const tail of ['event: error\r\ndata: {"code":429,"message":"quota"}', undefined]) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: ' + JSON.stringify(candidate([lookup], 'STOP')) + '\n\n'))
+        },
+        pull(controller) {
+          if (tail === undefined) return controller.error(new TypeError('connection reset'))
+          controller.enqueue(encoder.encode(tail))
+          controller.close()
+        },
+      })
+      const output = await events(geminiStreamToAnthropic(stream, MODEL, noContinuation))
+      expect(output.map(event => event.type)).toEqual(['message_start', 'error'])
+      expect(output.at(-1)?.error).toEqual(tail
+        ? { type: 'rate_limit_error', message: 'quota' }
+        : { type: 'stream_error', message: 'connection reset' })
+    }
+  })
+
+  test('a malformed call invalidates the entire batch in both response modes', async () => {
+    for (const functionCall of [
+      null, 'broken', { name: ' ', args: {} }, { name: 'Lookup', args: null },
+      { name: 'Lookup', id: 21, args: {} }, { name: 'Lookup', id: ' ', args: {} },
+      { name: 'Lookup', args: ['bad'] }, { name: 'Lookup', args: '{"id":' },
+      { name: 'Lookup', args: false }, { name: 'Lookup', willContinue: true },
+      { name: 'Lookup', partialArgs: [{ jsonPath: '$.id' }] },
+    ]) {
+      const body = candidate([lookup, { functionCall }], 'STOP')
+      await expect(geminiResponseToAnthropic(body, MODEL, noContinuation)).rejects.toThrow('Gemini function call')
+      const output = await events(geminiStreamToAnthropic(sse(body), MODEL, noContinuation))
+      expect(output.at(-1)?.type).toBe('error')
+      expect(output.some(event => event.content_block || event.delta || event.type === 'message_stop')).toBe(false)
+    }
   })
 
   test('keeps partial text when a safety stop follows visible output', async () => {
