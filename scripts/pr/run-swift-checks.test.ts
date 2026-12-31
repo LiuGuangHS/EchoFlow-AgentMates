@@ -138,6 +138,7 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
     'outside', 'sibling', 'mixed', 'symlink-escape', 'invalid-device', 'replacement',
     'replacement-directory', 'replacement-during-retry', 'other-error', 'cleanup-failure', 'parser-failure', 'invalid-json',
     'changed-after-first-detach', 'changed-during-recheck', 'reassigned-device', 'two-images', 'entity-data', 'replacement-after-info',
+    'info-timeout-once', 'info-timeout-always', 'detach-timeout-unmounted', 'detach-timeout-mounted',
   ])('detaches only sandbox-owned images and preserves failures: %s', async scenario => {
     const outside = mkdtempSync(join(tmpdir(), 'swift-image-external-'))
     writeFileSync(join(outside, 'keep'), 'external fixture')
@@ -163,6 +164,7 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
     const result = (stdout = '', status = 0, stderr = ''): childProcess.SpawnSyncReturns<string> => ({
       pid: 1, output: [null, stdout, stderr], status, signal: null, stdout, stderr,
     })
+    const timeout = { ...result('', 1), error: Object.assign(new Error('fixture timeout'), { code: 'ETIMEDOUT' }) }
     const spawn = spyOn(cleanupProcess, 'spawnSync').mockImplementation((command, args, options) => {
       expect(options.encoding).toBe('utf8')
       commands.push([command, ...args])
@@ -185,6 +187,9 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
       if (args[0] === 'info') {
         expect(args).toEqual(['info', '-plist'])
         infos++
+        if (scenario === 'info-timeout-always' || (scenario === 'info-timeout-once' && infos === 1)) return timeout
+        if (scenario === 'info-timeout-once' && infos === 2) return result(plist)
+        if (scenario === 'detach-timeout-mounted') return result(plist)
         if (scenario === 'info-failure') return result('', 1, 'fixture info failed')
         if (scenario === 'invalid-plist') return result('<plist><dict>')
         if (infos === 2 && scenario === 'replacement-after-info') replaceSandbox()
@@ -198,6 +203,7 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
         return result(infos === 1 || scenario === 'still-mounted' ? plist : document([]))
       }
       expect(args).toEqual(['detach', scenario === 'two-images' && infos === 2 ? '/dev/disk10s1' : '/dev/disk9s1'])
+      if (scenario.startsWith('detach-timeout-')) return timeout
       if (scenario === 'changed-after-first-detach') replaceSandbox()
       return scenario === 'busy' ? result('', 1, 'fixture resource busy') : result()
     })
@@ -247,8 +253,9 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
       } })).toBe(exit)
       expect(existsSync(join(outside, 'keep'))).toBe(true)
       const detaches = commands.filter(command => command[1] === 'detach')
-      const cleaned = ['success', 'failed-swift', 'two-images', 'entity-data'].includes(scenario)
+      const cleaned = ['success', 'failed-swift', 'two-images', 'entity-data', 'info-timeout-once', 'detach-timeout-unmounted'].includes(scenario)
       const shouldDetach = cleaned || [
+        'detach-timeout-mounted',
         'busy', 'still-mounted', 'cleanup-failure', 'changed-after-first-detach', 'changed-during-recheck', 'reassigned-device', 'replacement-after-info',
       ].includes(scenario)
       const devices = shouldDetach ? ['/dev/disk9s1'] : []
@@ -266,6 +273,14 @@ describe('Swift sandbox disk image lifecycle with non-seekable plist input', () 
       }
       if (['replacement', 'replacement-directory', 'replacement-during-retry', 'other-error'].includes(scenario)) expect(commands).toEqual([])
       if (scenario === 'busy') expect(warn.mock.calls.flat().join(' ')).toContain('fixture resource busy')
+      if (scenario === 'info-timeout-always') {
+        expect(infos).toBe(2)
+        expect(warn.mock.calls.flat().join(' ')).toContain('hdiutil info')
+      }
+      if (scenario === 'detach-timeout-mounted') {
+        expect(infos).toBe(2)
+        expect(warn.mock.calls.flat().join(' ')).toContain('hdiutil detach')
+      }
       if (scenario === 'mixed') expect(warn.mock.calls.flat().join(' ')).toContain('mount outside sandbox')
       if (scenario === 'reassigned-device') expect(warn.mock.calls.flat().join(' ')).toContain('ownership changed')
       if (scenario === 'symlink-escape') expect(warn.mock.calls.flat().join(' ')).toContain('resolves outside sandbox')

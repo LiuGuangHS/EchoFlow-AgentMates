@@ -12,12 +12,18 @@ type SwiftCheckRunner = (
 ) => Promise<number>
 
 function cleanupCommand(command: string, args: string[], env: Record<string, string>, input?: string) {
-  const result = spawnSync(command, args, {
+  const run = () => spawnSync(command, args, {
     env, input, timeout: 10_000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
+  let result = run()
+  // A cold disk image service can time out on the first read. Only retry the inventory.
+  if (command === '/usr/bin/hdiutil' && args[0] === 'info' && (result.error as NodeJS.ErrnoException)?.code === 'ETIMEDOUT') {
+    result = run()
+  }
   if (result.error || result.status !== 0) {
-    throw new Error(`${command} failed: ${result.error?.message ?? `status=${result.status} signal=${result.signal}`}; ${result.stderr?.trim().slice(0, 2000) ?? ''}`)
+    const reason = result.error?.message ?? `status=${result.status} signal=${result.signal}`
+    throw new Error(`${command} ${args[0]} failed: ${reason}; ${result.stderr?.trim().slice(0, 2000) ?? ''}`, { cause: result.error })
   }
   return result.stdout
 }
@@ -125,7 +131,14 @@ export async function runSwiftChecks(options: {
             }
           }
           assertOwnedSandbox()
-          cleanupCommand('/usr/bin/hdiutil', ['detach', device], env)
+          try {
+            cleanupCommand('/usr/bin/hdiutil', ['detach', device], env)
+          } catch (error) {
+            // The detach may have completed before the timeout. Never replay it on a reused device.
+            if (!(error instanceof Error) || (error.cause as NodeJS.ErrnoException)?.code !== 'ETIMEDOUT') throw error
+            assertOwnedSandbox()
+            if (sandboxImageDevices(sandboxHome, env).includes(device)) throw error
+          }
         }
         assertOwnedSandbox()
         if (sandboxImageDevices(sandboxHome, env).length !== 0) throw new Error('sandbox disk image remains mounted after detach')
