@@ -39,6 +39,91 @@ async function mockPrometheusExporter() {
 }
 
 if (!scenario) {
+  test.serial('a failed Prometheus bind releases the OTLP exporters selected by each signal', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'telemetry-bind-'))
+    const saved = { ...process.env }
+    const hasBuildMetadata = Object.hasOwn(globalThis, 'MACRO')
+    try {
+      const env = createSandboxedTestEnvironment(home, {
+        CLAUDE_CODE_SIMPLE: '1',
+        CLAUDE_CODE_USE_BEDROCK: '1',
+        CLAUDE_CODE_ENABLE_TELEMETRY: '1',
+        OTEL_METRICS_EXPORTER: 'otlp,prometheus,prometheus',
+        OTEL_LOGS_EXPORTER: 'otlp',
+        OTEL_TRACES_EXPORTER: 'otlp',
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:1',
+        OTEL_EXPORTER_OTLP_PROTOCOL: 'invalid',
+        OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: ' ',
+        OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: ' http/protobuf ',
+        OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'grpc',
+      })
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, env)
+      using homeDir = spyOn(await import('node:os'), 'homedir').mockReturnValue(home)
+      if (!hasBuildMetadata) Object.assign(globalThis, { MACRO: { VERSION: '0.0.0-test' } })
+      const { diag, trace } = await import('@opentelemetry/api')
+      const { logs } = await import('@opentelemetry/api-logs')
+      const { PrometheusExporter } = await import('@opentelemetry/exporter-prometheus')
+      const { OTLPMetricExporter } = await import('@opentelemetry/exporter-metrics-otlp-http')
+      const { OTLPLogExporter } = await import('@opentelemetry/exporter-logs-otlp-proto')
+      const { OTLPTraceExporter } = await import('@opentelemetry/exporter-trace-otlp-grpc')
+      const tracing = await import('./sessionTracing.js')
+      const cleanup = await import('../cleanupRegistry.js')
+      const settings = await import('../settings/settings.js')
+      const state = await import('../../bootstrap/state.js')
+      const { initializeTelemetry } = await import('./instrumentation.js')
+      using config = spyOn(settings, 'getSettings_DEPRECATED').mockReturnValue({})
+      // The root runner lacks the tracing build flag. The child cases exercise the flag itself.
+      using enhanced = spyOn(tracing, 'isEnhancedTelemetryEnabled').mockReturnValue(true)
+      const failure = new Error('fixture bind failed')
+      using start = spyOn(PrometheusExporter.prototype, 'startServer').mockRejectedValue(failure)
+      using stop = spyOn(PrometheusExporter.prototype, 'stopServer')
+      using send = spyOn(OTLPMetricExporter.prototype, 'export')
+        .mockImplementation((_metrics, done) => done({ code: 0 }))
+      using shutdownMetrics = spyOn(OTLPMetricExporter.prototype, 'shutdown')
+      using shutdownLogs = spyOn(OTLPLogExporter.prototype, 'shutdown')
+      using shutdownTraces = spyOn(OTLPTraceExporter.prototype, 'shutdown')
+      using diagnostics = spyOn(diag, 'setLogger').mockReturnValue(true)
+      using logger = spyOn(logs, 'setGlobalLoggerProvider').mockImplementation(provider => provider)
+      using tracer = spyOn(trace, 'setGlobalTracerProvider').mockReturnValue(true)
+      using registrations = spyOn(cleanup, 'registerCleanup').mockReturnValue(() => {})
+      const snapshot = () => [
+        state.getMeterProvider(),
+        state.getLoggerProvider(),
+        state.getEventLogger(),
+        state.getTracerProvider(),
+        process.listenerCount('beforeExit'),
+        process.listenerCount('exit'),
+      ]
+      const initial = snapshot()
+
+      await expect(initializeTelemetry()).rejects.toThrow(
+        'Unknown protocol set in OTEL_EXPORTER_OTLP_METRICS_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: invalid',
+      )
+      expect(start).not.toHaveBeenCalled()
+      expect(snapshot()).toEqual(initial)
+
+      process.env.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = 'http/json'
+      await expect(initializeTelemetry()).rejects.toBe(failure)
+      expect(start).toHaveBeenCalledTimes(1)
+      expect(stop).toHaveBeenCalledTimes(1)
+      expect(send).not.toHaveBeenCalled()
+      expect(shutdownMetrics).toHaveBeenCalledTimes(1)
+      expect(shutdownLogs).toHaveBeenCalledTimes(1)
+      expect(shutdownTraces).toHaveBeenCalledTimes(1)
+      expect(diagnostics).not.toHaveBeenCalled()
+      expect(logger).not.toHaveBeenCalled()
+      expect(tracer).not.toHaveBeenCalled()
+      expect(registrations).not.toHaveBeenCalled()
+      expect(snapshot()).toEqual(initial)
+    } finally {
+      if (!hasBuildMetadata) Reflect.deleteProperty(globalThis, 'MACRO')
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, saved)
+      removeTestSandbox(home, 'telemetry-bind')
+    }
+  })
+
   // SDK globals, exit listeners and the cleanup registry are process-wide.
   for (const signal of ['metrics', 'logs', 'traces', 'prometheus', 'success', 'http/json', 'http/protobuf']) {
     const collector = signal.startsWith('http/')
