@@ -18,6 +18,7 @@ import { createStore } from '../../state/store.js'
 import * as auth from '../../utils/auth.js'
 import * as logging from '../../utils/log.js'
 import * as permissions from '../../utils/permissions/PermissionUpdate.js'
+import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
 import { processSlashCommand } from '../../utils/processUserInput/processSlashCommand.js'
 import type { ProcessUserInputContext } from '../../utils/processUserInput/processUserInput.js'
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js'
@@ -34,7 +35,7 @@ beforeEach(async () => {
   spyOn(logging, 'logError').mockImplementation(noop)
   spyOn(bootstrap, 'getAdditionalDirectoriesForClaudeMd').mockReturnValue([])
   spyOn(bootstrap, 'setAdditionalDirectoriesForClaudeMd').mockImplementation(noop)
-  spyOn(permissions, 'persistPermissionUpdate').mockImplementation(noop)
+  spyOn(permissions, 'persistPermissionUpdate').mockReturnValue('saved')
   spyOn(SandboxManager, 'refreshConfig').mockImplementation(noop)
 })
 
@@ -79,6 +80,7 @@ function command(args = '') {
       const deadline = Date.now() + 1500
       while (!frame.includes(text) && Date.now() < deadline) await Bun.sleep(5)
       expect(frame).toContain(text)
+      return frame
     },
     async output() {
       const { messages, shouldQuery } = await result
@@ -160,6 +162,51 @@ test.each(['3', '\x1b'])('/add-dir with an argument honours rejection or cancell
   view.stdin.write(key)
   expect(await view.output()).toContain('Did not add ' + workspace)
   view.expectNoGrant()
+})
+
+test.each([
+  ['failed', 'retry'],
+  ['failed', 'session'],
+  ['exception', 'cancel'],
+] as const)('/add-dir keeps the path after a %s save until an explicit %s', async (failure, choice) => {
+  const attempted = Promise.withResolvers<void>()
+  const save = spyOn(permissions, 'persistPermissionUpdate').mockImplementationOnce(() => {
+    attempted.resolve()
+    if (failure === 'exception') throw new Error('fixture write failure')
+    return 'failed'
+  }).mockReturnValue('unchanged')
+  await using view = command(workspace + '/')
+  await view.screen('Yes, and remember this directory')
+  view.stdin.write('2')
+  await attempted.promise
+  const update: PermissionUpdate = { type: 'addDirectories', directories: [workspace], destination: 'localSettings' }
+  expect(save.mock.calls).toEqual([[update]])
+  expect([...view.directories().values()]).toEqual([])
+  expect(bootstrap.setAdditionalDirectoriesForClaudeMd).not.toHaveBeenCalled()
+  expect(SandboxManager.refreshConfig).not.toHaveBeenCalled()
+  const error = await view.screen('Failed to save directory')
+  expect(error).toContain(workspace)
+  expect(error).toContain('Press 2 to try again')
+  expect(error).not.toContain('saved to local settings')
+
+  if (choice === 'cancel') {
+    view.stdin.write('\x1b')
+    expect(await view.output()).toContain('Did not add ' + workspace)
+    expect(view.directories().size).toBe(0)
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(bootstrap.setAdditionalDirectoriesForClaudeMd).not.toHaveBeenCalled()
+    expect(SandboxManager.refreshConfig).not.toHaveBeenCalled()
+    return
+  }
+  view.stdin.write(choice === 'retry' ? '2' : '1')
+  const message = await view.output()
+  expect(message).toContain(choice === 'retry' ? 'saved to local settings' : 'for this session')
+  expect(save.mock.calls).toEqual(choice === 'retry' ? [[update], [update]] : [[update]])
+  const source = choice === 'retry' ? 'localSettings' : 'session'
+  expect([...view.directories().values()]).toEqual([{ path: workspace, source }])
+  expect(bootstrap.setAdditionalDirectoriesForClaudeMd).toHaveBeenCalledTimes(1)
+  expect(bootstrap.setAdditionalDirectoriesForClaudeMd).toHaveBeenCalledWith([workspace])
+  expect(SandboxManager.refreshConfig).toHaveBeenCalledTimes(1)
 })
 
 test.each(['input', 'session', 'remember'])('/add-dir applies only the chosen scope for %s', async choice => {

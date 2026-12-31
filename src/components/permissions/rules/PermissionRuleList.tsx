@@ -3,11 +3,10 @@ import { c as _c } from "react/compiler-runtime";
 import chalk from 'chalk';
 import figures from 'figures';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAppState, useSetAppState } from 'src/state/AppState.js';
-import { applyPermissionUpdate, persistPermissionUpdate } from 'src/utils/permissions/PermissionUpdate.js';
-import type { PermissionUpdate, PermissionUpdateDestination } from 'src/utils/permissions/PermissionUpdateSchema.js';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useAppState, useAppStateStore } from 'src/state/AppState.js'
 import type { CommandResultDisplay } from '../../../commands.js';
+import { AddDirectoryPrompt } from '../../../commands/add-dir/add-dir.js'
 import { type OptionWithDescription, Select } from '../../../components/CustomSelect/select.js';
 import { useExitOnCtrlCDWithKeybindings } from '../../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useSearchInput } from '../../../hooks/useSearchInput.js';
@@ -18,14 +17,21 @@ import { useKeybinding } from '../../../keybindings/useKeybinding.js';
 import { type AutoModeDenial, getAutoModeDenials } from '../../../utils/autoModeDenials.js';
 import type { PermissionBehavior, PermissionRule, PermissionRuleValue } from '../../../utils/permissions/PermissionRule.js';
 import { permissionRuleValueToString } from '../../../utils/permissions/permissionRuleParser.js';
-import { deletePermissionRule, getAllowRules, getAskRules, getDenyRules, permissionRuleSourceDisplayString } from '../../../utils/permissions/permissions.js';
+import {
+  canDeletePermissionRule,
+  deletePermissionRule,
+  getAllowRules,
+  getAskRules,
+  getDenyRules,
+  permissionRuleSourceDisplayString,
+  removePermissionRuleFromContext,
+} from '../../../utils/permissions/permissions.js'
 import type { UnreachableRule } from '../../../utils/permissions/shadowedRuleDetection.js';
 import { jsonStringify } from '../../../utils/slowOperations.js';
 import { Pane } from '../../design-system/Pane.js';
 import { Tab, Tabs, useTabHeaderFocus, useTabsWidth } from '../../design-system/Tabs.js';
 import { SearchBox } from '../../SearchBox.js';
 import { AddPermissionRules } from './AddPermissionRules.js';
-import { AddWorkspaceDirectory } from './AddWorkspaceDirectory.js';
 import { PermissionRuleDescription } from './PermissionRuleDescription.js';
 import { PermissionRuleInput } from './PermissionRuleInput.js';
 import { RecentDenialsTab } from './RecentDenialsTab.js';
@@ -72,186 +78,100 @@ function getRuleBehaviorLabel(ruleBehavior: PermissionBehavior): string {
   }
 }
 
-// Component for showing tool details and managing the interactive deletion workflow
-function RuleDetails(t0) {
-  const $ = _c(42);
-  const {
-    rule,
-    onDelete,
-    onCancel
-  } = t0;
-  const exitState = useExitOnCtrlCDWithKeybindings();
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      context: "Confirmation"
-    };
-    $[0] = t1;
-  } else {
-    t1 = $[0];
+type RuleDetailsProps = {
+  rule: PermissionRule
+  onDeleted: () => void
+  onCancel: () => void
+}
+
+function RuleDetails({ rule, onDeleted, onCancel }: RuleDetailsProps) {
+  const store = useAppStateStore()
+  const exitState = useExitOnCtrlCDWithKeybindings()
+  const [status, setStatus] = useState<'ready' | 'pending' | 'failed'>('ready')
+  // A second keypress can reach the same Select before Ink renders pending.
+  const active = useRef(true)
+  const submitting = useRef(false)
+  useLayoutEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
+
+  function cancel() {
+    if (!active.current) return
+    active.current = false
+    onCancel()
   }
-  useKeybinding("confirm:no", onCancel, t1);
-  let t2;
-  if ($[1] !== rule.ruleValue) {
-    t2 = permissionRuleValueToString(rule.ruleValue);
-    $[1] = rule.ruleValue;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
+  useKeybinding('confirm:no', cancel, { context: 'Confirmation' })
+
+  const description = (
+    <Box flexDirection="column" marginX={2}>
+      <Text bold>{permissionRuleValueToString(rule.ruleValue)}</Text>
+      <PermissionRuleDescription ruleValue={rule.ruleValue} />
+      <RuleSourceText rule={rule} />
+    </Box>
+  )
+  const footer = (
+    <Box marginLeft={3}><DialogShortcutHints exitState={exitState} escapeAction="cancel" /></Box>
+  )
+  if (!canDeletePermissionRule(rule)) {
+    return <>
+      <Box flexDirection="column" gap={1} borderStyle="round" paddingX={1} borderColor="permission">
+        <Text bold color="permission">Rule details</Text>
+        {description}
+        <Text italic>{rule.source === 'policySettings'
+          ? 'This rule is configured by managed settings and cannot be modified.\nContact your system administrator for more information.'
+          : 'This rule cannot be modified here.'}</Text>
+      </Box>
+      {footer}
+    </>
   }
-  let t3;
-  if ($[3] !== t2) {
-    t3 = <Text bold={true}>{t2}</Text>;
-    $[3] = t2;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  let t4;
-  if ($[5] !== rule.ruleValue) {
-    t4 = <PermissionRuleDescription ruleValue={rule.ruleValue} />;
-    $[5] = rule.ruleValue;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  let t5;
-  if ($[7] !== rule) {
-    t5 = <RuleSourceText rule={rule} />;
-    $[7] = rule;
-    $[8] = t5;
-  } else {
-    t5 = $[8];
-  }
-  let t6;
-  if ($[9] !== t3 || $[10] !== t4 || $[11] !== t5) {
-    t6 = <Box flexDirection="column" marginX={2}>{t3}{t4}{t5}</Box>;
-    $[9] = t3;
-    $[10] = t4;
-    $[11] = t5;
-    $[12] = t6;
-  } else {
-    t6 = $[12];
-  }
-  const ruleDescription = t6;
-  let t7;
-  if ($[13] !== exitState.keyName || $[14] !== exitState.pending) {
-    t7 = <Box marginLeft={3}><DialogShortcutHints exitState={exitState} escapeAction="cancel" /></Box>;
-    $[13] = exitState.keyName;
-    $[14] = exitState.pending;
-    $[15] = t7;
-  } else {
-    t7 = $[15];
-  }
-  const footer = t7;
-  if (rule.source === "policySettings") {
-    let t8;
-    if ($[16] === Symbol.for("react.memo_cache_sentinel")) {
-      t8 = <Text bold={true} color="permission">Rule details</Text>;
-      $[16] = t8;
-    } else {
-      t8 = $[16];
+
+  async function confirm() {
+    if (!active.current || submitting.current) return
+    submitting.current = true
+    setStatus('pending')
+    const initialContext = store.getState().toolPermissionContext
+    try {
+      await deletePermissionRule({
+        rule,
+        initialContext,
+        setToolPermissionContext(updated) {
+          if (!active.current) return
+          store.setState(prev => ({
+            ...prev,
+            toolPermissionContext: prev.toolPermissionContext === initialContext
+              ? updated
+              : removePermissionRuleFromContext(prev.toolPermissionContext, rule),
+          }))
+        },
+      })
+    } catch {
+      if (!active.current) return
+      submitting.current = false
+      setStatus('failed')
+      return
     }
-    let t9;
-    if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
-      t9 = <Text italic={true}>This rule is configured by managed settings and cannot be modified.{"\n"}Contact your system administrator for more information.</Text>;
-      $[17] = t9;
-    } else {
-      t9 = $[17];
-    }
-    let t10;
-    if ($[18] !== ruleDescription) {
-      t10 = <Box flexDirection="column" gap={1} borderStyle="round" paddingLeft={1} paddingRight={1} borderColor="permission">{t8}{ruleDescription}{t9}</Box>;
-      $[18] = ruleDescription;
-      $[19] = t10;
-    } else {
-      t10 = $[19];
-    }
-    let t11;
-    if ($[20] !== footer || $[21] !== t10) {
-      t11 = <>{t10}{footer}</>;
-      $[20] = footer;
-      $[21] = t10;
-      $[22] = t11;
-    } else {
-      t11 = $[22];
-    }
-    return t11;
+    if (!active.current) return
+    active.current = false
+    onDeleted()
   }
-  let t8;
-  if ($[23] !== rule.ruleBehavior) {
-    t8 = getRuleBehaviorLabel(rule.ruleBehavior);
-    $[23] = rule.ruleBehavior;
-    $[24] = t8;
-  } else {
-    t8 = $[24];
-  }
-  let t9;
-  if ($[25] !== t8) {
-    t9 = <Text bold={true} color="error">Delete {t8} tool?</Text>;
-    $[25] = t8;
-    $[26] = t9;
-  } else {
-    t9 = $[26];
-  }
-  let t10;
-  if ($[27] === Symbol.for("react.memo_cache_sentinel")) {
-    t10 = <Text>Are you sure you want to delete this permission rule?</Text>;
-    $[27] = t10;
-  } else {
-    t10 = $[27];
-  }
-  let t11;
-  if ($[28] !== onCancel || $[29] !== onDelete) {
-    t11 = _ => _ === "yes" ? onDelete() : onCancel();
-    $[28] = onCancel;
-    $[29] = onDelete;
-    $[30] = t11;
-  } else {
-    t11 = $[30];
-  }
-  let t12;
-  if ($[31] === Symbol.for("react.memo_cache_sentinel")) {
-    t12 = [{
-      label: "Yes",
-      value: "yes"
-    }, {
-      label: "No",
-      value: "no"
-    }];
-    $[31] = t12;
-  } else {
-    t12 = $[31];
-  }
-  let t13;
-  if ($[32] !== onCancel || $[33] !== t11) {
-    t13 = <Select onChange={t11} onCancel={onCancel} options={t12} />;
-    $[32] = onCancel;
-    $[33] = t11;
-    $[34] = t13;
-  } else {
-    t13 = $[34];
-  }
-  let t14;
-  if ($[35] !== ruleDescription || $[36] !== t13 || $[37] !== t9) {
-    t14 = <Box flexDirection="column" gap={1} borderStyle="round" paddingLeft={1} paddingRight={1} borderColor="error">{t9}{ruleDescription}{t10}{t13}</Box>;
-    $[35] = ruleDescription;
-    $[36] = t13;
-    $[37] = t9;
-    $[38] = t14;
-  } else {
-    t14 = $[38];
-  }
-  let t15;
-  if ($[39] !== footer || $[40] !== t14) {
-    t15 = <>{t14}{footer}</>;
-    $[39] = footer;
-    $[40] = t14;
-    $[41] = t15;
-  } else {
-    t15 = $[41];
-  }
-  return t15;
+
+  return <>
+    <Box flexDirection="column" gap={1} borderStyle="round" paddingX={1} borderColor="error">
+      <Text bold color="error">Delete {getRuleBehaviorLabel(rule.ruleBehavior)} tool?</Text>
+      {description}
+      {status === 'pending' ? <Text>Deleting permission rule…</Text> : <>
+        {status === 'failed' && <Text color="error">Failed to delete permission rule. Check your settings and try again.</Text>}
+        <Text>Are you sure you want to delete this permission rule?</Text>
+        <Select
+          onChange={choice => choice === 'yes' ? confirm() : cancel()}
+          onCancel={cancel}
+          options={[{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }]}
+        />
+      </>}
+    </Box>
+    {footer}
+  </>
 }
 type RulesTabContentProps = {
   options: OptionWithDescription<string>[];
@@ -496,7 +416,8 @@ export function PermissionRuleList(t0: Props) {
   }
   const [changes, setChanges] = useState(t2);
   const toolPermissionContext = useAppState(_temp);
-  const setAppState = useSetAppState();
+  const store = useAppStateStore()
+  const setAppState = store.setState
   const isTerminalFocused = useTerminalFocus();
   let t3;
   if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
@@ -838,69 +759,17 @@ export function PermissionRuleList(t0: Props) {
     t20 = $[35];
   }
   useKeybinding("confirm:no", handleRulesCancel, t20);
-  let t21;
-  if ($[36] !== getRulesOptions || $[37] !== selectedRule || $[38] !== setAppState || $[39] !== toolPermissionContext) {
-    t21 = () => {
-      if (!selectedRule) {
-        return;
-      }
-      const {
-        options: options_0
-      } = getRulesOptions(selectedRule.ruleBehavior);
-      const selectedKey = jsonStringify(selectedRule);
-      const ruleKeys = options_0.filter(_temp5).map(_temp6);
-      const currentIndex = ruleKeys.indexOf(selectedKey);
-      let nextFocusKey;
-      if (currentIndex !== -1) {
-        if (currentIndex < ruleKeys.length - 1) {
-          nextFocusKey = ruleKeys[currentIndex + 1];
-        } else {
-          if (currentIndex > 0) {
-            nextFocusKey = ruleKeys[currentIndex - 1];
-          }
-        }
-      }
-      setLastFocusedRuleKey(nextFocusKey);
-      deletePermissionRule({
-        rule: selectedRule,
-        initialContext: toolPermissionContext,
-        setToolPermissionContext(toolPermissionContext_0) {
-          setAppState(prev_1 => ({
-            ...prev_1,
-            toolPermissionContext: toolPermissionContext_0
-          }));
-        }
-      });
-      setChanges(prev_2 => [...prev_2, `Deleted ${selectedRule.ruleBehavior} rule ${chalk.bold(permissionRuleValueToString(selectedRule.ruleValue))}`]);
-      setSelectedRule(undefined);
-    };
-    $[36] = getRulesOptions;
-    $[37] = selectedRule;
-    $[38] = setAppState;
-    $[39] = toolPermissionContext;
-    $[40] = t21;
-  } else {
-    t21 = $[40];
-  }
-  const handleDeleteRule = t21;
   if (selectedRule) {
-    let t22;
-    if ($[41] === Symbol.for("react.memo_cache_sentinel")) {
-      t22 = () => setSelectedRule(undefined);
-      $[41] = t22;
-    } else {
-      t22 = $[41];
+    const rule = selectedRule
+    const onDeleted = () => {
+      const { options } = getRulesOptions(rule.ruleBehavior)
+      const keys = options.filter(_temp5).map(_temp6)
+      const index = keys.indexOf(jsonStringify(rule))
+      setLastFocusedRuleKey(index < 0 ? undefined : keys[index + 1] ?? keys[index - 1])
+      setChanges(prev => [...prev, `Deleted ${rule.ruleBehavior} rule ${chalk.bold(permissionRuleValueToString(rule.ruleValue))}`])
+      setSelectedRule(undefined)
     }
-    let t23;
-    if ($[42] !== handleDeleteRule || $[43] !== selectedRule) {
-      t23 = <RuleDetails rule={selectedRule} onDelete={handleDeleteRule} onCancel={t22} />;
-      $[42] = handleDeleteRule;
-      $[43] = selectedRule;
-      $[44] = t23;
-    } else {
-      t23 = $[44];
-    }
-    return t23;
+    return <RuleDetails key={jsonStringify(rule)} rule={rule} onDeleted={onDeleted} onCancel={() => setSelectedRule(undefined)} />
   }
   if (addingRuleToTab && addingRuleToTab !== "workspace" && addingRuleToTab !== "recent") {
     let t22;
@@ -914,84 +783,30 @@ export function PermissionRuleList(t0: Props) {
     return t22;
   }
   if (validatedRule) {
-    let t22;
-    if ($[47] !== validatedRule.ruleValue) {
-      t22 = [validatedRule.ruleValue];
-      $[47] = validatedRule.ruleValue;
-      $[48] = t22;
-    } else {
-      t22 = $[48];
-    }
-    let t23;
-    if ($[49] !== setAppState) {
-      t23 = toolPermissionContext_1 => {
-        setAppState(prev_3 => ({
-          ...prev_3,
-          toolPermissionContext: toolPermissionContext_1
-        }));
-      };
-      $[49] = setAppState;
-      $[50] = t23;
-    } else {
-      t23 = $[50];
-    }
-    let t24;
-    if ($[51] !== t22 || $[52] !== t23 || $[53] !== toolPermissionContext || $[54] !== validatedRule.ruleBehavior) {
-      t24 = <AddPermissionRules onAddRules={handleAddRulesSuccess} onCancel={handleAddRuleCancel} ruleValues={t22} ruleBehavior={validatedRule.ruleBehavior} initialContext={toolPermissionContext} setToolPermissionContext={t23} />;
-      $[51] = t22;
-      $[52] = t23;
-      $[53] = toolPermissionContext;
-      $[54] = validatedRule.ruleBehavior;
-      $[55] = t24;
-    } else {
-      t24 = $[55];
-    }
-    return t24;
+    return (
+      <AddPermissionRules
+        onAddRules={handleAddRulesSuccess}
+        onCancel={handleAddRuleCancel}
+        ruleValues={[validatedRule.ruleValue]}
+        ruleBehavior={validatedRule.ruleBehavior}
+        initialContext={() => store.getState().toolPermissionContext}
+        setToolPermissionContext={updated => setAppState(prev => ({ ...prev, toolPermissionContext: updated }))}
+      />
+    )
   }
   if (isAddingWorkspaceDirectory) {
-    let t22;
-    if ($[56] !== setAppState || $[57] !== toolPermissionContext) {
-      t22 = (path_0: string, remember = false) => {
-        const destination = remember ? "localSettings" : "session";
-        const permissionUpdate: PermissionUpdate = {
-          type: "addDirectories",
-          directories: [path_0],
-          destination
-        };
-        const updatedContext = applyPermissionUpdate(toolPermissionContext, permissionUpdate);
-        setAppState(prev_4 => ({
-          ...prev_4,
-          toolPermissionContext: updatedContext
-        }));
-        if (remember) {
-          persistPermissionUpdate(permissionUpdate);
-        }
-        setChanges(prev_5 => [...prev_5, `Added directory ${chalk.bold(path_0)} to workspace${remember ? " and saved to local settings" : " for this session"}`]);
-        setIsAddingWorkspaceDirectory(false);
-      };
-      $[56] = setAppState;
-      $[57] = toolPermissionContext;
-      $[58] = t22;
-    } else {
-      t22 = $[58];
-    }
-    let t23;
-    if ($[59] === Symbol.for("react.memo_cache_sentinel")) {
-      t23 = () => setIsAddingWorkspaceDirectory(false);
-      $[59] = t23;
-    } else {
-      t23 = $[59];
-    }
-    let t24;
-    if ($[60] !== t22 || $[61] !== toolPermissionContext) {
-      t24 = <AddWorkspaceDirectory onAddDirectory={t22} onCancel={t23} permissionContext={toolPermissionContext} />;
-      $[60] = t22;
-      $[61] = toolPermissionContext;
-      $[62] = t24;
-    } else {
-      t24 = $[62];
-    }
-    return t24;
+    return (
+      <AddDirectoryPrompt
+        permissionContext={toolPermissionContext}
+        setAppState={setAppState}
+        onCancel={() => setIsAddingWorkspaceDirectory(false)}
+        onAdded={(path, remember) => {
+          const scope = remember ? 'and saved to local settings' : 'for this session'
+          setChanges(prev => [...prev, `Added directory ${chalk.bold(path)} to workspace ${scope}`])
+          setIsAddingWorkspaceDirectory(false)
+        }}
+      />
+    )
   }
   if (removingDirectory) {
     let t22;

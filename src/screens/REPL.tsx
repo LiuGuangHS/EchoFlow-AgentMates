@@ -108,6 +108,7 @@ const getCoordinatorUserContext: (mcpClients: ReadonlyArray<{
 import useCanUseTool from '../hooks/useCanUseTool.js';
 import type { ToolPermissionContext, Tool } from '../Tool.js';
 import { applyPermissionUpdate, applyPermissionUpdates, persistPermissionUpdate } from '../utils/permissions/PermissionUpdate.js';
+import type { PermissionUpdate } from '../utils/permissions/PermissionUpdateSchema.js'
 import { buildPermissionUpdates } from '../components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.js';
 import { stripDangerousPermissionsForAutoMode } from '../utils/permissions/permissionSetup.js';
 import { getScratchpadDir, isScratchpadEnabled } from '../utils/permissions/filesystem.js';
@@ -1959,6 +1960,16 @@ export function REPL({
     return undefined;
   }
   const focusedInputDialog = getFocusedInputDialog();
+  // A delayed selection must not retry a failed save or answer a later
+  // request for the same host. Consume the displayed request by identity.
+  const localSandboxRequest = focusedInputDialog === 'sandbox-permission' ? sandboxPermissionRequestQueue[0] : undefined
+  const workerSandboxRequest = focusedInputDialog === 'worker-sandbox-permission' ? workerSandboxPermissions.queue[0] : undefined
+  const sandboxPrompt = localSandboxRequest ?? workerSandboxRequest
+  const activeSandboxPrompt = useRef(sandboxPrompt)
+  useLayoutEffect(() => {
+    activeSandboxPrompt.current = sandboxPrompt
+    return () => { activeSandboxPrompt.current = undefined }
+  }, [sandboxPrompt])
 
   // True when permission prompts exist but are hidden because the user is typing
   const hasSuppressedDialogs = isPromptInputActive && (sandboxPermissionRequestQueue[0] || toolUseConfirmQueue[0] || promptQueue[0] || workerSandboxPermissions.queue[0] || elicitation.queue[0] || showingCostDialog);
@@ -2106,6 +2117,32 @@ export function REPL({
       }
     }
   }, [messages, showCostDialog, haveShownCostDialog]);
+  function rememberSandboxPermission(host: string, allow: boolean) {
+    const update: PermissionUpdate = {
+      type: 'addRules',
+      rules: [{ toolName: WEB_FETCH_TOOL_NAME, ruleContent: `domain:${host}` }],
+      behavior: allow ? 'allow' : 'deny',
+      destination: 'localSettings',
+    }
+    const receipt = persistPermissionUpdate(update)
+    if (receipt !== 'saved' && receipt !== 'unchanged') {
+      // The current decision still belongs to the pending connection(s).
+      addNotification({
+        key: 'sandbox-permission-save-failed',
+        text: 'Failed to save sandbox rule. Current requests only. Please try again next time.',
+        color: 'warning',
+        priority: 'high',
+      })
+      return
+    }
+    setAppState(prev => ({
+      ...prev,
+      toolPermissionContext: applyPermissionUpdate(prev.toolPermissionContext, update),
+    }))
+    // Refresh immediately to avoid prompting again before the settings event.
+    SandboxManager.refreshConfig()
+  }
+
   const sandboxAskCallback: SandboxAskCallback = useCallback(async (hostPattern: NetworkHostPattern) => {
     // If running as a swarm worker, forward the request to the leader via mailbox
     if (isAgentSwarmsEnabled() && isSwarmWorker()) {
@@ -4383,7 +4420,7 @@ export function REPL({
                 {!showSpinner && !toolJSX?.isLocalJSXCommand && showExpandedTodos && tasksV2 && tasksV2.length > 0 && <Box width="100%" flexDirection="column">
                       <TaskListV2 tasks={tasksV2} isStandalone={true} />
                     </Box>}
-                {focusedInputDialog === 'sandbox-permission' && <SandboxPermissionRequest key={sandboxPermissionRequestQueue[0]!.hostPattern.host} hostPattern={sandboxPermissionRequestQueue[0]!.hostPattern} onUserResponse={(response: {
+                {localSandboxRequest && <SandboxPermissionRequest key={localSandboxRequest.hostPattern.host} hostPattern={localSandboxRequest.hostPattern} onUserResponse={(response: {
             allow: boolean;
             persistToSettings: boolean;
           }) => {
@@ -4391,28 +4428,11 @@ export function REPL({
               allow,
               persistToSettings
             } = response;
-            const currentRequest = sandboxPermissionRequestQueue[0];
-            if (!currentRequest) return;
-            const approvedHost = currentRequest.hostPattern.host;
+            if (localSandboxRequest !== activeSandboxPrompt.current) return
+            activeSandboxPrompt.current = undefined
+            const approvedHost = localSandboxRequest.hostPattern.host
             if (persistToSettings) {
-              const update = {
-                type: 'addRules' as const,
-                rules: [{
-                  toolName: WEB_FETCH_TOOL_NAME,
-                  ruleContent: `domain:${approvedHost}`
-                }],
-                behavior: (allow ? 'allow' : 'deny') as 'allow' | 'deny',
-                destination: 'localSettings' as const
-              };
-              setAppState(prev => ({
-                ...prev,
-                toolPermissionContext: applyPermissionUpdate(prev.toolPermissionContext, update)
-              }));
-              persistPermissionUpdate(update);
-
-              // Immediately update sandbox in-memory config to prevent race conditions
-              // where pending requests slip through before settings change is detected
-              SandboxManager.refreshConfig();
+              rememberSandboxPermission(approvedHost, allow)
             }
 
             // Resolve ALL pending requests for the same host (not just the first one)
@@ -4451,10 +4471,10 @@ export function REPL({
                 {/* Show pending indicator for sandbox permission on worker side */}
                 {pendingSandboxRequest && <WorkerPendingPermission toolName="Network Access" description={`Waiting for leader to approve network access to ${pendingSandboxRequest.host}`} />}
                 {/* Worker sandbox permission requests from swarm workers */}
-                {focusedInputDialog === 'worker-sandbox-permission' && <SandboxPermissionRequest key={workerSandboxPermissions.queue[0]!.requestId} hostPattern={{
-            host: workerSandboxPermissions.queue[0]!.host,
+                {workerSandboxRequest && <SandboxPermissionRequest key={workerSandboxRequest.requestId} hostPattern={{
+            host: workerSandboxRequest.host,
             port: undefined
-          } as NetworkHostPattern} onUserResponse={(response: {
+          }} onUserResponse={(response: {
             allow: boolean;
             persistToSettings: boolean;
           }) => {
@@ -4462,28 +4482,17 @@ export function REPL({
               allow,
               persistToSettings
             } = response;
-            const currentRequest = workerSandboxPermissions.queue[0];
-            if (!currentRequest) return;
-            const approvedHost = currentRequest.host;
+            if (
+              workerSandboxRequest !== activeSandboxPrompt.current ||
+              workerSandboxRequest !== store.getState().workerSandboxPermissions.queue[0]
+            ) return
+            activeSandboxPrompt.current = undefined
+            const { workerName, requestId, host } = workerSandboxRequest
 
             // Send response via mailbox to the worker
-            void sendSandboxPermissionResponseViaMailbox(currentRequest.workerName, currentRequest.requestId, approvedHost, allow, teamContext?.teamName);
+            void sendSandboxPermissionResponseViaMailbox(workerName, requestId, host, allow, teamContext?.teamName)
             if (persistToSettings && allow) {
-              const update = {
-                type: 'addRules' as const,
-                rules: [{
-                  toolName: WEB_FETCH_TOOL_NAME,
-                  ruleContent: `domain:${approvedHost}`
-                }],
-                behavior: 'allow' as const,
-                destination: 'localSettings' as const
-              };
-              setAppState(prev => ({
-                ...prev,
-                toolPermissionContext: applyPermissionUpdate(prev.toolPermissionContext, update)
-              }));
-              persistPermissionUpdate(update);
-              SandboxManager.refreshConfig();
+              rememberSandboxPermission(host, allow)
             }
 
             // Remove from queue

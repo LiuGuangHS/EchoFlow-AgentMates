@@ -65,11 +65,15 @@ import * as queue from '../utils/messageQueueManager.js'
 import { createAssistantMessage } from '../utils/messages.js'
 import * as mtls from '../utils/mtls.js'
 import * as gates from '../utils/permissions/bypassPermissionsKillswitch.js'
+import * as updates from '../utils/permissions/PermissionUpdate.js'
+import type { PermissionUpdate } from '../utils/permissions/PermissionUpdateSchema.js'
 import * as checks from '../utils/plugins/performStartupChecks.js'
+import { SandboxManager } from '../utils/sandbox/sandbox-adapter.js'
 import * as sessions from '../utils/sessionStorage.js'
 import { withTimeout } from '../utils/sleep.js'
 import * as detection from '../utils/swarm/backends/detection.js'
 import { getLeaderSetToolPermissionContext, getLeaderToolUseConfirmQueue } from '../utils/swarm/leaderPermissionBridge.js'
+import * as permissionSync from '../utils/swarm/permissionSync.js'
 import * as output from '../utils/task/diskOutput.js'
 import * as teleport from '../utils/teleport.js'
 import { approval, privatePlan, sessionId, testUltraplanBuild } from '../utils/ultraplan/__tests__/fixtures.js'
@@ -97,6 +101,7 @@ async function openSession(action: Action, name?: string) {
   let messages: Message[] = []
   const costCall = spyOn(costCommand, 'call')
   const alerts: notifier.NotificationOptions[] = []
+  const addNotification = mock<(notification: notifications.Notification) => void>()
   const send = spyOn(notifier, 'sendNotification').mockImplementation(async alert => {
     alerts.push(alert)
   })
@@ -141,7 +146,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(diagnosticTracker, 'shutdown').mockResolvedValue(undefined),
     spyOn(logging, 'useLogMessages').mockImplementation(current => { messages = current }),
     spyOn(cost, 'useCostSummary').mockImplementation(() => {}),
-    spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification: mock(), removeNotification: mock() }),
+    spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification, removeNotification: mock() }),
     // Keep the actual prompt and survey mounted, with the transcript on demand.
     spyOn(mcp, 'MCPConnectionManager').mockImplementation(({ children }) => children),
     ...(expectedText ? [] : [
@@ -252,7 +257,7 @@ async function openSession(action: Action, name?: string) {
     stdout.destroy()
     stderr.destroy()
   }
-  return { title, wrote, events, alerts, messages, text: output() }
+  return { title, wrote, events, alerts, messages, text: output(), addNotification }
 }
 
 test('a new session shows its title and accepts 0 to dismiss an open memory survey', async () => {
@@ -310,7 +315,7 @@ function watchChoices() {
     }, [props])
     return <Select {...props} />
   })
-  function choice(value: 'yes' | 'no' | 'stop' | 'back') {
+  function choice(value: 'yes' | 'yes-dont-ask-again' | 'no' | 'stop' | 'back') {
     const option = menu?.options.find(item => item.value === value)
     const change = menu?.onChange
     if (!option || option.disabled || menu?.isDisabled || menu?.disableSelection || !change) {
@@ -340,6 +345,7 @@ function watchChoices() {
     get back() { return choice('back') },
     get stop() { return choice('stop') },
     get approve() { return choice('yes') },
+    get remember() { return choice('yes-dont-ask-again') },
     get deny() { return choice('no') },
     async amendApproval(feedback: string) {
       const before = menu?.onChange
@@ -357,6 +363,105 @@ function watchChoices() {
     [Symbol.dispose]() { watch.mockRestore() },
   }
 }
+
+const sandboxHost = 'fixture.invalid'
+const sandboxUpdate: PermissionUpdate = {
+  type: 'addRules',
+  rules: [{ toolName: 'WebFetch', ruleContent: 'domain:' + sandboxHost }],
+  behavior: 'allow',
+  destination: 'localSettings',
+}
+
+function checkSaveWarning(session: Awaited<ReturnType<typeof openSession>>) {
+  const warnings = session.addNotification.mock.calls
+    .map(([notification]) => notification)
+    .filter(notification => notification.key === 'sandbox-permission-save-failed')
+  expect(warnings).toHaveLength(1)
+  expect(warnings[0]).toMatchObject({
+    color: 'warning',
+    text: expect.stringMatching(/Failed to save.*only.*try again/),
+  })
+}
+
+test('local sandbox save failure resolves pending connections once and waits for a fresh approval', async () => {
+  using enabled = spyOn(SandboxManager, 'isSandboxingEnabled').mockReturnValue(true)
+  using initialize = spyOn(SandboxManager, 'initialize').mockResolvedValue(undefined)
+  using refresh = spyOn(SandboxManager, 'refreshConfig').mockImplementation(() => {})
+  using save = spyOn(updates, 'persistPermissionUpdate').mockReturnValueOnce('failed').mockReturnValue('saved')
+  using dialog = watchChoices()
+  const session = await openSession({
+    async run(_, store) {
+      const ask = initialize.mock.calls.at(-1)?.[0]
+      if (!ask) throw new Error('Missing REPL sandbox callback')
+      const initial = store.getState().toolPermissionContext
+      const first = ask({ host: sandboxHost, port: 443 })
+      const sibling = ask({ host: sandboxHost, port: 443 })
+      const other = ask({ host: 'other.invalid', port: 443 })
+      const before = await dialog.waitForPrompt()
+      const remember = dialog.remember
+      remember()
+      await dialog.waitForPrompt(before)
+      expect(await Promise.all([first, sibling])).toEqual([true, true])
+      dialog.deny()
+      await dialog.waitForDismissal()
+      expect(await other).toBe(false)
+      expect(save.mock.calls).toEqual([[sandboxUpdate]])
+      expect(store.getState().toolPermissionContext).toBe(initial)
+      expect(refresh).not.toHaveBeenCalled()
+
+      const next = ask({ host: sandboxHost, port: 443 })
+      await dialog.waitForPrompt()
+      remember()
+      expect(save).toHaveBeenCalledTimes(1)
+      dialog.remember()
+      await dialog.waitForDismissal()
+      expect(await next).toBe(true)
+      expect(save.mock.calls).toEqual([[sandboxUpdate], [sandboxUpdate]])
+      expect(store.getState().toolPermissionContext.alwaysAllowRules.localSettings).toEqual(['WebFetch(domain:fixture.invalid)'])
+      expect(refresh).toHaveBeenCalledTimes(1)
+    },
+  })
+  checkSaveWarning(session)
+})
+
+test('worker sandbox save failure keeps the one-time reply and leaves the next request actionable', async () => {
+  using send = spyOn(permissionSync, 'sendSandboxPermissionResponseViaMailbox').mockResolvedValue(true)
+  using refresh = spyOn(SandboxManager, 'refreshConfig').mockImplementation(() => {})
+  using save = spyOn(updates, 'persistPermissionUpdate').mockReturnValueOnce('failed').mockReturnValue('unchanged')
+  using dialog = watchChoices()
+  const session = await openSession({
+    async run(_, store) {
+      const initial = store.getState().toolPermissionContext
+      const request = { host: sandboxHost, workerName: 'helper', workerId: 'worker', createdAt: 1 }
+      const first = { ...request, requestId: 'first' }
+      const next = { ...request, requestId: 'next' }
+      store.setState(prev => ({
+        ...prev, workerSandboxPermissions: { ...prev.workerSandboxPermissions, queue: [first, next] },
+      }))
+      const before = await dialog.waitForPrompt()
+      const remember = dialog.remember
+      remember()
+      await dialog.waitForPrompt(before)
+      expect(send.mock.calls).toEqual([['helper', 'first', sandboxHost, true, undefined]])
+      expect(save.mock.calls).toEqual([[sandboxUpdate]])
+      expect(store.getState().toolPermissionContext).toBe(initial)
+      expect(refresh).not.toHaveBeenCalled()
+      remember()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(save).toHaveBeenCalledTimes(1)
+      expect(store.getState().workerSandboxPermissions.queue).toEqual([next])
+      dialog.remember()
+      await dialog.waitForDismissal()
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenLastCalledWith('helper', 'next', sandboxHost, true, undefined)
+      expect(store.getState().workerSandboxPermissions.queue).toEqual([])
+      expect(save.mock.calls).toEqual([[sandboxUpdate], [sandboxUpdate]])
+      expect(store.getState().toolPermissionContext.alwaysAllowRules.localSettings).toEqual(['WebFetch(domain:fixture.invalid)'])
+      expect(refresh).toHaveBeenCalledTimes(1)
+    },
+  })
+  checkSaveWarning(session)
+})
 
 testUltraplanBuild(import.meta.path)
 if (feature('ULTRAPLAN')) {
