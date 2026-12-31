@@ -207,6 +207,8 @@ export function createRuntimeHost(options: RuntimeHostOptions = {}): RuntimeHost
     const current = () => closing === null && sessions.get(sessionId) === entry && entry[slot] === retire
     const iterator = events[Symbol.asyncIterator]()
     const turnId = randomUUID()
+    // A card still names this turn and request ID after its decision is resolved.
+    const approvalIds = new Set<string>()
     let done = false
     let started = false
     let completed = false
@@ -259,6 +261,18 @@ export function createRuntimeHost(options: RuntimeHostOptions = {}): RuntimeHost
         const event = result.value
         if (event.sessionId !== sessionId || event.runId !== entry.runId) continue
         if (completed && !(event.kind === 'session.state' && event.state === 'idle')) continue
+        if (event.kind === 'approval.requested') {
+          const { requestId } = event.request
+          if (approvalIds.has(requestId) || entry.approvals.has(requestId)) {
+            // The driver accepts only a session-scoped ID. Even a denial could
+            // reach the wrong request. Revoke ownership before closing both sides.
+            done = true
+            sessions.delete(sessionId)
+            await Promise.all([releaseSession(entry), iterator.return?.()])
+            throw new Error('Duplicate runtime approval request ID')
+          }
+          approvalIds.add(requestId)
+        }
         started = true
         if (event.kind === 'turn.completed') {
           completed = true

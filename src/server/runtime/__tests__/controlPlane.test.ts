@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { readScriptedApproval } from '../__fixtures__/contractSuite.js'
+import type { ServerMessage } from '../../ws/events.js'
+import type { SessionConnection } from '../../ws/handler.js'
+import { drainRuntimeEvents, readScriptedApproval } from '../__fixtures__/contractSuite.js'
 import { createFakeDshShapedDriver } from '../__fixtures__/fakeDrivers.js'
+import { createEventStamper } from '../eventStamp.js'
 import {
   UnsupportedRuntimeCapabilityError,
   type RuntimeDriver,
@@ -16,6 +19,8 @@ import {
   UnknownRuntimeInstallationError,
   UnknownRuntimeSessionError,
   createRuntimeHost,
+  type RuntimeHost,
+  type RuntimeHostOptions,
 } from '../controlPlane.js'
 
 const installation: RuntimeInstallation = {
@@ -28,12 +33,34 @@ const installation: RuntimeInstallation = {
   version: null,
 }
 
-async function hostWithSession(driver: RuntimeDriver = createFakeDshShapedDriver()) {
-  const host = createRuntimeHost()
-  host.registerDriver(driver)
+async function hostWithSession(options: RuntimeHostOptions = {}) {
+  const host = createRuntimeHost(options)
+  host.registerDriver(createFakeDshShapedDriver())
   const { runId } = await host.connect({ installation, cwd: '/tmp' })
   const session = await host.openSession({ installationId: 'inst-1', sessionId: 'session-1', cwd: '/tmp' })
   return { host, session, runId }
+}
+
+async function approvalClient(host: RuntimeHost) {
+  const { handleWebSocket } = await import('../../ws/handler.js')
+  const replies: ServerMessage[] = []
+  const socket: SessionConnection = {
+    data: {
+      sessionId: 'session-1', runtimeHost: host, channel: 'client', connectedAt: Date.now(),
+      sdkToken: null, serverPort: 0, serverHost: '127.0.0.1',
+    },
+    send(payload) {
+      replies.push(JSON.parse(String(payload)))
+      return 1
+    },
+    close() {},
+  }
+  return {
+    replies,
+    allow(requestId: string) {
+      handleWebSocket.message(socket, JSON.stringify({ type: 'permission_response', requestId, allowed: true }))
+    },
+  }
 }
 
 async function collect(iterable: AsyncIterable<RuntimeEvent>) {
@@ -554,6 +581,130 @@ describe('runtime control plane', () => {
       const resolved = await iterator.next()
       if (resolved.done) throw new Error('Turn ended before approval.resolved')
       expect(resolved.value).toMatchObject({ kind: 'approval.resolved', requestId, decision: { optionId: 'allow' } })
+    } finally {
+      await host.close()
+    }
+  })
+
+  test.each(['pending', 'claimed', 'resolved'])('a duplicate approval ID cannot replace a %s Read or reuse its card', async state => {
+    const { runtimePermissionMessage, runtimeRequestId } = await import('../../ws/handler.js')
+    const cards: Extract<ServerMessage, { type: 'permission_request' }>[] = []
+    const retired: string[] = []
+    const published: RuntimeEvent[] = []
+    const { host, session, runId } = await hostWithSession({
+      onTurnEvent(event, turnId) {
+        published.push(event)
+        const card = runtimePermissionMessage(event, turnId)
+        if (card?.type === 'permission_request') cards.push(card)
+      },
+      onApprovalRetired(_sessionId, turnId, id) { retired.push(runtimeRequestId(turnId, id)) },
+    })
+    const stamp = createEventStamper({ sessionId: 'session-1', runId })
+    const decisions: string[] = []
+    let waitingFor = ''
+    let returned = false
+    const request = (dir: string) => {
+      waitingFor = `/${dir}/same.txt`
+      return stamp({
+        kind: 'approval.requested',
+        request: {
+          kind: 'tool', requestId: '42', toolUseId: dir, title: 'Read same.txt', details: null, native: null,
+          tool: { name: 'Read', input: { file_path: waitingFor } },
+          options: [
+            { id: 'allow', label: 'Allow', effect: 'allow-once' },
+            { id: 'deny', label: 'Deny', effect: 'deny' },
+          ],
+        },
+      })
+    }
+    session.send = async function* () {
+      try {
+        yield stamp({ kind: 'session.state', state: 'running' })
+        yield request('first')
+        if (state === 'resolved') yield stamp({
+          kind: 'approval.resolved', requestId: '42',
+          decision: { requestId: '42', optionId: 'deny', decidedBy: 'user', at: 1 },
+        })
+        yield request('second')
+        throw new Error('The driver is waiting for a decision')
+      } finally {
+        returned = true
+      }
+    }
+    session.respondApproval = async (id, option) => {
+      decisions.push(`${id} ${option} ${waitingFor}`)
+      if (state === 'claimed') throw new Error('Delivery unknown')
+      waitingFor = ''
+    }
+    const close = session.close.bind(session)
+    session.close = async () => {
+      waitingFor = ''
+      await close()
+    }
+    try {
+      const client = await approvalClient(host)
+      const iterator = host.send('session-1', { text: 'read' })[Symbol.asyncIterator]()
+      await readScriptedApproval(iterator)
+      const [card] = cards
+      if (!card) throw new Error('Missing first approval card')
+      expect(card).toMatchObject({ toolUseId: 'first', input: { file_path: '/first/same.txt' } })
+      if (state === 'claimed') {
+        await expect(host.respondApproval('session-1', '42', 'deny')).rejects.toThrow('Delivery unknown')
+        expect(host.pendingApprovals('session-1')).toEqual([])
+        await expect(host.respondApproval('session-1', '42', 'allow')).rejects.toThrow('expired')
+      }
+      if (state === 'resolved') {
+        await host.respondApproval('session-1', '42', 'deny')
+        const resolved = await iterator.next()
+        if (resolved.done) throw new Error('Turn ended before approval.resolved')
+        expect(resolved.value).toMatchObject({ kind: 'approval.resolved', requestId: '42' })
+      }
+      await expect(iterator.next()).rejects.toThrow('Duplicate runtime approval')
+      client.allow(card.requestId)
+      expect(client.replies).toMatchObject([{ code: 'RUNTIME_APPROVAL_SYNC_REQUIRED', requestId: card.requestId }])
+      expect(decisions).toEqual(state === 'pending' ? [] : ['42 deny /first/same.txt'])
+      expect(cards).toHaveLength(1)
+      expect(retired).toEqual(state === 'resolved' ? [] : [card.requestId])
+      expect(host.pendingApprovals('session-1')).toEqual([])
+      expect(host.hasSession('session-1')).toBe(false)
+      expect(waitingFor).toBe('')
+      expect(returned).toBe(true)
+      expect((await iterator.next()).done).toBe(true)
+      expect(published.filter(event => event.kind === 'turn.completed')).toMatchObject([{ reason: 'error' }])
+      expect(published.map(event => event.seq)).toEqual(published.map((_, index) => index + 1))
+    } finally {
+      await host.close()
+    }
+  })
+
+  test('a later turn may reuse the approval ID but only its own card can answer', async () => {
+    const { runtimePermissionMessage } = await import('../../ws/handler.js')
+    const { host } = await hostWithSession()
+    try {
+      const client = await approvalClient(host)
+      let previous: { requestId: string, cardId: string } | undefined
+      for (let turn = 0; turn < 2; turn++) {
+        const iterator = host.send('session-1', { text: 'ask' })[Symbol.asyncIterator]()
+        const { requestId } = await readScriptedApproval(iterator)
+        const [pending] = host.pendingApprovals('session-1')
+        if (!pending) throw new Error('Expected a pending approval')
+        const card = runtimePermissionMessage(pending.event, pending.turnId)
+        if (card?.type !== 'permission_request') throw new Error('Missing approval card')
+        if (previous) {
+          expect(requestId).toBe(previous.requestId)
+          expect(card.requestId).not.toBe(previous.cardId)
+          client.allow(previous.cardId)
+          expect(client.replies).toMatchObject([{ code: 'RUNTIME_APPROVAL_SYNC_REQUIRED', requestId: previous.cardId }])
+          expect(host.pendingApprovals('session-1')).toEqual([pending])
+        }
+        client.allow(card.requestId)
+        expect(await drainRuntimeEvents(iterator)).toMatchObject([
+          { kind: 'approval.resolved', requestId, decision: { optionId: 'allow' } },
+          { kind: 'turn.completed', reason: 'end_turn' },
+          { kind: 'session.state', state: 'idle' },
+        ])
+        previous = { requestId, cardId: card.requestId }
+      }
     } finally {
       await host.close()
     }
