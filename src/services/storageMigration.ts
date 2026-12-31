@@ -3468,7 +3468,50 @@ async function retainedSessionIndex(binding: StorageBinding, evidence: SessionIn
   await assertLegacyIndex(directory, binding, publishedIndex(files, 'index-v1.sqlite'), database =>
     addIndexedSessions(database, shared, indexed, true))
   await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
+  // Delete and clear address a session by ID across projects. Never choose a
+  // winner between two indexed paths, even if only one still has a file.
+  const firstById = new Map<string, string>()
+  for (const relative of indexed.keys()) {
+    const id = path.basename(relative, '.jsonl').toLowerCase()
+    const first = firstById.get(id)
+    if (first) {
+      indexed.delete(first)
+      indexed.delete(relative)
+    } else firstById.set(id, relative)
+  }
   return indexed
+}
+
+// A deleted transcript can leave its subagents in a different project. Check
+// both names in one shallow pass, without traversing the session directories.
+async function occupiedSessionIds(root: string, signal?: AbortSignal, recovery?: StorageJournal) {
+  const occupied = new Set<string>()
+  const projects = path.join(root, 'projects')
+  if (!await present(projects)) return occupied
+  await assertUnlinkedDirectoryPath(projects)
+  // A retry may already have linked a staged transcript. Only exempt exact
+  // paths covered by this transaction's file or directory identity checks.
+  const owned = new Set<string>()
+  for (const entry of recovery?.entries ?? []) {
+    if (entry.publicationIntent || entry.published) owned.add(entry.destination)
+  }
+  for (const directory of recovery?.directories ?? []) {
+    if (directory.created) owned.add(directory.relative)
+  }
+  for (const project of await fs.readdir(projects, { withFileTypes: true })) {
+    signal?.throwIfAborted()
+    if (project.isSymbolicLink()) throw new Error('Cannot recover sessions from a linked project')
+    if (!project.isDirectory()) continue
+    for (const entry of await fs.readdir(path.join(projects, project.name), { withFileTypes: true })) {
+      const name = entry.name.toLowerCase()
+      const transcript = name.endsWith('.jsonl')
+      if (transcript && !entry.isFile()) throw new Error('Cannot recover sessions from a non-file transcript')
+      if (!transcript && !entry.isDirectory()) continue
+      const id = path.basename(name, '.jsonl')
+      if (uuidPattern.test(id) && !owned.has(path.join('projects', project.name, entry.name))) occupied.add(id)
+    }
+  }
+  return occupied
 }
 
 async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMigrationHooks, lock: ProcessLease,
@@ -3480,7 +3523,7 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
     const indexed = await retainedSessionIndex(binding, evidence)
     // A complete profile could have imported the same session in this or
     // another transaction. A missing destination can be an intentional deletion.
-    const claimed = new Set<string>()
+    const claimed = indexed.size ? await occupiedSessionIds(binding.root, hooks.signal) : new Set<string>()
     for (const previous of journals) {
       for (const { destination } of previous.entries) {
         const [root, , name] = destination.split(path.sep)
@@ -3488,7 +3531,6 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
       }
     }
     if (indexed.size) {
-      for await (const file of listLegacyArchiveTranscripts(binding.root)) claimed.add(path.basename(file, '.jsonl').toLowerCase())
       for (const relative of indexed.keys()) {
         if (claimed.has(path.basename(relative, '.jsonl').toLowerCase()) ||
           await present(path.join(binding.root, relative.slice(0, -'.jsonl'.length)))) indexed.delete(relative)
@@ -3704,7 +3746,7 @@ async function assertPendingPreimages(binding: StorageBinding, journal: StorageJ
   }
 }
 
-async function assertIndexedSessionSources(binding: StorageBinding, journal: StorageJournal): Promise<void> {
+async function assertIndexedSessionSources(binding: StorageBinding, journal: StorageJournal, signal?: AbortSignal): Promise<void> {
   for (const [index, source] of journal.sources.entries()) {
     if (source.layout !== 'indexed-sessions') continue
     await assertMigrationDirectory(source.directory, source.identity)
@@ -3721,6 +3763,10 @@ async function assertIndexedSessionSources(binding: StorageBinding, journal: Sto
         selected.set(relative, row)
       }
       current = await publishedSessionFiles(source.directory, selected)
+      const occupied = await occupiedSessionIds(binding.root, signal, journal)
+      signal?.throwIfAborted()
+      const conflict = paths.find(relative => occupied.has(path.basename(relative, '.jsonl').toLowerCase()))
+      if (conflict) throw new Error(`Conflicting recovered session (originals retained): ${conflict}`)
     } else {
       current = await indexedSessionFiles(source.directory, paths)
     }
@@ -4283,7 +4329,7 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
       }
     }
     await assertMigrationInputs(binding, journal)
-    await assertIndexedSessionSources(binding, journal)
+    await assertIndexedSessionSources(binding, journal, signal)
     await prepareRelocations(binding, journal)
     for (const source of journal.sources) {
       for (const directory of source.directories) await ensurePublishedDirectory(binding, journal, destinationFor(source, directory.relative), path.join(source.directory, directory.relative), directory.mode)
@@ -4518,7 +4564,7 @@ export async function completeStorageMigration(
       }
       // A validator can outlive the initial process and open-file inventory.
       await assertBoundary(binding, journal, hooks, lock)
-      await assertIndexedSessionSources(binding, journal)
+      await assertIndexedSessionSources(binding, journal, hooks.signal)
       journal.phase = 'accepted'
       journal.state = 'cleanup-pending'
       await saveJournal(binding, journal)

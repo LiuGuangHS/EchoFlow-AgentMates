@@ -4,7 +4,7 @@ import type { NonSharedBuffer } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { discoverDesktopStorage, initializeDesktopStorage } from '../../desktop/electron/services/desktopStorageStartup'
 import { buildSimpleArchive } from '../server/services/expertMarket/testTarBuilder'
 import { migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
@@ -239,7 +239,7 @@ async function indexTranscript(index: string, file: string, id: string, message:
   const db = new Database(index)
   try {
     db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, ?, 13, 'ready', 1)", [file, message.length, encoded])
-    db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'saved-project', 'saved', '', '', 1, 1)", [file, id])
+    db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, ?, 'saved', '', '', 1, 1)", [file, id, basename(dirname(file))])
   } finally { db.close() }
 }
 
@@ -465,7 +465,7 @@ test('0.7.7 indexed history is copied once with its children and leaves shared o
 // v0.8.0 published the two databases and host log, but never put the
 // shared projects tree in its v2 journal. Keep this fixture independent
 // of the current source discovery and receipt writer.
-async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'completed', variant?: 'empty' | 'profile' | 'mixed') {
+async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'completed', variant?: 'empty' | 'profile' | 'mixed' | 'duplicate') {
   const f = await fixture()
   const installerEnv = { HOME: home, USERPROFILE: home, XDG_DATA_HOME: join(home, 'data'), LOCALAPPDATA: join(home, 'Local'), APPDATA: join(home, 'Roaming') }
   f.binding = resolveStorageBinding({ env: installerEnv, homeDir: home })
@@ -474,7 +474,12 @@ async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'c
     const db = new Database(f.index)
     try { db.exec('DELETE FROM sessions') } finally { db.close() }
   }
-  if (variant === 'mixed') {
+  if (variant === 'duplicate') {
+    const file = join(f.shared, 'projects', 'other-project', session + '.jsonl')
+    await fs.mkdir(dirname(file), { recursive: true })
+    await indexTranscript(f.index, file, session, history.message.replace('Read', 'Edit'))
+  }
+  if (variant === 'mixed' || variant === 'duplicate') {
     const id = 'b17cd7ef-d217-4bae-8488-222222222222'
     await indexTranscript(f.index, join(f.shared, other), id, history.message.replace(session, id))
   }
@@ -645,6 +650,69 @@ test('0.8.0 selects the unchanged conversation independently of a changed siblin
   expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
   expect(await fs.readFile(f.file, 'utf8')).toBe(f.message + f.message)
 })
+
+test('0.8.0 skips both projects with the same indexed ID and recovers an independent session', async () => {
+  const f = await published080('completed', 'duplicate')
+  const duplicate = join('projects', 'other-project', session + '.jsonl')
+  await f.start()
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.exists(join(f.binding.root, duplicate))).toBe(false)
+  expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+  expect(await fs.readFile(join(f.binding.root, other))).toEqual(await fs.readFile(join(f.shared, other)))
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.shared, duplicate), 'utf8')).toBe(f.message.replace('Read', 'Edit'))
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+})
+
+test.each(['transcript', 'child directory'])('0.8.0 respects a same-ID %s in another project but ignores bare files', async kind => {
+  const f = await published080('completed', 'mixed')
+  const project = join(f.binding.root, 'projects', 'other-project')
+  const local = kind === 'transcript' ? join(project, session + '.jsonl') : join(project, session.toUpperCase(), 'subagents', 'saved.jsonl')
+  await fs.mkdir(dirname(local), { recursive: true })
+  await fs.writeFile(local, 'local history')
+  const bare = join(project, basename(other, '.jsonl'))
+  await fs.writeFile(bare, 'ordinary file')
+  await f.start()
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.exists(join(dirname(f.target), session))).toBe(false)
+  expect(await fs.readFile(local, 'utf8')).toBe('local history')
+  expect(await fs.readFile(bare, 'utf8')).toBe('ordinary file')
+  expect(await fs.readFile(join(f.binding.root, other))).toEqual(await fs.readFile(join(f.shared, other)))
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  await fs.rename(project, join(home, 'saved-project-copy'))
+  await f.start()
+  expect(await fs.exists(f.target)).toBe(false)
+})
+
+test.each(['staging', 'validation', 'validation with a child directory'])(
+  '0.8.0 blocks a competing project with the same ID during %s and resumes after it moves', async phase => {
+    const f = await published080('completed')
+    const parent = await fs.readFile(f.journal)
+    const project = join(f.binding.root, 'projects', 'competing-project')
+    const relative = phase === 'validation with a child directory' ? join(session, 'subagents', 'local.jsonl') : session + '.jsonl'
+    const conflict = join(project, relative)
+    const compete = async () => {
+      await fs.mkdir(dirname(conflict), { recursive: true })
+      await fs.writeFile(conflict, 'local history')
+    }
+    const staging = phase === 'staging'
+    const start = staging ? f.start(undefined, { ...hooks, prepareResources: compete }) : f.start(compete)
+    await expect(start).rejects.toThrow(/conflicting.*session/i)
+    expect((await readStorageMigrationStatus(f.binding))?.state).toBe(staging ? 'blocked' : 'validation-required')
+    await expect(acquireStorageWriter(f.binding)).rejects.toThrow()
+    expect(await fs.exists(f.target)).toBe(!staging)
+    expect(await fs.exists(join(f.binding.root, subagent))).toBe(!staging)
+    expect(await fs.readFile(conflict, 'utf8')).toBe('local history')
+    expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+    const copy = staging ? undefined : await regularIdentity(f.target)
+    await fs.rename(project, join(home, 'saved-project-copy'))
+    await f.start()
+    if (copy) expect(await regularIdentity(f.target)).toEqual(copy)
+    expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+    expect(await fs.readFile(join(f.binding.root, subagent), 'utf8')).toBe('child transcript')
+    expect(await fs.readFile(f.journal)).toEqual(parent)
+  },
+)
 
 test('0.8.0 interrupted session recovery keeps its own transaction and validates again', async () => {
   const f = await published080('completed')
