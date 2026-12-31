@@ -1,7 +1,9 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
+import * as fs from 'node:fs/promises'
 import { mkdtemp, mkdir, writeFile, readdir, rm, symlink, readFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { isWithin } from '../services/storageMigration.js'
 import { assertMigrationQuiescent, countExternalMigrationProcesses, type MigrationInventoryTransport } from './migrationInventory.js'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated.js'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
@@ -163,6 +165,115 @@ test('early zygotes still block on open, mapped, working-directory or unreadable
   await rm(join(dir, 'maps'))
   await expect(f.check()).rejects.toThrow('unreadable')
 })
+
+test('Linux bootstrap blocks same-UID systemd EACCES and skips foreign evidence only for all-private roots', async () => {
+  const f = await desktopFixture()
+  f.transport.uid = 1000
+  const pid = process.pid + 1
+  const dir = await f.entry(pid, '/usr/lib/systemd/systemd\0--user\0')
+  await rm(join(dir, 'exe'))
+  await symlink('/usr/lib/systemd/systemd', join(dir, 'exe'))
+  const root = await fs.realpath(f.root)
+  const second = join(await fs.realpath(f.home), 'second')
+  await mkdir(second)
+  const check = (roots = [root, second]) => assertMigrationQuiescent(roots, [process.pid], f.transport, 'desktop-bootstrap')
+  const unreadable = `/proc evidence unreadable for process ${pid}`
+
+  // Model the entire ancestor chain so mkdtemp's private parent cannot hide a shared root.
+  let secondMode = 0o700
+  const { stat, readlink, readFile } = fs
+  const permissions = spyOn(fs, 'stat').mockImplementation(new Proxy(stat, {
+    async apply(target, receiver, args) {
+      const [path] = args
+      if (path === root) return { uid: 1000, mode: 0o700 }
+      if (path === second) return { uid: 1000, mode: secondMode }
+      if (typeof path === 'string' && isWithin(path, second)) return { uid: 0, mode: 0o755 }
+      return Reflect.apply(target, receiver, args)
+    },
+  }))
+  let denied: string | undefined
+  function restrict<T extends typeof readlink | typeof readFile>(operation: T) {
+    return new Proxy(operation, {
+      async apply(target, receiver, args) {
+        if (args[0] === denied) throw Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+        return Reflect.apply(target, receiver, args)
+      },
+    })
+  }
+  const links = spyOn(fs, 'readlink').mockImplementation(restrict(readlink))
+  const files = spyOn(fs, 'readFile').mockImplementation(restrict(readFile))
+  try {
+    await check()
+    for (const name of ['cwd', 'exe', 'maps']) {
+      denied = join(dir, name)
+      await expect(check()).rejects.toThrow(unreadable)
+    }
+
+    await writeFile(join(dir, 'status'), 'State:\tS\nUid:\t1001\nPPid:\t1\n')
+    denied = join(dir, 'cwd')
+    await check()
+    const holder = await f.entry(pid + 1, undefined, [join(root, 'index.sqlite')])
+    await expect(check()).rejects.toThrow(`process ${pid + 1} holds selected storage`)
+    await rm(holder, { recursive: true })
+
+    secondMode = 0o755
+    await expect(check()).rejects.toThrow(unreadable)
+    await expect(check([second, root])).rejects.toThrow(unreadable)
+    denied = undefined
+    await check()
+    await symlink(join(second, 'index.sqlite'), join(dir, 'fd', '3'))
+    await expect(check()).rejects.toThrow(`process ${pid} holds selected storage`)
+  } finally {
+    files.mockRestore()
+    links.mockRestore()
+    permissions.mockRestore()
+  }
+})
+
+for (const [missing, outcome] of [
+  ['cwd', 'zombie'], ['exe', 'zombie'], ['maps', 'zombie'], ['maps', 'reaped'],
+  ['maps', 'unknown'], ['maps', 'missing status'], ['maps', 'reused PID'], ['maps', 'held file'],
+] as const) {
+  test(`Linux bootstrap rechecks a process exiting during inspection: missing ${missing}, ${outcome}`, async () => {
+    const f = await desktopFixture()
+    const pid = process.pid + 1
+    const dir = await f.entry(pid, '/opt/old.AppImage\0')
+    const status = join(dir, 'status')
+    const sleeping = await readFile(status, 'utf8')
+    const zombie = sleeping.replace('S (sleeping)', 'Z (zombie)')
+    if (outcome === 'held file') await symlink(join(f.root, 'data.db'), join(dir, 'fd', '3'))
+
+    let reads = 0
+    const original = fs.readFile
+    const transition = spyOn(fs, 'readFile').mockImplementation(new Proxy(original, {
+      async apply(target, receiver, args) {
+        if (args[0] !== status) return Reflect.apply(target, receiver, args)
+        if (++reads === 1) {
+          await rm(join(dir, missing))
+          return sleeping
+        }
+        if (outcome === 'reaped') await rm(dir, { recursive: true })
+        if (outcome === 'missing status') await rm(status)
+        if (outcome === 'reaped' || outcome === 'missing status') return Reflect.apply(target, receiver, args)
+        if (outcome === 'reused PID') {
+          await fs.rename(dir, join(f.home, 'previous'))
+          await mkdir(dir)
+        }
+        return outcome === 'unknown' ? sleeping.replace('S (sleeping)', '?') : zombie
+      },
+    }))
+    try {
+      if (outcome === 'zombie' || outcome === 'reaped') {
+        await f.check()
+        expect(reads).toBe(2)
+      } else {
+        await expect(f.check()).rejects.toThrow('Storage migration blocked')
+      }
+    } finally {
+      transition.mockRestore()
+    }
+  })
+}
 
 test('unknown/unreadable evidence blocks without leaking command lines or mutating files', async () => {
   const f = await fixture()

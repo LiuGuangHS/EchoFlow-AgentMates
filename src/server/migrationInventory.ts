@@ -160,6 +160,21 @@ function isZygoteCommand(command: string, executable: string): boolean {
   return /^([ \0])--type=zygote(?:\1--no-zygote-sandbox)?(?:\1--no-sandbox)?$/.test(suffix)
 }
 
+type LinuxProcessIdentity = { dev: bigint; ino: bigint; uid: string }
+
+async function confirmedLinuxExit(directory: string, initial?: LinuxProcessIdentity): Promise<boolean> {
+  // A task can lose cwd/exe before it is reaped. Check the directory last so a
+  // missing status alone cannot prove exit, and a reused PID cannot supply Z.
+  const status = initial && await readFile(join(directory, 'status'), 'utf8').catch(() => undefined)
+  try {
+    const current = await stat(directory, { bigint: true })
+    return !!initial && current.dev === initial.dev && current.ino === initial.ino &&
+      !!status && /^State:[ \t]+Z\b/m.test(status) && /^Uid:[ \t]+(\d+)\b/m.exec(status)?.[1] === initial.uid
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+}
+
 async function inspectLinux(roots: readonly string[], owned: Set<number>, transport: MigrationInventoryTransport, desktopBootstrap: boolean): Promise<void> {
   if (transport.uid === undefined) throw blocked('current OS user identity unavailable')
   const proc = transport.procDirectory ?? '/proc'
@@ -173,7 +188,10 @@ async function inspectLinux(roots: readonly string[], owned: Set<number>, transp
     const pid = Number(name)
     if (owned.has(pid)) continue
     const directory = join(proc, name)
+    let initial: LinuxProcessIdentity | undefined
+    let held = false
     try {
+      const identity = await stat(directory, { bigint: true })
       const status = await readFile(join(directory, 'status'), 'utf8')
       const uid = /^Uid:\s+(\d+)/m.exec(status)
       if (!uid) throw blocked(`process ${pid} identity unreadable`)
@@ -197,27 +215,31 @@ async function inspectLinux(roots: readonly string[], owned: Set<number>, transp
       if (commandUsesRoot(roots, cmd) || (!zygote && (owned.has(parentPid) || applicationOwner(cmd) ||
           (desktopExe && isZygoteCommand(cmd, desktopExe))))) throw blocked(`application process ${pid} must exit before migration`)
       if (!ownUser && privateRoots) continue
-      const references = [await readlink(join(directory, 'cwd')), await readlink(join(directory, 'exe'))]
+      if (/^State:[ \t]+S\b/m.test(status)) initial = { dev: identity.dev, ino: identity.ino, uid: uid[1]! }
+      held = matchesRoot(roots, await readlink(join(directory, 'cwd')))
+      const executable = await readlink(join(directory, 'exe'))
+      const unexpectedOwner = zygote ? executable !== desktopExe : applicationOwner(executable) || executable === desktopExe
+      if (unexpectedOwner || matchesRoot(roots, executable)) held = true
       for (const descriptor of await readdir(join(directory, 'fd'))) {
-        try { references.push(await readlink(join(directory, 'fd', descriptor))) } catch (error) {
+        try {
+          if (matchesRoot(roots, await readlink(join(directory, 'fd', descriptor)))) held = true
+        } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
       }
       const mappings = await readFile(join(directory, 'maps'), 'utf8')
       for (const line of mappings.split('\n')) {
         const mapped = /^\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+(\/.*)$/.exec(line)
-        if (mapped) references.push(mapped[1]!.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8))))
+        if (!mapped) continue
+        const file = mapped[1]!.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(parseInt(octal, 8)))
+        if (matchesRoot(roots, file)) held = true
       }
-      const executable = references[1]!
-      const unexpectedOwner = zygote ? executable !== desktopExe : applicationOwner(executable) || executable === desktopExe
-      if (unexpectedOwner || references.some(file => matchesRoot(roots, file))) throw blocked(`process ${pid} holds selected storage`)
+      if (held) throw blocked(`process ${pid} holds selected storage`)
     } catch (error) {
-      // A vanished fd is normal; a vanished process is the only reason to skip
-      // an incomplete process inspection. Permission failures are not absence.
-      try { await stat(directory) } catch (missing) {
-        if ((missing as NodeJS.ErrnoException).code === 'ENOENT') continue
-      }
       if (error instanceof Error && error.message.startsWith('Storage migration blocked:')) throw error
+      const code = (error as NodeJS.ErrnoException).code
+      const missing = code === 'ENOENT' || code === 'ESRCH'
+      if (!held && await confirmedLinuxExit(directory, missing ? initial : undefined)) continue
       throw blocked(`/proc evidence unreadable for process ${pid}`)
     }
   }
