@@ -1,5 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
 import { Box, Link, Text, useInput } from '../../ink.js';
 import { type AccountSettings, calculateShouldShowGrove, type GroveConfig, getGroveNoticeConfig, getGroveSettings, markGroveNoticeViewed, updateGroveSettings } from '../../services/api/grove.js';
@@ -8,11 +8,15 @@ import { Byline } from '../design-system/Byline.js';
 import { Dialog } from '../design-system/Dialog.js';
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
 export type GroveDecision = 'accept_opt_in' | 'accept_opt_out' | 'defer' | 'escape' | 'skip_rendering';
+export type GroveSaveResult =
+  | { status: 'idle' | 'saving' | 'failed' }
+  | { status: 'saved'; enabled: boolean }
 type GroveChoice = Exclude<GroveDecision, 'escape' | 'skip_rendering'>
 type Props = {
   showIfAlreadyViewed: boolean;
   location: 'settings' | 'policy_update_modal' | 'onboarding';
-  onDone(decision: GroveDecision): void;
+  onDone(decision: GroveDecision, saving?: boolean): void
+  isCurrent?(): boolean
 };
 const NEW_TERMS_ASCII = ` _____________
  |          \\  \\
@@ -142,8 +146,51 @@ function PostGracePeriodContentBody() {
   }
   return t6;
 }
+
+function useGroveSave(isCurrent?: () => boolean) {
+  const [status, setStatus] = useState<GroveSaveResult['status']>('idle')
+  const active = useRef(true)
+  const lastSave = useRef<GroveSaveResult>({ status: 'idle' })
+  const current = () => active.current && isCurrent?.() !== false
+  useLayoutEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
+
+  function finish() {
+    if (!current()) return
+    active.current = false
+    return lastSave.current
+  }
+
+  // Escape can arrive before Ink renders the latest write status.
+  function record(result: GroveSaveResult) {
+    lastSave.current = result
+    setStatus(result.status)
+  }
+
+  async function save(enabled: boolean) {
+    if (!current() || lastSave.current.status === 'saving') return false
+    record({ status: 'saving' })
+    try {
+      await updateGroveSettings(enabled)
+    } catch {
+      if (current()) record({ status: 'failed' })
+      return false
+    }
+    if (!current()) return false
+    record({ status: 'saved', enabled })
+    return true
+  }
+
+  const feedback = status === 'failed'
+    ? <Text color="error">Failed to save privacy settings. Try again.</Text>
+    : status === 'saving' && <Text dimColor>Saving privacy settings…</Text>
+  return { save, finish, feedback, pending: status === 'saving' }
+}
+
 export function GroveDialog(t0: Props) {
-  const $ = _c(34);
+  const $ = _c(19)
   const {
     showIfAlreadyViewed,
     location,
@@ -151,14 +198,15 @@ export function GroveDialog(t0: Props) {
   } = t0;
   const [shouldShowDialog, setShouldShowDialog] = useState<boolean | null>(null);
   const [groveConfig, setGroveConfig] = useState<GroveConfig | null>(null);
+  const { save, finish, feedback, pending } = useGroveSave(t0.isCurrent)
   let t1;
   let t2;
-  if ($[0] !== location || $[1] !== onDone || $[2] !== showIfAlreadyViewed) {
+  if ($[0] !== location || $[1] !== onDone || $[2] !== showIfAlreadyViewed || $[5] !== t0.isCurrent) {
     t1 = () => {
       let active = true
       const checkGroveSettings = async function checkGroveSettings() {
         const [settingsResult, configResult] = await Promise.all([getGroveSettings(), getGroveNoticeConfig()]);
-        if (!active) return
+        if (!active || t0.isCurrent?.() === false) return
         const config = configResult.success ? configResult.data : null;
         setGroveConfig(config);
         const shouldShow = calculateShouldShowGrove(settingsResult, configResult, showIfAlreadyViewed);
@@ -178,12 +226,13 @@ export function GroveDialog(t0: Props) {
         active = false
       }
     };
-    t2 = [showIfAlreadyViewed, location, onDone];
+    t2 = [showIfAlreadyViewed, location, onDone, t0.isCurrent]
     $[0] = location;
     $[1] = onDone;
     $[2] = showIfAlreadyViewed;
     $[3] = t1;
     $[4] = t2;
+    $[5] = t0.isCurrent
   } else {
     t1 = $[3];
     t2 = $[4];
@@ -195,49 +244,25 @@ export function GroveDialog(t0: Props) {
   if (!shouldShowDialog) {
     return null;
   }
-  let t3;
-  if ($[5] !== groveConfig?.notice_is_grace_period || $[6] !== onDone) {
-    t3 = async function onChange(value: Exclude<GroveDecision, 'skip_rendering'>) {
-      bb21: switch (value) {
-        case "accept_opt_in":
-          {
-            await updateGroveSettings(true);
-            logEvent("tengu_grove_policy_submitted", {
-              state: true,
-              dismissable: groveConfig?.notice_is_grace_period as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-            });
-            break bb21;
-          }
-        case "accept_opt_out":
-          {
-            await updateGroveSettings(false);
-            logEvent("tengu_grove_policy_submitted", {
-              state: false,
-              dismissable: groveConfig?.notice_is_grace_period as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-            });
-            break bb21;
-          }
-        case "defer":
-          {
-            logEvent("tengu_grove_policy_dismissed", {
-              state: true
-            });
-            break bb21;
-          }
-        case "escape":
-          {
-            logEvent("tengu_grove_policy_escaped", {});
-          }
-      }
-      onDone(value);
-    };
-    $[5] = groveConfig?.notice_is_grace_period;
-    $[6] = onDone;
-    $[7] = t3;
-  } else {
-    t3 = $[7];
+  async function onChange(value: Exclude<GroveDecision, 'skip_rendering'>) {
+    const accepting = value === 'accept_opt_in' || value === 'accept_opt_out'
+    const enabled = value === 'accept_opt_in'
+    if (accepting && !(await save(enabled))) return
+    const result = finish()
+    if (!result) return
+    if (accepting) {
+      logEvent('tengu_grove_policy_submitted', {
+        state: enabled,
+        dismissable: groveConfig?.notice_is_grace_period,
+      })
+    } else if (value === 'defer') {
+      logEvent('tengu_grove_policy_dismissed', { state: true })
+    } else {
+      logEvent('tengu_grove_policy_escaped', {})
+    }
+    if (location === 'settings' && result.status === 'saving') onDone(value, true)
+    else onDone(value)
   }
-  const onChange = t3;
   let t4;
   if ($[8] !== groveConfig) {
     const options: OptionWithDescription<GroveChoice>[] = groveConfig?.domain_excluded ? [{
@@ -260,22 +285,9 @@ export function GroveDialog(t0: Props) {
     t4 = $[9];
   }
   const choices = t4;
-  let t5;
-  if ($[10] !== groveConfig?.notice_is_grace_period || $[11] !== onChange) {
-    t5 = function handleCancel() {
-      if (groveConfig?.notice_is_grace_period) {
-        onChange("defer");
-        return;
-      }
-      onChange("escape");
-    };
-    $[10] = groveConfig?.notice_is_grace_period;
-    $[11] = onChange;
-    $[12] = t5;
-  } else {
-    t5 = $[12];
+  function handleCancel() {
+    void onChange(groveConfig?.notice_is_grace_period ? 'defer' : 'escape')
   }
-  const handleCancel = t5;
   let t6;
   if ($[13] !== groveConfig?.notice_is_grace_period) {
     t6 = <Box flexDirection="column" gap={1} flexGrow={1}>{groveConfig?.notice_is_grace_period ? <GracePeriodContentBody /> : <PostGracePeriodContentBody />}</Box>;
@@ -306,27 +318,16 @@ export function GroveDialog(t0: Props) {
   } else {
     t9 = $[18];
   }
-  let t13;
-  if ($[26] !== handleCancel || $[27] !== choices || $[28] !== onChange) {
-    t13 = <Box flexDirection="column" gap={1}>{t9}<Select<GroveChoice> options={choices} onChange={onChange} onCancel={handleCancel} /></Box>;
-    $[26] = handleCancel;
-    $[27] = choices;
-    $[28] = onChange;
-    $[29] = t13;
-  } else {
-    t13 = $[29];
-  }
-  let t14;
-  if ($[30] !== handleCancel || $[31] !== t13 || $[32] !== t8) {
-    t14 = <Dialog title="Updates to Consumer Terms and Policies" color="professionalBlue" onCancel={handleCancel} inputGuide={_temp}>{t8}{t13}</Dialog>;
-    $[30] = handleCancel;
-    $[31] = t13;
-    $[32] = t8;
-    $[33] = t14;
-  } else {
-    t14 = $[33];
-  }
-  return t14;
+  return (
+    <Dialog title="Updates to Consumer Terms and Policies" color="professionalBlue" onCancel={handleCancel} inputGuide={_temp}>
+      {t8}
+      <Box flexDirection="column" gap={1}>
+        {t9}
+        <Select<GroveChoice> options={choices} isDisabled={pending} onChange={onChange} onCancel={handleCancel} />
+        {feedback}
+      </Box>
+    </Dialog>
+  )
 }
 function _temp(exitState) {
   return exitState.pending ? <Text>Press {exitState.keyName} again to exit</Text> : <Byline><KeyboardShortcutHint shortcut="Enter" action="confirm" /><KeyboardShortcutHint shortcut="Esc" action="cancel" /></Byline>;
@@ -334,16 +335,18 @@ function _temp(exitState) {
 type PrivacySettingsDialogProps = {
   settings: AccountSettings;
   domainExcluded?: boolean;
-  onDone(): void;
+  onDone(result: GroveSaveResult): void
+  isCurrent?(): boolean
 };
 export function PrivacySettingsDialog(t0: PrivacySettingsDialogProps) {
-  const $ = _c(17);
+  const $ = _c(13)
   const {
     settings,
     domainExcluded,
     onDone
   } = t0;
   const [groveEnabled, setGroveEnabled] = useState(settings.grove_enabled);
+  const { save, finish, feedback } = useGroveSave(t0.isCurrent)
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = [];
@@ -352,22 +355,15 @@ export function PrivacySettingsDialog(t0: PrivacySettingsDialogProps) {
     t1 = $[0];
   }
   React.useEffect(_temp2, t1);
-  let t2;
-  if ($[1] !== domainExcluded || $[2] !== groveEnabled) {
-    t2 = async (input, key) => {
-      if (!domainExcluded && (key.tab || key.return || input === " ")) {
-        const newValue = !groveEnabled;
-        setGroveEnabled(newValue);
-        await updateGroveSettings(newValue);
-      }
-    };
-    $[1] = domainExcluded;
-    $[2] = groveEnabled;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
+  useInput(async (input, key) => {
+    if (domainExcluded || !(key.tab || key.return || input === ' ')) return
+    const enabled = !groveEnabled
+    if (await save(enabled)) setGroveEnabled(enabled)
+  })
+  function handleCancel() {
+    const result = finish()
+    if (result) onDone(result)
   }
-  useInput(t2);
   let t3;
   if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
     t3 = <Text color="error">false</Text>;
@@ -427,17 +423,13 @@ export function PrivacySettingsDialog(t0: PrivacySettingsDialogProps) {
   } else {
     t7 = $[12];
   }
-  let t8;
-  if ($[13] !== onDone || $[14] !== t4 || $[15] !== t7) {
-    t8 = <Dialog title="Data Privacy" color="professionalBlue" onCancel={onDone} inputGuide={t4}>{t5}{t7}</Dialog>;
-    $[13] = onDone;
-    $[14] = t4;
-    $[15] = t7;
-    $[16] = t8;
-  } else {
-    t8 = $[16];
-  }
-  return t8;
+  return (
+    <Dialog title="Data Privacy" color="professionalBlue" onCancel={handleCancel} inputGuide={t4}>
+      {t5}
+      {t7}
+      {feedback}
+    </Dialog>
+  )
 }
 function _temp2() {
   logEvent("tengu_grove_privacy_settings_viewed", {});

@@ -1,10 +1,11 @@
 import axios from 'axios'
 import memoize from 'lodash-es/memoize.js'
+import { getSessionId } from 'src/bootstrap/state.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js'
-import { getOauthAccountInfo, isConsumerSubscriber } from 'src/utils/auth.js'
+import { getOauthAccountInfo, getOauthAccountUuid, isConsumerSubscriber } from 'src/utils/auth.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { gracefulShutdown } from 'src/utils/gracefulShutdown.js'
 import { isEssentialTrafficOnly } from 'src/utils/privacyLevel.js'
@@ -40,6 +41,12 @@ export type GroveConfig = {
  * - success: false means API call failed after retry
  */
 export type ApiResult<T> = { success: true; data: T } | { success: false }
+
+// The memoized promise itself can outlive the dialog that started the read.
+function groveCacheKey() {
+  if (isEssentialTrafficOnly()) return 'disabled'
+  return JSON.stringify([getSessionId(), getOauthAccountUuid()])
+}
 
 /**
  * Get the current Grove settings for the user account.
@@ -82,6 +89,7 @@ export const getGroveSettings = memoize(
       return { success: false }
     }
   },
+  groveCacheKey,
 )
 
 /**
@@ -115,7 +123,7 @@ export async function markGroveNoticeViewed(): Promise<void> {
 }
 
 /**
- * Update Grove settings for the user account
+ * Resolve only after the account update succeeds so both dialogs can retry.
  */
 export async function updateGroveSettings(
   groveEnabled: boolean,
@@ -144,6 +152,7 @@ export async function updateGroveSettings(
     getGroveSettings.cache.clear?.()
   } catch (err) {
     logError(err)
+    throw err
   }
 }
 
@@ -275,6 +284,7 @@ export const getGroveNoticeConfig = memoize(
       return { success: false }
     }
   },
+  groveCacheKey,
 )
 
 /**

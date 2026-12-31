@@ -43,7 +43,7 @@ type Props = {
   onCancel: () => void;
 };
 export function MemoryFileSelector(t0: Props) {
-  const $ = _c(58);
+  const $ = _c(55)
   const {
     onSelect,
     onCancel
@@ -178,15 +178,16 @@ export function MemoryFileSelector(t0: Props) {
   }
   const dreamStatus = t4;
   const [focusedToggle, setFocusedToggle] = useState<ToggleIndex | null>(null)
+  const [failedSetting, setFailedSetting] = useState<'Auto-memory' | 'Auto-dream' | null>(null)
   const toggleFocused = focusedToggle !== null;
   const lastToggleIndex = showDreamRow ? 1 : 0;
   let t5;
   if ($[12] !== autoMemoryOn) {
     t5 = function handleToggleAutoMemory() {
       const newValue = !autoMemoryOn;
-      updateSettingsForSource("userSettings", {
-        autoMemoryEnabled: newValue
-      });
+      const { error } = updateSettingsForSource('userSettings', { autoMemoryEnabled: newValue })
+      setFailedSetting(error ? 'Auto-memory' : null)
+      if (error) return
       setAutoMemoryOn(newValue);
       logEvent("tengu_auto_memory_toggled", {
         enabled: newValue
@@ -202,9 +203,9 @@ export function MemoryFileSelector(t0: Props) {
   if ($[14] !== autoDreamOn) {
     t6 = function handleToggleAutoDream() {
       const newValue_0 = !autoDreamOn;
-      updateSettingsForSource("userSettings", {
-        autoDreamEnabled: newValue_0
-      });
+      const { error } = updateSettingsForSource('userSettings', { autoDreamEnabled: newValue_0 })
+      setFailedSetting(error ? 'Auto-dream' : null)
+      if (error) return
       setAutoDreamOn(newValue_0);
       logEvent("tengu_auto_dream_toggled", {
         enabled: newValue_0
@@ -331,15 +332,6 @@ export function MemoryFileSelector(t0: Props) {
   } else {
     t18 = $[40];
   }
-  let t19;
-  if ($[41] !== t17 || $[42] !== t18) {
-    t19 = <Box flexDirection="column" marginBottom={1}>{t17}{t18}</Box>;
-    $[41] = t17;
-    $[42] = t18;
-    $[43] = t19;
-  } else {
-    t19 = $[43];
-  }
   let t20;
   if ($[44] !== onSelect) {
     t20 = (value: string) => {
@@ -379,16 +371,16 @@ export function MemoryFileSelector(t0: Props) {
   } else {
     t22 = $[54];
   }
-  let t23;
-  if ($[55] !== t19 || $[56] !== t22) {
-    t23 = <Box flexDirection="column" width="100%">{t19}{t22}</Box>;
-    $[55] = t19;
-    $[56] = t22;
-    $[57] = t23;
-  } else {
-    t23 = $[57];
-  }
-  return t23;
+  return (
+    <Box flexDirection="column" width="100%">
+      <Box flexDirection="column" marginBottom={1}>
+        {t17}
+        {t18}
+        {failedSetting && <Text color="error">Failed to save {failedSetting}. Check your settings and try again.</Text>}
+      </Box>
+      {t22}
+    </Box>
+  )
 }
 function _temp8() {}
 function _temp7(previous: ToggleIndex | null): ToggleIndex | null {
