@@ -9,7 +9,7 @@ import { createCuHelperBuildEnv } from '../../desktop/scripts/cu-helper-build-ta
 import { codesignTimestampArgument, resolveStableSigningIdentity } from '../../desktop/scripts/sign-identity'
 import { freezeUpgradeRelease, verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
 import { PRODUCT_IDENTITY } from '../../src/utils/productIdentity.generated'
-import { legacyEnvName } from '../../src/shared/brandCompatibility'
+import { LEGACY_INTERNAL_DIRNAMES, legacyEnvName } from '../../src/shared/brandCompatibility'
 import { fingerprintInputs } from '../mobile-release'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
@@ -3207,6 +3207,18 @@ function Start-Process($FilePath, [switch]$PassThru) {
   return $app
 }
 function Stop-Process { $stats.stopped++ }
+function Get-Item($LiteralPath, $ErrorAction) {
+  if ($ExpectedVersion -cne '0.7.7') { throw 'Unexpected legacy index check on upgrade' }
+  $db = Join-Path $sharedDir '${LEGACY_INTERNAL_DIRNAMES[0]}\db'
+  if ($LiteralPath -eq (Join-Path $db 'index-v1.sqlite')) {
+    if ($scenario -eq 'missingPrimary') { return }
+  } elseif ($LiteralPath -eq (Join-Path $db 'search-index-v1.sqlite')) {
+    # The session is already indexed while the search database is absent, then empty.
+    if ($stats.polls -eq 2 -or $scenario -eq 'missingSearch') { return }
+    if ($stats.polls -eq 3) { return @{ PSIsContainer = $false; Length = 0 } }
+  } else { throw "Unexpected index path $LiteralPath" }
+  return @{ PSIsContainer = $false; Length = 4096 }
+}
 function Invoke-ProcessHelperCleanup($Stage, $Arguments) {
   if ($Arguments -notcontains 'KillForce' -or $Arguments -notcontains $FilePath) { throw 'Wrong cleanup target' }
   $stats.cleaned++
@@ -3281,6 +3293,7 @@ function Assert-Rejected([scriptblock]$Probe, $reason) {
 }
 $launch = @{ InstallDirectory = $testRoot; IsolatedUserProfile = $userProfile; ConfigDir = $profileDir; TimeoutSeconds = 3 }
 $previous = Invoke-InstalledApplicationSmoke @launch -FilePath 'old.exe' -PreviousVersion -ExpectedVersion '0.7.7' -Session $shared
+if ($stats.polls -lt 4) { throw "Stopped v0.7.7 before search-index-v1.sqlite was populated (poll $($stats.polls))" }
 if ($previous -isnot [string] -or $previous -cne '999.0.0-local' -or $stats.polls -lt 2 -or $stats.writes -ne 1 -or
     $stats.groupStops -ne 1 -or $stats.groupReads -ne 1 -or
     $profileData.displayName -cne $shared.sharedProfileName) { throw 'Invalid indexed legacy receipt' }
@@ -3294,6 +3307,10 @@ if ($start -isnot [string] -or $start -cne '0.9.1' -or $again -isnot [string] -o
 $original = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7' -Session $shared }
 $scenario = 'badIndex'
 Assert-Rejected $original '*indexed*'
+$scenario = 'missingPrimary'
+Assert-Rejected $original '*index-v1.sqlite*'
+$scenario = 'missingSearch'
+Assert-Rejected $original '*search-index-v1.sqlite*'
 $scenario = 'badWrite'
 Assert-Rejected $original '*save*preference*'
 $scenario = 'badStop'

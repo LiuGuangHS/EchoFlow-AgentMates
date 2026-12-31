@@ -529,6 +529,14 @@ function Assert-UpgradeLaunch {
     if (($indexed -isnot [int] -and $indexed -isnot [long]) -or $indexed -lt 1) {
       throw 'Original v0.7.7 session has not been indexed'
     }
+    # v0.7.7 starts search after the session index. Migration needs both databases.
+    $db = Join-Path $runtime.configDir 'cc-haha\db'
+    foreach ($name in @('index-v1.sqlite', 'search-index-v1.sqlite')) {
+      $file = Get-Item -LiteralPath (Join-Path $db $name) -ErrorAction SilentlyContinue
+      if ($null -eq $file -or $file.PSIsContainer -or $file.Length -eq 0) {
+        throw "Waiting for original v0.7.7 database $name"
+      }
+    }
   }
   foreach ($fixture in $Session) {
     if ($list.sessions -isnot [array] -or

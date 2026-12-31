@@ -318,9 +318,9 @@ test('requires a visible window, healthy sidecar and HTML from the recorded port
   }
 })
 
-test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isolated home and detects relaunch data loss', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'upgrade-cli-'))
+function upgradeCli(dir: string) {
   const temp = join(dir, 'tmp')
+  mkdirSync(temp)
   const previous = join(dir, 'previous.AppImage')
   const candidate = join(dir, 'candidate.AppImage')
   const report = join(dir, 'upgrade.json')
@@ -335,7 +335,7 @@ test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isol
     return result
   }
   type Damage = 'settings' | 'provider' | 'memory' | 'history' | 'version' | 'platform' | 'arch' | 'session' | 'content' | 'message' | 'partial'
-  function fixture(file: string, damage?: Damage, from = '0.7.7', to = '0.8.0') {
+  function fixture(file: string, damage?: Damage, from = '0.7.7', to = '0.8.0', damageAt = 2) {
     const old = file === previous
     const legacy = old && from === '0.7.7'
     const prefix = legacy ? LEGACY_ENV_PREFIXES[0] : 'ECHOFLOW_'
@@ -384,8 +384,10 @@ const folder = projects + fs.readdirSync(projects)[0] + "/"
 const entry = JSON.parse(fs.readFileSync(folder + fs.readdirSync(folder).find(name => name.endsWith(".jsonl"))))
 if (entry.version !== "${from}") process.exit(5)
 const version = "${legacy ? '999.0.0-local' : old ? from : to}"
+const historyDamage = count === ${damageAt} ? "${damage ?? ''}" : ""
 let building = ${from === '0.8.0'}
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
+  if (req.method !== "GET") return new Response("read only", { status: 405 })
   const path = new URL(req.url).pathname
   if (path === "/health") return Response.json({status:"ok"})
   if (path === "/") return new Response("<html>")
@@ -395,16 +397,17 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
     arch: count === 2 && ${damage === 'arch'} ? "ia32" : process.arch,
   })
   if (path === "/api/sessions") {
+    if (!fs.existsSync(root + "/projects/")) return Response.json({ sessions: [] })
     if (building) {
       building = false
       return Response.json({ sessions: [], index: { state: "building" } })
     }
-    return Response.json({ sessions: [{ id: ${damage === 'session'} ? "wrong" : entry.sessionId }] })
+    return Response.json({ sessions: [{ id: historyDamage === "session" ? "wrong" : entry.sessionId }] })
   }
   if (path === "/api/sessions/" + entry.sessionId + "/messages" && new URL(req.url).search === "?mode=full") {
     console.log("opened-session-on-launch=" + count)
-    return Response.json({ messages: [{ type: "user", id: ${damage === 'message'} ? "wrong" : entry.uuid,
-      content: ${damage === 'content'} ? "different" : entry.message.content }], page: { historyComplete: ${damage !== 'partial'} } })
+    return Response.json({ messages: [{ type: "user", id: historyDamage === "message" ? "wrong" : entry.uuid,
+      content: historyDamage === "content" ? "different" : entry.message.content }], page: { historyComplete: historyDamage !== "partial" } })
   }
   return new Response("unknown route", { status: 404 })
 } })
@@ -413,13 +416,42 @@ fs.writeFileSync(log, JSON.stringify({ reason: "after-final-show", visible: true
 '
 `)
   }
+  return { temp, previous, candidate, report, fixture, run }
+}
+
+test.skipIf(process.platform !== 'linux').each([
+  [0, 'message', 'message identity or content mismatch'],
+  [1, 'session', 'session list missing original session'],
+  [1, 'message', 'message identity or content mismatch'],
+  [1, 'content', 'message identity or content mismatch'],
+  [1, 'partial', 'message identity or content mismatch'],
+] as const)('CLI rejects history damage on launch %i only: %s', (launch, damage, reason) => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-cli-'))
   try {
-    mkdirSync(temp)
+    const { previous, candidate, fixture, run } = upgradeCli(dir)
+    const from = launch === 0 ? '1.9.0' : '0.7.7'
+    const to = launch === 0 ? '1.10.0' : '0.8.0'
+    fixture(previous, damage, from, to, launch)
+    fixture(candidate, damage, from, to, launch)
+    const failed = run(from, to)
+    expect(failed.exitCode, failed.stdout.toString()).not.toBe(0)
+    expect(failed.stderr.toString()).toContain(`${launch === 0 ? from : to} ${reason}`)
+    expect(failed.stdout.toString().match(/fixture-pid=/g)).toHaveLength(launch + 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
+test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isolated home and detects relaunch data loss', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-cli-'))
+  try {
+    const { temp, previous, candidate, report, fixture, run } = upgradeCli(dir)
     fixture(previous)
     fixture(candidate)
     const result = run()
     expect(result.exitCode, result.stderr.toString()).toBe(0)
     expect(result.stdout.toString()).toContain('0.8.0-relaunch')
+    expect(result.stdout.toString()).toContain('opened-session-on-launch=1')
     expect(result.stdout.toString()).toContain('opened-session-on-launch=2')
     const pids = [...result.stdout.toString().matchAll(/fixture-pid=(\d+)/g)]
     expect(pids).toHaveLength(3)
@@ -451,6 +483,8 @@ exit 9
       const upgraded = run(from, to)
       expect(upgraded.exitCode, upgraded.stderr.toString()).toBe(0)
       expect(upgraded.stdout.toString()).toContain(`${to}-relaunch`)
+      expect(upgraded.stdout.toString()).toContain('opened-session-on-launch=0')
+      expect(upgraded.stdout.toString()).toContain('opened-session-on-launch=1')
       expect(upgraded.stdout.toString()).toContain('opened-session-on-launch=2')
       expect(upgraded.stdout.toString()).toContain(`linux-${process.arch}`)
       const proof = JSON.parse(readFileSync(report, 'utf8'))

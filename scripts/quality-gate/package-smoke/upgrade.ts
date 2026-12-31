@@ -100,7 +100,7 @@ export async function checkReady(log: string, state: string) {
 
 type SessionFixture = { sessionId: string; messageId: string; content: string }
 
-async function verifyLaunch(port: number, stage: string, version: string, signal: AbortSignal, session?: SessionFixture) {
+async function verifyLaunch(port: number, stage: string, version: string, signal: AbortSignal, session: SessionFixture) {
   const status = JSON.parse(await request(port, '/api/status'))
   const diagnostics = JSON.parse(await request(port, '/api/status/diagnostics'))
   assert.equal(status.status, 'ok')
@@ -111,7 +111,8 @@ async function verifyLaunch(port: number, stage: string, version: string, signal
   assert.equal(diagnostics.arch, process.arch, `${stage} architecture mismatch`)
   const target = `${process.platform === 'darwin' ? 'macos' : 'linux'}-${process.arch}`
   console.log(`[upgrade] ${stage} ${target} installed ${version}, reported ${status.version}, window and server ready on port ${port}`)
-  if (!session) return { version: status.version }
+  // 0.7.7 discovers sessions under ~/.claude/projects, outside the seeded product profile.
+  if (version === legacyVersion) return { version: status.version }
 
   const deadline = Date.now() + 10_000
   while (true) {
@@ -212,9 +213,11 @@ function diagnostics(stage: string, root: string, log: string, home: string) {
   console.error(`[upgrade] ${stage} window log: ${tail(log)}\nHost diagnostics: ${tail(host)}`)
 }
 
-async function launch(command: string[], version: string, env: Record<string, string>, signal: AbortSignal, relaunch?: SessionFixture) {
+async function launch(
+  command: string[], version: string, env: Record<string, string>, signal: AbortSignal,
+  session: SessionFixture, stage = version,
+) {
   signal.throwIfAborted()
-  const stage = relaunch ? version + '-relaunch' : version
   const legacy = version === legacyVersion
   const root = legacy ? join(env.HOME, '.claude') : getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
   const state = join(root, 'desktop-server-state.json')
@@ -245,7 +248,7 @@ async function launch(command: string[], version: string, env: Record<string, st
         await Bun.sleep(250)
         continue
       }
-      const result = await verifyLaunch(port, stage, version, signal, relaunch)
+      const result = await verifyLaunch(port, stage, version, signal, session)
       if (child.exitCode === null && child.signalCode === null) return result
     }
   } catch (error) {
@@ -391,17 +394,18 @@ async function main(args: string[]) {
       JSON.parse(readFileSync(settings, 'utf8')).upgradeUnknown, sentinel, `${stage} changed shared settings`)
     const { checkProfile, session } = seedProfile(env, sentinel.id, previousVersion)
     const old = install(resolve(previous), join(home, 'previous'), env, previousVersion)
-    const original = await launch(old, previousVersion, env, controller.signal)
+    const original = await launch(old, previousVersion, env, controller.signal, session)
     checkSettings(previousVersion)
     checkProfile(previousVersion)
     controller.signal.throwIfAborted()
     const next = install(resolve(candidate), join(home, 'candidate'), env, candidateVersion)
-    const installed = await launch(next, candidateVersion, env, controller.signal)
+    const installed = await launch(next, candidateVersion, env, controller.signal, session)
     checkSettings(candidateVersion)
     checkProfile(candidateVersion)
-    const restarted = await launch(next, candidateVersion, env, controller.signal, session)
-    checkSettings(candidateVersion + '-relaunch')
-    checkProfile(candidateVersion + '-relaunch')
+    const relaunchStage = candidateVersion + '-relaunch'
+    const restarted = await launch(next, candidateVersion, env, controller.signal, session, relaunchStage)
+    checkSettings(relaunchStage)
+    checkProfile(relaunchStage)
     controller.signal.throwIfAborted()
     assert(restarted.history, 'Missing reopened session evidence')
     report = JSON.stringify({
