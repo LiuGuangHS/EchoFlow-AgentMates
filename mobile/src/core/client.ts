@@ -37,6 +37,37 @@ export type LocalRuntimeStatus = {
 }
 type DirectorySize = number | 'limit' | 'unavailable'
 export type LocalStoragePreview = { project: DirectorySize; config: DirectorySize }
+export type ConnectionDiagnostics = {
+  version?: string
+  expiresAt?: number
+  headless?: boolean
+  systemBrowser?: boolean
+  chineseFonts?: RemoteHostHello['diagnostics']['chineseFonts']
+}
+
+// 仅接受正式发布使用的三段数字，忽略开发占位符和任意构建标记。
+function releasedVersion(version: unknown) {
+  return typeof version === 'string' && version.length <= 32 && version !== '0.0.0' &&
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ? version : undefined
+}
+
+type ConnectionFailure =
+  | 'unauthorized' | 'denied' | 'changed' | 'unsupported' | 'busy'
+  | 'timeout' | 'unreachable' | 'invalid' | 'failed'
+
+export function connectionFailure(error: unknown): ConnectionFailure {
+  if (!(error instanceof ApiError)) return 'failed'
+  if (error.status === 401) return 'unauthorized'
+  if (error.status === 403) return 'denied'
+  if (error.status === 409 || error.code === 'LOCAL_INSTANCE_MISMATCH') return 'changed'
+  if (error.status === 404 || error.status === 426) return 'unsupported'
+  if (error.status === 429) return 'busy'
+  if (error.code === 'TIMEOUT') return 'timeout'
+  if (error.code === 'NETWORK_ERROR' || error.status >= 500) return 'unreachable'
+  if (error.code === 'INVALID_RESPONSE' || error.code === 'REDIRECT_BLOCKED') return 'invalid'
+  if (error.code === 'INVALID_AUTH') return 'unauthorized'
+  return 'failed'
+}
 
 function validSize(value: unknown): value is DirectorySize {
   return value === 'limit' || value === 'unavailable' ||
@@ -379,11 +410,8 @@ export class ApiClient {
   /** 只读取原生启动器绑定的实例。旧核心只需提供成功状态和实例 ID。 */
   async localStatus(instanceId: string, options?: RequestControlOptions): Promise<LocalRuntimeStatus> {
     const { version, uptime, rssBytes } = await this.#localReceipt(instanceId, false, options)
-    // 仅接受正式发布使用的三段数字，忽略开发占位符和任意构建标记。
-    const released = typeof version === 'string' && version.length <= 32 && version !== '0.0.0' &&
-      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
     return {
-      version: released ? version : undefined,
+      version: releasedVersion(version),
       uptime: typeof uptime === 'number' && Number.isSafeInteger(uptime) && uptime >= 0 ? uptime : undefined,
       rssBytes: typeof rssBytes === 'number' && Number.isSafeInteger(rssBytes) && rssBytes > 0 ? rssBytes : undefined,
     }
@@ -433,8 +461,58 @@ export class ApiClient {
     return session
   }
 
-  /** Only the selected native device page opts into registration. Never expose the full hello. */
+  /** Manual check on the selected native device. No logs, accounts or workspace data. */
+  async connectionDiagnostics(
+    signal: AbortSignal,
+    instanceId?: string,
+    expectedExpiry?: number
+  ): Promise<ConnectionDiagnostics> {
+    if (this.host.page || this.#credentials !== 'omit' || !this.#credential)
+      throw new ApiError('需要原生 App 连接', 0, 'INVALID_AUTH')
+    const options = { signal, timeoutMs: 6000 }
+    if (this.host.id === phoneId) {
+      if (!instanceId) throw new ApiError('本机未连接', 0, 'LOCAL_INSTANCE_MISMATCH')
+      const { version } = await this.localStatus(instanceId, options)
+      return version ? { version } : {}
+    }
+    if (this.#localInstanceId || instanceId !== undefined)
+      throw new ApiError('连接已更换', 0, 'LOCAL_INSTANCE_MISMATCH')
+    if (this.host.auth === 'lan') {
+      // A health receipt alone does not prove the LAN credential was accepted.
+      if ((await this.verify(options))?.ok !== true) throw invalidHostResponse()
+      const status = await this.get<{ status?: string; version?: unknown }>('/api/status', options)
+      if (status?.status !== 'ok') throw invalidHostResponse()
+      const version = releasedVersion(status.version)
+      return version ? { version } : {}
+    }
+    return this.#withRemoteHost(signal, hello => {
+      const result: ConnectionDiagnostics = { expiresAt: hello.expiresAt }
+      const version = releasedVersion(hello.version)
+      if (version) result.version = version
+      const info = hello.diagnostics
+      if (typeof info?.headless === 'boolean') result.headless = info.headless
+      if (typeof info?.systemBrowser === 'boolean') result.systemBrowser = info.systemBrowser
+      if (info?.chineseFonts === 'available' || info?.chineseFonts === 'missing' || info?.chineseFonts === 'unknown')
+        result.chineseFonts = info.chineseFonts
+      return result
+    }, expectedExpiry)
+  }
+
   async remoteHostStatus(signal: AbortSignal): Promise<RemoteHostStatus> {
+    return this.#withRemoteHost(signal, async ({ capabilities, expiresAt, hostId }) => {
+      const { im, extensions } = capabilities
+      if (!im) return { im, extensions, expiresAt, running: [] }
+      const running = await this.#remoteChannels(hostId, capabilities.imReconnect === true, signal)
+      return { im: running !== null, extensions, expiresAt, running: running ?? [] }
+    })
+  }
+
+  /** Only explicit native checks may register the device. Keep the full hello private. */
+  async #withRemoteHost<T>(
+    signal: AbortSignal,
+    read: (hello: RemoteHostHello) => T | Promise<T>,
+    expectedExpiry?: number
+  ): Promise<T> {
     if (this.host.auth !== 'remote' || this.host.page || this.#credentials !== 'omit' ||
         !/^native_[\w-]{43}$/.test(this.#credential))
       throw new ApiError('需要原生 App 公网配对', 0, 'INVALID_AUTH')
@@ -451,6 +529,8 @@ export class ApiClient {
         if (this.#remoteIdentity === null) throw changed()
       }
       check(expiresAt)
+      // The handshake registers this phone. Reject a replaced pairing before that step.
+      if (expectedExpiry !== undefined && expiresAt !== expectedExpiry) throw changed()
       const hello = await this.#json<RemoteHostHello>('/api/remote-host', { signal }, {
         hostId: this.#remoteIdentity?.hostId,
       })
@@ -465,11 +545,9 @@ export class ApiClient {
       const pinned = this.#remoteIdentity
       if (pinned && (hostId !== pinned.hostId || deviceId !== pinned.deviceId)) throw changed()
       this.#remoteIdentity = { hostId, deviceId }
-      const { im, extensions } = capabilities
-      if (!im) return { im, extensions, expiresAt, running: [] }
-      const running = await this.#remoteChannels(hostId, capabilities.imReconnect === true, signal)
+      const result = await read(hello)
       check(expiresAt)
-      return { im: running !== null, extensions, expiresAt, running: running ?? [] }
+      return result
     } catch (error) {
       if (!signal.aborted && error instanceof ApiError && error.status === 409) this.#remoteIdentity = null
       throw error

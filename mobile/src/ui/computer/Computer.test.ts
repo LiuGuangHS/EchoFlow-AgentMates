@@ -478,6 +478,31 @@ test('本机显示可复制的项目根目录，重连期间停用旧设置，�
   `)
 })
 
+test('本机恢复和设备检查屏蔽未经筛选的错误，更换同 ID 连接立即清空失败状态', () => {
+  phoneScreen("route.host = '@phone'\n" + setup + `
+    const sensitive = 'Bearer raw-key user@fixture.invalid /internal/file prompt-text'
+    const hidden = /raw-key|user@|internal|prompt-text/
+    const get = client.get
+    client.get = async path => {
+      if (path === '/api/permissions/mode') throw new Error(sensitive)
+      return get(path)
+    }
+    page.render()
+    await tick()
+    assert.ok(find(page.render(), 'InlineError').props.text)
+    assert.doesNotMatch(JSON.stringify(page.render()), hidden)
+    connection.client = { ...client, get }
+    assert.ok(!find(page.render(), 'InlineError').props.text)
+    connection.error = sensitive
+    connection.credentialIssue = 'unavailable'
+    assert.doesNotMatch(JSON.stringify(page.render()), hidden)
+    app.phoneError = sensitive
+    assert.doesNotMatch(JSON.stringify(page.render()), hidden)
+    assert.ok(find(page.render(), 'EmptyState').props.detail)
+    page.dispose()
+  `)
+})
+
 test('首页与设备设置共用模型状态，传递超时和取消信号，未配置的本机不读兜底模型', () => {
   phoneScreen("route.host = '@phone'\n" + setup + `
     const { currentModelName } = require('./src/ui/computer/useComputerValues')
@@ -825,6 +850,40 @@ test('同名电脑设置按路由区分端口，取消保留配对，失败可�
     assert.deepEqual(removed, ['lab', 'lab'])
     assert.deepEqual(navigation, ['/'])
     page.dispose()
+  `)
+})
+
+test('设备切换页仅给当前设备提供连接诊断，操作失败与启动错误不回显原文', () => {
+  phoneScreen(hostsSetup + paired + `
+    const { ConnectionDiagnostics, PhoneConnectionDiagnostics } = require('./src/ui/computer/ConnectionDiagnostics')
+    const list = screen(require('./src/app/hosts').default().type)
+    const entries = () => find(list.render(), 'Group').props.children
+    const privateText = 'Bearer fake-token user@fixture.invalid /private/data transcript'
+    app.phoneError = privateText
+    assert.ok(find(list.render(), 'InlineError').props.text)
+    assert.doesNotMatch(JSON.stringify(list.render()), /fake-token|user@|private|transcript/)
+    app.phoneError = ''
+    app.select = async () => { throw new Error(privateText) }
+    for (const entry of entries()) {
+      const node = entry.props.children.at(-1)
+      const item = screen(node.type)
+      const tree = item.render(node.props)
+      const action = find(tree, ConnectionDiagnostics)
+      assert.equal(action?.props.hostId, entry.key === 'desk' ? 'desk' : undefined)
+      item.dispose()
+    }
+    await entries()[1].props.children.at(-1).props.onSelect()
+    assert.ok(find(list.render(), 'InlineError').props.text)
+    assert.doesNotMatch(JSON.stringify(list.render()), /fake-token|user@|private|transcript/)
+    app.startPhone = async () => false
+    app.registry.selectedId = '@phone'
+    app.phoneError = privateText
+    assert.doesNotMatch(JSON.stringify(list.render()), /fake-token|user@|private|transcript/)
+    app.phoneError = ''
+    assert.ok(find(list.render(), PhoneConnectionDiagnostics))
+    app.phoneBusy = true
+    assert.equal(find(list.render(), PhoneConnectionDiagnostics), undefined)
+    list.dispose()
   `)
 })
 

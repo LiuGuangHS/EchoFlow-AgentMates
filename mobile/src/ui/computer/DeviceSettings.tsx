@@ -2,7 +2,7 @@ import { useState, type PropsWithChildren } from 'react'
 import { Alert, Platform, Pressable, ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { Text } from '../Text'
-import { brandCopy } from '../brandCopy'
+import { brandCopy, deviceWriteError } from '../brandCopy'
 import { radius, type } from '../palette'
 import { useApp } from '../../state/AppContext'
 import { isH5 } from '../../state/h5'
@@ -25,7 +25,6 @@ import {
   useColors,
 } from '../kit'
 import { goHome, hasWorkspace, openDeviceSettings, openWorkspaceSettings, openWorkspaceTarget } from '../navigation'
-import { errorText } from '../theme'
 import { modeName, effortName } from '../modes'
 import { StatusDot, useNow } from '../home/parts'
 import { useHostCheck } from '../home/useHostCheck'
@@ -355,7 +354,7 @@ export function PairedComputer(props: DeviceProps) {
           setRemoveError('')
           remove(host.id)
             .then(() => goHome())
-            .catch((e) => setRemoveError(errorText(e)))
+            .catch(error => setRemoveError(deviceWriteError(error)))
             .finally(() => setRemoving(false))
         },
       },

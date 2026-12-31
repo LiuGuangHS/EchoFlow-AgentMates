@@ -21,7 +21,8 @@ import {
   useColors,
 } from '../ui/kit'
 import { goHome } from '../ui/navigation'
-import { errorText } from '../ui/theme'
+import { deviceRecoveryError, deviceWriteError } from '../ui/brandCopy'
+import { ConnectionDiagnostics, PhoneConnectionDiagnostics } from '../ui/computer/ConnectionDiagnostics'
 import { hostCheckBadge, hostCheckLine } from '../ui/home/homeModel'
 import { StatusDot, useNow, useToneColor } from '../ui/home/parts'
 import { connectionAddress, removeConfirmText } from '../ui/computer/computerModel'
@@ -80,12 +81,13 @@ function HostRow({
     [offset, opened, disabled]
   )
   const detail = hostCheckLine(host, check, now)
+  const reason = check.state === 'offline' ? check.message : undefined
   const badge = hostCheckBadge(check)
   const tone =
     check.state === 'online' ? 'ok' : check.state === 'unauthorized' ? 'err' : 'faint'
   const address = connectionAddress(host)
   const target = `${host.name}，${address}`
-  return (
+  const row = (
     <View style={{ backgroundColor: colors.err }}>
       <Pressable
         accessibilityRole="button"
@@ -113,7 +115,7 @@ function HostRow({
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${target}，${detail}${badge ? `，${badge.text}` : ''}${current ? '，当前电脑' : ''}`}
+          accessibilityLabel={`${target}，${detail}${reason ? '，' + reason : ''}${badge ? `，${badge.text}` : ''}${current ? '，当前电脑' : ''}`}
           accessibilityActions={[{ name: 'delete', label: `移除连接 ${target}` }]}
           accessibilityState={{ disabled }}
           disabled={disabled}
@@ -150,9 +152,10 @@ function HostRow({
             >
               {host.name}
             </Text>
-            <Text numberOfLines={1} style={{ ...type.meta, color: colors.ink3 }}>
+            <Text style={{ ...type.meta, color: colors.ink3 }}>
               {detail}
             </Text>
+            {reason && <Text style={{ ...type.meta, color: colors.err }}>{reason}</Text>}
             <Mono numberOfLines={1} ellipsizeMode="head" style={{ ...type.meta, color: colors.ink3 }}>
               {address}
             </Mono>
@@ -168,6 +171,14 @@ function HostRow({
         </Pressable>
       </Animated.View>
     </View>
+  )
+  return (
+    <>
+      {row}
+      {current && !disabled && check.state === 'online' && (
+        <ConnectionDiagnostics hostId={host.id} inspect={check.inspect} expiresAt={check.expiresAt} />
+      )}
+    </>
   )
 }
 
@@ -195,7 +206,8 @@ function Hosts() {
     try {
       await action()
     } catch (e) {
-      setError(target ? `${target.name}，${connectionAddress(target)}：${errorText(e)}` : errorText(e))
+      const message = deviceWriteError(e)
+      setError(target ? `${connectionAddress(target)}：${message}` : message)
     } finally {
       pending.current = false
       setBusy(false)
@@ -229,7 +241,7 @@ function Hosts() {
         }
         contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 32 }}
       >
-        <InlineError text={error || storageError || phoneError} style={{ marginBottom: 12 }} />
+        <InlineError text={error || deviceRecoveryError(storageError, phoneError)} style={{ marginBottom: 12 }} />
         {startPhone ? (
           <Group style={{ marginBottom: 16 }}>
             <ListRow
@@ -242,6 +254,7 @@ function Hosts() {
                 if (current || await startPhone()) goHome()
               })}
             />
+            {registry.selectedId === phoneId && !disabled && !phoneError && <PhoneConnectionDiagnostics />}
           </Group>
         ) : null}
         {computers.length ? (

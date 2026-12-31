@@ -1,6 +1,7 @@
 import { useLocalSearchParams } from 'expo-router'
 import { phoneId } from '../core/localRuntime'
 import { useApp, useConnection } from '../state/AppContext'
+import { credentialErrorText } from '../ui/brandCopy'
 import { DeviceSettings, PairedComputer } from '../ui/computer/DeviceSettings'
 import { PhoneUnavailable } from '../ui/computer/PhoneUnavailable'
 import { EmptyState, NavBar, ScreenView } from '../ui/kit'
@@ -9,7 +10,8 @@ import { EmptyState, NavBar, ScreenView } from '../ui/kit'
 export default function Computer() {
   const { host: id } = useLocalSearchParams<{ host?: string }>()
   const { registry, phoneInstance, phoneBusy, phoneError } = useApp()
-  const { host, client, error } = useConnection(id)
+  const { host, client, error: connectionError, credentialIssue } = useConnection(id)
+  const error = connectionError ? credentialErrorText(credentialIssue) : ''
   if ((id ?? registry.selectedId) === phoneId && (!host || phoneBusy || phoneError))
     return <PhoneUnavailable title="本机设置" />
   if (!host)

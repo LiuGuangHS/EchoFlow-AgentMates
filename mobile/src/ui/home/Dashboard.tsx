@@ -4,6 +4,7 @@ import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import type { PhoneSearchMatch } from '../../../../src/shared/phoneWorkspace'
 import { Text } from '../Text'
+import { brandCopy, credentialErrorText, deviceRecoveryError } from '../brandCopy'
 import {
   canStartInWorkspace,
   goHome,
@@ -93,6 +94,7 @@ export function Dashboard() {
   const expanded = useMemo(() => mine?.expanded ?? {}, [mine])
   const shown = useMemo(() => mine?.shown ?? {}, [mine])
   const link = hostLink({ host, fresh, failure, credentialError, credentialIssue })
+  const recoveryError = deviceRecoveryError(storageError, phoneError)
   const cardInfo = useHostCardInfo(link === 'online' || link === 'slow' ? client : null)
 
   const grouped = useMemo(
@@ -198,7 +200,7 @@ export function Dashboard() {
     return (
       <ScreenView>
         <Welcome
-          error={storageError || phoneError}
+          error={recoveryError}
           onPhone={isH5 || storageError ? undefined : startPhone}
           busy={phoneBusy}
           onDevices={registry.hosts.length ? () => router.push('/hosts') : undefined}
@@ -319,7 +321,8 @@ export function Dashboard() {
           ) : (
             <>
               <InlineError
-                text={storageError || phoneError || credentialError || (link === 'failed' ? error : '')}
+                text={recoveryError || (credentialError && credentialErrorText(credentialIssue)) ||
+                  (link === 'failed' && error ? brandCopy().diagnostics.failed : '')}
                 style={{ marginBottom: 12 }}
               />
               {local && (disconnected || phoneError) ? (

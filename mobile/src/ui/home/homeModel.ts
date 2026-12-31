@@ -328,7 +328,7 @@ export function hostCheckLine(host: Pick<Host, 'auth'>, check: HostCheck, now: n
     case 'checking':
       return '正在检查连接…'
     case 'unauthorized':
-      return '授权已失效 · 请重新连接'
+      return check.message || '授权已失效 · 请重新连接'
     case 'failed':
       return check.message || '暂时无法读取连接凭据'
     case 'offline':

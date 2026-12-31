@@ -79,6 +79,23 @@ test('the task panel gear uses the connected settings tab and keeps native setti
   `)
 })
 
+test('the reconnect panel never renders dashboard, device storage or runtime error bodies', () => {
+  phoneScreen(setup + `
+    const sensitive = 'Bearer private-key mail@fixture.invalid /internal/path transcript'
+    dashboard.fresh = false
+    dashboard.failure = 'failed'
+    dashboard.error = sensitive
+    for (const failure of [{}, { error: sensitive }, { error: '', phoneError: sensitive }]) {
+      Object.assign(app, failure)
+      const tree = home.render()
+      assert.ok(find(tree, 'InlineError').props.text)
+      assert.doesNotMatch(JSON.stringify(tree), /private-key|mail@|internal|transcript/)
+    }
+    assert.equal(refreshes, 0)
+    home.dispose()
+  `)
+})
+
 test('pulling down refreshes the phone card in place and ignores late results from a previous pull', () => {
   phoneScreen(setup + `
     const pending = []

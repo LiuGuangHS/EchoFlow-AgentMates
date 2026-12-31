@@ -1,13 +1,13 @@
 import { useCallback, useRef, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
-import type { ApiClient, LocalRuntimeStatus, LocalStoragePreview } from '../../core/client'
+import { connectionFailure, type ApiClient, type LocalRuntimeStatus, type LocalStoragePreview } from '../../core/client'
 import { runningTaskCount } from '../../core/hostActivity'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
 import type { ProviderList } from '../../core/runtimeCatalog'
 import { useHostActivityLoader } from '../activity/useHostActivityLoader'
 import { scheduleSummary } from '../home/homeModel'
-import { errorText } from '../theme'
+import { brandCopy } from '../brandCopy'
 import { readAutoQuestion, type AutoQuestion } from '../settings/settingsModel'
 import { activitySummary, modelDisplayName } from './computerModel'
 
@@ -43,11 +43,11 @@ export async function currentModelName(client: ApiClient, signal: AbortSignal, t
 }
 
 /**
- * 设备设置概况，每次页面聚焦时重新读取。按设备 id 存放，每项独立读，一项失败不影响其他。
+ * 设备设置概况，每次页面聚焦时重新读取。按当前连接存放，每项独立读，一项失败不影响其他。
  */
 export function useComputerValues(client: ApiClient | null, phoneInstance?: string) {
   const loadActivity = useHostActivityLoader()
-  const [state, setState] = useState<{ hostId: string; values: ComputerValues } | null>(null)
+  const [state, setState] = useState<{ client: ApiClient; values: ComputerValues } | null>(null)
   const [snapshot, setSnapshot] = useState<{
     client: ApiClient
     instanceId: string
@@ -56,7 +56,6 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
     storage?: LocalStoragePreview | 'loading' | 'unsupported' | 'failed'
   }>()
   const pendingStorage = useRef<AbortSignal | undefined>(undefined)
-  const hostId = client?.host.id
 
   useFocusEffect(
     useCallback(() => {
@@ -67,12 +66,12 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
       const merge = (patch: Partial<ComputerValues>, failed?: ComputerKey, message?: string) => {
         if (signal.aborted) return
         setState((current) => {
-          const base = current?.hostId === id ? current.values : empty
+          const base = current?.client === client ? current.values : empty
           const errors = { ...base.errors }
           const keys = Object.keys(patch) as ComputerKey[]
           for (const key of keys) delete errors[key]
           if (failed) errors[failed] = message ?? ''
-          return { hostId: id, values: { ...base, ...patch, errors } }
+          return { client, values: { ...base, ...patch, errors } }
         })
       }
       const read = <T,>(
@@ -82,7 +81,7 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
       ) =>
         load
           .then((value) => merge(apply(value)))
-          .catch((e) => merge({ [key]: undefined }, key, errorText(e)))
+          .catch(error => merge({ [key]: undefined }, key, brandCopy().diagnostics[connectionFailure(error)]))
 
       if (id === phoneId && phoneInstance) {
         void client.localStatus(phoneInstance, { signal, timeoutMs: 6000 })
@@ -132,11 +131,11 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
   const patch = useCallback(
     (next: Partial<Omit<ComputerValues, 'errors'>>) =>
       setState((current) =>
-        current && current.hostId === hostId
-          ? { hostId: current.hostId, values: { ...current.values, ...next } }
+        current && current.client === client
+          ? { client: current.client, values: { ...current.values, ...next } }
           : current
       ),
-    [hostId]
+    [client]
   )
   // 重启后仍使用同一个 @phone，渲染时先排除旧连接的快照。
   const current = snapshot && snapshot.client === client && snapshot.instanceId === phoneInstance
@@ -156,7 +155,7 @@ export function useComputerValues(client: ApiClient | null, phoneInstance?: stri
     }
   }
   return {
-    values: state && state.hostId === hostId ? state.values : empty,
+    values: state && state.client === client ? state.values : empty,
     patch, runtime: current?.status, storage: current?.storage, previewStorage,
   }
 }

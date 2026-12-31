@@ -82,6 +82,27 @@ describe('native remote host status', () => {
     expect(JSON.stringify(client)).not.toMatch(/host-1|device-1|private|native_/)
   })
 
+  test('remote diagnostics reuse the pinned handshake and emit only the released version and bounded states', async () => {
+    const { client, calls, replies, hello, expiresAt } = fixture()
+    const diagnostics = { headless: true, systemBrowser: false, chineseFonts: 'missing' } as const
+    replies[helloPath] = response({
+      ...hello, version: '1.12.0', platform: 'private', account: 'user@fixture.invalid',
+      diagnostics: { ...diagnostics, log: 'secret transcript', directory: '/private' },
+    })
+    expect(await client.connectionDiagnostics(signal)).toEqual({ version: '1.12.0', expiresAt, ...diagnostics })
+    expect(calls.splice(0).map(call => call.path)).toEqual([sessionPath, helloPath])
+    replies[helloPath] = response({
+      ...hello, version: '1.12.0\nprivate', diagnostics: { headless: 'yes', systemBrowser: 1, chineseFonts: 'private' },
+    })
+    expect(await client.connectionDiagnostics(signal)).toEqual({ expiresAt })
+    expect(calls[1].init.headers[REMOTE_HOST_HEADER]).toBe(hello.hostId)
+    replies[helloPath] = response({ ...hello, deviceId: 'replaced' })
+    await expect(client.connectionDiagnostics(signal)).rejects.toMatchObject({ status: 409 })
+    calls.length = 0
+    await expect(client.remoteHostStatus(signal)).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(0)
+  })
+
   test('rejects non-native authentication and invalid or expired sessions before registration', async () => {
     const { fetch, calls, replies, client } = fixture()
     for (const other of [
@@ -255,6 +276,47 @@ describe('host-scoped API transport', () => {
     for (const value of [null, {}, { project: 0 }, ...[-1, 1.5, 2 ** 53, '0', 'partial', {}].map(config => ({ project: 0, config }))]) {
       result = { ...health, storagePreview: value }
       await expect(client.localStoragePreview('launch')).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    }
+  })
+
+  test('phone and LAN diagnostics keep launch identity, pairing and status separate', async () => {
+    const signal = new AbortController().signal
+    const calls: string[] = []
+    let verify = response({ ok: true })
+    let health = { status: 'ok', version: '1.2.3', directory: '/private', rssBytes: 123, instanceId: 'first' }
+    const fetch: FetchAdapter = async (url, init) => {
+      calls.push(init.method + ' ' + new URL(url).pathname)
+      expect(init.body).toBeUndefined()
+      expect(init.credentials).toBe('omit')
+      expect(init.headers.Authorization).toBe('Bearer fixture')
+      return url.endsWith('/verify') ? verify : response(health)
+    }
+    const local = { ...lan, id: '@phone', url: 'http://127.0.0.1:4567' }
+    const phone = new ApiClient(local, 'fixture', { fetch, localInstanceId: 'first' })
+    await expect(phone.connectionDiagnostics(signal, 'other')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+    for (const other of [
+      new ApiClient(local, 'fixture', { fetch }),
+      new ApiClient({ ...lan, page: true }, 'fixture', { fetch }),
+      new ApiClient(lan, 'fixture', { fetch, credentials: 'same-origin' }),
+      new ApiClient(remote, 'fixture', { fetch }),
+    ]) await expect(other.connectionDiagnostics(signal)).rejects.toThrow()
+    expect(calls).toHaveLength(0)
+    expect(await phone.connectionDiagnostics(signal, 'first')).toEqual({ version: '1.2.3' })
+    expect(calls.splice(0)).toEqual(['GET /api/status'])
+    health = { ...health, instanceId: 'other' }
+    await expect(phone.connectionDiagnostics(signal, 'first')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+    calls.length = 0
+    const paired = new ApiClient(lan, 'fixture', { fetch })
+    expect(await paired.connectionDiagnostics(signal)).toEqual({ version: '1.2.3' })
+    expect(calls.splice(0)).toEqual(['POST /api/h5-access/verify', 'GET /api/status'])
+    health = { ...health, version: '999.0.0-local' }
+    expect(await paired.connectionDiagnostics(signal)).toEqual({})
+    health = { ...health, status: 'error' }
+    await expect(paired.connectionDiagnostics(signal)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    calls.length = 0
+    for (verify of [response({ ok: 'yes' }), response({ error: 'private' }, 403)]) {
+      await expect(paired.connectionDiagnostics(signal)).rejects.toThrow()
+      expect(calls.splice(0)).toEqual(['POST /api/h5-access/verify'])
     }
   })
 
