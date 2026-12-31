@@ -15,7 +15,7 @@ import {
 } from '../../../utils/classifierApprovals.js'
 import { errorMessage } from '../../../utils/errors.js'
 import type { PermissionDecision } from '../../../utils/permissions/PermissionResult.js'
-import type { PermissionUpdate } from '../../../utils/permissions/PermissionUpdateSchema.js'
+import { type PermissionUpdate, permissionUpdateSchema } from '../../../utils/permissions/PermissionUpdateSchema.js'
 import { hasPermissionsToUseTool } from '../../../utils/permissions/permissions.js'
 import type { PermissionContext } from '../PermissionContext.js'
 import { createResolveOnce } from '../PermissionContext.js'
@@ -145,14 +145,6 @@ function handleInteractivePermission(
     ) {
       if (!claim()) return // atomic check-and-mark before await
 
-      if (bridgeCallbacks && bridgeRequestId) {
-        bridgeCallbacks.sendResponse(bridgeRequestId, {
-          behavior: 'allow',
-          updatedInput,
-          updatedPermissions: permissionUpdates,
-        })
-        bridgeCallbacks.cancelRequest(bridgeRequestId)
-      }
       channelUnsubscribe?.()
 
       resolveOnce(
@@ -163,6 +155,15 @@ function handleInteractivePermission(
           permissionPromptStartTimeMs,
           contentBlocks,
           result.decisionReason,
+          confirmed => {
+            if (!bridgeCallbacks || !bridgeRequestId) return
+            bridgeCallbacks.sendResponse(bridgeRequestId, {
+              behavior: 'allow',
+              updatedInput,
+              updatedPermissions: confirmed,
+            })
+            bridgeCallbacks.cancelRequest(bridgeRequestId)
+          },
         ),
       )
     },
@@ -241,7 +242,7 @@ function handleInteractivePermission(
     const signal = ctx.toolUseContext.abortController.signal
     const unsubscribe = bridgeCallbacks.onResponse(
       bridgeRequestId,
-      response => {
+      async response => {
         if (!claim()) return // Local user/hook/classifier already responded
         signal.removeEventListener('abort', unsubscribe)
         clearClassifierChecking(ctx.toolUseID)
@@ -250,16 +251,16 @@ function handleInteractivePermission(
         channelUnsubscribe?.()
 
         if (response.behavior === 'allow') {
-          if (response.updatedPermissions?.length) {
-            void ctx.persistPermissions(response.updatedPermissions)
-          }
+          // The bridge validates the envelope only. Match the SDK's handling
+          // of malformed updates without losing the accepted one-time call.
+          const updates = permissionUpdateSchema().array().safeParse(response.updatedPermissions)
+          const permanent = updates.success && updates.data.length
+            ? await ctx.persistPermissions(updates.data)
+            : false
           ctx.logDecision(
             {
               decision: 'accept',
-              source: {
-                type: 'user',
-                permanent: !!response.updatedPermissions?.length,
-              },
+              source: { type: 'user', permanent },
             },
             { permissionPromptStartTimeMs },
           )
@@ -325,8 +326,9 @@ function handleInteractivePermission(
         result.suggestions,
         result.updatedInput,
         permissionPromptStartTimeMs,
+        claim,
       )
-      if (!hookDecision || !claim()) return
+      if (!hookDecision) return
       if (bridgeCallbacks && bridgeRequestId) {
         bridgeCallbacks.cancelRequest(bridgeRequestId)
       }

@@ -97,8 +97,8 @@ import {
   type PermissionMode,
 } from '../permissions/PermissionMode.js'
 import {
-  applyPermissionUpdates,
-  persistPermissionUpdates,
+  persistAndApplyPermissionUpdates,
+  persistApprovedPermissionUpdates,
 } from '../permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../permissions/PermissionUpdateSchema.js'
 import { hasPermissionsToUseTool } from '../permissions/permissions.js'
@@ -188,6 +188,7 @@ const PERMISSION_POLL_INTERVAL_MS = 500
 function createInProcessCanUseTool(
   identity: TeammateIdentity,
   abortController: AbortController,
+  parentContext: ToolUseContext,
   onPermissionWaitMs?: (waitMs: number) => void,
 ): CanUseToolFn {
   return async (
@@ -323,23 +324,16 @@ function createInProcessCanUseTool(
                 onAbortListener,
               )
               reportPermissionWait()
-              persistPermissionUpdates(permissionUpdates)
-              // Write back permission updates to the leader's shared context
               if (permissionUpdates.length > 0) {
-                const setToolPermissionContext =
-                  getLeaderSetToolPermissionContext()
+                const setToolPermissionContext = getLeaderSetToolPermissionContext()
                 if (setToolPermissionContext) {
-                  const currentAppState = toolUseContext.getAppState()
-                  const updatedContext = applyPermissionUpdates(
-                    currentAppState.toolPermissionContext,
-                    permissionUpdates,
+                  // runAgent can replace the worker's session grants and mode.
+                  // Apply the response to the leader's current view instead.
+                  persistAndApplyPermissionUpdates(parentContext, permissionUpdates, next =>
+                    setToolPermissionContext(next, { preserveMode: true }),
                   )
-                  // Preserve the leader's mode to prevent workers'
-                  // transformed 'acceptEdits' context from leaking back
-                  // to the coordinator
-                  setToolPermissionContext(updatedContext, {
-                    preserveMode: true,
-                  })
+                } else {
+                  persistApprovedPermissionUpdates(toolUseContext, permissionUpdates)
                 }
               }
               const trimmedFeedback = feedback?.trim()
@@ -419,7 +413,7 @@ function createInProcessCanUseTool(
           contentBlocks?: ContentBlockParam[],
         ) {
           cleanup()
-          persistPermissionUpdates(permissionUpdates)
+          persistApprovedPermissionUpdates(toolUseContext, permissionUpdates)
           const finalInput =
             updatedInput && Object.keys(updatedInput).length > 0
               ? updatedInput
@@ -1609,6 +1603,7 @@ export async function runInProcessTeammate(
             canUseTool: createInProcessCanUseTool(
               identity,
               currentWorkAbortController,
+              toolUseContext,
               (waitMs: number) => {
                 updateTaskState(
                   taskId,

@@ -31,11 +31,7 @@ import {
   withMemoryCorrectionHint,
 } from '../../utils/messages.js'
 import type { PermissionDecision } from '../../utils/permissions/PermissionResult.js'
-import {
-  applyPermissionUpdates,
-  persistPermissionUpdates,
-  supportsPersistence,
-} from '../../utils/permissions/PermissionUpdate.js'
+import { persistAndApplyPermissionUpdates } from '../../utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
 import {
   logPermissionDecision,
@@ -141,14 +137,15 @@ function createPermissionContext(
         toolName: sanitizeToolNameForAnalytics(tool.name),
       })
     },
-    async persistPermissions(updates: PermissionUpdate[]) {
-      if (updates.length === 0) return false
-      persistPermissionUpdates(updates)
-      const appState = toolUseContext.getAppState()
-      setToolPermissionContext(
-        applyPermissionUpdates(appState.toolPermissionContext, updates),
+    async persistPermissions(
+      updates: PermissionUpdate[],
+      onConfirmed?: (confirmed: PermissionUpdate[]) => void,
+    ) {
+      const { confirmed, permanent } = persistAndApplyPermissionUpdates(
+        toolUseContext, updates, setToolPermissionContext,
       )
-      return updates.some(update => supportsPersistence(update.destination))
+      onConfirmed?.(confirmed)
+      return permanent
     },
     resolveIfAborted(resolve: (decision: PermissionDecision) => void) {
       if (!toolUseContext.abortController.signal.aborted) return false
@@ -223,6 +220,7 @@ function createPermissionContext(
       suggestions: PermissionUpdate[] | undefined,
       updatedInput?: Record<string, unknown>,
       permissionPromptStartTimeMs?: number,
+      claim?: () => boolean,
     ): Promise<PermissionDecision | null> {
       for await (const hookResult of executePermissionRequestHooks(
         tool.name,
@@ -235,6 +233,8 @@ function createPermissionContext(
       )) {
         if (hookResult.permissionRequestResult) {
           const decision = hookResult.permissionRequestResult
+          // A late hook must not write rules or log a second decision.
+          if (claim && !claim()) return null
           if (decision.behavior === 'allow') {
             const finalInput = decision.updatedInput ?? updatedInput ?? input
             return await this.handleHookAllow(
@@ -300,9 +300,10 @@ function createPermissionContext(
       permissionPromptStartTimeMs?: number,
       contentBlocks?: ContentBlockParam[],
       decisionReason?: PermissionDecisionReason,
+      onConfirmed?: (confirmed: PermissionUpdate[]) => void,
     ): Promise<PermissionAllowDecision> {
       const acceptedPermanentUpdates =
-        await this.persistPermissions(permissionUpdates)
+        await this.persistPermissions(permissionUpdates, onConfirmed)
       this.logDecision(
         {
           decision: 'accept',

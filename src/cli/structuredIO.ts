@@ -27,7 +27,7 @@ import {
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
 import { getMcpRequestId, validateMcpResponse } from 'src/services/mcp/SdkControlTransport.js'
 import type { Tool, ToolUseContext } from 'src/Tool.js'
-import type { HookCallback } from 'src/types/hooks.js'
+import type { HookCallback, PermissionRequestResult } from 'src/types/hooks.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
 import { AbortError } from 'src/utils/errors.js'
@@ -47,10 +47,7 @@ import { jsonStringify } from 'src/utils/slowOperations.js'
 import { z } from 'zod/v4'
 import { notifyCommandLifecycle } from '../utils/commandLifecycle.js'
 import { executePermissionRequestHooks } from '../utils/hooks.js'
-import {
-  applyPermissionUpdates,
-  persistPermissionUpdates,
-} from '../utils/permissions/PermissionUpdate.js'
+import { persistAndApplyPermissionUpdates } from '../utils/permissions/PermissionUpdate.js'
 import {
   type PermissionUpdate,
   permissionSuggestionsSchema,
@@ -673,7 +670,25 @@ export class StructuredIO {
             // Suppress the expected AbortError rejection from sdkPromise.
             sdkPromise.catch(() => {})
             hookAbortController.abort()
-            return winner.decision
+            const decision = winner.decision
+            const decisionReason = { type: 'hook', hookName: 'PermissionRequest' } as const
+            if (decision.behavior === 'deny') {
+              return {
+                behavior: 'deny',
+                message: decision.message || 'Permission denied by PermissionRequest hook',
+                decisionReason,
+              }
+            }
+            // A hook that lost to the SDK must never publish permission changes.
+            if (decision.updatedPermissions?.length) {
+              persistAndApplyPermissionUpdates(toolUseContext, decision.updatedPermissions)
+            }
+            return {
+              behavior: 'allow',
+              updatedInput: decision.updatedInput ?? input,
+              userModified: false,
+              decisionReason,
+            }
           }
           // Hook passed through (no decision) — wait for the SDK prompt
           const sdkResult = await sdkPromise
@@ -877,7 +892,7 @@ async function executePermissionRequestHooksForSDK(
   input: Record<string, unknown>,
   toolUseContext: ToolUseContext,
   suggestions: PermissionUpdate[] | undefined,
-): Promise<PermissionDecision | undefined> {
+): Promise<PermissionRequestResult | undefined> {
   const appState = toolUseContext.getAppState()
   const permissionMode = appState.toolPermissionContext.mode
 
@@ -893,53 +908,8 @@ async function executePermissionRequestHooksForSDK(
   )
 
   for await (const hookResult of hookGenerator) {
-    if (
-      hookResult.permissionRequestResult &&
-      (hookResult.permissionRequestResult.behavior === 'allow' ||
-        hookResult.permissionRequestResult.behavior === 'deny')
-    ) {
-      const decision = hookResult.permissionRequestResult
-      if (decision.behavior === 'allow') {
-        const finalInput = decision.updatedInput || input
-
-        // Apply permission updates if provided by hook ("always allow")
-        const permissionUpdates = decision.updatedPermissions ?? []
-        if (permissionUpdates.length > 0) {
-          persistPermissionUpdates(permissionUpdates)
-          const currentAppState = toolUseContext.getAppState()
-          const updatedContext = applyPermissionUpdates(
-            currentAppState.toolPermissionContext,
-            permissionUpdates,
-          )
-          // Update permission context via setAppState
-          toolUseContext.setAppState(prev => {
-            if (prev.toolPermissionContext === updatedContext) return prev
-            return { ...prev, toolPermissionContext: updatedContext }
-          })
-        }
-
-        return {
-          behavior: 'allow',
-          updatedInput: finalInput,
-          userModified: false,
-          decisionReason: {
-            type: 'hook',
-            hookName: 'PermissionRequest',
-          },
-        }
-      } else {
-        // Hook denied the permission
-        return {
-          behavior: 'deny',
-          message:
-            decision.message || 'Permission denied by PermissionRequest hook',
-          decisionReason: {
-            type: 'hook',
-            hookName: 'PermissionRequest',
-          },
-        }
-      }
-    }
+    const decision = hookResult.permissionRequestResult
+    if (decision?.behavior === 'allow' || decision?.behavior === 'deny') return decision
   }
 
   return undefined

@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle'
-import { expect, mock, test } from 'bun:test'
+import { expect, mock, spyOn, test } from 'bun:test'
 import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
 import { SDKControlRequestSchema } from '../../entrypoints/sdk/controlSchemas.js'
 import {
@@ -7,9 +7,12 @@ import {
   createToolStub,
 } from '../../remote/remotePermissionBridge.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
+import * as hooks from '../../utils/hooks.js'
 import { createReadRuleSuggestion } from '../../utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js'
+import { toolAlwaysAllowedRule } from '../../utils/permissions/permissions.js'
 import { getSessionState, notifySessionStateChanged } from '../../utils/sessionState.js'
+import * as settings from '../../utils/settings/settings.js'
 import { Stream } from '../../utils/stream.js'
 import { StructuredIO } from '../structuredIO.js'
 
@@ -119,6 +122,132 @@ async function liveAsk(suggestions: PermissionUpdate[]) {
     notifySessionStateChanged(previous)
   }
 }
+
+test.each(['hook', 'sdk'])('only the winning %s decision can commit SDK permission updates', async winner => {
+  const previous = getSessionState()
+  const channel = new Stream<string>()
+  const io = new StructuredIO(channel)
+  const release = Promise.withResolvers<void>()
+  const completed = Promise.withResolvers<void>()
+  const updates: PermissionUpdate[] = [
+    { type: 'addDirectories', destination: 'userSettings', directories: ['/failed'] },
+    { type: 'addDirectories', destination: 'session', directories: ['/session'] },
+  ]
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  using hook = spyOn(hooks, 'executePermissionRequestHooks').mockImplementation(async function* () {
+    await release.promise
+    try {
+      yield { permissionRequestResult: {
+        behavior: 'allow' as const, updatedInput: { path: 'hook' }, updatedPermissions: updates,
+      } }
+    } finally {
+      completed.resolve()
+    }
+  })
+  const context = createToolUseContext(getDefaultAppState())
+  const request = { subtype: 'can_use_tool' as const, tool_name: 'Read', tool_use_id: 'tool', input }
+  try {
+    const pending = io.createCanUseTool()(
+      createToolStub('Read'), input, context, createSyntheticAssistantMessage(request, 'id'),
+      'tool', { behavior: 'ask', message: 'Read?' },
+    )
+    const [sent] = io.getPendingPermissionRequests()
+    if (!sent) throw new Error('Missing SDK prompt')
+    expect((await io.outbound.next()).value).toEqual(sent)
+    if (winner === 'sdk') await finish(io, channel, sent.request_id)
+    else release.resolve()
+    const decision = await pending
+    release.resolve()
+    await completed.promise
+    expect(hook).toHaveBeenCalledTimes(1)
+    expect(decision).toMatchObject({
+      behavior: 'allow', updatedInput: winner === 'sdk' ? input : { path: 'hook' },
+      decisionReason: { type: winner === 'sdk' ? 'permissionPromptTool' : 'hook' },
+    })
+    if (winner === 'hook') {
+      expect((await io.outbound.next()).value).toEqual({
+        type: 'control_cancel_request', request_id: sent.request_id,
+      })
+      await finish(io, channel)
+    }
+    io.outbound.done()
+    expect((await io.outbound.next()).done).toBe(true)
+    expect(io.getPendingPermissionRequests()).toHaveLength(0)
+    expect(write).toHaveBeenCalledTimes(winner === 'sdk' ? 0 : 1)
+    const dirs = context.getAppState().toolPermissionContext.additionalWorkingDirectories
+    expect([...dirs.keys()]).toEqual(winner === 'sdk' ? [] : ['/session'])
+  } finally {
+    release.resolve()
+    notifySessionStateChanged(previous)
+  }
+})
+
+test('a replayed SDK approval revokes a legacy grant once even when the settings write fails', async () => {
+  const previous = getSessionState()
+  const channel = new Stream<string>()
+  const io = new StructuredIO(channel)
+  const resolved = mock((_requestId: string) => {})
+  const orphan = mock(async () => {})
+  io.setOnControlRequestResolved(resolved)
+  io.setUnexpectedResponseCallback(orphan)
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  const state = getDefaultAppState()
+  const context = createToolUseContext({
+    ...state,
+    toolPermissionContext: {
+      ...state.toolPermissionContext,
+      alwaysAllowRules: { userSettings: ['KillShell', 'Read'] },
+    },
+  })
+  const stop = { name: 'TaskStop' }
+  const request = { subtype: 'can_use_tool' as const, tool_name: 'Read', tool_use_id: 'tool', input }
+  try {
+    expect(toolAlwaysAllowedRule(context.getAppState().toolPermissionContext, stop)?.source).toBe('userSettings')
+    const pending = io.createCanUseTool()(
+      createToolStub('Read'), input, context, createSyntheticAssistantMessage(request, 'id'),
+      'tool', { behavior: 'ask', message: 'Read?' },
+    )
+    const [sent] = io.getPendingPermissionRequests()
+    if (!sent) throw new Error('Missing SDK prompt')
+    expect((await io.outbound.next()).value).toEqual(sent)
+    const session = { type: 'addDirectories', destination: 'session', directories: ['/session'] }
+    const response = JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'success', request_id: sent.request_id,
+        response: {
+          behavior: 'allow', updatedInput: {}, toolUseID: 'tool', decisionClassification: 'user_permanent',
+          updatedPermissions: [
+            { type: 'removeRules', behavior: 'allow', destination: 'userSettings', rules: [{ toolName: stop.name }] },
+            { type: 'addRules', behavior: 'allow', destination: 'userSettings', rules: [{ toolName: 'Write' }] },
+            session,
+          ],
+        },
+      },
+    })
+    channel.enqueue(response + '\n' + response)
+    await finish(io, channel)
+    expect(await pending).toMatchObject({
+      behavior: 'allow', updatedInput: input, toolUseID: 'tool', updatedPermissions: [session],
+      decisionReason: { type: 'permissionPromptTool', toolResult: { decisionClassification: 'user_temporary' } },
+    })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(resolved).toHaveBeenCalledTimes(1)
+    expect(resolved).toHaveBeenCalledWith(sent.request_id)
+    expect(orphan).not.toHaveBeenCalled()
+    expect(io.getPendingPermissionRequests()).toHaveLength(0)
+    io.outbound.done()
+    expect((await io.outbound.next()).done).toBe(true)
+    const current = context.getAppState().toolPermissionContext
+    expect(toolAlwaysAllowedRule(current, stop)).toBeNull()
+    expect(current.alwaysAllowRules.userSettings).toEqual(['Read'])
+    expect([...current.additionalWorkingDirectories.keys()]).toEqual(['/session'])
+  } finally {
+    notifySessionStateChanged(previous)
+  }
+})
 
 test('a live ask keeps the blocked path and allow-once leaves permission state alone', async () => {
   const { decision, pending, setAppState } = await liveAsk([read])

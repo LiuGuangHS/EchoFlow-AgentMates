@@ -2,14 +2,169 @@ import { expect, mock, spyOn, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { createToolUseContext, permissionTool } from '../../../../tests/fixtures/toolUseContext.js'
 import * as bootstrap from '../../../bootstrap/state.js'
+import { type BridgePermissionResponse, isBridgePermissionResponse } from '../../../bridge/bridgePermissionCallbacks.js'
 import type { ToolUseConfirm } from '../../../components/permissions/PermissionRequest.js'
 import { CHANNEL_PERMISSION_REQUEST_METHOD } from '../../../services/mcp/channelNotification.js'
 import { createChannelPermissionCallbacks, shortRequestId } from '../../../services/mcp/channelPermissions.js'
 import type { ConnectedMCPServer } from '../../../services/mcp/types.js'
 import { getDefaultAppState } from '../../../state/AppStateStore.js'
+import type { PermissionDecision, PermissionUpdate } from '../../../types/permissions.js'
+import * as hooks from '../../../utils/hooks.js'
 import { createAssistantMessage } from '../../../utils/messages.js'
+import * as settings from '../../../utils/settings/settings.js'
 import { createPermissionContext, createPermissionQueueOps } from '../PermissionContext.js'
 import { handleInteractivePermission } from './interactiveHandler.js'
+
+const failedGrant: PermissionUpdate = {
+  type: 'addDirectories', destination: 'userSettings', directories: ['/failed'],
+}
+const sessionGrant: PermissionUpdate = {
+  type: 'addDirectories', destination: 'session', directories: ['/session'],
+}
+
+function bridgeApproval(runHooks = false) {
+  const input = { path: 'original' }
+  const tool = permissionTool({ permissionDecision: { behavior: 'ask', message: 'Confirm' } })
+  const context = createToolUseContext(getDefaultAppState(), { isNonInteractiveSession: false })
+  const owner = createAssistantMessage({ content: 'fixture' })
+  let queue: ToolUseConfirm[] = []
+  const ops = createPermissionQueueOps(update => {
+    queue = typeof update === 'function' ? update(queue) : update
+  })
+  const ctx = createPermissionContext(tool, input, context, owner, 'bridge', next => {
+    context.setAppState(prev => ({ ...prev, toolPermissionContext: next }))
+  }, ops)
+  const sent = mock()
+  const cancel = mock()
+  let respond = (_response: BridgePermissionResponse) => {}
+  const settled = Promise.withResolvers<PermissionDecision>()
+  const decide = mock(settled.resolve)
+  handleInteractivePermission({
+    ctx,
+    result: { behavior: 'ask', message: 'Confirm' },
+    description: 'Confirm this call',
+    awaitAutomatedChecksBeforeDialog: !runHooks,
+    bridgeCallbacks: {
+      sendRequest() {},
+      sendResponse: sent,
+      cancelRequest: cancel,
+      onResponse(_id, handler) {
+        respond = handler
+        return () => {}
+      },
+    },
+  }, decide)
+  const [prompt] = queue
+  if (!prompt) throw new Error('Missing approval')
+  return { context, sent, cancel, respond, decide, prompt, result: settled.promise }
+}
+
+test('a bridge approval uses actual receipts, including session-only and failed saves', async () => {
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  for (const updates of [[sessionGrant], [failedGrant, sessionGrant]]) {
+    const { context, respond, prompt, sent, decide, result } = bridgeApproval()
+    const response = { behavior: 'allow', updatedInput: { path: 'accepted' }, updatedPermissions: updates } as const
+    respond(response)
+    respond(response)
+    await prompt.onAllow(prompt.input, [failedGrant])
+    expect(await result).toMatchObject({ behavior: 'allow', updatedInput: { path: 'accepted' } })
+    expect(decide).toHaveBeenCalledTimes(1)
+    expect(sent).not.toHaveBeenCalled()
+    expect(context.toolDecisions?.get('bridge')?.source).toBe('user_temporary')
+    expect([...context.getAppState().toolPermissionContext.additionalWorkingDirectories.keys()]).toEqual(['/session'])
+  }
+  expect(write).toHaveBeenCalledTimes(1)
+})
+
+test('a bridge response cannot treat a read-only policy source as a session update', async () => {
+  const { context, respond, result } = bridgeApproval()
+  context.setAppState(prev => ({
+    ...prev,
+    toolPermissionContext: { ...prev.toolPermissionContext, alwaysDenyRules: { policySettings: ['Write'] } },
+  }))
+  const response: unknown = {
+    behavior: 'allow', updatedInput: { path: 'once' },
+    updatedPermissions: [
+      { type: 'removeRules', behavior: 'deny', destination: 'policySettings', rules: [{ toolName: 'Write' }] },
+    ],
+  }
+  if (!isBridgePermissionResponse(response)) throw new Error('Expected a valid bridge envelope')
+  respond(response)
+  expect(await result).toMatchObject({ behavior: 'allow', updatedInput: { path: 'once' } })
+  expect(context.getAppState().toolPermissionContext.alwaysDenyRules.policySettings).toEqual(['Write'])
+  expect(context.toolDecisions?.get('bridge')?.source).toBe('user_temporary')
+})
+
+test('a local approval reports confirmed updates once to the bridge when a write fails', async () => {
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  const { context, prompt, sent, cancel, decide, result } = bridgeApproval()
+  const input = { path: 'approved' }
+  await prompt.onAllow(input, [failedGrant, sessionGrant])
+  await prompt.onAllow(input, [failedGrant])
+  expect(await result).toMatchObject({ behavior: 'allow', updatedInput: input })
+  expect(write).toHaveBeenCalledTimes(1)
+  expect(decide).toHaveBeenCalledTimes(1)
+  expect(sent).toHaveBeenCalledTimes(1)
+  expect(sent).toHaveBeenCalledWith(expect.any(String), {
+    behavior: 'allow', updatedInput: input, updatedPermissions: [sessionGrant],
+  })
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(context.toolDecisions?.get('bridge')?.source).toBe('user_temporary')
+})
+
+test('a winning hook keeps revocations when the write fails and resolves the prompt once', async () => {
+  const updates: PermissionUpdate[] = [
+    { type: 'removeRules', destination: 'userSettings', behavior: 'allow', rules: [{ toolName: 'Write' }] },
+    failedGrant, sessionGrant,
+  ]
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  using hook = spyOn(hooks, 'executePermissionRequestHooks').mockImplementation(async function* () {
+    yield { permissionRequestResult: { behavior: 'allow' as const, updatedPermissions: updates } }
+  })
+  const { context, respond, result, decide, cancel } = bridgeApproval(true)
+  context.setAppState(prev => ({
+    ...prev,
+    toolPermissionContext: { ...prev.toolPermissionContext, alwaysAllowRules: { userSettings: ['Read', 'Write'] } },
+  }))
+  expect(await result).toMatchObject({ behavior: 'allow', decisionReason: { type: 'hook' } })
+  respond({ behavior: 'allow', updatedPermissions: [failedGrant] })
+  expect(hook).toHaveBeenCalledTimes(1)
+  expect(write).toHaveBeenCalledTimes(1)
+  expect(decide).toHaveBeenCalledTimes(1)
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(context.toolDecisions?.get('bridge')?.source).toBe('hook')
+  const current = context.getAppState().toolPermissionContext
+  expect(current.alwaysAllowRules.userSettings).toEqual(['Read'])
+  expect([...current.additionalWorkingDirectories.keys()]).toEqual(['/session'])
+})
+
+test('a late hook cannot persist a grant or overwrite an already consumed bridge decision', async () => {
+  const release = Promise.withResolvers<void>()
+  const completed = Promise.withResolvers<void>()
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  using hook = spyOn(hooks, 'executePermissionRequestHooks').mockImplementation(async function* () {
+    await release.promise
+    try {
+      yield { permissionRequestResult: { behavior: 'allow' as const, updatedPermissions: [failedGrant, sessionGrant] } }
+    } finally {
+      completed.resolve()
+    }
+  })
+  const { context, respond, decide, result } = bridgeApproval(true)
+  respond({ behavior: 'allow' })
+  expect(await result).toMatchObject({ behavior: 'allow' })
+  release.resolve()
+  await completed.promise
+  expect(hook).toHaveBeenCalledTimes(1)
+  expect(write).not.toHaveBeenCalled()
+  expect(decide).toHaveBeenCalledTimes(1)
+  expect(context.toolDecisions?.get('bridge')?.source).toBe('user_temporary')
+  expect(context.getAppState().toolPermissionContext.additionalWorkingDirectories.size).toBe(0)
+})
 
 function channelSession() {
   const client = new Client({ name: 'fixture', version: '1' })

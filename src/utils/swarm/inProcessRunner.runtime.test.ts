@@ -6,12 +6,13 @@ import { createToolUseContext, permissionTool } from '../../../tests/fixtures/to
 import { resetStateForTests, setIsInteractive } from '../../bootstrap/state.js'
 import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js'
 import * as promptsModule from '../../constants/prompts.js'
+import { processMailboxPermissionResponse } from '../../hooks/useSwarmPermissionPoller.js'
 import { createRemotePermissionQueue } from '../../remote/remotePermissionBridge.js'
 import * as autoCompactModule from '../../services/compact/autoCompact.js'
 import * as compactModule from '../../services/compact/compact.js'
 import * as microCompactModule from '../../services/compact/microCompact.js'
 import { type AppState, getDefaultAppState } from '../../state/AppState.js'
-import type { ToolUseContext } from '../../Tool.js'
+import type { ToolPermissionContext, ToolUseContext } from '../../Tool.js'
 import {
   isInProcessTeammateTask,
   type InProcessTeammateTaskState,
@@ -31,6 +32,7 @@ import {
   SUBAGENT_REJECT_MESSAGE,
 } from '../messages.js'
 import { drainSdkEvents } from '../sdkEventQueue.js'
+import * as settings from '../settings/settings.js'
 import { withTimeout } from '../sleep.js'
 import { jsonStringify } from '../slowOperations.js'
 import { createTeammateContext } from '../teammateContext.js'
@@ -42,10 +44,14 @@ import {
 } from '../teammateMailbox.js'
 import { runInProcessTeammate } from './inProcessRunner.js'
 import {
+  getLeaderSetToolPermissionContext,
   getLeaderToolUseConfirmQueue,
+  registerLeaderSetToolPermissionContext,
   registerLeaderToolUseConfirmQueue,
+  unregisterLeaderSetToolPermissionContext,
   unregisterLeaderToolUseConfirmQueue,
 } from './leaderPermissionBridge.js'
+import * as permissionSync from './permissionSync.js'
 import { writeTeamFileAsync } from './teamHelpers.js'
 
 const TEAM = 'runtime-team'
@@ -320,6 +326,127 @@ test('rechecking one teammate prompt preserves the same-message sibling until wo
     fixture.abortController.abort()
     if (previous) registerLeaderToolUseConfirmQueue(previous)
     else unregisterLeaderToolUseConfirmQueue()
+    await running
+  }
+})
+
+test('teammate approval keeps leader denials and mode when persistence fails', async () => {
+  const previousQueue = getLeaderToolUseConfirmQueue()
+  const previousSetter = getLeaderSetToolPermissionContext()
+  const ready = Promise.withResolvers<ToolUseConfirm>()
+  const tool = permissionTool({ permissionDecision: { behavior: 'ask', message: 'Confirm' } })
+  const decisions: PermissionDecision[] = []
+  const fixture = createFixture([
+    async ({ canUseTool, toolUseContext }) => {
+      toolUseContext.setAppState(prev => ({
+        ...prev,
+        toolPermissionContext: {
+          ...prev.toolPermissionContext,
+          alwaysDenyRules: { userSettings: ['TaskStop'] },
+          alwaysAllowRules: { session: ['LeaderTool'] },
+        },
+      }))
+      // runAgent exposes a scoped view to the worker when allowedTools is set.
+      const worker: ToolUseContext = {
+        ...toolUseContext,
+        getAppState() {
+          const state = toolUseContext.getAppState()
+          return {
+            ...state,
+            toolPermissionContext: {
+              ...state.toolPermissionContext,
+              mode: 'acceptEdits',
+              alwaysAllowRules: { session: ['WorkerTool'] },
+              awaitAutomatedChecksBeforeDialog: true,
+            },
+          }
+        },
+      }
+      decisions.push(await canUseTool(tool, {}, worker, createAssistantMessage({ content: 'fixture' }),
+        'worker-call', { behavior: 'ask', message: 'Confirm' }))
+      return []
+    },
+  ])
+  const setPermissions = mock((_context: ToolPermissionContext, _options?: { preserveMode?: boolean }) => {})
+  registerLeaderSetToolPermissionContext(setPermissions)
+  registerLeaderToolUseConfirmQueue(update => {
+    const [prompt] = update([])
+    if (prompt) ready.resolve(prompt)
+  })
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  const running = fixture.run()
+  try {
+    const approval = await withTimeout(ready.promise, 2_000, 'Missing approval')
+    await approval.onAllow({ path: 'approved' }, [
+      { type: 'removeRules', behavior: 'deny', destination: 'userSettings', rules: [{ toolName: 'TaskStop' }] },
+      { type: 'addDirectories', destination: 'userSettings', directories: ['/failed'] },
+      { type: 'addDirectories', destination: 'session', directories: ['/session'] },
+    ], ' once ')
+    await approval.onAllow({}, [])
+    fixture.abortController.abort()
+    await running
+    expect(decisions).toEqual([{
+      behavior: 'allow', updatedInput: { path: 'approved' }, userModified: false, acceptFeedback: 'once',
+    }])
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(setPermissions).toHaveBeenCalledTimes(1)
+    const [next, options] = setPermissions.mock.calls[0] ?? []
+    expect(options).toEqual({ preserveMode: true })
+    expect(next?.alwaysDenyRules.userSettings).toEqual(['TaskStop'])
+    expect(next?.alwaysAllowRules.session).toEqual(['LeaderTool'])
+    expect(next?.awaitAutomatedChecksBeforeDialog).toBeUndefined()
+    expect([...(next?.additionalWorkingDirectories.keys() ?? [])]).toEqual(['/session'])
+  } finally {
+    fixture.abortController.abort()
+    if (previousQueue) registerLeaderToolUseConfirmQueue(previousQueue)
+    else unregisterLeaderToolUseConfirmQueue()
+    if (previousSetter) registerLeaderSetToolPermissionContext(previousSetter)
+    else unregisterLeaderSetToolPermissionContext()
+    await running
+  }
+})
+
+test('a consumed mailbox approval cannot persist a disabled mode or resend its accepted call', async () => {
+  const previous = getLeaderToolUseConfirmQueue()
+  const requested = Promise.withResolvers<string>()
+  using send = spyOn(permissionSync, 'sendPermissionRequestViaMailbox').mockImplementation(async request => {
+    requested.resolve(request.id)
+    return true
+  })
+  using write = spyOn(settings, 'updateSettingsForSource')
+    .mockReturnValue({ error: new Error('fixture contention') })
+  const tool = permissionTool({ permissionDecision: { behavior: 'ask', message: 'Confirm' } })
+  const decisions: PermissionDecision[] = []
+  const fixture = createFixture([
+    async ({ canUseTool, toolUseContext }) => {
+      decisions.push(await canUseTool(tool, { path: 'original' }, toolUseContext,
+        createAssistantMessage({ content: 'fixture' }), 'mailbox', { behavior: 'ask', message: 'Confirm' }))
+      return []
+    },
+  ])
+  unregisterLeaderToolUseConfirmQueue()
+  const running = fixture.run()
+  try {
+    const requestId = await withTimeout(requested.promise, 2_000, 'Missing mailbox prompt')
+    const response = {
+      requestId, decision: 'approved' as const, updatedInput: {},
+      permissionUpdates: [
+        { type: 'setMode', mode: 'bypassPermissions', destination: 'userSettings' },
+        { type: 'addDirectories', destination: 'projectSettings', directories: ['/failed'] },
+      ],
+    }
+    expect(processMailboxPermissionResponse(response)).toBe(true)
+    expect(processMailboxPermissionResponse(response)).toBe(false)
+    fixture.abortController.abort()
+    await running
+    expect(decisions).toEqual([{ behavior: 'allow', updatedInput: { path: 'original' }, userModified: false }])
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(write.mock.calls[0]?.[0]).toBe('projectSettings')
+  } finally {
+    fixture.abortController.abort()
+    if (previous) registerLeaderToolUseConfirmQueue(previous)
     await running
   }
 })

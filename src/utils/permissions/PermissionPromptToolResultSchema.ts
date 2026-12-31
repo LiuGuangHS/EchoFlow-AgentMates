@@ -6,10 +6,7 @@ import type {
   PermissionDecision,
   PermissionDecisionReason,
 } from './PermissionResult.js'
-import {
-  applyPermissionUpdates,
-  persistPermissionUpdates,
-} from './PermissionUpdate.js'
+import { persistAndApplyPermissionUpdates } from './PermissionUpdate.js'
 import { permissionUpdateSchema } from './PermissionUpdateSchema.js'
 
 export const inputSchema = lazySchema(() =>
@@ -41,26 +38,33 @@ const decisionClassificationField = lazySchema(() =>
     .catch(undefined),
 )
 
-const PermissionAllowResultSchema = lazySchema(() =>
-  z.object({
+const PermissionAllowResultSchema = lazySchema(() => {
+  const updatesSchema = z.array(permissionUpdateSchema()).optional()
+  return z.object({
     behavior: z.literal('allow'),
     updatedInput: z.record(z.string(), z.unknown()),
-    // SDK hosts may send malformed entries; fall back to undefined rather
-    // than rejecting the entire allow decision (anthropics/claude-code#29440)
-    updatedPermissions: z
-      .array(permissionUpdateSchema())
-      .optional()
-      .catch(ctx => {
-        logForDebugging(
-          `Malformed updatedPermissions from SDK host ignored: ${ctx.error.issues[0]?.message ?? 'unknown'}`,
-          { level: 'warn' },
-        )
-        return undefined
-      }),
+    updatedPermissions: z.unknown().optional(),
     toolUseID: z.string().optional(),
     decisionClassification: decisionClassificationField(),
-  }),
-)
+  }).transform(({ updatedPermissions, ...result }) => {
+    // An omitted update may represent a host cache hit. A malformed update
+    // still allows this call (anthropics/claude-code#29440), but confirms no grant.
+    const updates = updatesSchema.safeParse(updatedPermissions)
+    if (!updates.success) {
+      logForDebugging(
+        `Malformed updatedPermissions from SDK host ignored: ${updates.error.issues[0]?.message ?? 'unknown'}`,
+        { level: 'warn' },
+      )
+      if (result.decisionClassification === 'user_permanent') {
+        result.decisionClassification = 'user_temporary'
+      }
+    }
+    return {
+      ...result,
+      ...(updatedPermissions !== undefined && { updatedPermissions: updates.data }),
+    }
+  })
+})
 
 const PermissionDenyResultSchema = lazySchema(() =>
   z.object({
@@ -87,23 +91,28 @@ export function permissionPromptToolResultToPermissionDecision(
   input: { [key: string]: unknown },
   toolUseContext: ToolUseContext,
 ): PermissionDecision {
+  if (result.behavior === 'allow' && result.updatedPermissions?.length) {
+    const { confirmed, failed } = persistAndApplyPermissionUpdates(
+      toolUseContext, result.updatedPermissions,
+    )
+    if (failed) {
+      // The SDK host supplies the classification used by tool_decision. Keep
+      // its original response intact and report only confirmed updates.
+      result = {
+        ...result,
+        updatedPermissions: confirmed,
+        decisionClassification: result.decisionClassification === 'user_permanent'
+          ? 'user_temporary'
+          : result.decisionClassification,
+      }
+    }
+  }
   const decisionReason: PermissionDecisionReason = {
     type: 'permissionPromptTool',
     permissionPromptToolName: tool.name,
     toolResult: result,
   }
   if (result.behavior === 'allow') {
-    const updatedPermissions = result.updatedPermissions
-    if (updatedPermissions) {
-      toolUseContext.setAppState(prev => ({
-        ...prev,
-        toolPermissionContext: applyPermissionUpdates(
-          prev.toolPermissionContext,
-          updatedPermissions,
-        ),
-      }))
-      persistPermissionUpdates(updatedPermissions)
-    }
     // Mobile clients responding from a push notification don't have the
     // original tool input, so they send `{}` to satisfy the schema. Treat an
     // empty object as "use original" so the tool doesn't run with no args.
