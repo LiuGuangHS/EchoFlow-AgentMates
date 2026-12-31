@@ -39,14 +39,17 @@ function createService(options: {
   attestStatus?: number
   waitForAttest?: () => Promise<void>
   waitForRevoke?: () => Promise<void>
+  waitForCreate?: () => Promise<void>
+  emptyAccount?: boolean
   tokenId?: string
   tokenKey?: string
 } = {}) {
   let credential = new AbortController()
   const requests: { pathname: string; method: string }[] = []
+  const token = { id: options.tokenId ?? '9', name: 'primary', keyPreview: 'sk-••••test', status: 'enabled' }
   const account = {
     userId: '851842', live: true,
-    tokens: [{ id: options.tokenId ?? '9', name: 'primary', keyPreview: 'sk-••••test', status: 'enabled' }],
+    tokens: options.emptyAccount ? [] : [token],
   }
   const accounts = {
     accountVersion: () => ({ signal: credential.signal, pending: false }),
@@ -67,7 +70,13 @@ function createService(options: {
     selectAccountToken: mock(async (_endpoint: string, id: string) => ({
       id, name: 'primary', key: options.tokenKey ?? 'sk-call-key', status: 'enabled',
     })),
-    createAccountToken: mock(async () => account),
+    createAccountToken: mock(async () => {
+      const owner = credential.signal
+      await options.waitForCreate?.()
+      owner.throwIfAborted()
+      account.tokens.push(token)
+      return account
+    }),
   } as unknown as EchoFlowApiService
   function login(userId: string, live = true) {
     credential.abort(new EchoFlowApiError('token_invalid'))
@@ -75,7 +84,7 @@ function createService(options: {
     account.userId = userId
     account.live = live
   }
-  return { service: new EchoFlowMainFreeService(accounts), accounts, requests, login }
+  return { service: new EchoFlowMainFreeService(accounts), account, accounts, requests, login }
 }
 
 function stubDelivery(models: string[], delivery?: { chatModels?: string[]; intentChatModels?: string[] }) {
@@ -102,6 +111,103 @@ function stubDelivery(models: string[], delivery?: { chatModels?: string[]; inte
 }
 
 describe('main free-tier service', () => {
+  test('free setup waits for device approval before creating a missing call token', async () => {
+    const { service, accounts } = createService({ emptyAccount: true, attestStatus: 503 })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'free_not_enabled' })
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+    expect(accounts.selectAccountToken).not.toHaveBeenCalled()
+  })
+
+  test('concurrent free setup shares one creation while keeping separate model choices', async () => {
+    stubDelivery(['model-free-a', 'model-free-b'])
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { service, accounts } = createService({
+      emptyAccount: true,
+      waitForCreate: () => { started.resolve(); return release.promise },
+    })
+    await service.status()
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+    const pending = Promise.all([
+      service.prepareProvider({ model: 'model-free-a' }),
+      service.prepareProvider({ model: 'model-free-b' }),
+    ])
+    await started.promise
+    release.resolve()
+    const configured = await pending
+    expect(configured.map(result => result.main)).toEqual(['model-free-a', 'model-free-b'])
+    expect(configured.map(result => result.source.tokenId)).toEqual(['9', '9'])
+    expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+  })
+
+  test('free setup never replays an uncertain create and can use a later confirmed token', async () => {
+    stubDelivery(['model-free-a'])
+    const { service, account, accounts } = createService({
+      emptyAccount: true,
+      waitForCreate: async () => { throw new EchoFlowApiError('service_unavailable', 502) },
+    })
+    for (let i = 0; i < 2; i++) {
+      await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    }
+    account.tokens.push({ id: 'confirmed', name: 'confirmed', keyPreview: 'sk-••••test', status: 'enabled' })
+    expect((await service.prepareProvider({})).source.tokenId).toBe('confirmed')
+    expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+  })
+
+  test('a missing explicit token never causes automatic free setup', async () => {
+    const { service, accounts } = createService({ emptyAccount: true })
+    await expect(service.prepareProvider({ tokenId: 'gone' })).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+  })
+
+  test('free setup rejects a retired explicit choice even when another model is still available', async () => {
+    stubDelivery(['model-free-a'])
+    const { service } = createService()
+    await expect(service.prepareProvider({ model: 'retired' })).rejects.toMatchObject({ code: 'model_not_free' })
+    expect((await service.prepareProvider({})).main).toBe('model-free-a')
+  })
+
+  test('free setup shares creation across a cancelled caller and resets it on a new login', async () => {
+    stubDelivery(['model-free-a'])
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { service, account, accounts, login } = createService({
+      emptyAccount: true,
+      waitForCreate: () => { started.resolve(); return release.promise },
+    })
+    const abort = new AbortController()
+    const cancelled = service.prepareProvider({}, abort.signal)
+    await started.promise
+    const other = service.prepareProvider({})
+    abort.abort()
+    release.resolve()
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+    expect((await other).source.accountId).toBe('851842')
+    expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+    login('another')
+    account.tokens = []
+    expect((await service.prepareProvider({})).source.accountId).toBe('another')
+    expect(accounts.createAccountToken).toHaveBeenCalledTimes(2)
+  })
+
+  test('free setup cannot provision for a replacement login during device approval', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { service, accounts, login } = createService({
+      emptyAccount: true,
+      waitForAttest: () => { started.resolve(); return release.promise },
+    })
+    const pending = service.prepareProvider({})
+    await started.promise
+    login('replacement')
+    release.resolve()
+    await expect(pending).rejects.toThrow()
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+    stubDelivery(['model-free-a'])
+    expect((await service.prepareProvider({})).source.accountId).toBe('replacement')
+    expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+  })
+
   test('reuses a live device credential and configures a free model using the real model id', async () => {
     const calls = stubDelivery(['model-free-a', 'model-free-b'])
     const { service, accounts, requests } = createService()

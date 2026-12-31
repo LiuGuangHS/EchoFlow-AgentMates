@@ -169,6 +169,7 @@ function inactiveStatus(): EchoFlowFreeTierSummary {
 export class EchoFlowMainFreeService {
   private readonly writes = new Map<string, Promise<void>>()
   private inflightAttest?: { force: boolean; signal: AbortSignal; result: Promise<StoredAttest> }
+  private tokenCreation?: Promise<void>
   private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number }
   private inflightStatus?: { signal: AbortSignal; promise: Promise<EchoFlowFreeTierSummary> }
   private deliveryCache?: { delivery: EchoFlowModelDelivery; at: number }
@@ -179,6 +180,7 @@ export class EchoFlowMainFreeService {
   private invalidate() {
     this.session?.lifetime.abort()
     this.inflightAttest = undefined
+    this.tokenCreation = undefined
     this.inflightStatus = undefined
     this.statusCache = undefined
     this.deliveryCache = undefined
@@ -381,19 +383,23 @@ export class EchoFlowMainFreeService {
     return candidates.filter(candidate => !isDisabledToken(candidate.status))
   }
 
-  private async candidateTokensWithAutoCreate(signal?: AbortSignal): Promise<{ id: string; status?: string }[]> {
-    const candidates = await this.candidateTokens(undefined)
+  private async candidateTokensWithAutoCreate(signal: AbortSignal): Promise<{ id: string; status?: string }[]> {
+    const candidates = await this.candidateTokens()
     if (candidates.length) return candidates
-    signal?.throwIfAborted()
+    signal.throwIfAborted()
     try {
-      await this.accounts.createAccountToken('main', PRODUCT_CLI_COMMAND)
+      // A lost reply can still mean a token was issued. Share one attempt per
+      // login and re-read the account on retry instead of issuing another.
+      this.tokenCreation ??= this.accounts.createAccountToken('main', PRODUCT_CLI_COMMAND).then(() => {})
+      await this.tokenCreation
     } catch (error) {
       if (error instanceof EchoFlowApiError && error.code === 'token_invalid') {
         throw new EchoFlowMainFreeError('session_required', error.status)
       }
       throw new EchoFlowMainFreeError('token_unavailable', undefined, error instanceof Error ? error.message : String(error))
     }
-    return this.candidateTokens(undefined)
+    signal.throwIfAborted()
+    return this.candidateTokens()
   }
 
   private async selectSkKey(
@@ -422,31 +428,36 @@ export class EchoFlowMainFreeService {
     input: { tokenId?: string; model?: string },
     signal?: AbortSignal,
   ): Promise<{ source: EchoFlowMainFreeSource; main: string; baseUrl: string }> {
+    const session = this.accounts.liveSessionCredential('main')
+    if (!session) throw new EchoFlowMainFreeError('session_required')
+    signal = this.requestSignal(session.userId, signal)
     const account = await this.accounts.getAccount('main')
-    if (!account || account.live === false) throw new EchoFlowMainFreeError('session_required')
-    const [attest, candidates] = await Promise.all([
-      this.ensureAttest(false, signal),
-      input.tokenId ? this.candidateTokens(input.tokenId) : this.candidateTokensWithAutoCreate(signal),
-    ])
-    signal?.throwIfAborted()
+    signal.throwIfAborted()
+    if (!account || account.live === false || account.userId !== session.userId) throw new EchoFlowMainFreeError('session_required')
+    await this.ensureAttest(false, signal)
+    signal.throwIfAborted()
+    const candidates = input.tokenId ? await this.candidateTokens(input.tokenId) : await this.candidateTokensWithAutoCreate(signal)
+    signal.throwIfAborted()
     if (!candidates.length) throw new EchoFlowMainFreeError('token_unavailable', undefined, 'no enabled call token is available')
 
     let lastError: unknown
     for (const candidate of candidates) {
-      signal?.throwIfAborted()
+      signal.throwIfAborted()
       try {
         const selected = await this.accounts.selectAccountToken('main', candidate.id, account.userId)
+        signal.throwIfAborted()
         const rawKey = usableKey(selected.key)
         if (!rawKey) continue
         const key = rawKey.startsWith('sk-') ? rawKey : `sk-${rawKey}`
         const delivery = await this.fetchModelDelivery(key, signal)
+        signal.throwIfAborted()
         const deliveryModels = delivery.freeModels
         if (!deliveryModels.length) {
           throw new EchoFlowMainFreeError('free_not_enabled', undefined, 'the station currently offers no free models')
         }
-        const main = input.model && deliveryModels.includes(input.model)
-          ? input.model
-          : deliveryModels[0]
+        if (input.model && !deliveryModels.includes(input.model)) {
+          throw new EchoFlowMainFreeError('model_not_free', 400, 'the selected model is no longer available for free')
+        }
         return {
           source: EchoFlowMainFreeSourceSchema.parse({
             kind: 'echoflow-main-free',
@@ -456,12 +467,12 @@ export class EchoFlowMainFreeService {
             freeModels: deliveryModels,
             chatFreeModels: deliveryModels,
           }),
-          main,
+          main: input.model ?? deliveryModels[0],
           baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
         }
       } catch (error) {
-        if (signal?.aborted) throw error
-        if (error instanceof EchoFlowMainFreeError && error.code === 'free_not_enabled') throw error
+        if (signal.aborted) throw error
+        if (error instanceof EchoFlowMainFreeError && (error.code === 'free_not_enabled' || error.code === 'model_not_free')) throw error
         lastError = error
       }
     }
