@@ -29,7 +29,7 @@ import type {
 } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
-import { getRuleByContentsForTool } from 'src/utils/permissions/permissions.js'
+import { getDenyRuleForTool, getRuleByContentsForTool } from 'src/utils/permissions/permissions.js'
 import {
   isOfficialMarketplaceName,
   parsePluginIdentifier,
@@ -81,7 +81,9 @@ import {
  * SkillTool needs this because getCommands() only returns local/bundled skills.
  */
 async function getAllCommands(context: ToolUseContext): Promise<Command[]> {
-  if (getAgentProfile() === 'lean') return (await getCommands(getProjectRoot())).filter(isLeanCompatibleSkill)
+  // The local scan can outlive an MCP connection. Read the live skill list after it finishes.
+  const localCommands = await getCommands(getProjectRoot())
+  if (getAgentProfile() === 'lean') return localCommands.filter(isLeanCompatibleSkill)
   // Only include MCP skills (loadedFrom === 'mcp'), not plain MCP prompts.
   // Before this filter, the model could invoke MCP prompts via SkillTool
   // if it guessed the mcp__server__prompt name — they weren't discoverable
@@ -91,8 +93,7 @@ async function getAllCommands(context: ToolUseContext): Promise<Command[]> {
     .mcp.commands.filter(
       cmd => cmd.type === 'prompt' && cmd.loadedFrom === 'mcp',
     )
-  if (mcpSkills.length === 0) return getCommands(getProjectRoot())
-  const localCommands = await getCommands(getProjectRoot())
+  if (mcpSkills.length === 0) return localCommands
   return uniqBy([...localCommands, ...mcpSkills], 'name')
 }
 
@@ -279,6 +280,56 @@ export const inputSchema = lazySchema(() =>
 )
 type InputSchema = ReturnType<typeof inputSchema>
 
+type SkillTarget =
+  | { kind: 'remote', slug: string, url: string }
+  | { kind: 'local', command: Command | undefined }
+
+type SkillBinding = {
+  name: string
+  target: SkillTarget
+  sessionId: string
+  agentId: ToolUseContext['agentId']
+  signal: AbortSignal
+}
+
+// toolExecution passes the decision's updatedInput through to call(). Hooks
+// can also keep the validated input. Never put a URL in tool inputs or share
+// a decision by skill name or by a potentially reused tool-use ID.
+const approvals = new WeakMap<object, SkillBinding>()
+const checkedInputs = new WeakMap<object, SkillBinding>()
+const changedTarget = 'Skill approval no longer matches the current target. Request permission again.'
+
+function bindSkill(input: object, context: ToolUseContext, name: string, target: SkillTarget) {
+  const binding = {
+    name, target, sessionId: getSessionId(), agentId: context.agentId,
+    signal: context.abortController.signal,
+  }
+  checkedInputs.set(input, binding)
+  return binding
+}
+
+function matchingSkillRule(context: ToolUseContext, commandName: string, behavior: 'allow' | 'deny') {
+  const permissions = context.getAppState().toolPermissionContext
+  if (behavior === 'deny') {
+    const denied = getDenyRuleForTool(permissions, SkillTool)
+    if (denied) return denied
+  }
+  for (const [content, rule] of getRuleByContentsForTool(permissions, SkillTool, behavior)) {
+    const name = content.startsWith('/') ? content.slice(1) : content
+    if (name === commandName || (name.endsWith(':*') && commandName.startsWith(name.slice(0, -2)))) {
+      return rule
+    }
+  }
+  return null
+}
+
+function checkSkillAccess(context: ToolUseContext, commandName: string) {
+  context.abortController.signal.throwIfAborted()
+  if (matchingSkillRule(context, commandName, 'deny')) {
+    throw new Error('Skill execution blocked by permission rules')
+  }
+}
+
 export const outputSchema = lazySchema(() => {
   // Output schema for inline skills (default)
   const inlineOutputSchema = z.object({
@@ -334,7 +385,8 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
   // name alone is sufficient — it just records that the skill fired.
   toAutoClassifierInput: ({ skill }) => skill ?? '',
 
-  async validateInput({ skill }, context): Promise<ValidationResult> {
+  async validateInput(input, context): Promise<ValidationResult> {
+    const { skill } = input
     // Skills are just skill names, no arguments
     const trimmed = skill.trim()
     if (!trimmed) {
@@ -367,6 +419,7 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
           errorCode: 6,
         }
       }
+      bindSkill(input, context, normalizedCommandName, { kind: 'remote', slug: remote.slug, url: remote.meta.url })
       return { result: true }
     }
 
@@ -401,91 +454,50 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       }
     }
 
+    bindSkill(input, context, normalizedCommandName, { kind: 'local', command: foundCommand })
     return { result: true }
   },
 
-  async checkPermissions(
-    { skill, args },
-    context,
-  ): Promise<PermissionDecision> {
+  async checkPermissions(input, context): Promise<PermissionDecision> {
+    const { skill, args } = input
     // Skills are just skill names, no arguments
     const trimmed = skill.trim()
 
     // Remove leading slash if present (for compatibility)
     const commandName = trimmed.startsWith('/') ? trimmed.substring(1) : trimmed
 
-    const appState = context.getAppState()
-    const permissionContext = appState.toolPermissionContext
-
     // Look up the command object to pass as metadata
     const commands = await getAllCommands(context)
     const commandObj = findCommand(commandName, commands)
 
-    // Helper function to check if a rule matches the skill
-    // Normalizes both inputs by stripping leading slashes for consistent matching
-    const ruleMatches = (ruleContent: string): boolean => {
-      // Normalize rule content by stripping leading slash
-      const normalizedRule = ruleContent.startsWith('/')
-        ? ruleContent.substring(1)
-        : ruleContent
-
-      // Check exact match (using normalized commandName)
-      if (normalizedRule === commandName) {
-        return true
-      }
-      // Check prefix match (e.g., "review:*" matches "review-pr 123")
-      if (normalizedRule.endsWith(':*')) {
-        const prefix = normalizedRule.slice(0, -2) // Remove ':*'
-        return commandName.startsWith(prefix)
-      }
-      return false
-    }
-
-    // Check for deny rules
-    const denyRules = getRuleByContentsForTool(
-      permissionContext,
-      SkillTool as Tool,
-      'deny',
-    )
-    for (const [ruleContent, rule] of denyRules.entries()) {
-      if (ruleMatches(ruleContent)) {
-        return {
-          behavior: 'deny',
-          message: `Skill execution blocked by permission rules`,
-          decisionReason: {
-            type: 'rule',
-            rule,
-          },
-        }
+    const denyRule = matchingSkillRule(context, commandName, 'deny')
+    if (denyRule) {
+      return {
+        behavior: 'deny',
+        message: 'Skill execution blocked by permission rules',
+        decisionReason: { type: 'rule', rule: denyRule },
       }
     }
 
     // Deny rules take precedence. A name alone never grants remote access.
     const remote = getRemoteSkill(commandName)
-    if (remote) {
-      if (!remote.meta) {
-        const message = `Remote skill ${remote.slug} was not discovered in this session.`
-        return { behavior: 'deny', message, decisionReason: { type: 'other', reason: message } }
-      }
-      return { behavior: 'allow', updatedInput: { skill, args } }
+    if (remote && !remote.meta) {
+      const message = `Remote skill ${remote.slug} was not discovered in this session.`
+      return { behavior: 'deny', message, decisionReason: { type: 'other', reason: message } }
     }
+    const updatedInput = { skill, args }
+    const target: SkillTarget = remote?.meta
+      ? { kind: 'remote', slug: remote.slug, url: remote.meta.url }
+      : { kind: 'local', command: commandObj }
+    approvals.set(updatedInput, bindSkill(input, context, commandName, target))
+    if (remote) return { behavior: 'allow', updatedInput }
 
-    // Check for allow rules
-    const allowRules = getRuleByContentsForTool(
-      permissionContext,
-      SkillTool as Tool,
-      'allow',
-    )
-    for (const [ruleContent, rule] of allowRules.entries()) {
-      if (ruleMatches(ruleContent)) {
-        return {
-          behavior: 'allow',
-          updatedInput: { skill, args },
-          decisionReason: {
-            type: 'rule',
-            rule,
-          },
-        }
+    const allowRule = matchingSkillRule(context, commandName, 'allow')
+    if (allowRule) {
+      return {
+        behavior: 'allow',
+        updatedInput,
+        decisionReason: { type: 'rule', rule: allowRule },
       }
     }
 
@@ -499,7 +511,7 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
     ) {
       return {
         behavior: 'allow',
-        updatedInput: { skill, args },
+        updatedInput,
         decisionReason: undefined,
       }
     }
@@ -539,13 +551,13 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       message: `Execute skill: ${commandName}`,
       decisionReason: undefined,
       suggestions,
-      updatedInput: { skill, args },
+      updatedInput,
       metadata: commandObj ? { command: commandObj } : undefined,
     }
   },
 
   async call(
-    { skill, args },
+    input,
     context,
     canUseTool,
     parentMessage,
@@ -559,6 +571,7 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
     // - Skill is a prompt-based skill
 
     // Skills are just names, with optional arguments
+    const { skill, args } = input
     const trimmed = skill.trim()
 
     // Remove leading slash if present (for compatibility)
@@ -568,12 +581,27 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       throw new Error('Lean mode requires an explicit user skill selection for this request.')
     }
 
+    const checked = checkedInputs.get(input)
+    const binding = approvals.get(input) ??
+      (checked?.signal === context.abortController.signal ? checked : undefined)
+    if (binding && (
+      binding.signal !== context.abortController.signal || binding.sessionId !== getSessionId() ||
+      binding.agentId !== context.agentId || binding.name !== commandName
+    )) throw new Error(changedTarget)
+
     // Read the session again after approval. Discovery can expire mid-turn.
     const remote = getRemoteSkill(commandName)
+    const target = binding?.target
+    if (target?.kind === 'remote' && (
+      remote?.slug !== target.slug || (remote.meta && remote.meta.url !== target.url)
+    )) throw new Error(changedTarget)
+    if (target?.kind === 'local' && remote) throw new Error(changedTarget)
     if (remote) return executeRemoteSkill(remote, commandName, parentMessage, context)
 
     const commands = await getAllCommands(context)
     const command = findCommand(commandName, commands)
+    if (target?.kind === 'local' && target.command !== command) throw new Error(changedTarget)
+    checkSkillAccess(context, commandName)
 
     if (getAgentProfile() === 'lean' && (!command || !isLeanCompatibleSkill(command))) {
       throw new Error('This skill requires a standard-profile session.')
@@ -935,10 +963,13 @@ async function executeRemoteSkill(
     )
   }
 
-  const urlScheme = extractUrlScheme(meta.url)
+  checkSkillAccess(context, commandName)
+  const sessionId = getSessionId()
+  const url = meta.url
+  const urlScheme = extractUrlScheme(url)
   let loadResult
   try {
-    loadResult = await loader.loadRemoteSkill(slug, meta.url)
+    loadResult = await loader.loadRemoteSkill(slug, url)
   } catch (e) {
     const msg = errorMessage(e)
     telemetry.logRemoteSkillLoaded({
@@ -950,6 +981,13 @@ async function executeRemoteSkill(
     })
     throw new Error(`Failed to load remote skill ${slug}: ${msg}`)
   }
+
+  // A late response must not publish content, usage or compaction state after
+  // the session, permission or discovery that authorized this load has gone.
+  checkSkillAccess(context, commandName)
+  if (getSessionId() !== sessionId) throw new Error(changedTarget)
+  const current = getRemoteSkill(commandName)
+  if (current?.slug !== slug || current.meta?.url !== url) throw new Error(changedTarget)
 
   const {
     cacheHit,
