@@ -59,7 +59,8 @@ function checkRatios(text: string) {
 
 // Recognize a single explicit upper bound. Relative or per-section requests
 // cannot be compared with the length of the whole answer.
-const limitValue = '([1-9]\\d{0,5})\\s*(?:个|個)?(字符|字元|文字|字|characters?\\b|words?\\b|단어|자)'
+const localScope = /每一|[每各][个個]?(?:[段行节節篇项項句章条條页頁]|小[节節]|部分)|それぞれ|각 (?:문단|줄|절)|\b(?:each|per)\b/i
+const limitValue = '([1-9]\\d{0,5})\\s*(?:个|個)?(字符|字元|文字|字(?![节節])|characters?\\b|words?\\b|단어|자)'
 const upperLimit = new RegExp(
   '(?:不超[过過]|最多|上限[为為は]?|最大|최대|\\bno more than|\\bat most|\\bup to)\\s*' + limitValue +
   '|(?:^|[^\\d.,])' + limitValue + '\\s*(?:以[内內下]|이내|이하|max(?:imum)?\\b)',
@@ -69,7 +70,7 @@ const upperLimit = new RegExp(
 function lengthLimit(prompt: string): Limit | undefined {
   if (prompt.length > 8192 || !/\d/.test(prompt)) return
   const instruction = prompt.replace(/`[^`\n]*`|“[^”]*”|「[^」]*」|"[^"\n]*"/g, ' ')
-  if (/[`“”「」]|每段|每[一篇项項]|各段|それぞれ|각 문단|\b(?:each|per)\b/i.test(instruction)) return
+  if (/[`“”「」]/.test(instruction) || localScope.test(instruction)) return
   const limits = instruction.matchAll(upperLimit)
   const [first, second] = limits
   if (!first || second) return

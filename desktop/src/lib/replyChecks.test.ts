@@ -82,6 +82,8 @@ describe('reviewReply', () => {
   })
 
   it.each([
+    ['摘要不超过 4 字', '春暖花开', 'characters', 4, 4],
+    ['摘要不超过 4 个字符', '春暖花开。', 'characters', 5, 4],
     ['控制在 6 字以内。', '这是**正文**。', 'characters', 5, 6],
     ['不超過 3 字', '[来源](https://example.org)', 'characters', 2, 3],
     ['阅读 `papers.md`，撰写不超过 10 字的摘要。', '已完成。', 'characters', 4, 10],
@@ -92,6 +94,17 @@ describe('reviewReply', () => {
     ['At most 3 words', '# Main idea\n\nTwo words.', 'words', 4, 3],
   ] as const)('compares the prose with one explicit limit in %s', (prompt, reply, kind, count, limit) => {
     expect(reviewReply(reply, turn(['writing'], prompt))).toEqual([{ kind, count, limit, issue: count > limit }])
+  })
+
+  it.each([
+    ['每行最多 4 字，写两行', '春暖花开\n秋高气爽'],
+    ['每节 4 字以内', '春暖花开\n\n秋高气爽'],
+    ['各節最多 4 個字元', '春暖花開\n\n秋高氣爽'],
+    ['每个小节不超过 4 个字符', '春暖花开\n\n秋高气爽'],
+    ['不超过 4 字节', '中文'],
+    ['最多 4 個字節', '中文'],
+  ])('skips local or byte limits in %s', (prompt, reply) => {
+    expect(reviewReply(reply, turn(['writing'], prompt))).toEqual([])
   })
 
   it('skips approximate lengths, competing limits, quoted examples, and mixed code and prose', () => {
