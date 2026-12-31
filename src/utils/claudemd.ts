@@ -1195,7 +1195,7 @@ function consumeNextEagerLoadReason(): InstructionsLoadReason | undefined {
 export function clearMemoryFileCaches(): void {
   // ?.cache because tests spyOn this, which replaces the memoize wrapper.
   getMemoryFiles.cache?.clear?.()
-  canUseAgentsFallback.cache.clear()
+  canUseAgentsFallback.cache.clear?.()
 }
 
 export function resetGetMemoryFilesCache(

@@ -46,7 +46,11 @@ beforeEach(() => {
   additional = []
   disabledSources = new Set()
   delete process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD
-  const userSettings = () => ({ pluginConfigs: { 'agents-md@builtin': { options: { instructionFiles: mode } } } })
+  const userSettings = () => {
+    const options: Record<string, string> = {}
+    if (mode !== undefined) options.instructionFiles = mode
+    return { pluginConfigs: { 'agents-md@builtin': { options } } }
+  }
   spies.push(
     spyOn(state, 'getOriginalCwd').mockImplementation(() => cwd),
     spyOn(state, 'getAdditionalDirectoriesForClaudeMd').mockImplementation(() => additional),
@@ -91,6 +95,19 @@ afterAll(() => {
 const contents = async () => (await memory.getMemoryFiles()).map(file => file.content)
 const nestedContents = async (dir = join(cwd, 'nested')) =>
   (await memory.getMemoryFilesForNestedDirectory(dir, join(dir, 'file.ts'), new Set())).map(file => file.content)
+
+test('instruction caches tolerate a memoize cache without clear', () => {
+  // Both the file list and the private fallback decision use this cache class.
+  const prototype: typeof memory.getMemoryFiles.cache = Object.getPrototypeOf(memory.getMemoryFiles.cache)
+  const clear = prototype.clear
+  try {
+    prototype.clear = undefined
+    expect(memory.getMemoryFiles.cache.clear).toBeUndefined()
+    expect(() => memory.clearMemoryFileCaches()).not.toThrow()
+  } finally {
+    prototype.clear = clear
+  }
+})
 
 test('loads ancestor and dot-directory AGENTS instructions without CLAUDE instructions', async () => {
   put(join(dirname(cwd), 'AGENTS.md'), 'ancestor')

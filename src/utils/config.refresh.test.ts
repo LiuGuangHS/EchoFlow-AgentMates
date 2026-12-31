@@ -9,7 +9,7 @@ import { getFsImplementation, setFsImplementation } from './fsOperations.js'
 test('refresh retains the last valid in-memory snapshot without disk writes', () => {
   const originalNodeEnv = process.env.NODE_ENV
   const originalFs = getFsImplementation()
-  let content = JSON.stringify({ customApiKeyResponses: { approved: ['fake-key'], rejected: [] }, futureField: true })
+  let content = JSON.stringify({ autoUpdaterStatus: 'installed', autoUpdates: false, futureField: true })
   let missing = false
   try {
     // All disk reads are intercepted, including when NODE_ENV enables the
@@ -24,7 +24,21 @@ test('refresh retains the last valid in-memory snapshot without disk writes', ()
     })
     process.env.NODE_ENV = 'production'
     expect(refreshGlobalConfigFromDisk()).toBe(true)
+    const migrated = getGlobalConfig()
+    expect(migrated.installMethod).toBe('native')
+    expect(migrated.autoUpdates).toBe(false)
+    expect(migrated.customApiKeyResponses).toEqual({ approved: [], rejected: [] })
+    expect(migrated).toHaveProperty('futureField', true)
+
+    content = JSON.stringify({
+      autoUpdaterStatus: 'installed', installMethod: 'local', autoUpdates: false,
+      customApiKeyResponses: { approved: ['fake-key'], rejected: [] }, futureField: true,
+    })
+    expect(refreshGlobalConfigFromDisk()).toBe(true)
     const good = getGlobalConfig()
+    expect(good.installMethod).toBe('local')
+    expect(good.autoUpdates).toBe(false)
+    if (!good.customApiKeyResponses) throw new Error('Missing API key responses after refresh')
     expect(good.customApiKeyResponses.approved).toEqual(['fake-key'])
     expect(good).toHaveProperty('futureField', true)
     for (const invalid of ['{', 'null', '[]', '42']) {

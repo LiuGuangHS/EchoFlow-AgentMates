@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { z } from 'zod/v4'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { getIsInteractive, setIsInteractive } from '../bootstrap/state.js'
+import { offlineFetch } from '../server/__tests__/helpers/offlineFetch.js'
 import { enableConfigs } from './config.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import {
@@ -50,55 +51,89 @@ async function withCapturedRequests<T>(
     type: 'tool_use', id: 'toolu_fixture', name: 'explain_command', input: explanation,
   }],
 ) {
+  const { cache } = get3PModelCapabilityOverride
+  if (!cache.clear) throw new Error('Expected a clearable model capability cache')
   const requests: z.infer<typeof capturedRequest>[] = []
   const headers: Headers[] = []
-  const server = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(request) {
-      const body = capturedRequest.parse(await request.json())
-      requests.push(body)
-      headers.push(request.headers)
-      if (model === 'claude-fable-5-1' &&
-        (body.tool_choice?.type === 'tool' || body.tool_choice?.type === 'any' ||
-          body.thinking?.type === 'disabled' || 'temperature' in body)) {
-        return Response.json({ type: 'error', error: {
-          type: 'invalid_request_error', message: 'Unsupported Fable request controls',
-        } }, { status: 400 })
-      }
-      return Response.json({
-        id: 'msg_fixture', type: 'message', role: 'assistant', model,
-        content: responseContent, stop_reason: 'end_turn', stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 1 },
-      })
-    },
+  const originalFetch = globalThis.fetch
+  const capture = offlineFetch(async (input, init) => {
+    const request = new Request(input, init)
+    const url = new URL(request.url)
+    expect(request.method).toBe('POST')
+    expect(url.origin + url.pathname).toBe(`${process.env.ANTHROPIC_BASE_URL}/v1/messages`)
+    const body = capturedRequest.parse(await request.json())
+    requests.push(body)
+    headers.push(request.headers)
+    if (model === 'claude-fable-5-1' &&
+      (body.tool_choice?.type === 'tool' || body.tool_choice?.type === 'any' ||
+        body.thinking?.type === 'disabled' || 'temperature' in body)) {
+      return Response.json({ type: 'error', error: {
+        type: 'invalid_request_error', message: 'Unsupported Fable request controls',
+      } }, { status: 400 })
+    }
+    return Response.json({
+      id: 'msg_fixture', type: 'message', role: 'assistant', model,
+      content: responseContent, stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
   })
   const sandbox = await mkdtemp(join(tmpdir(), 'agentmates-side-query-'))
   const originalEnv = { ...process.env }
   const interactive = getIsInteractive()
   try {
+    globalThis.fetch = capture
     for (const key of Object.keys(process.env)) delete process.env[key]
     Object.assign(process.env, createSandboxedTestEnvironment(sandbox, {
       NODE_ENV: 'production',
       ANTHROPIC_API_KEY: 'loopback-test-key',
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.port}`,
+      ANTHROPIC_BASE_URL: 'http://127.0.0.1:3456',
       ANTHROPIC_MODEL: model,
       ECHOFLOW_SEND_DISABLED_THINKING: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     }, originalEnv))
     setIsInteractive(false)
-    get3PModelCapabilityOverride.cache.clear()
+    cache.clear()
     enableConfigs()
     return { result: await run(), requests, headers }
   } finally {
+    globalThis.fetch = originalFetch
     for (const key of Object.keys(process.env)) delete process.env[key]
     Object.assign(process.env, originalEnv)
     setIsInteractive(interactive)
-    get3PModelCapabilityOverride.cache.clear()
-    server.stop(true)
+    cache.clear()
     await rm(sandbox, { recursive: true, force: true })
   }
 }
+
+test('side query fixtures require a clearable model capability cache', async () => {
+  const originalCache = get3PModelCapabilityOverride.cache
+  try {
+    get3PModelCapabilityOverride.cache = new Map()
+    get3PModelCapabilityOverride.cache.clear = undefined
+    await expect(withCapturedRequests('claude-sonnet-4-6', async () => {}))
+      .rejects.toThrow('Expected a clearable model capability cache')
+  } finally {
+    get3PModelCapabilityOverride.cache = originalCache
+  }
+})
+
+test('side queries re-read capabilities for the same model across fixtures', async () => {
+  const model = 'claude-sonnet-4-6'
+  for (const [capabilities, expected] of [
+    ['thinking,required_thinking,adaptive_thinking', 'adaptive'],
+    ['thinking', 'disabled'],
+  ] as const) {
+    const { requests } = await withCapturedRequests(model, () => {
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = model
+      process.env.ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES = capabilities
+      return sideQuery({
+        model, messages: [{ role: 'user', content: 'Return OK' }],
+        thinking: false, max_tokens: 64, querySource: 'permission_explainer',
+      })
+    }, [{ type: 'text', text: 'OK' }])
+    expect(requests[0]?.thinking?.type).toBe(expected)
+  }
+})
 
 test('permission explanations work with Fable 5.1 without forced tool choice', async () => {
   const { result, requests, headers } = await withCapturedRequests('claude-fable-5-1', () =>
