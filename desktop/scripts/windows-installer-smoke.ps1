@@ -192,6 +192,10 @@ if ($PreviousInstaller -and -not (Test-Path -LiteralPath $rootDependencies -Path
   try {
     & bun test ./scripts/pr/windows-installer-process-check.test.ts ./scripts/pr/windows-installer-recovery.test.ts ./scripts/pr/windows-installer-upgrade.test.ts ./scripts/refresh-windows-update-metadata.test.ts
     if ($LASTEXITCODE -ne 0) { throw 'Native installer helper write or recovery regression failed.' }
+    if ($PreviousInstaller -and $previousPackage.legacy) {
+      & bun test ./scripts/pr/release-workflow.test.ts -t 'Windows v0.7.7 shared profile'
+      if ($LASTEXITCODE -ne 0) { throw 'Legacy Windows upgrade launch regression failed.' }
+    }
   } finally {
     Pop-Location
   }
@@ -497,7 +501,7 @@ function Write-InstalledApplicationDiagnostics {
 }
 
 function Assert-UpgradeLaunch {
-  param([int]$Port, [string]$ExpectedVersion, $Session)
+  param([int]$Port, [string]$ExpectedVersion, $Session, [string]$ExpectedConfigDir)
 
   $base = "http://127.0.0.1:$Port"
   $options = @{ UseBasicParsing = $true; TimeoutSec = 5; MaximumRedirection = 0 }
@@ -514,23 +518,54 @@ function Assert-UpgradeLaunch {
   Write-SmokeDiagnostic "Verified Windows $Arch v$ExpectedVersion, running sidecar $($status.version)"
   if (-not $Session) { return $status.version }
 
+  if ($ExpectedConfigDir -and ($runtime.configDir -isnot [string] -or
+      [IO.Path]::GetFullPath($runtime.configDir) -ne [IO.Path]::GetFullPath($ExpectedConfigDir))) {
+    throw 'Unexpected config directory for upgrade session'
+  }
   $list = Invoke-RestMethod @options -Uri "$base/api/sessions"
-  if ($list.sessions -isnot [array] -or
-      @($list.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $Session.id }).Count -ne 1) {
-    throw 'Relaunch session list missing the original session'
+  if ($ExpectedVersion -ceq '0.7.7') {
+    # The fallback list can show a transcript before the published index commits it.
+    $indexed = $list.index.indexed
+    if (($indexed -isnot [int] -and $indexed -isnot [long]) -or $indexed -lt 1) {
+      throw 'Original v0.7.7 session has not been indexed'
+    }
   }
-  $history = Invoke-RestMethod @options -Uri "$base/api/sessions/$($Session.id)/messages?mode=full"
-  if ($history.page.historyComplete -isnot [bool] -or -not $history.page.historyComplete -or
-      $history.messages -isnot [array] -or $history.messages.Count -ne 1 -or
-      $history.messages[0].type -isnot [string] -or $history.messages[0].type -cne 'user' -or
-      $history.messages[0].id -isnot [string] -or $history.messages[0].id -cne $Session.messageId -or
-      $history.messages[0].content -isnot [string] -or $history.messages[0].content -cne $Session.content) {
-    throw 'Relaunch message identity or content mismatch'
+  foreach ($fixture in $Session) {
+    if ($list.sessions -isnot [array] -or
+        @($list.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id }).Count -ne 1) {
+      throw 'Relaunch session list missing the original session'
+    }
+    $history = Invoke-RestMethod @options -Uri "$base/api/sessions/$($fixture.id)/messages?mode=full"
+    if ($history.page.historyComplete -isnot [bool] -or -not $history.page.historyComplete -or
+        $history.messages -isnot [array] -or $history.messages.Count -ne 1 -or
+        $history.messages[0].type -isnot [string] -or $history.messages[0].type -cne 'user' -or
+        $history.messages[0].id -isnot [string] -or $history.messages[0].id -cne $fixture.messageId -or
+        $history.messages[0].content -isnot [string] -or $history.messages[0].content -cne $fixture.content) {
+      throw 'Relaunch message identity or content mismatch'
+    }
+    if (-not $fixture.ContainsKey('sharedProfileName')) {
+      $fixture['relaunchVersion'] = $status.version
+      $fixture['sessionReopened'] = $true
+      $fixture['contentVerified'] = $true
+      Write-SmokeDiagnostic "Reopened session $($fixture.id) and verified original message $($fixture.messageId)"
+      continue
+    }
+    if ($ExpectedVersion -ceq '0.7.7') {
+      $body = @{ displayName = $fixture.sharedProfileName } | ConvertTo-Json -Compress
+      $updated = Invoke-RestMethod @options -Method Put -Uri "$base/api/desktop-ui/preferences/profile" -ContentType 'application/json' -Body $body
+      if ($updated.ok -isnot [bool] -or -not $updated.ok -or $updated.preferences.profile.displayName -isnot [string] -or
+          $updated.preferences.profile.displayName -cne $fixture.sharedProfileName) {
+        throw 'Original v0.7.7 could not save the shared UI preference'
+      }
+    } else {
+      $saved = Invoke-RestMethod @options -Uri "$base/api/desktop-ui/preferences/profile"
+      if ($saved.profile.displayName -isnot [string] -or $saved.profile.displayName -cne $fixture.sharedProfileName) {
+        throw 'Upgraded application did not load the original shared UI preference'
+      }
+    }
+    Write-SmokeDiagnostic "Verified shared v0.7.7 history $($fixture.id) and UI preference on v$ExpectedVersion"
   }
-  $Session['relaunchVersion'] = $status.version
-  $Session['sessionReopened'] = $true
-  $Session['contentVerified'] = $true
-  Write-SmokeDiagnostic "Reopened session $($Session.id) and verified original message $($Session.messageId)"
+  return $status.version
 }
 
 function Invoke-InstalledApplicationSmoke {
@@ -546,7 +581,7 @@ function Invoke-InstalledApplicationSmoke {
   )
 
   # v0.7.7 recorded its host port under the isolated home, independently
-  # of the Local server data root. Leave the storage override unset on both.
+  # of the Local Electron profile. Leave the storage override unset on both.
   $diagnosticDir = $productIdentity.configDir
   if ($PreviousVersion) {
     $ConfigDir = Join-Path $IsolatedUserProfile '.claude'
@@ -558,6 +593,9 @@ function Invoke-InstalledApplicationSmoke {
   # An inherited validation session suppresses the host's port receipt.
   $launchOverrides = @(
     'APP_VERSION',
+    'CC_HAHA_LOCAL_INDEX',
+    'AGENTMATES_LOCAL_INDEX',
+    'ECHOFLOW_LOCAL_INDEX',
     'CC_HAHA_MIGRATION_VALIDATION',
     'ECHOFLOW_MIGRATION_VALIDATION',
     'ECHOFLOW_CLAUDE_CODE_RUNTIME_CONFIG',
@@ -603,14 +641,18 @@ function Invoke-InstalledApplicationSmoke {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $lastFailure = 'waiting for the Electron window, server state, and loopback responses'
 
-    while ((Get-Date) -lt $deadline) {
+    while ($true) {
+      if ((Get-Date) -ge $deadline) {
+        throw "Installed application Unicode-path smoke timed out after $TimeoutSeconds seconds: $lastFailure"
+      }
       if ($application.HasExited) {
         throw "Installed application exited before readiness with process exit code $($application.ExitCode)."
       }
 
-      $windowReady = (Test-Path -LiteralPath $windowLog -PathType Leaf) -and
-        (Select-String -LiteralPath $windowLog -SimpleMatch '"reason":"after-final-show"' -Quiet)
-      if (-not $windowReady) {
+      $windowShown = if (Test-Path -LiteralPath $windowLog -PathType Leaf) {
+        Select-String -LiteralPath $windowLog -Encoding UTF8 -SimpleMatch '"reason":"after-final-show"' | Select-Object -Last 1
+      }
+      if (-not $windowShown) {
         $lastFailure = 'Electron did not record after-final-show'
         Start-Sleep -Milliseconds 250
         continue
@@ -623,9 +665,16 @@ function Invoke-InstalledApplicationSmoke {
       }
 
       try {
+        if ($Session) {
+          $snapshot = $windowShown.Line | ConvertFrom-Json
+          if ($snapshot.reason -cne 'after-final-show' -or $snapshot.visible -isnot [bool] -or -not $snapshot.visible -or
+              $snapshot.destroyed -isnot [bool] -or $snapshot.destroyed) {
+            throw 'Waiting for a visible Electron window'
+          }
+        }
         $serverState = Get-Content -LiteralPath $serverStateFile -Raw | ConvertFrom-Json
-        $port = [int]$serverState.lastPort
-        if ($port -lt 1 -or $port -gt 65535) {
+        $port = $serverState.lastPort
+        if (($port -isnot [int] -and $port -isnot [long]) -or $port -lt 1 -or $port -gt 65535) {
           throw "invalid server port $port"
         }
         $health = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
@@ -638,19 +687,19 @@ function Invoke-InstalledApplicationSmoke {
           throw "application root returned HTTP $($root.StatusCode) without HTML"
         }
         $reportedVersion = if ($ExpectedVersion) {
-          Assert-UpgradeLaunch -Port $port -ExpectedVersion $ExpectedVersion -Session $Session
+          Assert-UpgradeLaunch -Port $port -ExpectedVersion $ExpectedVersion -Session $Session -ExpectedConfigDir $ConfigDir
         }
-        Write-SmokeDiagnostic (
-          "Installed application Unicode-path smoke passed (window shown; /health and / served from port $port).")
-        return $reportedVersion
       } catch {
         $lastFailure = ([string]$_.Exception.Message) -replace '[\r\n]+', ' '
+        Start-Sleep -Milliseconds 250
+        continue
       }
 
-      Start-Sleep -Milliseconds 250
+      if ($application.HasExited) {
+        throw "Installed application exited during readiness with process exit code $($application.ExitCode)."
+      }
+      break
     }
-
-    throw "Installed application Unicode-path smoke timed out after $TimeoutSeconds seconds: $lastFailure"
   } catch {
     Write-InstalledApplicationDiagnostics -WindowLog $windowLog -HostDiagnostics $hostDiagnostics
     throw
@@ -667,11 +716,15 @@ function Invoke-InstalledApplicationSmoke {
               '-InstallerPid', [string]$PID
             ) | ForEach-Object { Write-SmokeDiagnostic ([string]$_) }
         } finally {
-          if (-not $application.WaitForExit(30000)) {
-            Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
-            throw 'Installed application did not exit after Unicode-path smoke cleanup.'
+          try {
+            if (-not $application.WaitForExit(30000)) {
+              Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
+              $null = $application.WaitForExit(5000)
+              throw 'Installed application did not exit after Unicode-path smoke cleanup.'
+            }
+          } finally {
+            $application.Dispose()
           }
-          $application.Dispose()
         }
       }
     } finally {
@@ -691,6 +744,10 @@ function Invoke-InstalledApplicationSmoke {
       }
     }
   }
+  # PowerShell emits return values before running finally. Only report a clean launch.
+  Write-SmokeDiagnostic (
+    "Installed application Unicode-path smoke passed (window shown; /health and / served from port $port).")
+  return $reportedVersion
 }
 
 function Assert-InstallerRegistration {
@@ -932,9 +989,6 @@ function New-UpgradeSession {
   param([string]$Directory, [string]$Version)
 
   $project = Join-Path $userProfile 'project'
-  # Keep the historical project key short on Windows PowerShell's MAX_PATH paths.
-  $projectData = Join-Path $Directory 'projects\example'
-  New-Item -ItemType Directory -Path $project, $projectData -Force | Out-Null
   $session = @{
     id = [Guid]::NewGuid().ToString()
     messageId = [Guid]::NewGuid().ToString()
@@ -945,10 +999,23 @@ function New-UpgradeSession {
     timestamp = '2026-01-01T00:00:01Z'; cwd = $project; version = $Version
     isSidechain = $false; userType = 'external'; message = @{ role = 'user'; content = $session.content }
   }
-  $session['file'] = Join-Path $projectData "$($session.id).jsonl"
+  # Use the same short project key for the source and its copy under Local.
+  $session['relativePath'] = "projects\example\$($session.id).jsonl"
+  $session['file'] = Join-Path $Directory $session.relativePath
+  New-Item -ItemType Directory -Path $project, ([IO.Path]::GetDirectoryName($session.file)) -Force | Out-Null
   [IO.File]::WriteAllText($session.file, ($entry | ConvertTo-Json -Compress) + [Environment]::NewLine)
   $session['sha256'] = (Get-FileHash -LiteralPath $session.file -Algorithm SHA256).Hash
   return $session
+}
+
+function Assert-UpgradeTranscripts {
+  param([string]$Stage, [hashtable]$Hashes)
+
+  foreach ($file in $Hashes.Keys) {
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $Hashes[$file]) {
+      throw "Direct upgrade changed the transcript on ${Stage}: $file"
+    }
+  }
 }
 
 # The published host writes its own shared indexes. Exercise historical
@@ -1068,8 +1135,17 @@ function Invoke-PreviousVersionUpgrade {
       }
     )
     $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion
+    $transcriptHashes = @{ $session.file = $session.sha256 }
+    $sharedSession = $null
+    if ($previousPackage.legacy) {
+      # v0.7.7 stored sessions in the shared home even with Electron bound to Local.
+      $sharedSession = New-UpgradeSession -Directory (Join-Path $userProfile '.claude') -Version $previousVersion
+      $sharedSession['sharedProfileName'] = "Upgrade $($sharedSession.id)"
+      $transcriptHashes[$sharedSession.file] = $sharedSession.sha256
+      $transcriptHashes[(Join-Path $profileDir $sharedSession.relativePath)] = $sharedSession.sha256
+    }
     Assert-PreviousVersionProfile -Stage 'fixture' -Original
-    $previousReportedVersion = Invoke-InstalledApplicationSmoke -FilePath $previousExe -InstallDirectory $previousInstallDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -PreviousVersion:($previousPackage.legacy) -ExpectedVersion $previousVersion
+    $previousReportedVersion = Invoke-InstalledApplicationSmoke -FilePath $previousExe -InstallDirectory $previousInstallDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -PreviousVersion:($previousPackage.legacy) -ExpectedVersion $previousVersion -Session $sharedSession
     Assert-PreviousVersionProfile -Stage 'original startup' -Original
     $upgradeArguments = @('--updated', '/S', $installScope, "/D=$installDir")
     if ($previousPackage.legacy) {
@@ -1108,13 +1184,14 @@ function Invoke-PreviousVersionUpgrade {
     if ($previousPackage.legacy) { Assert-InstallerRegistration -PreviousVersion -Removed }
     Assert-InstalledPayload
     foreach ($launch in @('startup', 'relaunch')) {
-      $reopen = if ($launch -eq 'relaunch') { $session }
+      $reopen = @(
+        if ($sharedSession) { $sharedSession }
+        if ($launch -eq 'relaunch') { $session }
+      )
       $reportedVersion = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $reopen
       if ($launch -eq 'startup') { $upgradedVersion = $reportedVersion }
       Assert-PreviousVersionProfile -Stage $launch
-      if ((Get-FileHash -LiteralPath $session.file -Algorithm SHA256).Hash -ne $session.sha256) {
-        throw "Direct v$previousVersion upgrade changed the transcript on $launch"
-      }
+      Assert-UpgradeTranscripts -Stage $launch -Hashes $transcriptHashes
     }
     Invoke-SplitProfileSmoke
   } catch {
@@ -1138,9 +1215,7 @@ function Invoke-PreviousVersionUpgrade {
   if (Test-Path -LiteralPath $appExe) { throw 'Uninstall left the upgraded executable in place' }
   Assert-InstallerRegistration -Removed
   Assert-PreviousVersionProfile -Stage 'uninstall'
-  if ((Get-FileHash -LiteralPath $session.file -Algorithm SHA256).Hash -ne $session.sha256) {
-    throw 'Uninstall changed the original transcript'
-  }
+  Assert-UpgradeTranscripts -Stage 'uninstall' -Hashes $transcriptHashes
   $results['previous-version-upgrade'] = [ordered]@{
     status = 'passed'; reason = "v$previousVersion $installScope original launch, direct NSIS upgrade to v$($desktopPackage.version), two candidate launches and uninstall."
     source = $previousPackage; sentinelSha256 = $profiles[0].sentinelHash; launches = 2; standardUser = -not (Test-IsProcessElevated)

@@ -12,6 +12,7 @@ import {
 } from './brand-policy-audit'
 import { RETIRED_BRAND_TEST_ALLOWLIST } from './brand-policy-allowlist'
 import { LEGACY_STORAGE_KEY_MAP } from '../../src/shared/brandCompatibility'
+import { PRODUCT_IDENTITY } from '../../src/shared/brandIdentity.generated'
 import { createSandboxedTestEnvironment, removeTestSandbox } from './test-environment'
 
 const root = path.resolve(import.meta.dir, '../..')
@@ -113,6 +114,17 @@ describe('product display name in user-facing copy', () => {
 })
 
 describe('unified brand policy gate', () => {
+  test.each(['prepare', 'restore', 'remove'])('allows only the exact historical launcher directory in %s', action => {
+    const file = `desktop/build/${action}-legacy-launcher.sh`
+    const declaration = `dir='/opt/${PRODUCT_IDENTITY.storageName}'`
+    const audit = (content: string, path = file) =>
+      auditBrandPolicy([{ path, content }], { validateAllowlists: false }).errors
+    expect(audit(declaration)).toEqual([])
+    expect(audit(`${declaration} # ${PRODUCT_IDENTITY.storageName}`)).toHaveLength(1)
+    expect(audit(`${declaration}\necho '${PRODUCT_IDENTITY.storageName}'`)).toHaveLength(1)
+    expect(audit(declaration, 'desktop/build/other.sh')).toHaveLength(1)
+  })
+
   test('current repository passes brand policy and package scope checks', () => {
     const result = runBrandPolicyAudit(root)
     expect(result.errors).toEqual([])

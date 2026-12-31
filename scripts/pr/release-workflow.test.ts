@@ -9,11 +9,13 @@ import { createCuHelperBuildEnv } from '../../desktop/scripts/cu-helper-build-ta
 import { codesignTimestampArgument, resolveStableSigningIdentity } from '../../desktop/scripts/sign-identity'
 import { freezeUpgradeRelease, verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
 import { PRODUCT_IDENTITY } from '../../src/utils/productIdentity.generated'
+import { legacyEnvName } from '../../src/shared/brandCompatibility'
 import { fingerprintInputs } from '../mobile-release'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 import { createSandboxedTestEnvironment, resolveTestNodeExecutable } from './test-environment'
 import { releaseAssetBytes } from './release-asset-fixture'
+import { removeWindowsInstallerFixture, runWindowsSmokeFixture } from './windows-installer-fixture'
 
 describe('release desktop workflow', () => {
   function readReleaseWorkflow() {
@@ -3163,6 +3165,152 @@ printf tampered > "$2"
     }
   })
 
+  test.skipIf(process.platform !== 'win32')('Windows v0.7.7 shared profile survives indexed startup and Local relaunch', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentmates-upgrade-'))
+    try {
+      await runWindowsSmokeFixture(root, [
+        'New-UpgradeSession', 'Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke', 'Assert-UpgradeTranscripts',
+      ], String.raw`
+$testRoot = $evidenceDir = $PSScriptRoot
+$launchNumber = 0
+$Arch = 'x64'
+$productIdentity = @{ name = 'EchoFlow AgentMates'; configDir = 'echoflow-code' }
+$userProfile = $env:USERPROFILE
+$profileDir = Join-Path $env:LOCALAPPDATA '${PRODUCT_IDENTITY.storageName}'
+$sharedDir = Join-Path $userProfile '.claude'
+$local = New-UpgradeSession -Directory $profileDir -Version '0.7.7'
+$shared = New-UpgradeSession -Directory $sharedDir -Version '0.7.7'
+$shared['sharedProfileName'] = "Upgrade $($shared.id)"
+if ($shared.id -eq $local.id -or $shared.file -ne (Join-Path $sharedDir "projects\example\$($shared.id).jsonl") -or
+    $local.file -ne (Join-Path $profileDir "projects\example\$($local.id).jsonl")) { throw 'Wrong transcript roots' }
+$entries = @{}
+foreach ($item in @($shared, $local)) {
+  $entry = [IO.File]::ReadAllText($item.file) | ConvertFrom-Json
+  $entries[$entry.sessionId] = @{ type = $entry.type; id = $entry.uuid; content = $entry.message.content }
+}
+$stats = @{ polls = 0; writes = 0; reads = 0; cleaned = 0; disposed = 0; stopped = 0 }
+$profileData = @{ displayName = '' }
+$scenario = 'normal'
+$env:${legacyEnvName('LOCAL_INDEX')} = 'off'
+function Write-SmokeDiagnostic {}
+function Write-InstalledApplicationDiagnostics {}
+function Start-Process($FilePath, [switch]$PassThru) {
+  if ($env:CLAUDE_CONFIG_DIR -or $env:${legacyEnvName('LOCAL_INDEX')}) { throw 'Inherited storage or index override' }
+  $log = if ($PreviousVersion) { $env:${legacyEnvName('ELECTRON_WINDOW_SMOKE_LOG')} } else { $env:ECHOFLOW_ELECTRON_WINDOW_SMOKE_LOG }
+  $dir = if ($PreviousVersion) { $sharedDir } else { $profileDir }
+  [IO.File]::WriteAllText((Join-Path $dir 'desktop-server-state.json'), '{"lastPort":34567}')
+  $window = @{ reason = 'after-final-show'; destroyed = $false; visible = $scenario -ne 'hidden' }
+  [IO.File]::WriteAllText($log, ($window | ConvertTo-Json -Compress))
+  $app = [pscustomobject]@{ HasExited = $false; ExitCode = 7; Id = 12345 }
+  $app | Add-Member ScriptMethod WaitForExit { return $scenario -ne 'timeout' -or $stats.stopped -gt 0 }
+  $app | Add-Member ScriptMethod Dispose { $stats.disposed++ }
+  return $app
+}
+function Stop-Process { $stats.stopped++ }
+function Invoke-ProcessHelperCleanup($Stage, $Arguments) {
+  if ($Arguments -notcontains 'KillForce' -or $Arguments -notcontains $FilePath) { throw 'Wrong cleanup target' }
+  $stats.cleaned++
+  'cleanup diagnostic'
+}
+function Invoke-WebRequest([switch]$UseBasicParsing, $Uri, $TimeoutSec) {
+  if ($Uri -eq 'http://127.0.0.1:34567/health') { return @{ StatusCode = 200; Content = '{"status":"ok"}' } }
+  if ($Uri -eq 'http://127.0.0.1:34567/') { return @{ StatusCode = 200; Content = '<html></html>' } }
+  throw "Unexpected request $Uri"
+}
+function Invoke-RestMethod([switch]$UseBasicParsing, $Uri, $TimeoutSec, $MaximumRedirection, $Method, $Body, $ContentType) {
+  if ($MaximumRedirection -ne 0) { throw 'Unexpected redirect policy' }
+  $old = $ExpectedVersion -ceq '0.7.7'
+  switch ($Uri) {
+    "$base/api/status" {
+      $version = if ($old -or $scenario -eq 'wrongVersion') { '999.0.0-local' } else { '0.9.1' }
+      return @{ status = 'ok'; version = $version }
+    }
+    "$base/api/status/diagnostics" {
+      $dir = if ($old -or $scenario -eq 'wrongRoot') { $sharedDir } else { $profileDir }
+      return @{ platform = 'win32'; arch = 'x64'; configDir = $dir }
+    }
+    "$base/api/sessions" {
+      $stats.polls++
+      $count = if ($scenario -eq 'badIndex') { 'pending' } elseif ($stats.polls -eq 1) { 0 } else { 1 }
+      $sessions = @(@{ id = $shared.id })
+      if (!$old) { $sessions += @{ id = $local.id } }
+      return @{ sessions = $sessions; index = @{ indexed = $count } }
+    }
+    "$base/api/desktop-ui/preferences/profile" {
+      if ($old) {
+        if ($Method -ne 'Put' -or $ContentType -ne 'application/json') { throw 'Invalid profile write' }
+        $stats.writes++
+        $profileData.displayName = ($Body | ConvertFrom-Json).displayName
+        $ok = if ($scenario -eq 'badWrite') { 'true' } else { $true }
+        return @{ ok = $ok; preferences = @{ profile = $profileData } }
+      }
+      if ($Method -and $Method -ne 'Get') { throw 'Upgrade overwrote the preference' }
+      $stats.reads++
+      if ($scenario -eq 'exit') { $application.HasExited = $true }
+      return @{ profile = $profileData }
+    }
+    default {
+      if ($Uri -notmatch '^http://127\.0\.0\.1:34567/api/sessions/([\da-f-]+)/messages\?mode=full$') { throw "Unexpected request $Uri" }
+      return @{ page = @{ historyComplete = $true }; messages = @($entries[$Matches[1]]) }
+    }
+  }
+}
+function Assert-Rejected([scriptblock]$Probe, $reason) {
+  try { & $Probe } catch {
+    if ($_.Exception.Message -notlike $reason) { throw }
+    return
+  }
+  throw "Accepted invalid $scenario evidence"
+}
+$launch = @{ InstallDirectory = $testRoot; IsolatedUserProfile = $userProfile; ConfigDir = $profileDir; TimeoutSeconds = 3 }
+$previous = Invoke-InstalledApplicationSmoke @launch -FilePath 'old.exe' -PreviousVersion -ExpectedVersion '0.7.7' -Session $shared
+if ($previous -isnot [string] -or $previous -cne '999.0.0-local' -or $stats.polls -lt 2 -or $stats.writes -ne 1 -or
+    $profileData.displayName -cne $shared.sharedProfileName) { throw 'Invalid indexed legacy receipt' }
+$start = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session $shared
+$again = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session @($shared, $local)
+if ($start -isnot [string] -or $start -cne '0.9.1' -or $again -isnot [string] -or $again -cne $start -or
+    $stats.reads -ne 2 -or $local.relaunchVersion -cne $start -or !$local.sessionReopened -or !$local.contentVerified) {
+  throw 'Missing upgraded profile or Local history evidence'
+}
+$original = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7' -Session $shared }
+$scenario = 'badIndex'
+Assert-Rejected $original '*indexed*'
+$scenario = 'badWrite'
+Assert-Rejected $original '*save*preference*'
+$scenario = 'wrongVersion'
+Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $shared } '*installed version*'
+$scenario = 'lostProfile'
+$profileData.displayName = 'reset'
+Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $shared } '*load*preference*'
+$profileData.displayName = $shared.sharedProfileName
+$launch.TimeoutSeconds = 1
+$candidate = { Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session $shared }
+$scenario = 'wrongRoot'
+Assert-Rejected $candidate '*config*'
+$scenario = 'hidden'
+Assert-Rejected $candidate '*window*'
+$scenario = 'exit'
+Assert-Rejected $candidate '*exited*'
+$scenario = 'timeout'
+if (@(Assert-Rejected $candidate '*did not exit*').Count -ne 0) { throw 'Emitted a version before cleanup failed' }
+if ($stats.cleaned -ne 7 -or $stats.disposed -ne 7 -or $stats.stopped -ne 1 -or $env:${legacyEnvName('LOCAL_INDEX')} -cne 'off' -or
+    $env:CLAUDE_CONFIG_DIR -ne $sharedDir) { throw 'Lost process cleanup or environment restoration' }
+$imported = Join-Path $profileDir $shared.relativePath
+[IO.File]::Copy($shared.file, $imported)
+$hashes = @{ $local.file = $local.sha256; $shared.file = $shared.sha256; $imported = $shared.sha256 }
+Assert-UpgradeTranscripts -Stage relaunch -Hashes $hashes
+foreach ($file in $hashes.Keys) {
+  $bytes = [IO.File]::ReadAllBytes($file)
+  [IO.File]::WriteAllText($file, 'changed')
+  Assert-Rejected { Assert-UpgradeTranscripts -Stage uninstall -Hashes $hashes } '*changed the transcript*'
+  [IO.File]::WriteAllBytes($file, $bytes)
+}
+`)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  }, 50_000)
+
   test('Windows build and release jobs execute helper and compiled-installer smoke tests', () => {
     const devWorkflow = readFileSync('.github/workflows/build-desktop-dev.yml', 'utf8')
     const releaseWorkflow = readFileSync('.github/workflows/release-desktop.yml', 'utf8')
@@ -3194,6 +3342,13 @@ printf tampered > "$2"
     expect(installerSmoke).toContain('"http://127.0.0.1:$port/health"')
     expect(installerSmoke).toContain('"http://127.0.0.1:$port/"')
     expect(installerSmoke).toContain('Installed application Unicode-path smoke passed')
+
+    const upgrade = installerSmoke.match(/function Invoke-PreviousVersionUpgrade \{[\s\S]*?^\}/m)?.[0] ?? ''
+    expect(upgrade).toContain('$session = New-UpgradeSession -Directory $profileDir -Version $previousVersion')
+    expect(upgrade).toContain("New-UpgradeSession -Directory (Join-Path $userProfile '.claude') -Version $previousVersion")
+    expect(upgrade).toMatch(/-FilePath \$previousExe .*?-ExpectedVersion \$previousVersion -Session \$sharedSession/)
+    expect(upgrade).toMatch(/'startup', 'relaunch'[\s\S]*?\$sharedSession[\s\S]*?\$launch -eq 'relaunch'[\s\S]*?\$session[\s\S]*?-Session \$reopen/)
+    expect(upgrade).toContain('Join-Path $profileDir $sharedSession.relativePath')
 
     const compiledSidecarSmoke = readFileSync(
       'desktop/scripts/build-sidecars.test.ts',

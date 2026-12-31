@@ -10,6 +10,7 @@ import { computeFileSets, getDestinationPath } from 'app-builder-lib/out/util/ap
 import { doMergeConfigs } from 'app-builder-lib/out/util/config/config'
 import { expect, it, onTestFinished } from 'vitest'
 import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { PRODUCT_IDENTITY } from '../src/lib/productIdentity.generated'
 import { AGENT_DESKTOP_LICENSE_FILES, nativeAgentDesktopTarget } from './native-agent-desktop'
 import { CLOUDFLARED_LICENSE_FILES, getBundledCloudflaredName } from './prepare-cloudflared'
 import { getBundledRipgrepName, RIPGREP_LICENSE_FILES } from './prepare-ripgrep'
@@ -110,7 +111,7 @@ async function linuxPackage(format: 'deb' | 'rpm') {
   const executableName = config.linux.executableName
   const appOutDir = path.join(root, 'opt', config.productName)
   const current = path.join(appOutDir, executableName)
-  const previous = path.join(root, 'opt/EchoFlow Code/echoflow-code')
+  const previous = path.join(root, 'opt', PRODUCT_IDENTITY.storageName, 'echoflow-code')
   const command = path.join(root, 'usr/bin/echoflow-code')
   const alternative = path.join(root, 'etc/alternatives/echoflow-code')
   const tools = path.join(root, 'tools')

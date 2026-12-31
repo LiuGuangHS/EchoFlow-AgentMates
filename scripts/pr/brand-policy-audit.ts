@@ -51,7 +51,7 @@ export const BRAND_RULES: BrandRule[] = [
 export const COMPATIBILITY_MODULE = 'src/shared/brandCompatibility.ts'
 
 export type PathAllowance = { path: string; reason: string }
-export type SnippetAllowance = { path: string; rule: BrandRuleId; match: string; reason: string }
+export type SnippetAllowance = { path: string; rule: BrandRuleId; match: string; reason: string; wholeLine?: boolean }
 
 /** Generated from brand/product.json; only carry fields present in that source. */
 const GENERATED_IDENTITY_PATHS = [
@@ -102,6 +102,13 @@ export const NON_TEST_COMPAT_ALLOWLIST: Readonly<Record<string, string>> = {
 
 const EXACT_SNIPPET_ALLOWLIST: SnippetAllowance[] = [
   ...GENERATED_SNIPPET_ALLOWLIST,
+  ...['prepare', 'restore', 'remove'].map(action => ({
+    path: `desktop/build/${action}-legacy-launcher.sh`,
+    rule: 'legacy-display-name' as const,
+    match: `dir='/opt/${product.storageName}'`,
+    wholeLine: true,
+    reason: 'Linux package scripts use the exact v0.7.7 installation directory to preserve and remove its launcher.',
+  })),
   {
     path: 'scripts/generate-brand-assets.ts',
     rule: 'legacy-display-name',
@@ -413,7 +420,8 @@ export function auditBrandPolicy(
         if (!testPath && nonTestAllowedReason) break
 
         const snippets = EXACT_SNIPPET_ALLOWLIST.filter(
-          entry => entry.path === file.path && entry.rule === rule.id && line.includes(entry.match),
+          entry => entry.path === file.path && entry.rule === rule.id &&
+            (entry.wholeLine ? line === entry.match : line.includes(entry.match)),
         )
         if (snippets.length > 0) {
           for (const snippet of snippets) {
