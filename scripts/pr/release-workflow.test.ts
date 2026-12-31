@@ -2100,67 +2100,6 @@ fi
         expect(() => readFileSync(receiptPath)).toThrow()
       }
 
-      const retry = join(evidence, 'upgrade-linux-arm64.json')
-      const retryBytes = readFileSync(retry, 'utf8')
-      expect(JSON.parse(retryBytes).runAttempt).toBe(2)
-      if (signed) {
-        const changed = run(upload, { DRIFT_REPORT: retry })
-        expect(changed.log).toContain('assets?name=latest.yml')
-        expect(changed.code).not.toBe(0)
-        expect(() => readFileSync(receiptPath)).toThrow()
-      } else {
-        for (const replacement of [JSON.stringify({ ...JSON.parse(retryBytes), runAttempt: 1 }), retryBytes + '\n']) {
-          writeFileSync(retry, replacement)
-          const changed = run(upload)
-          expect(changed.code).not.toBe(0)
-          expect(changed.log).not.toContain('--method')
-          expect(() => readFileSync(receiptPath)).toThrow()
-        }
-      }
-      writeFileSync(retry, retryBytes)
-
-      for (const stale of [{ ...release, draft: false }, { ...release, id: 43 }, { ...release, tag_name: 'v9.9.9' }]) {
-        const rejected = run(upload, { FAKE_RELEASE: JSON.stringify(stale) })
-        expect(rejected.code, JSON.stringify(stale)).not.toBe(0)
-        expect(rejected.log).not.toContain('--method')
-      }
-      for (const changed of [
-        assets.slice(0, 2), [...assets, { ...assets[0], name: 'unexpected.exe' }],
-        [{ ...assets[0], digest: `sha256:${'f'.repeat(64)}` }, ...assets.slice(1)],
-      ]) {
-        expect(run(upload, { FAKE_UPLOADED_ASSETS: JSON.stringify([changed]) }).code).not.toBe(0)
-        expect(() => readFileSync(receiptPath)).toThrow()
-      }
-      expect(run(upload, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
-      expect(() => readFileSync(receiptPath)).toThrow()
-      const manual = { OFFICIAL_RELEASE: 'false', RELEASE_ID: '', REQUESTED_TAG: '', FAKE_TAGS: '' }
-      expect(run(upload, manual).log).not.toContain('--method')
-      const created = run(upload, { ...manual, FAKE_RELEASE_PAGES: '[[]]' })
-      expect(created.code, created.stderr).toBe(0)
-      expect(created.log).toContain('--method POST repos/fixture/release/releases ')
-      expect(created.log).not.toContain('--method PATCH')
-      expect(() => readFileSync(receiptPath)).toThrow()
-      expect(created.log).toContain('-f target_commitish=' + releaseSha)
-      const wrongTarget = run(upload, {
-        ...manual, FAKE_RELEASE_PAGES: '[[]]', FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata, target_commitish: 'main' }),
-      })
-      expect(wrongTarget.log).not.toContain('assets?name=')
-      expect(wrongTarget.code).not.toBe(0)
-      for (const change of [{ draft: false }, { body: 'Edited during upload' }]) {
-        const drift = run(upload, {
-          OFFICIAL_RELEASE: String(signed),
-          FAKE_FINAL_RELEASE: JSON.stringify({ ...release, ...metadata, ...change }),
-        })
-        expect(drift.log).toContain('assets?name=latest.yml')
-        expect(drift.code, JSON.stringify(change)).not.toBe(0)
-        expect(() => readFileSync(receiptPath)).toThrow()
-      }
-      for (const fields of [{}, { OFFICIAL_RELEASE: 'false', REQUESTED_TAG: '' }]) {
-        const moved = run(upload, { ...fields, FAKE_TAGS: workflowSha + '\trefs/tags/v1.2.3\n' })
-        expect(moved.code).not.toBe(0)
-        expect(moved.log).not.toContain('--method')
-      }
-      expect(run(upload, { FAKE_TAGS: '' }).log).not.toContain('--method')
       const target = signed ? 'windows-arm64' : 'linux-x64'
       const missing = join(evidence, 'upgrade-' + target + '.json')
       const originalReport = readFileSync(missing, 'utf8')
@@ -2222,6 +2161,79 @@ fi
       writeFileSync(channel, readFileSync(channel, 'utf8').replace('1.2.3', '1.2.2'))
       expect(run(verify).code).not.toBe(0)
       expect(run(upload).log).not.toContain('--method')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  test.each([false, true])('desktop staging rejects release and upload drift across retries (signed: %s)', signed => {
+    const directory = mkdtempSync(join(tmpdir(), 'release-drift-'))
+    try {
+      const { run, prepare, receiptPath, assets, evidence, release, metadata, releaseSha, workflowSha } = draftFixture(directory, signed)
+      const prepared = prepare()
+      expect(prepared.code, prepared.stderr).toBe(0)
+      const upload = 'Upload verified desktop draft'
+      const retry = join(evidence, 'upgrade-linux-arm64.json')
+      const retryBytes = readFileSync(retry, 'utf8')
+      expect(JSON.parse(retryBytes).runAttempt).toBe(2)
+      if (signed) {
+        const changed = run(upload, { DRIFT_REPORT: retry })
+        expect(changed.log).toContain('assets?name=latest.yml')
+        expect(changed.code).not.toBe(0)
+        expect(() => readFileSync(receiptPath)).toThrow()
+      } else {
+        for (const replacement of [JSON.stringify({ ...JSON.parse(retryBytes), runAttempt: 1 }), retryBytes + '\n']) {
+          writeFileSync(retry, replacement)
+          const changed = run(upload)
+          expect(changed.code).not.toBe(0)
+          expect(changed.log).not.toContain('--method')
+          expect(() => readFileSync(receiptPath)).toThrow()
+        }
+      }
+      writeFileSync(retry, retryBytes)
+
+      for (const stale of [{ ...release, draft: false }, { ...release, id: 43 }, { ...release, tag_name: 'v9.9.9' }]) {
+        const rejected = run(upload, { FAKE_RELEASE: JSON.stringify(stale) })
+        expect(rejected.code, JSON.stringify(stale)).not.toBe(0)
+        expect(rejected.log).not.toContain('--method')
+      }
+      for (const changed of [
+        assets.slice(0, 2), [...assets, { ...assets[0], name: 'unexpected.exe' }],
+        [{ ...assets[0], digest: `sha256:${'f'.repeat(64)}` }, ...assets.slice(1)],
+      ]) {
+        expect(run(upload, { FAKE_UPLOADED_ASSETS: JSON.stringify([changed]) }).code).not.toBe(0)
+        expect(() => readFileSync(receiptPath)).toThrow()
+      }
+      expect(run(upload, { OFFICIAL_RELEASE: 'false' }).code).toBe(0)
+      expect(() => readFileSync(receiptPath)).toThrow()
+      const manual = { OFFICIAL_RELEASE: 'false', RELEASE_ID: '', REQUESTED_TAG: '', FAKE_TAGS: '' }
+      expect(run(upload, manual).log).not.toContain('--method')
+      const created = run(upload, { ...manual, FAKE_RELEASE_PAGES: '[[]]' })
+      expect(created.code, created.stderr).toBe(0)
+      expect(created.log).toContain('--method POST repos/fixture/release/releases ')
+      expect(created.log).not.toContain('--method PATCH')
+      expect(() => readFileSync(receiptPath)).toThrow()
+      expect(created.log).toContain('-f target_commitish=' + releaseSha)
+      const wrongTarget = run(upload, {
+        ...manual, FAKE_RELEASE_PAGES: '[[]]', FAKE_STAGED_RELEASE: JSON.stringify({ ...release, ...metadata, target_commitish: 'main' }),
+      })
+      expect(wrongTarget.log).not.toContain('assets?name=')
+      expect(wrongTarget.code).not.toBe(0)
+      for (const change of [{ draft: false }, { body: 'Edited during upload' }]) {
+        const drift = run(upload, {
+          OFFICIAL_RELEASE: String(signed),
+          FAKE_FINAL_RELEASE: JSON.stringify({ ...release, ...metadata, ...change }),
+        })
+        expect(drift.log).toContain('assets?name=latest.yml')
+        expect(drift.code, JSON.stringify(change)).not.toBe(0)
+        expect(() => readFileSync(receiptPath)).toThrow()
+      }
+      for (const fields of [{}, { OFFICIAL_RELEASE: 'false', REQUESTED_TAG: '' }]) {
+        const moved = run(upload, { ...fields, FAKE_TAGS: workflowSha + '\trefs/tags/v1.2.3\n' })
+        expect(moved.code).not.toBe(0)
+        expect(moved.log).not.toContain('--method')
+      }
+      expect(run(upload, { FAKE_TAGS: '' }).log).not.toContain('--method')
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
