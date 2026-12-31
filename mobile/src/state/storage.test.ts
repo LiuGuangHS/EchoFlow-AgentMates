@@ -201,7 +201,7 @@ describe('host registry migration', () => {
       metadata.values.set(source, raw)
       await repository.load()
       await repository.select(hostB.id)
-      const expected = { version: 1, hosts: [hostA, hostB], selectedId: hostB.id }
+      const expected: Registry = { version: 1, hosts: [hostA, hostB], selectedId: hostB.id }
       expect(await new HostRepository(metadata, secrets).load()).toEqual(expected)
       expect(persisted(metadata)).toEqual(expected)
       expect(metadata.calls.filter(call => call.operation === 'setItem').every(call =>
@@ -219,7 +219,7 @@ describe('host registry migration', () => {
       hosts: [{ ...host, future: { enabled: true }, page: true, pairSecret: 'private-fixture' }],
     }).replace('"large-id"', '9007199254740993')
     metadata.values.set(LEGACY_MOBILE_STORAGE_KEYS.hosts, raw)
-    const expected = { version: 1, selectedId: hostB.id, hosts: [host] }
+    const expected: Registry = { version: 1, selectedId: hostB.id, hosts: [host] }
     expect(await repository.load()).toEqual(expected)
     expect(await repository.select(hostB.id)).toEqual(expected)
     expect(await new HostRepository(metadata, secrets).load()).toEqual(expected)
