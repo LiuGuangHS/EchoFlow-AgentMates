@@ -3729,9 +3729,11 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
     // The old transaction already completed. Unavailable or changed shared
     // data cannot authorize a new import, or revoke an existing profile.
     hooks.signal?.throwIfAborted()
-    // A moved index must have an intact receipt. Once its selection has been
-    // verified, a busy shared source can defer the copy on either root.
-    if (evidence.moved && !retained) throw error
+    // Collection can lose the shared root before it returns a snapshot.
+    // Missing receipts, backups and deletion records still fail closed.
+    const cause = error as NodeJS.ErrnoException
+    const missingShared = cause?.code === 'ENOENT' && cause.path === shared
+    if (evidence.moved && !retained && !missingShared) throw error
     return { ...resultOf(journal), issues: [issue(error)] }
   }
   await lock.assertHeld()
