@@ -60,6 +60,12 @@ describe('manual connect fields', () => {
   test('pair codes and LAN tokens inside the address are masked', () => {
     expect(shouldMaskAddress(pairLink)).toBe(true)
     expect(shouldMaskAddress(lanQr)).toBe(true)
+    expect(shouldMaskAddress(JSON.stringify({ serverUrl: 'http://192.0.2.1', h5Token: 'fake' }))).toBe(true)
+    expect(shouldMaskAddress(pairLink.replace('pair=', 'p%61ir='))).toBe(true)
+    expect(shouldMaskAddress(lanQr.replace('h5Token=', 'h5%54oken='))).toBe(true)
+    expect(shouldMaskAddress('https://fixture.invalid/remote#p%61ir=fake&extra=1')).toBe(true)
+    expect(shouldMaskAddress('http://192.0.2.1/?h5%54oken=fake&h5%54oken=other')).toBe(true)
+    expect(shouldMaskAddress('https://user:pass@fixture.invalid/')).toBe(true)
     expect(shouldMaskAddress('http://192.168.1.10:3456')).toBe(false)
   })
 

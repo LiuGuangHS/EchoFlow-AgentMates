@@ -7,7 +7,7 @@ import { Icon, useColors, type IconName } from '../kit'
 import { Logo } from '../Logo'
 import { Text } from '../Text'
 import { dark, type } from '../palette'
-import { errorText } from '../theme'
+import { connectionCopy } from './connectionErrors'
 import { ScanLine } from './motion'
 import { simulatedPhoneChrome } from '../webChrome'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
@@ -166,6 +166,19 @@ export function Scanner({
     next()
   }
 
+  async function allowCamera(settings: boolean) {
+    const session = scanSession.current
+    const revision = session.revision
+    try {
+      if (settings) await Linking.openSettings()
+      else await requestPermission()
+    } catch {
+      if (!session.active || session.disposed || session.revision !== revision) return
+      const copy = connectionCopy()
+      setCameraError(settings ? copy.settings : copy.permission)
+    }
+  }
+
   let frame: ReactNode
   if (cameraError)
     frame = (
@@ -193,11 +206,7 @@ export function Scanner({
     frame = (
       <PillButton
         title={permission.canAskAgain === false ? '在系统设置中开启相机' : '允许使用相机'}
-        onPress={() => {
-          if (permission.canAskAgain === false) void Linking.openSettings()
-          else
-            void requestPermission().catch((e) => setCameraError(errorText(e)))
-        }}
+        onPress={() => void allowCamera(permission.canAskAgain === false)}
       />
     )
 
@@ -212,9 +221,11 @@ export function Scanner({
           onCameraReady={() => {
             handled.current = null
           }}
-          onMountError={(event) => {
+          onMountError={() => {
+            const session = scanSession.current
+            if (!session.active || session.disposed || session.pending) return
             setTorch(false)
-            setCameraError(`${event.message}。可以粘贴配对链接或手动输入地址。`)
+            setCameraError(connectionCopy().camera)
           }}
           onBarcodeScanned={({ data }) => {
             const session = scanSession.current

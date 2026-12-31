@@ -40,12 +40,14 @@ mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
   },
 }))
 mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
-  Linking: { openSettings: async () => {} }, Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView',
+  Linking: { openSettings: async () => { throw Error('private settings body') } }, Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView',
   AppState: { addEventListener: (_event, callback) => { appListeners.add(callback); return { remove: () => appListeners.delete(callback) } } },
   StyleSheet: { absoluteFill: {} }, Platform: { OS: 'android', select: values => values.android ?? values.default },
 }))
 mock.module(${JSON.stringify(import.meta.resolve('react-native-safe-area-context'))}, () => ({ useSafeAreaInsets: () => ({ top: 24, bottom: 0 }) }))
 let granted = true
+let canAskAgain = true
+let permissionFailed = false
 let pickCalls = 0, decodeCalls = 0, finishPick, failPick, finishDecode, failDecode
 let pendingResult = null
 let pendingFailure = false
@@ -63,7 +65,9 @@ mock.module(${JSON.stringify(import.meta.resolve('expo-image-picker'))}, () => (
   },
 }))
 mock.module(${JSON.stringify(import.meta.resolve('expo-camera'))}, () => ({
-  CameraView: 'CameraView', useCameraPermissions: () => [{ granted, canAskAgain: true }, async () => {}],
+  CameraView: 'CameraView', useCameraPermissions: () => [{ granted, canAskAgain }, async () => {
+    if (permissionFailed) throw new Error('mail@fixture.invalid /private/camera')
+  }],
   scanFromURLAsync(uri, types) {
     decodeCalls++
     assert.equal(uri, 'file:///fixture-only.png')
@@ -107,6 +111,7 @@ const picked = { canceled: false, assets: [{ uri: 'file:///fixture-only.png' }] 
 const lan = 'http://127.0.0.1:3457/?h5Token=fixture-only-1753'
 const remote = 'https://fixture.example/remote#pair=fixture-only-1753'
 
+Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale: 'zh-CN' })
 render(true)
 assert.equal(find(n => n.type === 'Logo').props.label, '')
 assert.ok(find(n => n.props?.children === 'EchoFlow AgentMates'))
@@ -116,12 +121,40 @@ assert.equal(find(n => n.type === 'Logo'), undefined)
 assert.ok(find(n => n.props?.children?.includes?.('在电脑上打开 EchoFlow AgentMates')))
 assert.equal(JSON.stringify(tree).split('EchoFlow AgentMates').length, 2)
 assert.ok(camera(), 'camera scanning remains available')
+const retryCamera = () => find(n => n.props?.title === '重试相机').props.onPress()
+camera().props.onMountError({ message: 'Bearer camera-key /private/path' })
+render()
+assert.doesNotMatch(JSON.stringify(tree), /camera-key|private/)
+assert.match(JSON.stringify(tree), /手动输入地址/)
+retryCamera()
+granted = false
+permissionFailed = true
+render()
+find(n => n.props?.title === '允许使用相机').props.onPress()
+await tick()
+assert.doesNotMatch(JSON.stringify(tree), /mail@|private/)
+assert.match(JSON.stringify(tree), /相机权限/)
+retryCamera()
+permissionFailed = false
+canAskAgain = false
+render()
+find(n => n.props?.title === '在系统设置中开启相机').props.onPress()
+await tick()
+assert.doesNotMatch(JSON.stringify(tree), /private settings/)
+assert.match(JSON.stringify(tree), /手动打开系统设置/)
+retryCamera()
+canAskAgain = true
+granted = true
+render()
 const oldCamera = camera()
 const start = photo().props.onPress
 start(); start(); render()
 assert.equal(pickCalls, 1, 'double tap cannot launch a second picker')
 assert.equal(camera(), undefined, 'release the camera while the photo picker is open')
 oldCamera.props.onBarcodeScanned({ data: remote })
+oldCamera.props.onMountError({ message: 'private late mount error' })
+render()
+assert.equal(find(n => n.props?.title === '重试相机'), undefined, 'a late camera error cannot interrupt photo selection')
 assert.equal(received.length, 0, 'a late camera event cannot race the photo picker')
 finishPick(picked); await tick()
 assert.equal(decodeCalls, 1)
@@ -197,7 +230,7 @@ assert.equal(received.length, 4, 'unmounted scanner must not receive late result
   try {
     const file = join(dir, 'scanner.ts')
     writeFileSync(file, script)
-    execFileSync(process.execPath, [file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

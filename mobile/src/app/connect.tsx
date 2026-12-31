@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { Platform, View } from 'react-native'
 import { getStringAsync } from 'expo-clipboard'
 import { randomUUID } from 'expo-crypto'
 import { StatusBar } from 'expo-status-bar'
 import { Redirect, router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { createApiClient } from '../state/api'
-import { connectHost, pairingMessage } from '../core/connectHost'
+import { connectHost, type ConnectPhase } from '../core/connectHost'
 import { takeIncomingConnection } from '../core/connection'
 import { useApp } from '../state/AppContext'
 import { goBack } from '../ui/kit'
 import { goHome } from '../ui/navigation'
-import { errorText, useTheme } from '../ui/theme'
+import { useTheme } from '../ui/theme'
+import { connectionCopy, connectionError } from '../ui/connect/connectionErrors'
 import { Scanner } from '../ui/connect/Scanner'
 import { ManualSheet } from '../ui/connect/ManualSheet'
 import { PairingView, type PairingState } from '../ui/connect/PairingView'
@@ -54,27 +55,18 @@ function Connect() {
   const [notice, setNotice] = useState('')
   const [focused, setFocused] = useState(false)
   const attempt = useRef<AbortController | null>(null)
-  const handledLink = useRef<string | null>(null)
+  const clipboardRead = useRef(0)
   const incomingUrl = params.incoming
 
-  useFocusEffect(
-    useCallback(() => {
-      setFocused(true)
-      return () => {
-        attempt.current?.abort()
-        attempt.current = null
-        setFocused(false)
-      }
-    }, [])
-  )
-
-  function cancel() {
+  const cancel = useCallback(() => {
+    clipboardRead.current++
     attempt.current?.abort()
     attempt.current = null
     setBusy(false)
     setStatus('')
     setPairing(null)
-  }
+  }, [])
+
   function close() {
     cancel()
     goBack()
@@ -102,9 +94,10 @@ function Connect() {
     setNotice('')
     setStage('scan')
   }
-  function receive(value: string) {
+  const receive = useCallback((value: string) => {
     try {
       const next = receivedConnection(value)
+      cancel()
       setAddress(next.address)
       setName(next.name)
       setMode(next.mode)
@@ -114,40 +107,45 @@ function Connect() {
       setDirect(false)
       setStage('form')
     } catch (e) {
-      setNotice(errorText(e))
+      setNotice(connectionError(e))
     }
-  }
-  useEffect(() => {
-    if (!incomingUrl || handledLink.current === incomingUrl) return
-    const timer = setTimeout(() => {
-      handledLink.current = incomingUrl
-      const value = takeIncomingConnection(Number(incomingUrl))
-      if (value) receive(value)
-    }, 0)
-    return () => clearTimeout(timer)
-  }, [incomingUrl])
-  async function paste() {
-    try {
-      const value = await getStringAsync()
-      if (!value.trim()) throw new Error('剪贴板里没有连接链接，请先从电脑复制。')
-      receive(value.trim())
-    } catch (e) {
-      setNotice(errorText(e))
-    }
-  }
-  async function pasteToken() {
+  }, [cancel])
+  useFocusEffect(
+    useCallback(() => {
+      setFocused(true)
+      if (incomingUrl) {
+        const value = takeIncomingConnection(Number(incomingUrl))
+        if (value) receive(value)
+      }
+      return () => {
+        cancel()
+        setFocused(false)
+      }
+    }, [cancel, incomingUrl, receive])
+  )
+
+  async function paste(field: 'address' | 'token') {
+    if (attempt.current) return
+    const request = ++clipboardRead.current
+    const report = field === 'token' ? setError : setNotice
     try {
       const value = (await getStringAsync()).trim()
-      if (!value) throw new Error('剪贴板是空的，请先在电脑上复制访问令牌。')
-      setToken(value)
-      setError('')
-    } catch (e) {
-      setError(errorText(e))
+      if (request !== clipboardRead.current) return
+      if (!value) {
+        const copy = connectionCopy()
+        report(field === 'token' ? copy.noToken : copy.noLink)
+      } else if (field === 'token') {
+        setToken(value)
+        setError('')
+      } else receive(value)
+    } catch {
+      if (request === clipboardRead.current) report(connectionCopy().clipboard)
     }
   }
   async function connect() {
     if (attempt.current || busy || !address.trim()) return
-    const blocker = connectionBlocker(mode, address)
+    clipboardRead.current++
+    const blocker = connectionBlocker(mode, address, connectionCopy())
     if (blocker) {
       setError(blocker)
       return
@@ -155,7 +153,8 @@ function Connect() {
     const controller = new AbortController()
     attempt.current = controller
     const badge = remoteBadge(address)
-    let waiting = false
+    let phase: ConnectPhase | undefined
+    let saving = false
     setError('')
     setBusy(true)
     try {
@@ -167,20 +166,19 @@ function Connect() {
           id: randomUUID(),
           platform: Platform.OS,
           signal: controller.signal,
-          onStatus: (value, phase) => {
+          onStatus: (value, next) => {
             if (controller.signal.aborted) return
+            phase = next
             setStatus(value)
-            if (phase === 'approval') {
-              waiting = true
-              setPairing({ badge, phase: 'waiting' })
-            }
+            if (next === 'approval') setPairing({ badge, phase: 'waiting' })
           },
         },
         { client: createApiClient }
       )
       if (controller.signal.aborted) return
+      saving = true
       setStatus('连接成功，正在安全保存…')
-      if (waiting) setPairing({ badge, phase: 'saving' })
+      if (phase === 'approval') setPairing({ badge, phase: 'saving' })
       await add(result.host, result.credential, controller.signal)
       if (!controller.signal.aborted && attempt.current === controller) {
         setAddress('')
@@ -189,9 +187,9 @@ function Connect() {
       }
     } catch (e) {
       if (controller.signal.aborted) return
-      const message = pairingMessage(e)
+      const message = connectionError(e, saving ? 'saving' : phase)
       // After the approval page is up, the failure belongs there; before it, inline in the form.
-      if (waiting) setPairing({ badge, phase: 'failed', error: message })
+      if (phase === 'approval') setPairing({ badge, phase: 'failed', error: message })
       else setError(message)
     } finally {
       if (attempt.current === controller) {
@@ -212,12 +210,13 @@ function Connect() {
           active={focused && stage === 'scan'}
           // 全屏呈现不能下滑关闭：只要有页面可回，就给关闭按钮；直接打开（无处可回）才显示品牌。
           firstRun={registry.hosts.length === 0 && !router.canGoBack()}
-          notice={notice || (params.invalidLink ? '连接链接无效，请重新扫码或手动输入。' : '')}
+          notice={notice || (params.invalidLink ? connectionCopy().invalidLink : '')}
           onNotice={setNotice}
           onClose={close}
           onScanned={receive}
-          onPaste={() => void paste()}
+          onPaste={() => void paste('address')}
           onManual={() => {
+            clipboardRead.current++
             setNotice('')
             setError('')
             setStage('form')
@@ -229,6 +228,7 @@ function Connect() {
         onClose={dismissForm}
         mode={mode}
         onModeChange={(value) => {
+          clipboardRead.current++
           setMode(value)
           setError('')
         }}
@@ -236,13 +236,18 @@ function Connect() {
         onNameChange={setName}
         address={address}
         onAddressChange={(value) => {
+          clipboardRead.current++
           setAddress(value)
           setError('')
           setMode((current) => modeForAddress(value, current))
         }}
         token={token}
-        onTokenChange={setToken}
-        onPasteToken={() => void pasteToken()}
+        onTokenChange={value => {
+          clipboardRead.current++
+          setToken(value)
+          setError('')
+        }}
+        onPasteToken={() => void paste('token')}
         busy={busy}
         status={status}
         error={error}

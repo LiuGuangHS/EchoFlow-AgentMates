@@ -1,4 +1,5 @@
 import { parseConnectionInput, type ParsedConnection } from '../../core/connection'
+import { connectionCopy } from './connectionErrors'
 
 /** 手动连接面板顶部的两种方式。真正走哪条协议仍由地址本身决定。 */
 export type ConnectMode = 'lan' | 'remote'
@@ -47,9 +48,9 @@ export function receivedConnection(value: string) {
   }
 }
 
-/** 地址里带配对码或局域网令牌时按密码框打码。 */
+/** 只有普通主机地址明文显示。含凭据的链接即使尚未填完、键名编码或校验失败也要打码。 */
 export function shouldMaskAddress(value: string) {
-  return value.includes('#pair=') || value.includes('h5Token=')
+  return /[?#@]/.test(value) || value.includes('h5Token=') || value.trimStart().startsWith('{')
 }
 
 /** 局域网且链接里没带凭据时，才需要手动填访问令牌。 */
@@ -58,13 +59,11 @@ export function needsToken(mode: ConnectMode, value: string) {
 }
 
 /** 用户选的方式和地址对不上时，先在本地说明，不去联系电脑。 */
-export function connectionBlocker(mode: ConnectMode, value: string): string {
+export function connectionBlocker(mode: ConnectMode, value: string, copy = connectionCopy('zh')): string {
   const info = inspectAddress(value)
   if (!info) return ''
-  if (mode === 'remote' && info.auth === 'lan')
-    return '这是局域网地址。远程连接请粘贴电脑生成的 HTTPS 配对链接，或切换到「同一个局域网」。'
-  if (mode === 'lan' && info.pairing)
-    return '这是远程配对链接，请切换到「远程连接」后再连接。'
+  if (mode === 'remote' && info.auth === 'lan') return copy.lanAddress
+  if (mode === 'lan' && info.pairing) return copy.remoteAddress
   return ''
 }
 
