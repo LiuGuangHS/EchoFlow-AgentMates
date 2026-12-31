@@ -26,8 +26,15 @@ vi.mock('@/pages/InstalledSkills', () => ({ InstalledSkills: () => <div data-tes
 vi.mock('@/components/plugins/MarketplaceBrowser', () => ({ MarketplaceBrowser: () => <div data-testid="legacy-marketplace" /> }))
 vi.mock('@/pages/Market', () => ({ Market: ({ featured }: { featured: React.ReactNode }) => <div data-testid="existing-skill-market">{featured}</div> }))
 vi.mock('@/components/expertMarket/ExpertMarket', () => ({ ExpertMarket: () => <div data-testid="expert-market" /> }))
-it('uses the original installed plugin and skill browsers for the local phone project', () => {
+
+function connectedPhone() {
   const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.connected = true
+  return workspace
+}
+
+it('uses the original installed plugin and skill browsers for the local phone project', () => {
+  const workspace = connectedPhone()
   workspace.projectRoot = '/phone/project'
   const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
   const plugins = usePluginStore.getState()
@@ -40,6 +47,8 @@ it('uses the original installed plugin and skill browsers for the local phone pr
     expect(screen.getByText('settings.plugins.empty')).toBeVisible()
     expect(screen.queryByTestId('catalog-plugins')).toBeNull()
     expect(screen.queryByRole('radio', { name: 'mainStationExt.tabConnectors' })).toBeNull()
+    expect(screen.queryByRole('radio', { name: 'expertMarket.tabLabel' })).toBeNull()
+    expect(screen.queryByRole('radio', { name: 'mainStationExt.tabScenes' })).toBeNull()
     fireEvent.click(screen.getByRole('radio', { name: 'extensions.mySkills' }))
     expect(screen.getByTestId('installed-skills')).toBeVisible()
     act(() => useUIStore.getState().setPendingMarketTarget({ section: 'plugins' }))
@@ -54,7 +63,7 @@ it('uses the original installed plugin and skill browsers for the local phone pr
 })
 
 it('uses installed references and their desktop details on the paired phone without requesting the installation catalog', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const previous = useUIStore.getState().newSessionDraft
   useUIStore.setState({ newSessionDraft: { workDir: '/phone/project', revision: 1, hasContent: false } })
   const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({
@@ -65,6 +74,8 @@ it('uses installed references and their desktop details on the paired phone with
   try {
     expect(screen.queryByTestId('catalog-plugins')).toBeNull()
     expect(screen.getByRole('radio', { name: 'mainStationExt.tabConnectors' })).toBeVisible()
+    expect(screen.queryByRole('radio', { name: 'expertMarket.tabLabel' })).toBeNull()
+    expect(screen.queryByRole('radio', { name: 'mainStationExt.tabScenes' })).toBeNull()
     expect(await screen.findByText('Docs')).toBeVisible()
     expect(list).toHaveBeenCalledWith('/phone/project')
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Notes' } })
@@ -96,7 +107,7 @@ it('does not switch to desktop installation flows while the native workspace is 
 })
 
 it('shows skills and a settled empty plugin list when an older LAN computer omits plugins', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const read = vi.spyOn(api, 'get').mockResolvedValue({
     skills: [{ kind: 'skill', id: 'notes', name: 'notes', displayName: 'Notes', source: 'user', description: 'Read notes' }],
   })
@@ -115,7 +126,7 @@ it('shows skills and a settled empty plugin list when an older LAN computer omit
 })
 
 it('only displays visible references from the current connection when the project does not change', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const draft = useUIStore.getState().newSessionDraft
   useUIStore.setState({ newSessionDraft: { workDir: '/repo', revision: 1, hasContent: false } })
   const hidden = 'office-canvas-design@haha-connectors'
@@ -153,7 +164,7 @@ const chat = {
 } as const
 
 it('suppresses paired discovery for a subagent or a native session', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const sessions = useSessionStore.getState()
   const tabs = useTabStore.getState()
   const conversations = useChatStore.getState()
@@ -180,7 +191,7 @@ it('suppresses paired discovery for a subagent or a native session', async () =>
 })
 
 it('uses the current project, session provider and Lean profile, discarding late results for the same directory', async () => {
-  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  const workspace = connectedPhone()
   workspace.remote = true
   const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
   const sessions = useSessionStore.getState()
@@ -230,7 +241,7 @@ it('uses the current project, session provider and Lean profile, discarding late
 })
 
 it('uses an empty chat’s launch folder and only requests Antigravity skills when the bound engine supports them', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const sessions = useSessionStore.getState()
   const conversations = useChatStore.getState()
   const session = { ...chat, workDir: '/repo', workDirExists: true, workspaceState: 'available' as const, messageCount: 0 }
@@ -268,7 +279,7 @@ it('uses an empty chat’s launch folder and only requests Antigravity skills wh
 })
 
 it.each(['lan', 'remote'])('shows only the %s plugin’s returned capabilities and opens the read-only connector directory', async transport => {
-  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  const workspace = connectedPhone()
   workspace.remote = transport === 'remote'
   if (workspace.remote) workspace.projectRoot = '/stale/phone/project'
   const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -309,7 +320,7 @@ it.each(['lan', 'remote'])('shows only the %s plugin’s returned capabilities a
 })
 
 it('retries failed plugin discovery in place and keeps the connector directory reachable on older hosts', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const read = vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('/private/host'))
     .mockResolvedValue({ skills: [], plugins: [{ kind: 'plugin', id: 'p', name: 'Docs', description: 'Older plugin' }] })
   const view = render(<InstalledReferences kind="plugin" />)
@@ -331,7 +342,7 @@ it('retries failed plugin discovery in place and keeps the connector directory r
 })
 
 it('opens the paired read-only catalog from the composer and keeps the installed search across sections', async () => {
-  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
   const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({ plugins: [], skills: [] })
   try {
     await act(async () => { render(<ExtensionMarket />) })
@@ -347,6 +358,30 @@ it('opens the paired read-only catalog from the composer and keeps the installed
     expect(screen.queryByTestId('catalog-plugins')).toBeNull()
     expect(list).toHaveBeenCalledTimes(1)
   } finally {
+    list.mockRestore()
+    current.mockRestore()
+    useUIStore.setState({ pendingMarketTarget: null })
+  }
+})
+
+it.each([true, false])('discards a paired connector shortcut queued just before the connection ends (mounted: %s)', async mounted => {
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(connectedPhone())
+  const list = vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({ skills: [], plugins: [] })
+  const view = render(mounted ? <ExtensionMarket /> : null)
+  try {
+    if (mounted) await screen.findByText('chat.referencesEmpty')
+    await act(async () => {
+      useUIStore.getState().setPendingMarketTarget({ section: 'connectors', connectorId: 'docs' })
+      endConnection()
+    })
+    if (!mounted) await act(async () => view.rerender(<ExtensionMarket />))
+    expect(screen.queryByTestId('catalog-plugins')).toBeNull()
+    expect(useUIStore.getState().pendingMarketTarget).toBeNull()
+    act(() => useUIStore.getState().setPendingMarketTarget({ section: 'connectors', connectorId: 'current' }))
+    expect(screen.getByTestId('catalog-plugins')).toHaveAttribute('data-focus', 'current')
+    expect(screen.getByTestId('catalog-plugins')).toHaveAttribute('data-readonly', 'true')
+  } finally {
+    view.unmount()
     list.mockRestore()
     current.mockRestore()
     useUIStore.setState({ pendingMarketTarget: null })

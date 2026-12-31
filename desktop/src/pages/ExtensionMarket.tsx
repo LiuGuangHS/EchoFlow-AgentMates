@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useReducer, useState } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, PackageCheck } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useTranslation } from '@/i18n'
@@ -15,6 +15,7 @@ import { SelectField } from '@/components/ui/SelectField'
 import { PluginCapabilityList, PluginDetail } from '@/components/plugins/PluginDetail'
 import { PluginList } from '@/components/plugins/PluginList'
 import { usePluginStore } from '@/stores/pluginStore'
+import { useConnectorStore } from '@/stores/connectorStore'
 import { McpSettings } from '@/pages/McpSettings'
 import { EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
 import { Connectors } from '@/pages/Connectors'
@@ -25,14 +26,14 @@ import { ExtensionListFeedback } from '@/components/skills/ExtensionListFeedback
 import { MarketplaceBrowser } from '@/components/plugins/MarketplaceBrowser'
 import { ConnectorMarket } from '@/components/mainStationExt/ConnectorMarket'
 import { ScenePlaybookMarket } from '@/components/mainStationExt/ScenePlaybookMarket'
-import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getSessionBrowsablePath } from '@/lib/sessionWorkspace'
 import { publicAssetPath } from '@/lib/publicAsset'
 import { isComposerReferenceVisible } from '@/lib/composerCapabilityVisibility'
 import { useSessionStore } from '@/stores/sessionStore'
 import { draftRuntimeKey, useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useProviderStore } from '@/stores/providerStore'
-import { subscribeConnection } from '@/api/connectionLifetime'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
 import { ComposerReferenceMenu } from '@/components/chat/ComposerReferenceMenu'
 import { ComposerReferenceDetail } from '@/components/chat/ComposerReferenceDetail'
@@ -55,6 +56,26 @@ function ManagedExtensions({ view }: { view: ManagementView }) {
 
 type ReferenceKind = ComposerReferenceCandidate['kind']
 
+// The composer can queue a shortcut before the market tab mounts.
+subscribeConnection(() => {
+  if (!getPhoneWorkspace() && !isPhoneWorkspaceMode()) return
+  const ui = useUIStore.getState()
+  if (ui.pendingMarketTarget) ui.setPendingMarketTarget(null)
+})
+
+// A new port or a new connection on the same port can reuse every directory
+// and item id. Retire the previous search, selection and pending reads together.
+function useMarketScope() {
+  const workspace = getPhoneWorkspace()
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const owner = workspace ? connection : null
+  const [scope, setScope] = useState({ workspace, owner, version: 0 })
+  if (scope.workspace !== workspace || scope.owner !== owner) {
+    setScope({ workspace, owner, version: scope.version + 1 })
+  }
+  return { workspace, version: scope.version, unavailable: workspace ? !workspace.connected : isPhoneWorkspaceMode() }
+}
+
 function capabilityNames(values?: string[]) {
   if (!Array.isArray(values)) return []
   const names = values.filter(name => typeof name === 'string').map(name => name.trim())
@@ -63,9 +84,7 @@ function capabilityNames(values?: string[]) {
 
 export function InstalledReferences({ kind }: { kind?: ReferenceKind }) {
   const t = useTranslation()
-  const [connection, reset] = useReducer((value: number) => value + 1, 0)
-  useLayoutEffect(() => subscribeConnection(reset), [])
-  const workspace = getPhoneWorkspace()
+  const { workspace, version, unavailable } = useMarketScope()
   const session = useSessionStore(state => state.sessions.find(item => item.id === state.activeSessionId))
   const draft = useUIStore(state => state.newSessionDraft) ?? workspace?.newDraft
   const sessionDir = getSessionBrowsablePath(session)
@@ -91,10 +110,11 @@ export function InstalledReferences({ kind }: { kind?: ReferenceKind }) {
   const providerId = mentionProviderId(selection)
   const inheritedProvider = useProviderStore(state => providerId ? undefined : state.activeId)
   const lean = !!sessionId && session?.agentProfile === 'lean'
+  if (unavailable) return null
   if (member || subagent || native || (bound && !localSkills)) {
     return <EmptyState title={t('settings.runtime.antigravity.unsupported')} />
   }
-  const context = JSON.stringify([connection, runtimeKey, cwd, providerId, inheritedProvider, lean, kind, localSkills, runId])
+  const context = JSON.stringify([version, runtimeKey, cwd, providerId, inheritedProvider, lean, kind, localSkills, runId])
   return <ReferenceDirectory key={context} cwd={cwd} kind={kind} providerId={providerId} lean={lean} localSkills={localSkills} />
 }
 
@@ -175,8 +195,13 @@ function ReferenceDirectory({ cwd, kind, providerId, lean, localSkills }: {
 }
 
 export function ExtensionMarket() {
+  const { workspace, version, unavailable } = useMarketScope()
+  if (unavailable) return null
+  return <MarketPage key={version} workspace={workspace} />
+}
+
+function MarketPage({ workspace }: { workspace: PhoneWorkspace | null }) {
   const t = useTranslation()
-  const workspace = getPhoneWorkspace()
   const [section, setSection] = useState<'plugins' | 'skills' | 'experts' | 'connectors' | 'scenes'>('plugins')
   const [managing, setManaging] = useState(false)
   const [managementView, setManagementView] = useState<ManagementView>('connectors')
@@ -186,6 +211,12 @@ export function ExtensionMarket() {
   const paired = !!workspace && (workspace.remote || !workspace.projectRoot)
   const showConnectors = paired && section === 'connectors'
   const installedSection = section === 'skills' ? 'skills' : 'plugins'
+  // The shared catalog keeps its previous rows while refreshing. A paired
+  // summary is valid only for the opening that fetched it.
+  useLayoutEffect(() => {
+    if (!showConnectors) return
+    return () => useConnectorStore.setState({ items: [], error: null })
+  }, [showConnectors])
   // The composer's + menu opens the market at a section, or straight at one
   // connector's detail. Consumed once, so reopening the tab later starts fresh.
   useEffect(() => {
@@ -196,7 +227,6 @@ export function ExtensionMarket() {
     setFocusConnectorId(pendingTarget.connectorId)
     useUIStore.getState().setPendingMarketTarget(null)
   }, [pendingTarget])
-  if (!workspace && isPhoneWorkspaceMode()) return null
   const managedSection = section === 'plugins' || section === 'skills'
   const myLabel = t(section === 'plugins' ? 'extensions.myPlugins' : section === 'skills' ? 'extensions.mySkills' : 'expertMarket.tabLabel')
   const description = section === 'plugins'

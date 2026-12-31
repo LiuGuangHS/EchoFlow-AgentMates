@@ -1,11 +1,13 @@
 import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
 import * as phone from '@/lib/phoneWorkspace'
 import { ExtensionMarket } from '@/pages/ExtensionMarket'
 import { InstalledSkills } from '@/pages/InstalledSkills'
 import { DesktopSettings } from '@/pages/Settings'
 import { useAgentStore } from '@/stores/agentStore'
+import { useConnectorStore } from '@/stores/connectorStore'
 import { usePluginStore } from '@/stores/pluginStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -68,7 +70,7 @@ function connect(host: 'local' | 'lan' | 'remote' = 'local') {
     const url = new URL(path, 'http://fixture')
     return [method, url.pathname, Object.fromEntries(url.searchParams)] as const
   })
-  return { request, requests }
+  return { workspace, request, requests }
 }
 
 function Skills() {
@@ -104,6 +106,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   useAgentStore.setState(useAgentStore.getInitialState(), true)
+  useConnectorStore.setState(useConnectorStore.getInitialState(), true)
   usePluginStore.setState(usePluginStore.getInitialState(), true)
   useSkillStore.setState(useSkillStore.getInitialState(), true)
   useTabStore.setState(useTabStore.getInitialState(), true)
@@ -226,6 +229,119 @@ it.each(['lan', 'remote'] as const)('cannot load local lists or display a stale 
   expect(screen.queryByText('Skill instructions')).toBeNull()
   expect(screen.queryByText('sample')).toBeNull()
   expect(request).not.toHaveBeenCalled()
+})
+
+it('drops the paired connector detail on disconnect and waits for the new device’s own catalog', async () => {
+  const first = connect('lan')
+  const item = {
+    id: 'docs', displayName: 'Docs', description: 'First device', supported: true,
+    installed: true, connection: 'connected', status: 'ready', accountLabel: 'First label',
+  }
+  first.request.mockResolvedValueOnce(Response.json({ skills: [] }))
+    .mockResolvedValueOnce(Response.json({ items: [item] }))
+  render(<ExtensionMarket />)
+  await screen.findByText('No matching references')
+  act(() => useUIStore.getState().setPendingMarketTarget({ section: 'connectors', connectorId: item.id }))
+  expect(await screen.findByRole('dialog', { name: 'Docs' })).toHaveTextContent('First label')
+  first.workspace.connected = false
+  await act(async () => endConnection())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByText('First device')).toBeNull()
+  expect(first.requests()).toEqual([['GET', '/api/skills/mentions', {}], ['GET', '/api/connectors', {}]])
+
+  const next = connect('remote')
+  const pending = pendingResponse()
+  next.request.mockResolvedValueOnce(Response.json({ skills: [] })).mockReturnValueOnce(pending.promise)
+  await act(async () => endConnection())
+  fireEvent.click(screen.getByRole('radio', { name: 'Connectors' }))
+  expect(screen.queryByText('First device')).toBeNull()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  await act(async () => pending.resolve(Response.json({
+    items: [{ ...item, description: 'Next device', accountLabel: 'Next label' }],
+  })))
+  expect(screen.getByText('Next device')).toBeVisible()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Docs' }))
+  expect(screen.getByRole('dialog')).toHaveTextContent('Next label')
+  expect(next.requests()).toEqual([['GET', '/api/skills/mentions', {}], ['GET', '/api/connectors', {}]])
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('retires a pending connector lookup and ignores a late reply after switching paired devices', async () => {
+  const first = connect('remote')
+  const pending = pendingResponse()
+  first.request.mockResolvedValueOnce(Response.json({ skills: [] })).mockReturnValueOnce(pending.promise)
+  render(<ExtensionMarket />)
+  await screen.findByText('No matching references')
+  fireEvent.click(screen.getByRole('radio', { name: 'Connectors' }))
+  const signal = first.request.mock.calls[1]?.[2]
+  expect(signal?.aborted).toBe(false)
+  const next = connect('lan')
+  next.request.mockResolvedValueOnce(Response.json({ skills: [] })).mockResolvedValueOnce(Response.json({ items: [] }))
+  await act(async () => endConnection())
+  expect(signal?.aborted).toBe(true)
+  fireEvent.click(screen.getByRole('radio', { name: 'Connectors' }))
+  expect(await screen.findByText('No matching connectors')).toBeVisible()
+  await act(async () => pending.resolve(Response.json({
+    items: [{ id: 'late', displayName: 'Late device', supported: true, connection: 'connected' }],
+  })))
+  expect(screen.queryByText('Late device')).toBeNull()
+  expect(screen.getByText('No matching connectors')).toBeVisible()
+  expect(next.requests()).toEqual([['GET', '/api/skills/mentions', {}], ['GET', '/api/connectors', {}]])
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('revalidates paired connector status before showing a cached row when a directory reopens', async () => {
+  const { request, requests } = connect('lan')
+  const pending = pendingResponse()
+  request.mockResolvedValueOnce(Response.json({ skills: [] }))
+    .mockResolvedValueOnce(Response.json({ items: [{
+      id: 'docs', displayName: 'Docs', supported: true, installed: true, connection: 'connected', status: 'ready',
+    }] }))
+    .mockReturnValueOnce(pending.promise)
+  render(<ExtensionMarket />)
+  const directory = screen.getByRole('radio', { name: 'Connectors' })
+  fireEvent.click(directory)
+  expect(await screen.findByRole('button', { name: 'Docs' })).toBeVisible()
+  fireEvent.click(screen.getByRole('radio', { name: 'Installed' }))
+  fireEvent.click(directory)
+  expect(screen.queryByRole('button', { name: 'Docs' })).toBeNull()
+  await act(async () => pending.resolve(Response.json({ message: 'private host error' }, { status: 403 })))
+  expect(await screen.findByRole('alert')).not.toHaveTextContent('private')
+  expect(screen.queryByRole('button', { name: 'Docs' })).toBeNull()
+  expect(requests()).toEqual([
+    ['GET', '/api/skills/mentions', {}], ['GET', '/api/connectors', {}], ['GET', '/api/connectors', {}],
+  ])
+})
+
+it('retires same-named plugin details when the paired port changes at the same directory', async () => {
+  const first = connect('lan')
+  useUIStore.setState({ newSessionDraft: draft })
+  const common = { kind: 'plugin', displayName: 'Docs', name: 'docs' }
+  first.request.mockResolvedValueOnce(Response.json({
+    skills: [], plugins: [
+      { ...common, id: 'docs@one', source: 'docs@one', skillNames: ['docs:first'] },
+      { ...common, id: 'docs@two', source: 'docs@two', skillNames: ['docs:second'] },
+    ],
+  }))
+  const view = render(<ExtensionMarket />)
+  const [, second] = await screen.findAllByText('Docs')
+  if (!second) throw new Error('Missing second source')
+  fireEvent.click(second)
+  const detail = screen.getByRole('dialog', { name: 'Docs' })
+  expect(detail).toHaveTextContent('docs@two')
+  expect(detail).toHaveTextContent('docs:second')
+  expect(detail).not.toHaveTextContent('docs:first')
+  const next = connect('remote')
+  next.request.mockResolvedValueOnce(Response.json({ skills: [] }))
+  view.rerender(<ExtensionMarket />)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(await screen.findByText('No matching references')).toBeVisible()
+  expect(screen.queryByText('Docs')).toBeNull()
+  const read = ['GET', '/api/skills/mentions', { cwd: draft.workDir }]
+  expect(first.requests()).toEqual([read])
+  expect(next.requests()).toEqual([read])
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 it('does not fall back to the desktop browser while the phone host is unavailable', async () => {
