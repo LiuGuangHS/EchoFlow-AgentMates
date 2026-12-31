@@ -24,6 +24,12 @@ export type TaskState =
 // Task types that can appear in the background tasks indicator
 export type BackgroundTaskState = TaskState
 
+// Restored plans may carry only one of the two markers. Their historical
+// output predates the in-memory draft and must stay out of task readers.
+export function isUltraplanTask(task: TaskState): boolean {
+  return task.type === 'remote_agent' && (task.isUltraplan === true || task.remoteTaskType === 'ultraplan')
+}
+
 /**
  * Check if a task should be shown in the background tasks indicator.
  * A task is considered a background task if:

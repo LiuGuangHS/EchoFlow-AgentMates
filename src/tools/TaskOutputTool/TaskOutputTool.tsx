@@ -12,7 +12,7 @@ import { buildTool, type ToolDef } from '../../Tool.js';
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js';
 import type { LocalShellTaskState } from '../../tasks/LocalShellTask/guards.js';
 import type { RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js';
-import type { TaskState } from '../../tasks/types.js';
+import { isUltraplanTask, type TaskState } from '../../tasks/types.js'
 import { AbortError } from '../../utils/errors.js';
 import { lazySchema } from '../../utils/lazySchema.js';
 import { getAgentProfile } from '../../utils/agentProfile.js'
@@ -59,6 +59,17 @@ export type { TaskOutputProgress as Progress } from '../../types/tools.js';
 
 // Get output for any task type
 async function getTaskOutputData(task: TaskState): Promise<TaskOutput> {
+  // A resumed plan can still have a transcript written by an older client.
+  // Keep the model-facing tool status-only, even for completed plans.
+  if (isUltraplanTask(task)) {
+    return {
+      task_id: task.id,
+      task_type: task.type,
+      status: task.status,
+      description: 'Ultraplan',
+      output: ''
+    };
+  }
   let output: string;
   if (task.type === 'local_bash') {
     const bashTask = task as LocalShellTaskState;
@@ -116,31 +127,23 @@ async function getTaskOutputData(task: TaskState): Promise<TaskOutput> {
 }
 
 // Wait for task to complete
-async function waitForTaskCompletion(taskId: string, getAppState: () => {
-  tasks?: Record<string, TaskState>;
-}, timeoutMs: number, abortController?: AbortController): Promise<TaskState | null> {
+async function waitForTaskCompletion(
+  getTask: () => TaskState | undefined,
+  timeoutMs: number,
+  abortController?: AbortController
+): Promise<void> {
   const startTime = Date.now();
   while (Date.now() - startTime < timeoutMs) {
     // Check abort signal
     if (abortController?.signal.aborted) {
       throw new AbortError();
     }
-    const state = getAppState();
-    const task = state.tasks?.[taskId] as TaskState | undefined;
-    if (!task) {
-      return null;
-    }
-    if (task.status !== 'running' && task.status !== 'pending') {
-      return task;
-    }
+    const task = getTask();
+    if (!task || (task.status !== 'running' && task.status !== 'pending')) return;
 
     // Wait before polling again
     await sleep(100);
   }
-
-  // Timeout - return current state
-  const finalState = getAppState();
-  return finalState.tasks?.[taskId] as TaskState ?? null;
 }
 export const TaskOutputTool: Tool<InputSchema, TaskOutputToolOutput> = buildTool({
   name: TASK_OUTPUT_TOOL_NAME,
@@ -249,12 +252,24 @@ export const TaskOutputTool: Tool<InputSchema, TaskOutputToolOutput> = buildTool
         toolUseID: `task-output-waiting-${Date.now()}`,
         data: {
           type: 'waiting_for_task',
-          taskDescription: task.description,
+          taskDescription: isUltraplanTask(task) ? 'Ultraplan' : task.description,
           taskType: task.type
         }
       });
     }
-    const completedTask = await waitForTaskCompletion(task_id, toolUseContext.getAppState, timeout, toolUseContext.abortController);
+    // The output file is keyed by task ID alone. A replacement session must
+    // not turn a pending plan read into a normal transcript read.
+    const getCurrentTask = () => {
+      const current = toolUseContext.getAppState().tasks?.[task_id];
+      if (task.type === 'remote_agent' && (
+        current?.type !== 'remote_agent' ||
+        current.sessionId !== task.sessionId ||
+        isUltraplanTask(current) !== isUltraplanTask(task)
+      )) return;
+      return current;
+    };
+    await waitForTaskCompletion(getCurrentTask, timeout, toolUseContext.abortController);
+    const completedTask = getCurrentTask();
     if (!completedTask) {
       return {
         data: {

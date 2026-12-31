@@ -1,19 +1,31 @@
-import { expect, mock, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { PassThrough } from 'node:stream'
 import React from 'react'
 import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { call as tasks } from '../../commands/tasks/tasks.js'
+import * as ultraplan from '../../commands/ultraplan.js'
 import { call as workflows } from '../../commands/workflows/workflows.js'
 import { TerminalSizeContext } from '../../ink/components/TerminalSizeContext.js'
+import instances from '../../ink/instances.js'
+import { INITIAL_STATE, parseMultipleKeypresses } from '../../ink/parse-keypress.js'
+import reconciler from '../../ink/reconciler.js'
 import { renderToScreen } from '../../ink/render-to-screen.js'
+import { renderSync } from '../../ink/root.js'
 import { cellAtIndex } from '../../ink/screen.js'
+import { DEFAULT_BINDINGS } from '../../keybindings/defaultBindings.js'
+import { KeybindingProvider } from '../../keybindings/KeybindingContext.js'
+import { parseBindings } from '../../keybindings/parser.js'
 import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import { createTaskStateBase } from '../../Task.js'
 import { registerWorkflowTask } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
-import type { RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js'
+import { getRemoteTaskSessionUrl, RemoteAgentTask, type RemoteAgentTaskState } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js'
 import type { MonitorMcpTaskState, TaskState } from '../../tasks/types.js'
 import type { LocalJSXCommandContext } from '../../types/command.js'
+import * as browser from '../../utils/browser.js'
 import { BackgroundTasksDialog } from './BackgroundTasksDialog.js'
+
+afterEach(() => mock.restore())
 
 function panel(...items: TaskState[]) {
   const state = getDefaultAppState()
@@ -146,4 +158,142 @@ test('/tasks lists monitors alongside workflows while /workflows shows only work
   )
   expect(detail).toContain(run.workflowRunId)
   expect(detail).toContain('x to stop')
+})
+
+function remoteSession(sessionId: string, isUltraplan = true): RemoteAgentTaskState {
+  return {
+    ...createTaskStateBase('remote-task', 'remote_agent', sessionId),
+    type: 'remote_agent', status: 'running', sessionId, isUltraplan,
+    remoteTaskType: isUltraplan ? 'ultraplan' : 'remote-agent',
+    title: sessionId, command: 'Review', todoList: [], log: [], pollStartedAt: 1,
+  }
+}
+
+async function remotePanel(...items: RemoteAgentTaskState[]) {
+  const stop = spyOn(ultraplan, 'stopUltraplan').mockResolvedValue(undefined)
+  const kill = spyOn(RemoteAgentTask, 'kill').mockResolvedValue(undefined)
+  const open = spyOn(browser, 'openBrowser').mockResolvedValue(true)
+  const { context } = panel(...items)
+  const store = createStore(context.getAppState())
+  const done = mock()
+  const node = await tasks(done, { ...context, getAppState: store.getState, setAppState: store.setState })
+  const noop = () => {}
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: noop })
+  const output = Object.assign(new PassThrough(), { columns: 150, rows: 40 })
+  let frame = ''
+  output.setEncoding('utf8').on('data', chunk => {
+    const text = Bun.stripANSI(chunk).trim()
+    if (text) frame = text
+  })
+  const app = renderSync(
+    <AppStoreContext.Provider value={store}>
+      <KeybindingProvider bindings={parseBindings(DEFAULT_BINDINGS)}
+        pendingChordRef={{ current: null }} pendingChord={null} setPendingChord={noop}
+        activeContexts={new Set()} registerActiveContext={noop} unregisterActiveContext={noop}
+        handlerRegistryRef={{ current: new Map() }}>
+        {node}
+      </KeybindingProvider>
+    </AppStoreContext.Provider>,
+    { stdin: input, stdout: output, stderr: output, patchConsole: false, exitOnCtrlC: false },
+  )
+  return {
+    stop, kill, open, done,
+    replace(task: RemoteAgentTaskState) {
+      store.setState(prev => ({ ...prev, tasks: { ...prev.tasks, [task.id]: task } }))
+    },
+    async screen(text: string) {
+      const deadline = performance.now() + 1500
+      while (!frame.includes(text) && performance.now() < deadline) await Bun.sleep(5)
+      expect(frame).toContain(text)
+      return frame
+    },
+    async press(key: string) {
+      reconciler.flushSyncWork()
+      reconciler.flushPassiveEffects()
+      input.write(key)
+      await Bun.sleep(0)
+    },
+    stopBeforePaint() {
+      const [[key]] = parseMultipleKeypresses(INITIAL_STATE, 'x')
+      if (key?.kind !== 'key') throw new Error('Expected the stop shortcut')
+      instances.get(output)!.dispatchKeyboardEvent(key)
+    },
+    async [Symbol.asyncDispose]() {
+      try {
+        app.unmount()
+        await app.waitUntilExit()
+      } finally {
+        input.destroy()
+        output.destroy()
+      }
+    },
+  }
+}
+
+const secondRow = { ...remoteSession('session_other', false), id: 'other-task', startTime: 0 }
+
+test('/tasks drops an open Ultraplan confirmation when the task ID is reused', async () => {
+  const next = remoteSession('session_next')
+  await using ui = await remotePanel(remoteSession('session_first'), secondRow)
+  await ui.screen('Background tasks')
+  await ui.press('\r')
+  await ui.screen('Stop ultraplan')
+  await ui.press('2')
+  await ui.screen('Terminate session')
+  ui.replace(next)
+  await ui.press('1')
+  expect(ui.stop).not.toHaveBeenCalled()
+  expect(ui.kill).not.toHaveBeenCalled()
+  expect(ui.open).not.toHaveBeenCalled()
+  expect(await ui.screen('Background tasks')).not.toContain('x to stop')
+  await ui.press('\x1b[B')
+  await ui.press('\r')
+  expect(await ui.screen('Stop ultraplan')).toContain(getRemoteTaskSessionUrl(next.sessionId))
+  await ui.press('2')
+  await ui.screen('Terminate session')
+  ui.replace({ ...next, ultraplanPhase: 'plan_ready' })
+  await ui.press('1')
+  expect(ui.stop.mock.calls.map(([id, session]) => [id, session])).toEqual([[next.id, next.sessionId]])
+})
+
+test('/tasks protects a single-session confirmation and still lets the user review its replacement on the web', async () => {
+  const next = remoteSession('session_next')
+  {
+    await using ui = await remotePanel(remoteSession('session_first'))
+    await ui.screen('Stop ultraplan')
+    await ui.press('2')
+    await ui.screen('Terminate session')
+    ui.replace(next)
+    await ui.press('1')
+    expect(ui.stop).not.toHaveBeenCalled()
+    expect(ui.open).not.toHaveBeenCalled()
+    expect(ui.done).toHaveBeenCalledTimes(1)
+  }
+  await using reopened = await remotePanel(next)
+  await reopened.screen('Review in Claude Code on the web')
+  await reopened.press('1')
+  expect(reopened.open.mock.calls).toEqual([[getRemoteTaskSessionUrl(next.sessionId)]])
+  expect(reopened.stop).not.toHaveBeenCalled()
+})
+
+test.each(['session', 'kind'])('/tasks rejects a stale list shortcut after a remote %s change', async change => {
+  const first = remoteSession('session_first', false)
+  const next = change === 'session' ? remoteSession('session_next', false) : remoteSession(first.sessionId)
+  await using ui = await remotePanel(first, secondRow)
+  expect(await ui.screen('Background tasks')).toContain('x to stop')
+  ui.replace(next)
+  ui.stopBeforePaint()
+  expect(ui.kill).not.toHaveBeenCalled()
+  await ui.press('x')
+  expect(ui.kill).not.toHaveBeenCalled()
+  expect(ui.stop).not.toHaveBeenCalled()
+  await ui.press('\x1b[B')
+  await ui.press('x')
+  if (next.isUltraplan) {
+    expect(ui.stop).toHaveBeenCalledWith(next.id, next.sessionId, expect.any(Function))
+  } else {
+    expect(ui.kill).toHaveBeenCalledWith(next.id, expect.any(Function))
+    await ui.press('\r')
+    expect(await ui.screen('Remote session details')).toContain(getRemoteTaskSessionUrl(next.sessionId))
+  }
 })

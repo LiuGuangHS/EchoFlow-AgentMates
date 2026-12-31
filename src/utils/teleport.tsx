@@ -100,7 +100,7 @@ type TitleAndBranch = {
  * @param description The description/prompt for the session
  * @returns Promise<TitleAndBranch> The generated title and branch name
  */
-async function generateTitleAndBranch(description: string, signal: AbortSignal): Promise<TitleAndBranch> {
+async function generateTitleAndBranch(description: string, signal: AbortSignal, ultraplan = false): Promise<TitleAndBranch> {
   const fallbackTitle = truncateToWidth(description, 75);
   const fallbackBranch = 'claude/task';
   try {
@@ -158,7 +158,7 @@ async function generateTitleAndBranch(description: string, signal: AbortSignal):
       branchName: fallbackBranch
     };
   } catch (error) {
-    logError(new Error(`Error generating title and branch: ${error}`));
+    logError(new Error(ultraplan ? 'Error generating Ultraplan title and branch' : `Error generating title and branch: ${error}`));
     return {
       title: fallbackTitle,
       branchName: fallbackBranch
@@ -884,12 +884,13 @@ export async function teleportToRemote(options: {
         signal
       });
       if (response.status !== 200 && response.status !== 201) {
-        logError(new Error(`CreateSession ${response.status}: ${jsonStringify(response.data)}`));
+        const message = `CreateSession ${response.status}`;
+        logError(new Error(options.ultraplan ? message : `${message}: ${jsonStringify(response.data)}`));
         return null;
       }
       const sessionData = response.data as SessionResource;
       if (!sessionData || typeof sessionData.id !== 'string') {
-        logError(new Error(`No session id in response: ${jsonStringify(response.data)}`));
+        logError(new Error(options.ultraplan ? 'No session id in response' : `No session id in response: ${jsonStringify(response.data)}`));
         return null;
       }
       return {
@@ -924,7 +925,7 @@ export async function teleportToRemote(options: {
       sessionTitle = options.title;
       sessionBranch = options.reuseOutcomeBranch;
     } else {
-      const generated = await generateTitleAndBranch(options.description || initialMessage || 'Background task', signal);
+      const generated = await generateTitleAndBranch(options.description || initialMessage || 'Background task', signal, options.ultraplan);
       sessionTitle = options.title || generated.title;
       sessionBranch = options.reuseOutcomeBranch || generated.branchName;
     }
@@ -1159,7 +1160,11 @@ export async function teleportToRemote(options: {
       session_context: sessionContext,
       environment_id: environmentId
     };
-    logForDebugging(`Creating session with payload: ${jsonStringify(requestBody, null, 2)}`);
+    // Ultraplan events can contain a local draft. The server and Axios errors
+    // may also echo that payload, so keep diagnostics independent of it.
+    if (!options.ultraplan) {
+      logForDebugging(`Creating session with payload: ${jsonStringify(requestBody, null, 2)}`);
+    }
 
     // Make API call
     const response = await axios.post(url, requestBody, {
@@ -1168,14 +1173,16 @@ export async function teleportToRemote(options: {
     });
     const isSuccess = response.status === 200 || response.status === 201;
     if (!isSuccess) {
-      logError(new Error(`API request failed with status ${response.status}: ${response.statusText}\n\nResponse data: ${jsonStringify(response.data, null, 2)}`));
+      const message = `API request failed with status ${response.status}`;
+      logError(new Error(options.ultraplan ? message : `${message}: ${response.statusText}\n\nResponse data: ${jsonStringify(response.data, null, 2)}`));
       return null;
     }
 
     // Parse response as SessionResource
     const sessionData = response.data as SessionResource;
     if (!sessionData || typeof sessionData.id !== 'string') {
-      logError(new Error(`Cannot determine session ID from API response: ${jsonStringify(response.data)}`));
+      const message = 'Cannot determine session ID from API response';
+      logError(new Error(options.ultraplan ? message : `${message}: ${jsonStringify(response.data)}`));
       return null;
     }
     logForDebugging(`Successfully created remote session: ${sessionData.id}`);
@@ -1184,8 +1191,7 @@ export async function teleportToRemote(options: {
       title: sessionData.title || requestBody.title
     };
   } catch (error) {
-    const err = toError(error);
-    logError(err);
+    logError(options.ultraplan ? new Error('Ultraplan session creation failed') : toError(error));
     return null;
   }
 }

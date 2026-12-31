@@ -16,7 +16,7 @@ import type { LocalShellTaskState } from 'src/tasks/LocalShellTask/guards.js';
 import { LocalShellTask } from 'src/tasks/LocalShellTask/LocalShellTask.js';
 // Type import is erased at build time — safe even though module is ant-gated.
 import type { LocalWorkflowTaskState } from 'src/tasks/LocalWorkflowTask/LocalWorkflowTask.js';
-import { RemoteAgentTask, type RemoteAgentTaskState } from 'src/tasks/RemoteAgentTask/RemoteAgentTask.js';
+import { getRunningRemoteTask, RemoteAgentTask, type RemoteAgentTaskState } from 'src/tasks/RemoteAgentTask/RemoteAgentTask.js';
 import { type BackgroundTaskState, isBackgroundTask, type MonitorMcpTaskState, type TaskState } from 'src/tasks/types.js';
 import type { DeepImmutable } from 'src/types/utils.js';
 import { intersperse } from 'src/utils/array.js';
@@ -43,6 +43,7 @@ type ViewState = {
   mode: 'list' | 'detail';
   itemId?: string;
   workflow?: ReturnType<typeof workflowTarget>;
+  remote?: ReturnType<typeof remoteTarget>;
 };
 type Props = {
   onDone: (result?: string, options?: {
@@ -145,11 +146,23 @@ function getSelectableBackgroundTasks(tasks: Record<string, TaskState> | undefin
   const backgroundTasks = Object.values(tasks ?? {}).filter(isBackgroundTask);
   return backgroundTasks.filter(task => !(task.type === 'local_agent' && task.id === foregroundedTaskId));
 }
+function remoteTarget({ id, sessionId, remoteTaskType, isUltraplan }: DeepImmutable<RemoteAgentTaskState>) {
+  return { id, sessionId, remoteTaskType, isUltraplan };
+}
+
+function matchesRemote(task: TaskState | undefined, target: ViewState['remote']): boolean {
+  if (!target) return task?.type !== 'remote_agent';
+  return task?.type === 'remote_agent' && task.id === target.id &&
+    task.sessionId === target.sessionId && task.remoteTaskType === target.remoteTaskType &&
+    task.isUltraplan === target.isUltraplan;
+}
+
 function listSelection(item?: ListItem): ViewState {
   return {
     mode: 'list',
     itemId: item?.id,
-    workflow: item?.type === 'local_workflow' ? workflowTarget(item.task) : undefined
+    workflow: item?.type === 'local_workflow' ? workflowTarget(item.task) : undefined,
+    remote: item?.type === 'remote_agent' ? remoteTarget(item.task) : undefined
   };
 }
 export function BackgroundTasksDialog({
@@ -238,12 +251,15 @@ export function BackgroundTasksDialog({
     return {
       mode: 'detail',
       itemId,
-      workflow: task?.type === 'local_workflow' ? workflowTarget(task) : undefined
+      workflow: task?.type === 'local_workflow' ? workflowTarget(task) : undefined,
+      remote: task?.type === 'remote_agent' ? remoteTarget(task) : undefined
     };
   });
   // A new row at the same position must not inherit a stop shortcut.
   const task = viewState.itemId ? tasks?.[viewState.itemId] : undefined;
-  const sameRun = viewState.workflow ? matchesWorkflow(task, viewState.workflow) : task?.type !== 'local_workflow';
+  const sameRun = viewState.workflow
+    ? matchesWorkflow(task, viewState.workflow)
+    : task?.type !== 'local_workflow' && matchesRemote(task, viewState.remote);
   const selectedIndex = sameRun ? allSelectableItems.findIndex(item => item.id === viewState.itemId) : -1;
   const currentSelection = allSelectableItems[selectedIndex];
   const detailTask = sameRun && viewState.mode === 'detail' ? task : undefined;
@@ -309,11 +325,7 @@ export function BackgroundTasksDialog({
       } else if (currentSelection_0.type === 'dream' && currentSelection_0.status === 'running') {
         void killDreamTask(currentSelection_0.id);
       } else if (currentSelection_0.type === 'remote_agent' && currentSelection_0.status === 'running') {
-        if (currentSelection_0.task.isUltraplan) {
-          void stopUltraplan(currentSelection_0.id, currentSelection_0.task.sessionId, setAppState);
-        } else {
-          void killRemoteAgentTask(currentSelection_0.id);
-        }
+        void killRemoteAgentTask(currentSelection_0.id);
       }
     }
     if (e.key === 'f') {
@@ -344,8 +356,15 @@ export function BackgroundTasksDialog({
   async function killDreamTask(taskId_2: string): Promise<void> {
     await DreamTask.kill(taskId_2, setAppState);
   }
-  async function killRemoteAgentTask(taskId_3: string): Promise<void> {
-    await RemoteAgentTask.kill(taskId_3, setAppState);
+  async function killRemoteAgentTask(taskId: string): Promise<void> {
+    // A keypress can reach the previous render after the store has changed.
+    const current = getRunningRemoteTask(getAppState(), taskId);
+    if (!current || !matchesRemote(current, viewState.remote)) return;
+    if (current.isUltraplan) {
+      await stopUltraplan(taskId, current.sessionId, setAppState);
+    } else {
+      await RemoteAgentTask.kill(taskId, setAppState);
+    }
   }
 
   // Wrap onDone in useEffectEvent to get a stable reference that always calls
@@ -402,7 +421,7 @@ export function BackgroundTasksDialog({
       case 'local_agent':
         return <AsyncAgentDetailDialog agent={task_0} onDone={onDone} onKillAgent={() => void killAgentTask(task_0.id)} onBack={goBackToList} key={`agent-${task_0.id}`} />;
       case 'remote_agent':
-        return <RemoteSessionDetailDialog session={task_0} onDone={onDone} toolUseContext={toolUseContext} onBack={goBackToList} onKill={task_0.status !== 'running' ? undefined : task_0.isUltraplan ? () => void stopUltraplan(task_0.id, task_0.sessionId, setAppState) : () => void killRemoteAgentTask(task_0.id)} key={`session-${task_0.id}`} />;
+        return <RemoteSessionDetailDialog session={task_0} onDone={onDone} toolUseContext={toolUseContext} onBack={goBackToList} onKill={task_0.status === 'running' ? () => void killRemoteAgentTask(task_0.id) : undefined} key={`session-${task_0.id}-${task_0.sessionId}`} />;
       case 'in_process_teammate':
         return <InProcessTeammateDetailDialog teammate={task_0} onDone={onDone} onKill={task_0.status === 'running' ? () => void killTeammateTask(task_0.id) : undefined} onBack={goBackToList} onForeground={task_0.status === 'running' ? () => {
           enterTeammateView(task_0.id, setAppState);

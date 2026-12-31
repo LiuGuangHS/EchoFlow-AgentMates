@@ -13,7 +13,7 @@ import {
   type TaskStatus,
   type TaskType,
 } from '../../Task.js'
-import type { TaskState } from '../../tasks/types.js'
+import { isUltraplanTask, type TaskState } from '../../tasks/types.js'
 import { enqueuePendingNotification } from '../messageQueueManager.js'
 import { enqueueSdkEvent } from '../sdkEventQueue.js'
 import { getTaskOutputDelta, getTaskOutputPath } from './diskOutput.js'
@@ -212,7 +212,7 @@ export async function generateTaskAttachments(state: AppState): Promise<{
       }
     }
 
-    if (taskState.status === 'running') {
+    if (taskState.status === 'running' && !isUltraplanTask(taskState)) {
       const delta = await getTaskOutputDelta(
         taskState.id,
         taskState.outputOffset,
