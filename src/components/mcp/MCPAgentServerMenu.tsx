@@ -6,7 +6,7 @@ import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { AuthenticationCancelledError, performMCPOAuthFlow } from '../../services/mcp/auth.js';
 import { capitalize } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
-import { Select } from '../CustomSelect/index.js';
+import { type OptionWithDescription, Select } from '../CustomSelect/index.js';
 import { Byline } from '../design-system/Byline.js';
 import { Dialog } from '../design-system/Dialog.js';
 import { StatusIcon } from '../design-system/StatusIcon.js'
@@ -55,7 +55,7 @@ export function MCPAgentServerMenu({
     isActive: isAuthenticating
   });
   const handleAuthenticate = useCallback(async () => {
-    if (!agentServer.needsAuth || !agentServer.url) {
+    if (!agentServer.needsAuth || !agentServer.url || authAbortControllerRef.current) {
       return;
     }
     setIsAuthenticating(true);
@@ -65,19 +65,25 @@ export function MCPAgentServerMenu({
     try {
       // Create a temporary config for OAuth
       const tempConfig = {
-        type: agentServer.transport as 'http' | 'sse',
+        type: agentServer.transport,
         url: agentServer.url
       };
-      await performMCPOAuthFlow(agentServer.name, tempConfig, setAuthorizationUrl, controller.signal);
+      await performMCPOAuthFlow(agentServer.name, tempConfig, url => {
+        if (!controller.signal.aborted) setAuthorizationUrl(url)
+      }, controller.signal)
+      if (controller.signal.aborted) return
       onComplete?.(`Authentication successful for ${agentServer.name}. The server will connect when the agent runs.`);
     } catch (err) {
       // Don't show error if it was a cancellation
-      if (err instanceof Error && !(err instanceof AuthenticationCancelledError)) {
+      if (!controller.signal.aborted && err instanceof Error && !(err instanceof AuthenticationCancelledError)) {
         setError(err.message);
       }
     } finally {
-      setIsAuthenticating(false);
-      authAbortControllerRef.current = null;
+      if (!controller.signal.aborted) {
+        setIsAuthenticating(false)
+        setAuthorizationUrl(null)
+        authAbortControllerRef.current = null
+      }
     }
   }, [agentServer, onComplete]);
   const capitalizedServerName = capitalize(String(agentServer.name));
@@ -103,7 +109,7 @@ export function MCPAgentServerMenu({
         </Box>
       </Box>;
   }
-  const menuOptions = [];
+  const menuOptions: OptionWithDescription<'auth' | 'back'>[] = []
 
   // Only show authenticate option for HTTP/SSE servers
   if (agentServer.needsAuth) {

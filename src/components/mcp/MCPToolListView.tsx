@@ -7,11 +7,14 @@ import { useAppState } from '../../state/AppState.js';
 import type { Tool } from '../../Tool.js';
 import { plural } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
-import { Select } from '../CustomSelect/index.js';
+import { type OptionWithDescription, Select } from '../CustomSelect/index.js';
 import { Byline } from '../design-system/Byline.js';
 import { Dialog } from '../design-system/Dialog.js';
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
 import type { ServerInfo } from './types.js';
+type ToolOption = OptionWithDescription<string> & {
+  descriptionColor?: 'success' | 'error'
+}
 type Props = {
   server: ServerInfo;
   onSelectTool: (tool: Tool, index: number) => void;
@@ -54,14 +57,14 @@ export function MCPToolListView(t0: Props) {
   if ($[4] !== server.name || $[5] !== serverTools) {
     let t3;
     if ($[7] !== server.name) {
-      t3 = (tool: Tool, index: number) => {
+      t3 = (tool: Tool, index: number): ToolOption => {
         const toolName = getMcpDisplayName(tool.name, server.name);
         const fullDisplayName = tool.userFacingName ? tool.userFacingName({}) : toolName;
         const displayName = extractMcpToolDisplayName(fullDisplayName);
         const isReadOnly = tool.isReadOnly?.({}) ?? false;
         const isDestructive = tool.isDestructive?.({}) ?? false;
         const isOpenWorld = tool.isOpenWorld?.({}) ?? false;
-        const annotations = [];
+        const annotations: ('read-only' | 'destructive' | 'open-world')[] = []
         if (isReadOnly) {
           annotations.push("read-only");
         }
@@ -105,10 +108,10 @@ export function MCPToolListView(t0: Props) {
   let t7;
   if ($[11] !== onBack || $[12] !== onSelectTool || $[13] !== serverTools || $[14] !== toolOptions) {
     t7 = serverTools.length === 0 ? <Text dimColor={true}>No tools available</Text> : <Select<string> options={toolOptions} onChange={value => {
-      const index_0 = parseInt(value, 10);
-      const tool_0 = serverTools[index_0];
-      if (tool_0) {
-        onSelectTool(tool_0, index_0);
+      const index = Number(value)
+      const tool = serverTools[index]
+      if (tool && String(index) === value) {
+        onSelectTool(tool, index)
       }
     }} onCancel={onBack} />;
     $[11] = onBack;

@@ -20,7 +20,7 @@ type Props = {
   onCreateNew?: () => void;
   changes?: string[];
 };
-export function AgentsList(t0) {
+export function AgentsList(t0: Props) {
   const $ = _c(96);
   const {
     source,
@@ -30,17 +30,18 @@ export function AgentsList(t0) {
     onCreateNew,
     changes
   } = t0;
-  const [selectedAgent, setSelectedAgent] = React.useState(null);
-  const [isCreateNewSelected, setIsCreateNewSelected] = React.useState(true);
-  let t1;
-  if ($[0] !== agents) {
-    t1 = [...agents].sort(compareAgentsByName);
-    $[0] = agents;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  const sortedAgents = t1;
+  const [selection, setSelection] = React.useState<Pick<ResolvedAgent, 'agentType' | 'source'> | null>(null)
+  const sortedAgents = React.useMemo(() => [...agents].sort(compareAgentsByName), [agents])
+  const selectableAgentsInOrder = React.useMemo(() => {
+    const editable = sortedAgents.filter(agent => agent.source !== 'built-in')
+    if (source !== 'all') return editable
+    return AGENT_SOURCE_GROUPS.flatMap(group => editable.filter(agent => agent.source === group.source))
+  }, [sortedAgents, source])
+  // An agent can be reloaded or overridden while the list is open.
+  const selectedAgent = selectableAgentsInOrder.find(agent =>
+    agent.agentType === selection?.agentType && agent.source === selection?.source
+  ) ?? (onCreateNew ? null : selectableAgentsInOrder[0] ?? null)
+  const isCreateNewSelected = !!onCreateNew && selectedAgent === null
   const getOverrideInfo = _temp;
   let t2;
   if ($[2] !== isCreateNewSelected) {
@@ -53,7 +54,7 @@ export function AgentsList(t0) {
   const renderCreateNewOption = t2;
   let t3;
   if ($[4] !== isCreateNewSelected || $[5] !== selectedAgent?.agentType || $[6] !== selectedAgent?.source) {
-    t3 = agent_0 => {
+    t3 = (agent_0: ResolvedAgent) => {
       const isBuiltIn = agent_0.source === "built-in";
       const isSelected = !isBuiltIn && !isCreateNewSelected && selectedAgent?.agentType === agent_0.agentType && selectedAgent?.source === agent_0.source;
       const {
@@ -73,94 +74,29 @@ export function AgentsList(t0) {
     t3 = $[7];
   }
   const renderAgent = t3;
-  let t4;
-  if ($[8] !== sortedAgents || $[9] !== source) {
-    bb0: {
-      const nonBuiltIn = sortedAgents.filter(_temp2);
-      if (source === "all") {
-        t4 = AGENT_SOURCE_GROUPS.filter(_temp3).flatMap(t5 => {
-          const {
-            source: groupSource
-          } = t5;
-          return nonBuiltIn.filter(a_0 => a_0.source === groupSource);
-        });
-        break bb0;
-      }
-      t4 = nonBuiltIn;
-    }
-    $[8] = sortedAgents;
-    $[9] = source;
-    $[10] = t4;
-  } else {
-    t4 = $[10];
-  }
-  const selectableAgentsInOrder = t4;
-  let t5;
-  let t6;
-  if ($[11] !== isCreateNewSelected || $[12] !== onCreateNew || $[13] !== selectableAgentsInOrder || $[14] !== selectedAgent) {
-    t5 = () => {
-      if (!selectedAgent && !isCreateNewSelected && selectableAgentsInOrder.length > 0) {
-        if (onCreateNew) {
-          setIsCreateNewSelected(true);
-        } else {
-          setSelectedAgent(selectableAgentsInOrder[0] || null);
-        }
-      }
-    };
-    t6 = [selectableAgentsInOrder, selectedAgent, isCreateNewSelected, onCreateNew];
-    $[11] = isCreateNewSelected;
-    $[12] = onCreateNew;
-    $[13] = selectableAgentsInOrder;
-    $[14] = selectedAgent;
-    $[15] = t5;
-    $[16] = t6;
-  } else {
-    t5 = $[15];
-    t6 = $[16];
-  }
-  React.useEffect(t5, t6);
   let t7;
   if ($[17] !== isCreateNewSelected || $[18] !== onCreateNew || $[19] !== onSelect || $[20] !== selectableAgentsInOrder || $[21] !== selectedAgent) {
-    t7 = e => {
+    t7 = (e: KeyboardEvent) => {
       if (e.key === "return") {
         e.preventDefault();
-        if (isCreateNewSelected && onCreateNew) {
-          onCreateNew();
-        } else {
-          if (selectedAgent) {
-            onSelect(selectedAgent);
-          }
-        }
+        if (selectedAgent) onSelect(selectedAgent)
+        else onCreateNew?.()
         return;
       }
       if (e.key !== "up" && e.key !== "down") {
         return;
       }
       e.preventDefault();
-      const hasCreateOption = !!onCreateNew;
-      const totalItems = selectableAgentsInOrder.length + (hasCreateOption ? 1 : 0);
+      const offset = onCreateNew ? 1 : 0
+      const totalItems = selectableAgentsInOrder.length + offset
       if (totalItems === 0) {
         return;
       }
-      let currentPosition = 0;
-      if (!isCreateNewSelected && selectedAgent) {
-        const agentIndex = selectableAgentsInOrder.findIndex(a_1 => a_1.agentType === selectedAgent.agentType && a_1.source === selectedAgent.source);
-        if (agentIndex >= 0) {
-          currentPosition = hasCreateOption ? agentIndex + 1 : agentIndex;
-        }
-      }
-      const newPosition = e.key === "up" ? currentPosition === 0 ? totalItems - 1 : currentPosition - 1 : currentPosition === totalItems - 1 ? 0 : currentPosition + 1;
-      if (hasCreateOption && newPosition === 0) {
-        setIsCreateNewSelected(true);
-        setSelectedAgent(null);
-      } else {
-        const agentIndex_0 = hasCreateOption ? newPosition - 1 : newPosition;
-        const newAgent = selectableAgentsInOrder[agentIndex_0];
-        if (newAgent) {
-          setIsCreateNewSelected(false);
-          setSelectedAgent(newAgent);
-        }
-      }
+      const currentPosition = selectedAgent ? selectableAgentsInOrder.indexOf(selectedAgent) + offset : 0
+      const direction = e.key === 'up' ? -1 : 1
+      const nextPosition = (currentPosition + direction + totalItems) % totalItems
+      const next = selectableAgentsInOrder[nextPosition - offset]
+      setSelection(next ? { agentType: next.agentType, source: next.source } : null)
     };
     $[17] = isCreateNewSelected;
     $[18] = onCreateNew;
@@ -426,13 +362,7 @@ function _temp5(a_3) {
 function _temp4(a_2) {
   return a_2.source === "built-in";
 }
-function _temp3(g) {
-  return g.source !== "built-in";
-}
-function _temp2(a) {
-  return a.source !== "built-in";
-}
-function _temp(agent) {
+function _temp(agent: ResolvedAgent) {
   return {
     isOverridden: !!agent.overriddenBy,
     overriddenBy: agent.overriddenBy || null

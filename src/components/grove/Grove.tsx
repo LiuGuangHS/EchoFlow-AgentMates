@@ -3,11 +3,12 @@ import React, { useEffect, useState } from 'react';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
 import { Box, Link, Text, useInput } from '../../ink.js';
 import { type AccountSettings, calculateShouldShowGrove, type GroveConfig, getGroveNoticeConfig, getGroveSettings, markGroveNoticeViewed, updateGroveSettings } from '../../services/api/grove.js';
-import { Select } from '../CustomSelect/index.js';
+import { type OptionWithDescription, Select } from '../CustomSelect/index.js';
 import { Byline } from '../design-system/Byline.js';
 import { Dialog } from '../design-system/Dialog.js';
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
 export type GroveDecision = 'accept_opt_in' | 'accept_opt_out' | 'defer' | 'escape' | 'skip_rendering';
+type GroveChoice = Exclude<GroveDecision, 'escape' | 'skip_rendering'>
 type Props = {
   showIfAlreadyViewed: boolean;
   location: 'settings' | 'policy_update_modal' | 'onboarding';
@@ -141,21 +142,23 @@ function PostGracePeriodContentBody() {
   }
   return t6;
 }
-export function GroveDialog(t0) {
+export function GroveDialog(t0: Props) {
   const $ = _c(34);
   const {
     showIfAlreadyViewed,
     location,
     onDone
   } = t0;
-  const [shouldShowDialog, setShouldShowDialog] = useState(null);
-  const [groveConfig, setGroveConfig] = useState(null);
+  const [shouldShowDialog, setShouldShowDialog] = useState<boolean | null>(null);
+  const [groveConfig, setGroveConfig] = useState<GroveConfig | null>(null);
   let t1;
   let t2;
   if ($[0] !== location || $[1] !== onDone || $[2] !== showIfAlreadyViewed) {
     t1 = () => {
+      let active = true
       const checkGroveSettings = async function checkGroveSettings() {
         const [settingsResult, configResult] = await Promise.all([getGroveSettings(), getGroveNoticeConfig()]);
+        if (!active) return
         const config = configResult.success ? configResult.data : null;
         setGroveConfig(config);
         const shouldShow = calculateShouldShowGrove(settingsResult, configResult, showIfAlreadyViewed);
@@ -170,7 +173,10 @@ export function GroveDialog(t0) {
           dismissable: config?.notice_is_grace_period as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
         });
       };
-      checkGroveSettings();
+      void checkGroveSettings()
+      return () => {
+        active = false
+      }
     };
     t2 = [showIfAlreadyViewed, location, onDone];
     $[0] = location;
@@ -191,7 +197,7 @@ export function GroveDialog(t0) {
   }
   let t3;
   if ($[5] !== groveConfig?.notice_is_grace_period || $[6] !== onDone) {
-    t3 = async function onChange(value) {
+    t3 = async function onChange(value: Exclude<GroveDecision, 'skip_rendering'>) {
       bb21: switch (value) {
         case "accept_opt_in":
           {
@@ -233,8 +239,8 @@ export function GroveDialog(t0) {
   }
   const onChange = t3;
   let t4;
-  if ($[8] !== groveConfig?.domain_excluded) {
-    t4 = groveConfig?.domain_excluded ? [{
+  if ($[8] !== groveConfig) {
+    const options: OptionWithDescription<GroveChoice>[] = groveConfig?.domain_excluded ? [{
       label: "Accept terms \xB7 Help improve Claude: OFF (for emails with your domain)",
       value: "accept_opt_out"
     }] : [{
@@ -244,12 +250,16 @@ export function GroveDialog(t0) {
       label: "Accept terms \xB7 Help improve Claude: OFF",
       value: "accept_opt_out"
     }];
-    $[8] = groveConfig?.domain_excluded;
+    if (groveConfig?.notice_is_grace_period) {
+      options.push({ label: 'Not now', value: 'defer' })
+    }
+    t4 = options
+    $[8] = groveConfig;
     $[9] = t4;
   } else {
     t4 = $[9];
   }
-  const acceptOptions = t4;
+  const choices = t4;
   let t5;
   if ($[10] !== groveConfig?.notice_is_grace_period || $[11] !== onChange) {
     t5 = function handleCancel() {
@@ -296,40 +306,12 @@ export function GroveDialog(t0) {
   } else {
     t9 = $[18];
   }
-  let t10;
-  if ($[19] !== groveConfig?.notice_is_grace_period) {
-    t10 = groveConfig?.notice_is_grace_period ? [{
-      label: "Not now",
-      value: "defer"
-    }] : [];
-    $[19] = groveConfig?.notice_is_grace_period;
-    $[20] = t10;
-  } else {
-    t10 = $[20];
-  }
-  let t11;
-  if ($[21] !== acceptOptions || $[22] !== t10) {
-    t11 = [...acceptOptions, ...t10];
-    $[21] = acceptOptions;
-    $[22] = t10;
-    $[23] = t11;
-  } else {
-    t11 = $[23];
-  }
-  let t12;
-  if ($[24] !== onChange) {
-    t12 = value_0 => onChange(value_0 as 'accept_opt_in' | 'accept_opt_out' | 'defer');
-    $[24] = onChange;
-    $[25] = t12;
-  } else {
-    t12 = $[25];
-  }
   let t13;
-  if ($[26] !== handleCancel || $[27] !== t11 || $[28] !== t12) {
-    t13 = <Box flexDirection="column" gap={1}>{t9}<Select options={t11} onChange={t12} onCancel={handleCancel} /></Box>;
+  if ($[26] !== handleCancel || $[27] !== choices || $[28] !== onChange) {
+    t13 = <Box flexDirection="column" gap={1}>{t9}<Select<GroveChoice> options={choices} onChange={onChange} onCancel={handleCancel} /></Box>;
     $[26] = handleCancel;
-    $[27] = t11;
-    $[28] = t12;
+    $[27] = choices;
+    $[28] = onChange;
     $[29] = t13;
   } else {
     t13 = $[29];
@@ -354,7 +336,7 @@ type PrivacySettingsDialogProps = {
   domainExcluded?: boolean;
   onDone(): void;
 };
-export function PrivacySettingsDialog(t0) {
+export function PrivacySettingsDialog(t0: PrivacySettingsDialogProps) {
   const $ = _c(17);
   const {
     settings,

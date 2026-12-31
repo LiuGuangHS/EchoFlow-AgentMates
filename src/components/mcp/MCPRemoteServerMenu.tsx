@@ -20,7 +20,7 @@ import { errorMessage } from '../../utils/errors.js';
 import { logMCPDebug } from '../../utils/log.js';
 import { capitalize } from '../../utils/stringUtils.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
-import { Select } from '../CustomSelect/index.js';
+import { type OptionWithDescription, Select } from '../CustomSelect/index.js';
 import { Byline } from '../design-system/Byline.js';
 import { StatusIcon } from '../design-system/StatusIcon.js'
 import { KeyboardShortcutHint } from '../design-system/KeyboardShortcutHint.js';
@@ -30,6 +30,16 @@ import { MCPConnectionStatus } from './MCPConnectionStatus.js'
 import { CapabilitiesSection } from './CapabilitiesSection.js';
 import type { ClaudeAIServerInfo, HTTPServerInfo, SSEServerInfo } from './types.js';
 import { handleReconnectError, handleReconnectResult } from './utils/reconnectHelpers.js';
+type MenuAction =
+  | 'toggle-enabled'
+  | 'tools'
+  | 'claudeai-clear-auth'
+  | 'claudeai-auth'
+  | 'reauth'
+  | 'clear-auth'
+  | 'auth'
+  | 'reconnectMcpServer'
+  | 'back'
 type Props = {
   server: SSEServerInfo | HTTPServerInfo | ClaudeAIServerInfo;
   serverToolsCount: number;
@@ -147,12 +157,19 @@ export function MCPRemoteServerMenu({
     setClaudeAIClearAuthBrowserOpened(false);
   }, [server.name, server.config, server.scope, setAppState, onComplete]);
 
-  // Escape to cancel authentication flow
-  useKeybinding('confirm:no', () => {
-    authAbortControllerRef.current?.abort();
+  const resetAuthentication = React.useCallback(() => {
     authAbortControllerRef.current = null;
     setIsAuthenticating(false);
     setAuthorizationUrl(null);
+    setManualCallbackSubmit(null)
+    setCallbackUrlInput('')
+    setCallbackUrlCursorOffset(0)
+  }, [])
+
+  // Escape to cancel authentication flow
+  useKeybinding('confirm:no', () => {
+    authAbortControllerRef.current?.abort();
+    resetAuthentication()
   }, {
     context: 'Confirmation',
     isActive: isAuthenticating
@@ -255,7 +272,7 @@ export function MCPRemoteServerMenu({
     }
   }, [server.client.type, server.config.type, server.name, toggleMcpServer, onCancel, onComplete]);
   const handleAuthenticate = React.useCallback(async () => {
-    if (server.config.type === 'claudeai-proxy') return;
+    if (server.config.type === 'claudeai-proxy' || authAbortControllerRef.current) return
     setIsAuthenticating(true);
     setError(null);
     const controller = new AbortController();
@@ -267,17 +284,22 @@ export function MCPRemoteServerMenu({
         await revokeServerTokens(server.name, server.config, {
           preserveStepUpState: true
         });
+        if (controller.signal.aborted) return
       }
       if (server.config) {
-        await performMCPOAuthFlow(server.name, server.config, setAuthorizationUrl, controller.signal, {
+        await performMCPOAuthFlow(server.name, server.config, url => {
+          if (!controller.signal.aborted) setAuthorizationUrl(url)
+        }, controller.signal, {
           onWaitingForCallback: submit => {
-            setManualCallbackSubmit(() => submit);
+            if (!controller.signal.aborted) setManualCallbackSubmit(() => submit)
           }
         });
+        if (controller.signal.aborted) return
         logEvent('tengu_mcp_auth_config_authenticate', {
           wasAuthenticated: server.isAuthenticated
         });
         const result_0 = await reconnectMcpServer(server.name);
+        if (controller.signal.aborted) return
         if (result_0.client.type === 'connected') {
           const message = isEffectivelyAuthenticated ? `Authentication successful. Reconnected to ${server.name}.` : `Authentication successful. Connected to ${server.name}.`;
           onComplete?.(message);
@@ -291,16 +313,13 @@ export function MCPRemoteServerMenu({
       }
     } catch (err_1) {
       // Don't show error if it was a cancellation
-      if (err_1 instanceof Error && !(err_1 instanceof AuthenticationCancelledError)) {
+      if (!controller.signal.aborted && err_1 instanceof Error && !(err_1 instanceof AuthenticationCancelledError)) {
         setError(err_1.message);
       }
     } finally {
-      setIsAuthenticating(false);
-      authAbortControllerRef.current = null;
-      setManualCallbackSubmit(null);
-      setCallbackUrlInput('');
+      if (!controller.signal.aborted) resetAuthentication()
     }
-  }, [server.isAuthenticated, server.config, server.name, onComplete, reconnectMcpServer, isEffectivelyAuthenticated]);
+  }, [server.isAuthenticated, server.config, server.name, onComplete, reconnectMcpServer, isEffectivelyAuthenticated, resetAuthentication]);
   const handleClearAuth = async () => {
     if (server.config.type === 'claudeai-proxy') return;
     if (server.config) {
@@ -472,7 +491,7 @@ export function MCPRemoteServerMenu({
         <Text dimColor>This may take a few moments.</Text>
       </Box>;
   }
-  const menuOptions = [];
+  const menuOptions: OptionWithDescription<MenuAction>[] = []
 
   // If server is disabled, show Enable first as the primary action
   if (server.client.type === 'disabled') {

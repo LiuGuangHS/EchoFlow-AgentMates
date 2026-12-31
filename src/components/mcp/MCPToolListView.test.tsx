@@ -107,3 +107,16 @@ test('a pending server hides cached tools and offers no selection', () => {
   expect(scanPositions(screen, 'No tools available')).toHaveLength(1)
   expect(menu).toBeUndefined()
 })
+
+test('only a complete current option value selects a tool, including tools with mixed annotations', () => {
+  const combined = { ...lookup, isDestructive: () => true, isOpenWorld: () => true }
+  const { screen, menu, onSelectTool } = renderList([combined])
+  expect(menu?.options[0]).toEqual({
+    label: 'Lookup', value: '0', description: 'read-only, destructive, open-world', descriptionColor: 'error',
+  })
+  expect(scanPositions(screen, 'read-only, destructive, open-world')).toHaveLength(1)
+  for (const value of ['', '0extra', '0.5', '-0', '00', ' 0']) menu?.onChange?.(value)
+  expect(onSelectTool).not.toHaveBeenCalled()
+  menu?.onChange?.('0')
+  expect(onSelectTool.mock.calls).toEqual([[combined, 0]])
+})

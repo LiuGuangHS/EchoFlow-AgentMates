@@ -4,7 +4,9 @@ import React, { useEffect, useState } from 'react';
 import type { CommandResultDisplay } from '../../commands.js';
 import { Box, color, Text, useTheme } from '../../ink.js';
 import { useMcpReconnect } from '../../services/mcp/MCPConnectionManager.js';
+import type { MCPServerConnection } from '../../services/mcp/types.js'
 import { useAppStateStore } from '../../state/AppState.js';
+import { errorMessage } from '../../utils/errors.js'
 import { Spinner } from '../Spinner.js';
 type Props = {
   serverName: string;
@@ -12,7 +14,7 @@ type Props = {
     display?: CommandResultDisplay;
   }) => void;
 };
-export function MCPReconnect(t0) {
+export function MCPReconnect(t0: Props) {
   const $ = _c(25);
   const {
     serverName,
@@ -22,67 +24,56 @@ export function MCPReconnect(t0) {
   const store = useAppStateStore();
   const reconnectMcpServer = useMcpReconnect();
   const [isReconnecting, setIsReconnecting] = useState(true);
-  const [error, setError] = useState(null);
-  let t1;
-  let t2;
-  if ($[0] !== onComplete || $[1] !== reconnectMcpServer || $[2] !== serverName || $[3] !== store) {
-    t1 = () => {
-      const attemptReconnect = async function attemptReconnect() {
-        ;
-        try {
-          const server = store.getState().mcp.clients.find(c => c.name === serverName);
-          if (!server) {
-            setError(`MCP server "${serverName}" not found`);
-            setIsReconnecting(false);
-            onComplete(`MCP server "${serverName}" not found`);
-            return;
-          }
-          const result = await reconnectMcpServer(serverName);
-          bb43: switch (result.client.type) {
-            case "connected":
-              {
-                setIsReconnecting(false);
-                onComplete(`Successfully reconnected to ${serverName}`);
-                break bb43;
-              }
-            case "needs-auth":
-              {
-                setError(`${serverName} requires authentication`);
-                setIsReconnecting(false);
-                onComplete(`${serverName} requires authentication. Use /mcp to authenticate.`);
-                break bb43;
-              }
-            case "pending":
-            case "failed":
-            case "disabled":
-              {
-                setError(`Failed to reconnect to ${serverName}`);
-                setIsReconnecting(false);
-                onComplete(`Failed to reconnect to ${serverName}`);
-              }
-          }
-        } catch (t3) {
-          const err = t3;
-          const errorMessage = err instanceof Error ? err.message : String(err);
-          setError(errorMessage);
-          setIsReconnecting(false);
-          onComplete(`Error: ${errorMessage}`);
-        }
-      };
-      attemptReconnect();
-    };
-    t2 = [serverName, reconnectMcpServer, store, onComplete];
-    $[0] = onComplete;
-    $[1] = reconnectMcpServer;
-    $[2] = serverName;
-    $[3] = store;
-    $[4] = t1;
-    $[5] = t2;
-  } else {
-    t1 = $[4];
-    t2 = $[5];
-  }
-  useEffect(t1, t2);
+  const [error, setError] = useState<string | null>(null)
+  const complete = React.useEffectEvent(onComplete)
+
+  useEffect(() => {
+    let active = true
+    setError(null)
+    setIsReconnecting(true)
+
+    function fail(reason: string, message = reason) {
+      if (!active) return
+      setError(reason)
+      setIsReconnecting(false)
+      complete(message)
+    }
+
+    async function attemptReconnect() {
+      if (!store.getState().mcp.clients.some(client => client.name === serverName)) {
+        fail(`MCP server "${serverName}" not found`)
+        return
+      }
+      let status: MCPServerConnection['type']
+      try {
+        const { client } = await reconnectMcpServer(serverName)
+        status = client.type
+      } catch (err) {
+        const reason = errorMessage(err) || `Failed to reconnect to ${serverName}`
+        fail(reason, `Error: ${reason}`)
+        return
+      }
+      if (!active) return
+      switch (status) {
+        case 'connected':
+          setIsReconnecting(false)
+          complete(`Successfully reconnected to ${serverName}`)
+          break
+        case 'needs-auth':
+          fail(`${serverName} requires authentication`, `${serverName} requires authentication. Use /mcp to authenticate.`)
+          break
+        case 'pending':
+        case 'failed':
+        case 'disabled':
+          fail(`Failed to reconnect to ${serverName}`)
+      }
+    }
+
+    void attemptReconnect()
+    return () => {
+      active = false
+    }
+  }, [serverName, reconnectMcpServer, store])
   if (isReconnecting) {
     let t3;
     if ($[6] !== serverName) {
@@ -109,7 +100,7 @@ export function MCPReconnect(t0) {
     }
     return t5;
   }
-  if (error) {
+  if (error !== null) {
     let t3;
     if ($[11] !== theme) {
       t3 = color("error", theme)(figures.cross);
