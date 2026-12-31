@@ -7,7 +7,9 @@ import { Icon, useColors, type IconName } from '../kit'
 import { Logo } from '../Logo'
 import { Text } from '../Text'
 import { dark, type } from '../palette'
-import { connectionCopy } from './connectionErrors'
+import { brandCopy } from '../brandCopy'
+import { connectionMessage, type ConnectionIssue } from './connectionErrors'
+import { connectLabels } from './connectLabels'
 import { ScanLine } from './motion'
 import { simulatedPhoneChrome } from '../webChrome'
 import { PRODUCT_NAME } from '../../config/productIdentity.generated'
@@ -21,6 +23,7 @@ const frameSize = 240
  * 只识别二维码；扫到的内容交给 onScanned，同一内容被拒后不会反复触发。
  */
 export function Scanner({
+  locale,
   active,
   firstRun,
   notice,
@@ -30,27 +33,31 @@ export function Scanner({
   onPaste,
   onManual,
 }: {
+  locale?: string
   /** 页面在前台且没有打开手动面板 / 批准页时才开相机。 */
   active: boolean
   /** 还没有任何电脑：左上角显示品牌，而不是关闭按钮。 */
   firstRun: boolean
   /** 粘贴、二维码内容或闪光灯的提示，只在这一处显示。 */
   notice: string
-  onNotice(text: string): void
+  onNotice(issue: ConnectionIssue): void
   onClose(): void
   onScanned(data: string): void
   onPaste(): void
   onManual(): void
 }) {
   const colors = useColors()
+  const copy = connectLabels(locale)
+  const brand = brandCopy(locale)
   const insets = useSafeAreaInsets()
   // iOS card-style modals report no top inset; keep the header off the card edge.
   const top = simulatedPhoneChrome ? 47 : Math.max(insets.top, 12)
-  const [permission, requestPermission] = useCameraPermissions()
-  const [cameraError, setCameraError] = useState('')
+  const [permission, requestPermission, getPermission] = useCameraPermissions()
+  const [cameraError, setCameraError] = useState<'' | 'permission' | 'settings' | 'camera' | 'cameraCheck'>('')
   const [torch, setTorch] = useState(false)
   const [selectingPhoto, setSelectingPhoto] = useState(false)
   const scanSession = useRef({ active, disposed: false, revision: 0, pending: 0 })
+  const settingsRevision = useRef<number | null>(null)
   const handled = useRef<string | null>(null)
   const cameraOn = active && !selectingPhoto && Boolean(permission?.granted) && !cameraError
 
@@ -67,7 +74,12 @@ export function Scanner({
     session.active = active
     if (active) void recoverPhoto()
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && session.active) void recoverPhoto()
+      if (state !== 'active' || !session.active) return
+      if (settingsRevision.current === session.revision) {
+        settingsRevision.current = null
+        void checkCamera()
+      }
+      void recoverPhoto()
     })
     return () => {
       subscription.remove()
@@ -95,7 +107,7 @@ export function Scanner({
       })
       if (current()) await readPhoto(result, current)
     } catch {
-      if (current()) onNotice('无法识别这张图片，请重选二维码截图或粘贴配对链接。')
+      if (current()) onNotice('photoFailed')
     } finally {
       if (!session.disposed && session.pending === request) {
         session.pending = 0
@@ -110,9 +122,9 @@ export function Scanner({
     if (!current()) return
     const values = [...new Set(codes.map((code) => code.data).filter(Boolean))]
     if (values.length === 0) {
-      onNotice('图片中没有识别到二维码，请选择清晰的二维码截图。')
+      onNotice('noCode')
     } else if (values.length > 1) {
-      onNotice('图片中有多个二维码，请裁剪后只保留电脑的连接二维码。')
+      onNotice('multipleCodes')
     } else {
       // Reuse the camera/paste parser and confirmation form. Importing a QR
       // never makes a network request or saves credentials by itself.
@@ -134,7 +146,7 @@ export function Scanner({
         session.revision++
         session.pending = 0
         setSelectingPhoto(false)
-        onNotice('无法识别这张图片，请重选二维码截图或粘贴配对链接。')
+        onNotice('photoFailed')
       }
       return
     }
@@ -149,7 +161,7 @@ export function Scanner({
       if ('code' in result) throw new Error('Image picker failed')
       await readPhoto(result, recoveredCurrent)
     } catch {
-      if (recoveredCurrent()) onNotice('无法识别这张图片，请重选二维码截图或粘贴配对链接。')
+      if (recoveredCurrent()) onNotice('photoFailed')
     } finally {
       if (!session.disposed && session.pending === request) {
         session.pending = 0
@@ -166,16 +178,23 @@ export function Scanner({
     next()
   }
 
-  async function allowCamera(settings: boolean) {
+  // The permission hook reads on mount. Returning from Settings keeps this
+  // screen mounted, so read the new status without requesting access again.
+  const checkCamera = useEffectEvent(() => cameraAccess('cameraCheck'))
+
+  async function cameraAccess(action: 'settings' | 'permission' | 'cameraCheck') {
     const session = scanSession.current
     const revision = session.revision
     try {
-      if (settings) await Linking.openSettings()
+      if (action === 'settings') {
+        settingsRevision.current = revision
+        await Linking.openSettings()
+      } else if (action === 'cameraCheck') await getPermission()
       else await requestPermission()
     } catch {
       if (!session.active || session.disposed || session.revision !== revision) return
-      const copy = connectionCopy()
-      setCameraError(settings ? copy.settings : copy.permission)
+      settingsRevision.current = null
+      setCameraError(action)
     }
   }
 
@@ -191,23 +210,29 @@ export function Scanner({
             textAlign: 'center',
           }}
         >
-          {cameraError}
+          {connectionMessage(cameraError, locale)}
         </Text>
         <PillButton
-          title="重试相机"
+          title={copy.retry}
           onPress={() => {
             handled.current = null
             setCameraError('')
+            if (cameraError === 'cameraCheck') void cameraAccess('cameraCheck')
           }}
         />
       </View>
     )
   else if (permission && !permission.granted)
     frame = (
-      <PillButton
-        title={permission.canAskAgain === false ? '在系统设置中开启相机' : '允许使用相机'}
-        onPress={() => void allowCamera(permission.canAskAgain === false)}
-      />
+      <View style={{ alignItems: 'center', gap: 16, paddingHorizontal: 8 }}>
+        {(permission.status === 'denied' || permission.canAskAgain === false) && (
+          <Text style={{ ...type.sub, color: '#FFFFFF', textAlign: 'center' }}>{copy.denied}</Text>
+        )}
+        <PillButton
+          title={permission.canAskAgain === false ? copy.settings : copy.allow}
+          onPress={() => void cameraAccess(permission.canAskAgain === false ? 'settings' : 'permission')}
+        />
+      </View>
     )
 
   return (
@@ -225,7 +250,7 @@ export function Scanner({
             const session = scanSession.current
             if (!session.active || session.disposed || session.pending) return
             setTorch(false)
-            setCameraError(connectionCopy().camera)
+            setCameraError('camera')
           }}
           onBarcodeScanned={({ data }) => {
             const session = scanSession.current
@@ -261,23 +286,24 @@ export function Scanner({
               </Text>
             </View>
           ) : (
-            <GlassButton icon="x" label="关闭扫码" onPress={leave(onClose)} />
+            <GlassButton icon="x" label={copy.closeScan} onPress={leave(onClose)} />
           )}
           <GlassButton
             icon="flashlight"
-            label={torch ? '关闭闪光灯' : '打开闪光灯'}
+            label={torch ? copy.torchOff : copy.torchOn}
             selected={torch && cameraOn}
             onPress={() => {
               if (cameraOn) setTorch((value) => !value)
-              else onNotice('开启相机后才可以使用闪光灯。')
+              else onNotice('torch')
             }}
           />
         </View>
         <View style={{ flex: 74, minHeight: 12 }} />
         <View
           style={{
-            width: frameSize,
-            height: frameSize,
+            width: '100%',
+            maxWidth: frameSize,
+            minHeight: frameSize,
             alignSelf: 'center',
             alignItems: 'center',
             justifyContent: 'center',
@@ -305,7 +331,7 @@ export function Scanner({
               textAlign: 'center',
             }}
           >
-            扫一下电脑上的二维码
+            {copy.scan}
           </Text>
           <Text
             style={{
@@ -314,7 +340,7 @@ export function Scanner({
               textAlign: 'center',
             }}
           >
-            {`在电脑上打开${firstRun ? '桌面应用' : ' ' + PRODUCT_NAME}，进入\n「设置 → 手机连接」，选择局域网或 Cloudflare 外出连接`}
+            {copy.instructions(firstRun, brand.settings)}
           </Text>
           {notice ? (
             <View
@@ -348,14 +374,14 @@ export function Scanner({
         >
           <CardRow
             icon="image"
-            title={selectingPhoto ? '正在识别图片…' : '从相册选择二维码'}
+            title={selectingPhoto ? copy.reading : copy.pick}
             disabled={selectingPhoto}
             onPress={() => void selectPhoto()}
           />
           <View style={{ height: 1, backgroundColor: colors.hair, marginLeft: 44 }} />
-          <CardRow icon="link" title="粘贴配对链接" onPress={leave(onPaste)} />
+          <CardRow icon="link" title={copy.pasteLink} onPress={leave(onPaste)} />
           <View style={{ height: 1, backgroundColor: colors.hair, marginLeft: 44 }} />
-          <CardRow icon="pencil" title="手动输入地址" chevron onPress={leave(onManual)} />
+          <CardRow icon="pencil" title={brand.manual} chevron onPress={leave(onManual)} />
           <Text
             style={{
               paddingTop: 6,
@@ -365,7 +391,7 @@ export function Scanner({
               color: colors.ink3,
             }}
           >
-            只连接你自己的电脑，无需提供模型的 API Key。
+            {copy.privacy}
           </Text>
         </View>
       </ScrollView>
@@ -436,7 +462,9 @@ function PillButton({ title, onPress }: { title: string; onPress(): void }) {
       accessibilityRole="button"
       onPress={onPress}
       style={({ pressed }) => ({
-        height: 44,
+        minHeight: 44,
+        maxWidth: '100%',
+        paddingVertical: 10,
         paddingHorizontal: 20,
         borderRadius: 22,
         backgroundColor: '#FFFFFF',
@@ -445,7 +473,7 @@ function PillButton({ title, onPress }: { title: string; onPress(): void }) {
         opacity: pressed ? 0.7 : 1,
       })}
     >
-      <Text style={{ fontSize: 15, fontWeight: '600', color: scannerBackground }}>{title}</Text>
+      <Text style={{ fontSize: 15, fontWeight: '600', color: scannerBackground, textAlign: 'center' }}>{title}</Text>
     </Pressable>
   )
 }
@@ -471,7 +499,8 @@ function CardRow({
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => ({
-        height: 52,
+        minHeight: 52,
+        paddingVertical: 10,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 12,

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { expect, test } from 'bun:test'
+import { phoneScreen } from '../test/phoneScreen'
 
 test('scanner connection form retains native parent boundaries as fields and keyboard change', () => {
   // Isolate native-module substitutes from the other Bun suites. Render the real
@@ -14,6 +15,7 @@ test('scanner connection form retains native parent boundaries as fields and key
     import { writeFileSync } from 'node:fs'
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
+    Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale: 'zh-CN' })
     let keyboard = false
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
       View: 'View', Pressable: 'Pressable', useWindowDimensions: () => ({ height: 844 }),
@@ -78,4 +80,67 @@ test('scanner connection form retains native parent boundaries as fields and key
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('手输面板五语覆盖两种连接、未加密提醒、已有凭据和粘贴令牌的读屏标签', () => {
+  phoneScreen(`
+    let locale = 'zh-CN'
+    Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
+    const dimensions = { width: 360, height: 640, fontScale: 1 }
+    mock.module('react-native', () => ({ View: 'View', useWindowDimensions: () => dimensions }))
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 16 }) }))
+    mock.module('./src/ui/connect/motion', () => ({ useKeyboardShown: () => false }))
+    mock.module('./src/ui/kit', () => ({
+      Button: 'Button', FieldRow: 'FieldRow', Footnote: 'Footnote', Group: 'Group',
+      IconButton: 'IconButton', TextButton: 'TextButton', InlineError: 'InlineError', Segmented: 'Segmented',
+      Separator: 'Separator', Sheet: 'Sheet', Spinner: 'Spinner', useColors: () => ({}),
+    }))
+    const { ManualSheet } = require('./src/ui/connect/ManualSheet')
+    const lan = 'http://192.0.2.1:3456'
+    const paste = () => {}
+    const sheet = options => ManualSheet({
+      visible: true, mode: 'lan', address: lan, onPasteToken: paste, ...options,
+    }).props
+    for (const [language, title, computer, placeholder, token, pasteLabel, warning, embedded, approval] of [
+      ['zh-CN', '手动连接', '我的电脑', '必填', '访问令牌', '粘贴访问令牌', '未加密', '已包含', '请求电脑授权'],
+      ['zh-TW', '手動連線', '我的電腦', '必填', '存取權杖', '貼上存取權杖', '未加密', '已包含', '要求授權'],
+      ['en-US', 'Connect manually', 'My computer', 'Required', 'Token', 'Paste access token', 'unencrypted', 'already contains', 'Request approval'],
+      ['ja-JP', '手動接続', 'マイコンピュータ', '必須', 'トークン', 'アクセストークンを貼り付け', '暗号化されません', '含まれ', '承認を依頼'],
+      ['ko-KR', '수동 연결', '내 컴퓨터', '필수', '토큰', '액세스 토큰 붙여넣기', '암호화되지', '포함', '승인 요청'],
+    ]) {
+      locale = language
+      const manual = sheet()
+      assert.equal(manual.left.props.children, title)
+      assert.equal(find(manual.children, 'FieldRow').props.placeholder, computer)
+      const field = find(manual.children, 'FieldRow', token).props
+      assert.equal(field.placeholder, placeholder)
+      assert.equal(field.secureTextEntry, true)
+      assert.equal(field.trailing.props.accessibilityLabel, pasteLabel)
+      assert.equal(field.trailing.props.onPress, paste)
+      assert.ok(find(manual.children, 'Footnote').props.children.includes(warning), language)
+      const linked = sheet({ address: lan + '/?h5Token=fake-token' })
+      assert.equal(find(linked.children, 'FieldRow', token), undefined)
+      const note = find(linked.children, 'Footnote').props.children
+      assert.ok(note.includes(embedded) && note.includes(warning), language)
+      assert.ok(!note.includes('fake-token'))
+      const remote = sheet({ mode: 'remote', error: 'error' })
+      assert.equal(find(remote.footer, 'Button').props.title, approval)
+      const instruction = find(remote.children, 'Footnote').props.children
+      assert.match(instruction, /Cloudflare/)
+      assert.doesNotMatch(instruction, /HTTP|fake-token/)
+      if (language !== 'zh-CN') {
+        assert.doesNotMatch(JSON.stringify([manual, remote, sheet({ busy: true })]), /同一个局域网|手动连接|取消连接|访问令牌|重新扫码|公网|连接方式|我的电脑|远程连接/)
+      }
+    }
+    dimensions.fontScale = 2
+    for (const [language, lanLabel, remoteLabel] of [
+      ['zh-CN', '局域网', '远程'], ['zh-Hant-HK', '區域網路', '遠端'], ['en-GB', 'LAN', 'Remote'],
+      ['ja-JP', 'LAN', 'リモート'], ['ko-KR', 'LAN', '원격'],
+    ]) {
+      locale = language
+      const segment = find(sheet().children, 'Segmented').props
+      assert.deepEqual(segment.options, [{ label: lanLabel, value: 'lan' }, { label: remoteLabel, value: 'remote' }])
+      assert.ok(segment.height >= 48, 'allow for the two-pixel inset on each side')
+    }
+  `)
 })

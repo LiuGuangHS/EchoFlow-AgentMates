@@ -35,6 +35,7 @@ const copy = {
       locked: '暂时无法读取连接凭据，请解锁手机后重试。', noKey: '缺少连接凭据，请重新连接。',
       stopped: '本机服务不可用，请重新连接。', storage: '无法读取设备列表，原始数据已保留。',
       save: '连接信息写入失败，请重试。', switchFailed: '切换电脑失败，请重试。',
+      pairedSwitchFailed: '电脑配对已保存，切换失败。请点首页顶部的设备名，在“切换设备”中重试。',
       upgrade: '主机列表来自更新的 App 版本，请先升级。', startFailed: '手机运行环境启动失败，请重试或切换设备。',
     },
   },
@@ -72,6 +73,7 @@ const copy = {
       locked: '暫時無法讀取連線憑證，請解鎖手機後重試。', noKey: '缺少連線憑證，請重新連線。',
       stopped: '本機服務無法使用，請重新連線。', storage: '無法讀取裝置列表，已保留原始資料。',
       save: '連線資訊寫入失敗，請重試。', switchFailed: '切換電腦失敗，請重試。',
+      pairedSwitchFailed: '已儲存電腦配對，但切換失敗。請點選首頁頂端的裝置名稱，在「切換裝置」中重試。',
       upgrade: '裝置列表來自較新的 App 版本，請先升級。', startFailed: '手機執行環境啟動失敗，請重試或切換裝置。',
     },
   },
@@ -109,6 +111,7 @@ const copy = {
       locked: 'Unlock your phone and try reading the credentials again.', noKey: 'Missing credentials. Reconnect to continue.',
       stopped: 'The local service is unavailable. Reconnect to continue.', storage: 'Cannot read the device list. Saved data is intact.',
       save: 'Could not save connection changes. Try again.', switchFailed: 'Could not switch computers. Try again.',
+      pairedSwitchFailed: 'Pairing was saved, but switching failed. Tap the device name at the top of Home and choose “Switch devices” to try again.',
       upgrade: 'Update the app to read the newer device list.', startFailed: 'The local service failed to start. Try again or switch devices.',
     },
   },
@@ -146,6 +149,7 @@ const copy = {
       locked: '端末のロックを解除して再試行してください。', noKey: '認証情報がありません。再接続してください。',
       stopped: '端末のサービスが利用できません。再接続してください。', storage: '端末一覧を読み取れません。データは保持されています。',
       save: '接続情報を保存できませんでした。再試行してください。', switchFailed: 'パソコンを切り替えられませんでした。再試行してください。',
+      pairedSwitchFailed: 'ペアリングは保存されましたが、切り替えに失敗しました。ホーム上部のデバイス名をタップし、「デバイスを切り替える」から再試行してください。',
       upgrade: '端末一覧を読み取るにはアプリを更新してください。', startFailed: '端末のサービスを開始できませんでした。再試行するか、端末を切り替えてください。',
     },
   },
@@ -183,18 +187,23 @@ const copy = {
       locked: '휴대폰 잠금을 해제한 후 다시 시도하세요.', noKey: '인증 정보가 없습니다. 다시 연결하세요.',
       stopped: '로컬 서비스를 사용할 수 없습니다. 다시 연결하세요.', storage: '기기 목록을 읽을 수 없습니다. 기존 데이터는 유지됩니다.',
       save: '연결 정보를 저장할 수 없습니다. 다시 시도하세요.', switchFailed: '컴퓨터를 전환할 수 없습니다. 다시 시도하세요.',
+      pairedSwitchFailed: '페어링은 저장했지만 컴퓨터를 전환하지 못했습니다. 홈 상단의 기기 이름을 누르고 ‘기기 전환’에서 다시 시도하세요.',
       upgrade: '최신 기기 목록을 읽으려면 앱을 업데이트하세요.', startFailed: '로컬 서비스를 시작하지 못했습니다. 다시 시도하거나 기기를 전환하세요.',
     },
   },
 }
 
-export function brandCopy() {
-  const [language, ...tags] = Intl.DateTimeFormat().resolvedOptions().locale.toLowerCase().split(/[-_]/)
-  if (language === 'en' || language === 'ja' || language === 'ko') return copy[language]
+export function brandLocale(locale = Intl.DateTimeFormat().resolvedOptions().locale): keyof typeof copy {
+  const [language, ...tags] = locale.toLowerCase().split(/[-_]/)
+  if (language === 'en' || language === 'ja' || language === 'ko') return language
   if (language === 'zh' && !tags.includes('hans') && tags.some(tag => ['hant', 'tw', 'hk', 'mo'].includes(tag))) {
-    return copy['zh-TW']
+    return 'zh-TW'
   }
-  return copy.zh
+  return 'zh'
+}
+
+export function brandCopy(locale?: string) {
+  return copy[brandLocale(locale)]
 }
 
 // Only locally defined recovery messages may cross into the device UI.
@@ -205,26 +214,29 @@ export function deviceRecoveryError(storage?: string, phone?: string) {
   switch (phone) {
     case '手机运行环境启动失败，请重试或切换设备。':
       return copy.startFailed
-    case '服务已停止':
     case '电脑配对已保存，切换失败。请点首页顶部的设备名，在“切换设备”中重试。':
+      return copy.pairedSwitchFailed
+    case '服务已停止':
       return phone
     default:
       return copy.stopped
   }
 }
 
-export function deviceWriteError(error: unknown) {
-  const copy = brandCopy().diagnostics
+export function deviceWriteReason(error: unknown) {
   switch (error instanceof Error ? error.message : undefined) {
-    case '写入失败':
-      return '写入失败'
     case '主机不存在':
-      return copy.changed
+      return 'changed'
     case '切换电脑失败，请重试。':
-      return copy.switchFailed
+      return 'switchFailed'
     default:
-      return copy.save
+      return 'save'
   }
+}
+
+export function deviceWriteError(error: unknown) {
+  if (error instanceof Error && error.message === '写入失败') return '写入失败'
+  return brandCopy().diagnostics[deviceWriteReason(error)]
 }
 
 export function credentialErrorText(issue: 'missing' | 'unavailable' | null) {

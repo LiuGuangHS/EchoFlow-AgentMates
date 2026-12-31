@@ -1,5 +1,6 @@
 import { View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { brandCopy } from '../brandCopy'
 import {
   Button,
   FieldRow,
@@ -16,6 +17,7 @@ import {
 } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
+import { connectLabels } from './connectLabels'
 import {
   addressPlaceholder,
   formFootnote,
@@ -33,6 +35,7 @@ const sheetChrome = 15 + 48 + 8 + 12 + 50
 
 /** 「手动连接」：局域网 / 公网两种方式，进度与错误都内联在面板里。 */
 export function ManualSheet({
+  locale,
   visible,
   onClose,
   mode,
@@ -51,6 +54,7 @@ export function ManualSheet({
   onCancel,
   onRescan,
 }: {
+  locale?: string
   visible: boolean
   onClose(): void
   mode: ConnectMode
@@ -71,8 +75,12 @@ export function ManualSheet({
   onRescan(): void
 }) {
   const colors = useColors()
+  const copy = connectLabels(locale)
   const insets = useSafeAreaInsets()
-  const { height } = useWindowDimensions()
+  const { height, width, fontScale } = useWindowDimensions()
+  // Segmented uses a single 14 pt line. Reserve room for seven full-width
+  // characters plus padding inside each half of the sheet.
+  const compactModes = (width - 32) / 2 < 8 * 14 * fontScale
   const keyboard = useKeyboardShown()
   const rescan = mode === 'remote' && Boolean(error) && !busy
   const footerBottom = Math.max(insets.bottom, 16)
@@ -92,12 +100,12 @@ export function ManualSheet({
           accessibilityRole="header"
           style={{ ...type.title, color: colors.ink, paddingLeft: 4 }}
         >
-          手动连接
+          {copy.title}
         </Text>
       }
       right={
         <IconButton
-          label="关闭"
+          label={copy.close}
           icon="x"
           size={32}
           iconSize={14}
@@ -112,16 +120,16 @@ export function ManualSheet({
       footer={
         <View style={{ gap: 8 }}>
           {busy ? (
-            <Button title="取消连接" variant="secondary" size="lg" onPress={onCancel} />
+            <Button title={copy.cancelConnect} variant="secondary" size="lg" onPress={onCancel} />
           ) : (
             <Button
-              title={primaryTitle(mode)}
+              title={primaryTitle(mode, copy)}
               size="lg"
               disabled={!address.trim()}
               onPress={onConnect}
             />
           )}
-          {rescan && <Button title="重新扫码" variant="plain" onPress={onRescan} />}
+          {rescan && <Button title={copy.rescan} variant="plain" onPress={onRescan} />}
         </View>
       }
     >
@@ -133,28 +141,29 @@ export function ManualSheet({
         style={{ minHeight }}
       >
         <Segmented
-          label="连接方式"
+          label={copy.mode}
+          height={48}
           value={mode}
           disabled={busy}
           style={{ marginTop: 8 }}
           options={[
-            { label: '同一个局域网', value: 'lan' },
-            { label: '远程连接', value: 'remote' },
+            { label: compactModes ? brandCopy(locale).diagnostics.lan : copy.lan, value: 'lan' },
+            { label: compactModes ? copy.badge : copy.remote, value: 'remote' },
           ]}
           onChange={onModeChange}
         />
         <Group style={{ marginTop: 16 }}>
           <FieldRow
-            label="名字"
+            label={copy.name}
             value={name}
             onChangeText={onNameChange}
-            placeholder="我的电脑"
+            placeholder={copy.defaultName}
             editable={!busy}
             returnKeyType="next"
           />
           <Separator />
           <FieldRow
-            label="地址"
+            label={copy.address}
             mono
             value={address}
             onChangeText={onAddressChange}
@@ -171,10 +180,10 @@ export function ManualSheet({
             <>
               <Separator />
               <FieldRow
-                label="访问令牌"
+                label={copy.token}
                 value={token}
                 onChangeText={onTokenChange}
-                placeholder="必填"
+                placeholder={copy.required}
                 editable={!busy}
                 autoComplete="off"
                 textContentType="none"
@@ -183,21 +192,21 @@ export function ManualSheet({
                 onSubmitEditing={onConnect}
                 trailing={
                   <TextButton
-                    title="粘贴"
-                    accessibilityLabel="粘贴访问令牌"
+                    title={copy.paste}
+                    accessibilityLabel={copy.pasteToken}
                     disabled={busy}
                     onPress={onPasteToken}
                     fontSize={type.meta.fontSize}
                     color={colors.ink}
                     hitSlop={0}
-                    style={{ height: 32, paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.fill }}
+                    style={{ minHeight: 44, height: 'auto', paddingHorizontal: 10, borderRadius: 8, backgroundColor: colors.fill }}
                   />
                 }
               />
             </>
           )}
         </Group>
-        <Footnote style={{ paddingTop: 10 }}>{formFootnote(mode, address)}</Footnote>
+        <Footnote style={{ paddingTop: 10 }}>{formFootnote(mode, address, copy)}</Footnote>
         {status ? (
           <View
             style={{ marginTop: 16, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 4 }}

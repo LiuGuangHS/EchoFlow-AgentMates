@@ -1,5 +1,5 @@
-import { useCallback, useRef, useState } from 'react'
-import { Platform, View } from 'react-native'
+import { useCallback, useRef, useState, useSyncExternalStore } from 'react'
+import { AppState, Platform, View } from 'react-native'
 import { getStringAsync } from 'expo-clipboard'
 import { randomUUID } from 'expo-crypto'
 import { StatusBar } from 'expo-status-bar'
@@ -11,18 +11,19 @@ import { useApp } from '../state/AppContext'
 import { goBack } from '../ui/kit'
 import { goHome } from '../ui/navigation'
 import { useTheme } from '../ui/theme'
-import { connectionCopy, connectionError } from '../ui/connect/connectionErrors'
+import { brandLocale } from '../ui/brandCopy'
+import { connectionIssue, connectionMessage, type ConnectionIssue } from '../ui/connect/connectionErrors'
+import { connectLabels } from '../ui/connect/connectLabels'
 import { Scanner } from '../ui/connect/Scanner'
 import { ManualSheet } from '../ui/connect/ManualSheet'
 import { PairingView, type PairingState } from '../ui/connect/PairingView'
 import {
-  connectionBlocker,
-  defaultHostName,
+  connectionMismatch,
   initialStage,
+  inspectAddress,
   modeForAddress,
   needsToken,
   receivedConnection,
-  remoteBadge,
   type ConnectMode,
   type ConnectStage,
 } from '../ui/connect/connectForm'
@@ -33,6 +34,15 @@ export default function ConnectRoute() {
   return isH5 ? <Redirect href="/" /> : <Connect />
 }
 
+// Returning from system settings can change the language without refocusing
+// the route. Refresh the labels without restarting a scan or pairing attempt.
+function watchLanguage(refresh: () => void) {
+  const subscription = AppState.addEventListener('change', state => {
+    if (state === 'active') refresh()
+  })
+  return () => subscription.remove()
+}
+
 /**
  * 连接电脑：扫码页 → 手动连接面板 →（公网）等电脑批准页。
  * 凭据只有在真实验证 / 批准之后才写入 SecureStore。
@@ -40,19 +50,21 @@ export default function ConnectRoute() {
 function Connect() {
   const { add, registry } = useApp()
   const { dark } = useTheme()
+  const locale = useSyncExternalStore(watchLanguage, brandLocale, brandLocale)
+  const copy = connectLabels(locale)
   const params = useLocalSearchParams<{ mode?: string; incoming?: string; invalidLink?: string }>()
   const [stage, setStage] = useState<ConnectStage>(() => initialStage(params.mode))
   // 欢迎页「手动输入地址」直达表单：收起表单就离开本页，不绕去扫码页（还没开过相机）。
   const [direct, setDirect] = useState(() => initialStage(params.mode) === 'form')
   const [mode, setMode] = useState<ConnectMode>('lan')
-  const [name, setName] = useState(defaultHostName)
+  const [name, setName] = useState<string>()
   const [address, setAddress] = useState('')
   const [token, setToken] = useState('')
-  const [error, setError] = useState('')
-  const [status, setStatus] = useState('')
+  const [error, setError] = useState<ConnectionIssue>('')
+  const [status, setStatus] = useState<ConnectPhase | 'saving' | ''>('')
   const [busy, setBusy] = useState(false)
   const [pairing, setPairing] = useState<PairingState | null>(null)
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<ConnectionIssue>('')
   const [focused, setFocused] = useState(false)
   const attempt = useRef<AbortController | null>(null)
   const clipboardRead = useRef(0)
@@ -88,7 +100,7 @@ function Connect() {
     setDirect(false)
     setAddress('')
     setToken('')
-    setName(defaultHostName)
+    setName(undefined)
     setMode('lan')
     setError('')
     setNotice('')
@@ -107,7 +119,7 @@ function Connect() {
       setDirect(false)
       setStage('form')
     } catch (e) {
-      setNotice(connectionError(e))
+      setNotice(connectionIssue(e))
     }
   }, [cancel])
   useFocusEffect(
@@ -132,27 +144,27 @@ function Connect() {
       const value = (await getStringAsync()).trim()
       if (request !== clipboardRead.current) return
       if (!value) {
-        const copy = connectionCopy()
-        report(field === 'token' ? copy.noToken : copy.noLink)
+        report(field === 'token' ? 'noToken' : 'noLink')
       } else if (field === 'token') {
         setToken(value)
         setError('')
       } else receive(value)
     } catch {
-      if (request === clipboardRead.current) report(connectionCopy().clipboard)
+      if (request === clipboardRead.current) report('clipboard')
     }
   }
   async function connect() {
     if (attempt.current || busy || !address.trim()) return
     clipboardRead.current++
-    const blocker = connectionBlocker(mode, address, connectionCopy())
+    const blocker = connectionMismatch(mode, address)
     if (blocker) {
       setError(blocker)
       return
     }
     const controller = new AbortController()
     attempt.current = controller
-    const badge = remoteBadge(address)
+    // Bind the badge to the submitted host, even if an old input event arrives.
+    const hostname = inspectAddress(address)?.hostname
     let phase: ConnectPhase | undefined
     let saving = false
     setError('')
@@ -162,23 +174,23 @@ function Connect() {
         {
           value: address,
           token: needsToken(mode, address) ? token : '',
-          name,
+          name: name?.trim() || copy.defaultName,
           id: randomUUID(),
           platform: Platform.OS,
           signal: controller.signal,
-          onStatus: (value, next) => {
+          onStatus: (_value, next) => {
             if (controller.signal.aborted) return
             phase = next
-            setStatus(value)
-            if (next === 'approval') setPairing({ badge, phase: 'waiting' })
+            setStatus(next)
+            if (next === 'approval') setPairing({ hostname, phase: 'waiting' })
           },
         },
         { client: createApiClient }
       )
       if (controller.signal.aborted) return
       saving = true
-      setStatus('连接成功，正在安全保存…')
-      if (phase === 'approval') setPairing({ badge, phase: 'saving' })
+      setStatus('saving')
+      if (phase === 'approval') setPairing({ hostname, phase: 'saving' })
       await add(result.host, result.credential, controller.signal)
       if (!controller.signal.aborted && attempt.current === controller) {
         setAddress('')
@@ -187,10 +199,10 @@ function Connect() {
       }
     } catch (e) {
       if (controller.signal.aborted) return
-      const message = connectionError(e, saving ? 'saving' : phase)
+      const issue = connectionIssue(e, saving ? 'saving' : phase)
       // After the approval page is up, the failure belongs there; before it, inline in the form.
-      if (phase === 'approval') setPairing({ badge, phase: 'failed', error: message })
-      else setError(message)
+      if (phase === 'approval') setPairing({ hostname, phase: 'failed', error: issue })
+      else setError(issue)
     } finally {
       if (attempt.current === controller) {
         attempt.current = null
@@ -204,13 +216,14 @@ function Connect() {
     <View style={{ flex: 1, backgroundColor: '#121110' }}>
       <StatusBar style={pairing && !dark ? 'dark' : 'light'} />
       {pairing ? (
-        <PairingView state={pairing} onCancel={closeForm} onRescan={rescan} />
+        <PairingView locale={locale} state={pairing} onCancel={closeForm} onRescan={rescan} />
       ) : (
         <Scanner
+          locale={locale}
           active={focused && stage === 'scan'}
           // 全屏呈现不能下滑关闭：只要有页面可回，就给关闭按钮；直接打开（无处可回）才显示品牌。
           firstRun={registry.hosts.length === 0 && !router.canGoBack()}
-          notice={notice || (params.invalidLink ? connectionCopy().invalidLink : '')}
+          notice={connectionMessage(notice || (params.invalidLink ? 'invalidLink' : ''), locale)}
           onNotice={setNotice}
           onClose={close}
           onScanned={receive}
@@ -224,6 +237,7 @@ function Connect() {
         />
       )}
       <ManualSheet
+        locale={locale}
         visible={stage === 'form' && !pairing}
         onClose={dismissForm}
         mode={mode}
@@ -232,7 +246,7 @@ function Connect() {
           setMode(value)
           setError('')
         }}
-        name={name}
+        name={name ?? copy.defaultName}
         onNameChange={setName}
         address={address}
         onAddressChange={(value) => {
@@ -249,8 +263,8 @@ function Connect() {
         }}
         onPasteToken={() => void paste('token')}
         busy={busy}
-        status={status}
-        error={error}
+        status={status ? copy[status] : ''}
+        error={connectionMessage(error, locale)}
         onConnect={() => void connect()}
         onCancel={cancel}
         onRescan={rescan}

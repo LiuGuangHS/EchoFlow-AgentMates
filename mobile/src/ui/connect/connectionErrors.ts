@@ -1,7 +1,7 @@
 import { ApiError, connectionFailure } from '../../core/client'
 import { ConnectionError } from '../../core/connection'
 import { pairingMessage, type ConnectPhase } from '../../core/connectHost'
-import { brandCopy, deviceRecoveryError, deviceWriteError } from '../brandCopy'
+import { brandCopy, brandLocale, deviceWriteReason } from '../brandCopy'
 
 const messages = {
   zh: {
@@ -30,8 +30,13 @@ const messages = {
     noLink: '剪贴板里没有连接链接，请先从电脑复制。',
     noToken: '剪贴板是空的，请先在电脑上复制访问令牌。',
     camera: '相机无法启动。可以粘贴配对链接或手动输入地址。',
+    cameraCheck: '无法确认相机权限，请重试或粘贴配对链接。',
     permission: '无法请求相机权限，请检查系统设置或手动输入地址。',
     settings: '请手动打开系统设置，允许使用相机，或粘贴配对链接。',
+    torch: '开启相机后才可以使用闪光灯。',
+    photoFailed: '无法识别这张图片，请重选二维码截图或粘贴配对链接。',
+    noCode: '图片中没有识别到二维码，请选择清晰的二维码截图。',
+    multipleCodes: '图片中有多个二维码，请裁剪后只保留电脑的连接二维码。',
   },
   'zh-TW': {
     retry: '連線不太穩定，正在重試',
@@ -59,8 +64,13 @@ const messages = {
     noLink: '剪貼簿中沒有連線連結，請先從電腦複製。',
     noToken: '剪貼簿是空的，請先在電腦上複製存取權杖。',
     camera: '無法啟動相機。可以貼上配對連結或手動輸入位址。',
+    cameraCheck: '無法確認相機權限，請重試或貼上配對連結。',
     permission: '無法要求相機權限，請檢查系統設定或手動輸入位址。',
     settings: '請手動開啟系統設定並允許使用相機，或貼上配對連結。',
+    torch: '開啟相機後才能使用手電筒。',
+    photoFailed: '無法辨識這張圖片，請重新選擇 QR 碼截圖或貼上配對連結。',
+    noCode: '在圖片中找不到 QR 碼，請選擇清晰的 QR 碼截圖。',
+    multipleCodes: '圖片中有多個 QR 碼，請裁切圖片，只保留電腦的連線 QR 碼。',
   },
   en: {
     retry: 'Connection unstable. Retrying…',
@@ -88,8 +98,13 @@ const messages = {
     noLink: 'Copy the connection link from your computer first.',
     noToken: 'The clipboard is empty. Copy the access token from your computer first.',
     camera: 'Cannot start the camera. Paste the pairing link or enter the address manually.',
+    cameraCheck: 'Cannot check camera access. Try again or paste the pairing link.',
     permission: 'Cannot request camera access. Check system settings or enter the address manually.',
     settings: 'Open system settings to allow camera access, or paste the pairing link.',
+    torch: 'Turn on the camera to use the flashlight.',
+    photoFailed: 'Cannot read this image. Choose another QR code screenshot or paste the pairing link.',
+    noCode: 'No QR code found. Choose a clear screenshot of the code.',
+    multipleCodes: 'This image has multiple QR codes. Crop it to show only the connection code from your computer.',
   },
   ja: {
     retry: '接続が不安定です。再試行しています。',
@@ -117,8 +132,13 @@ const messages = {
     noLink: '先にパソコンから接続リンクをコピーしてください。',
     noToken: 'クリップボードが空です。先にパソコンからアクセストークンをコピーしてください。',
     camera: 'カメラを起動できません。ペアリングリンクを貼り付けるか、アドレスを入力してください。',
+    cameraCheck: 'カメラの使用許可を確認できません。再試行するか、ペアリングリンクを貼り付けてください。',
     permission: 'カメラの使用許可を要求できません。端末の設定を確認するか、アドレスを入力してください。',
     settings: '端末の設定でカメラを許可するか、ペアリングリンクを貼り付けてください。',
+    torch: 'ライトを使うにはカメラをオンにしてください。',
+    photoFailed: '画像を読み取れません。別の QR コードのスクリーンショットを選択するか、ペアリングリンクを貼り付けてください。',
+    noCode: 'QR コードが見つかりません。コードが鮮明に写ったスクリーンショットを選択してください。',
+    multipleCodes: '複数の QR コードがあります。パソコンの接続用 QR コードだけが残るように画像を切り取ってください。',
   },
   ko: {
     retry: '연결이 불안정합니다. 다시 시도하는 중입니다.',
@@ -146,68 +166,85 @@ const messages = {
     noLink: '먼저 컴퓨터에서 연결 링크를 복사하세요.',
     noToken: '클립보드가 비어 있습니다. 컴퓨터에서 액세스 토큰을 먼저 복사하세요.',
     camera: '카메라를 시작할 수 없습니다. 페어링 링크를 붙여넣거나 주소를 직접 입력하세요.',
+    cameraCheck: '카메라 권한을 확인할 수 없습니다. 다시 시도하거나 페어링 링크를 붙여넣으세요.',
     permission: '카메라 권한을 요청할 수 없습니다. 시스템 설정을 확인하거나 주소를 직접 입력하세요.',
     settings: '시스템 설정에서 카메라를 허용하거나 페어링 링크를 붙여넣으세요.',
+    torch: '손전등을 사용하려면 카메라를 켜세요.',
+    photoFailed: '이미지를 읽을 수 없습니다. 다른 QR 코드 스크린샷을 선택하거나 페어링 링크를 붙여넣으세요.',
+    noCode: 'QR 코드를 찾지 못했습니다. 코드가 선명하게 보이는 스크린샷을 선택하세요.',
+    multipleCodes: '이미지에 QR 코드가 여러 개 있습니다. 컴퓨터 연결용 QR 코드만 남도록 이미지를 자르세요.',
   },
 }
 
-export function connectionCopy(locale = Intl.DateTimeFormat().resolvedOptions().locale) {
-  const [language, ...tags] = locale.toLowerCase().split(/[-_]/)
-  if (language === 'en' || language === 'ja' || language === 'ko') return messages[language]
-  if (language === 'zh' && !tags.includes('hans') && tags.some(tag => ['hant', 'tw', 'hk', 'mo'].includes(tag))) {
-    return messages['zh-TW']
-  }
-  return messages.zh
+export function connectionCopy(locale?: string) {
+  return messages[brandLocale(locale)]
+}
+
+// Store only a reason. A system language change can then retranslate the current
+// notice without retaining an exception, response body or clipboard contents.
+export type ConnectionIssue = '' | keyof typeof messages.zh | {
+  diagnostic: keyof ReturnType<typeof brandCopy>['diagnostics']
+}
+
+export function connectionMessage(issue: ConnectionIssue, locale?: string) {
+  if (!issue) return ''
+  return typeof issue === 'string' ? connectionCopy(locale)[issue] : brandCopy(locale).diagnostics[issue.diagnostic]
 }
 
 // The core also serves callers that need the original error. Only local validation
 // messages and fixed pairing outcomes may supply copy for the phone screen.
 const localReasons = ['token', 'native', 'link', 'request', 'rejected', 'grant', 'approval', 'timeout'] as const
 
-export function connectionError(error: unknown, phase?: ConnectPhase | 'saving') {
+export function connectionIssue(error: unknown, phase?: ConnectPhase | 'saving'): ConnectionIssue {
   if (phase === 'saving') {
-    if (error instanceof Error && [
-      '主机列表来自更新的 App 版本，请先升级',
-      '主机列表无法读取，原始数据已保留',
-      '主机列表格式无效，原始数据已保留',
-      '电脑地址更新时间无效，原始数据已保留',
-    ].includes(error.message)) return deviceRecoveryError(error.message)
-    return deviceWriteError(error)
+    switch (error instanceof Error ? error.message : undefined) {
+      case '主机列表来自更新的 App 版本，请先升级':
+        return { diagnostic: 'upgrade' }
+      case '主机列表无法读取，原始数据已保留':
+      case '主机列表格式无效，原始数据已保留':
+      case '电脑地址更新时间无效，原始数据已保留':
+        return { diagnostic: 'storage' }
+      default:
+        return { diagnostic: deviceWriteReason(error) }
+    }
   }
-  const copy = connectionCopy()
   if (error instanceof ConnectionError) {
     switch (error.message) {
       case '连接地址格式无效':
       case '只支持 HTTP 或 HTTPS 连接':
-      case '地址不能包含用户名或密码': return copy.addressFormat
-      case messages.zh.origin: return copy.origin
-      case messages.zh.https: return copy.https
-      case '连接凭据格式无效': return phase === 'verifying' ? copy.invalidToken : copy.address
+      case '地址不能包含用户名或密码': return 'addressFormat'
+      case messages.zh.origin: return 'origin'
+      case messages.zh.https: return 'https'
+      case '连接凭据格式无效': return phase === 'verifying' ? 'invalidToken' : 'address'
       case '配对码无效':
-      case '远程配对地址格式无效': return copy.link
+      case '远程配对地址格式无效': return 'link'
       case '局域网二维码格式无效':
       case '二维码内容不是有效 JSON':
       case '旧版连接地址参数无效':
-      case '旧版连接地址格式无效': return copy.invalidLink
-      default: return copy.address
+      case '旧版连接地址格式无效': return 'invalidLink'
+      default: return 'address'
     }
   }
   if (error instanceof ApiError) {
-    if (phase === 'verifying' && error.status === 401) return copy.invalidToken
+    if (phase === 'verifying' && error.status === 401) return 'invalidToken'
     if (phase === 'requesting' || phase === 'approval') {
-      if (error.status === 429) return copy.limit
+      if (error.status === 429) return 'limit'
       // Only consult the text fallback for a bad request. A denial or gateway
       // failure takes precedence over a response mentioning "expired".
       if (error.status === 401 || (error.status === 400 && pairingMessage(error) === messages.zh.expired)) {
-        return copy.expired
+        return 'expired'
       }
     }
     const reason = connectionFailure(error)
-    return reason === 'failed' ? copy.failed : brandCopy().diagnostics[reason]
+    return reason === 'failed' ? 'failed' : { diagnostic: reason }
   }
   if (error instanceof Error) {
     const key = localReasons.find(reason => messages.zh[reason] === error.message)
-    if (key) return copy[key]
+    if (key) return key
   }
-  return copy.failed
+  return 'failed'
+}
+
+export function connectionError(error: unknown, phase?: ConnectPhase | 'saving') {
+  return connectionMessage(connectionIssue(error, phase))
 }

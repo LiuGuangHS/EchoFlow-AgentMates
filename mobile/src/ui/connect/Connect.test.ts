@@ -6,6 +6,12 @@ const setup = `
   const { redirectSystemPath } = require('./src/app/+native-intent')
   let locale = 'zh-CN'
   Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
+  const react = require('react')
+  const localeChanges = []
+  mock.module('react', () => ({ ...react, useSyncExternalStore(subscribe, read) {
+    effect(() => subscribe(() => localeChanges.push(read())), [subscribe])
+    return read()
+  } }))
   const privateText = 'Bearer private-key transcript mail@fixture.invalid /internal/file'
   const hidden = /private-key|transcript|mail@|internal|fake-pair|fake-claim|fake-token/
   const lan = 'http://192.0.2.1:3456'
@@ -285,6 +291,166 @@ test('新链接仅替换待确认表单，旧授权迟到不能保存或影响�
     assert.equal(added[0].host.url, lan)
     assert.equal(added[0].credential, 'next-token')
     assert.deepEqual(navigation, ['/'])
+    page.dispose()
+  `)
+})
+
+test('切换系统语言重新显示剪贴板、输入、验证和保存状态，不重发请求或替换用户输入', () => {
+  phoneScreen(setup + `
+    const language = value => {
+      locale = value
+      listeners.get('change')?.('active')
+    }
+    scanner().onPaste()
+    await tick()
+    assert.match(scanner().notice, /剪贴板/)
+    language('en-GB')
+    assert.deepEqual(localeChanges, ['en'])
+    assert.match(scanner().notice, /clipboard/)
+    assert.doesNotMatch(scanner().notice, hidden)
+    scanner().onManual()
+    assert.equal(form().name, 'My computer')
+    language('zh-Hant-HK')
+    assert.equal(form().name, '我的電腦')
+    form().onNameChange('My computer')
+    form().onAddressChange(lan)
+    clipboard = async () => ''
+    form().onPasteToken()
+    await tick()
+    assert.match(form().error, /剪貼簿/)
+    language('ja-JP')
+    assert.match(form().error, /クリップボード/)
+    assert.equal(form().name, 'My computer')
+    form().onTokenChange('fake-token')
+    const verify = Promise.withResolvers()
+    const saved = Promise.withResolvers()
+    save = () => saved.promise
+    await submit(verify.promise)
+    assert.match(form().status, /確認/)
+    language('ko-KR')
+    assert.match(form().status, /확인/)
+    assert.equal(form().token, 'fake-token')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].init.signal.aborted, false)
+    verify.resolve({ ok: true })
+    await tick()
+    assert.match(form().status, /저장/)
+    language('en-US')
+    assert.match(form().status, /saving/i)
+    saved.reject(Error('写入失败'))
+    await tick()
+    assert.match(form().error, /save/i)
+    language('zh-Hans-TW')
+    assert.match(form().error, /写入失败/)
+    assert.equal(added.length, 1)
+    assert.equal(added[0].host.name, 'My computer')
+    assert.deepEqual(navigation, [])
+    page.dispose()
+    assert.equal(listeners.has('change'), false)
+  `)
+})
+
+test('配对等待、拒绝和重新扫码随语言切换，长主机名不截断，只有公开域名进入批准页', () => {
+  phoneScreen(setup + `
+    const domain = 'long-computer-name.in-a-shared-office.fixture.invalid'
+    const request = Promise.withResolvers()
+    const claim = Promise.withResolvers()
+    locale = 'en-US'
+    scanner().onScanned(remote.replace('fixture.invalid', domain))
+    await submit(request.promise, claim.promise)
+    assert.match(form().status, /request/i)
+    request.resolve(pair)
+    await tick()
+    const view = () => PairingView(pairing())
+    const prompts = [
+      ['zh-CN', '远程', '批准', '拒绝', '重新扫码'],
+      ['zh-TW', '遠端', '核准', '拒絕', '重新掃碼'],
+      ['en-US', 'Remote', 'Approve', 'declined', 'Scan again'],
+      ['ja-JP', 'リモート', '承認', '拒否', '再スキャン'],
+      ['ko-KR', '원격', '승인', '거부', '다시 스캔'],
+    ]
+    for (const [language, label, approve] of prompts) {
+      locale = language
+      listeners.get('change')?.('active')
+      const tree = view()
+      const text = JSON.stringify(tree)
+      assert.ok(text.includes(approve), language)
+      assert.ok(text.includes('EchoFlow AgentMates'), language)
+      assert.doesNotMatch(text, hidden)
+      assert.ok(find(tree, 'ScrollView'))
+      const badge = find(tree, 'Mono').props
+      assert.equal(badge.children, label + ' · ' + domain)
+      assert.equal(badge.numberOfLines, undefined)
+    }
+    assert.equal(calls.length, 2)
+    assert.ok(!calls.at(-1).init.signal.aborted)
+    claim.resolve({ status: 'rejected', message: privateText })
+    await tick()
+    for (const [language, , , decline, retry] of prompts) {
+      locale = language
+      listeners.get('change')?.('active')
+      const tree = view()
+      assert.ok(find(tree, 'InlineError').props.text.includes(decline), language)
+      assert.ok(find(tree, 'Button', retry), language)
+      assert.doesNotMatch(JSON.stringify(tree), hidden)
+    }
+    find(view(), 'Button', '다시 스캔').props.onPress()
+    assert.equal(form().name, '내 컴퓨터')
+    assert.equal(form().address, '')
+    assert.equal(calls.length, 2)
+    assert.deepEqual(added, [])
+    page.dispose()
+  `)
+})
+
+test('已保存的配对仅指引切换设备，恢复提示和无效链接按同一系统语言回退', () => {
+  phoneScreen(setup + `
+    const { deviceRecoveryError, brandCopy } = require('./src/ui/brandCopy')
+    const partial = '电脑配对已保存，切换失败。请点首页顶部的设备名，在“切换设备”中重试。'
+    route.invalidLink = '1'
+    for (const [language, saved, invalid] of [
+      ['zh-Hans-HK', '已保存', '链接无效'], ['zh_Hant_MO', '已儲存', '連結無效'],
+      ['en-GB', 'saved', 'Invalid link'], ['ja-JP', '保存', '無効'], ['ko-KR', '저장', '유효'],
+      ['fr-FR', '已保存', '链接无效'],
+    ]) {
+      locale = language
+      const message = deviceRecoveryError('', partial)
+      assert.ok(message.includes(saved), language)
+      assert.ok(message.includes(brandCopy().devices), language)
+      assert.equal(deviceRecoveryError('', privateText), brandCopy().diagnostics.stopped)
+      assert.ok(scanner().notice.includes(invalid), language)
+      assert.doesNotMatch(message, hidden)
+    }
+    assert.deepEqual(calls, [])
+    page.dispose()
+  `)
+})
+
+test('批准后切换语言仍显示已确认的主机与保存进度，迟到表单事件不改变这次配对', () => {
+  phoneScreen(setup + `
+    locale = 'en-US'
+    scanner().onScanned(remote)
+    const oldForm = form()
+    const saved = Promise.withResolvers()
+    save = () => saved.promise
+    await submit(pair, grant)
+    oldForm.onAddressChange('https://other.invalid/remote#pair=fake-pair')
+    const pending = () => PairingView(pairing())
+    assert.equal(find(pending(), 'Mono').props.children, 'Remote · fixture.invalid')
+    assert.match(JSON.stringify(pending()), /Pairing approved/)
+    assert.doesNotMatch(JSON.stringify(pending()), /Approve this phone|other.invalid|fake-pair/)
+    locale = 'ja-JP'
+    listeners.get('change')('active')
+    assert.equal(find(pending(), 'Mono').props.children, 'リモート · fixture.invalid')
+    assert.match(JSON.stringify(pending()), /保存/)
+    saved.reject(Error(privateText))
+    await tick()
+    const failedView = pending()
+    assert.match(find(failedView, 'InlineError').props.text, /保存/)
+    assert.doesNotMatch(JSON.stringify(failedView), hidden)
+    assert.equal(added.length, 1)
+    assert.equal(added[0].host.url, 'https://fixture.invalid')
+    assert.equal(calls.length, 2)
     page.dispose()
   `)
 })

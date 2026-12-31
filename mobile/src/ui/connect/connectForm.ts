@@ -1,10 +1,9 @@
 import { parseConnectionInput, type ParsedConnection } from '../../core/connection'
 import { connectionCopy } from './connectionErrors'
+import { connectLabels } from './connectLabels'
 
 /** 手动连接面板顶部的两种方式。真正走哪条协议仍由地址本身决定。 */
 export type ConnectMode = 'lan' | 'remote'
-
-export const defaultHostName = '我的电脑'
 
 function parse(value: string): ParsedConnection | null {
   try {
@@ -59,37 +58,36 @@ export function needsToken(mode: ConnectMode, value: string) {
 }
 
 /** 用户选的方式和地址对不上时，先在本地说明，不去联系电脑。 */
-export function connectionBlocker(mode: ConnectMode, value: string, copy = connectionCopy('zh')): string {
+export function connectionMismatch(mode: ConnectMode, value: string) {
   const info = inspectAddress(value)
   if (!info) return ''
-  if (mode === 'remote' && info.auth === 'lan') return copy.lanAddress
-  if (mode === 'lan' && info.pairing) return copy.remoteAddress
+  if (mode === 'remote' && info.auth === 'lan') return 'lanAddress'
+  if (mode === 'lan' && info.pairing) return 'remoteAddress'
   return ''
 }
 
-export function formFootnote(mode: ConnectMode, value: string) {
-  if (mode === 'remote')
-    return '在电脑的「外出连接」中开启 Cloudflare，选择快速连接或固定域名后扫码，再在电脑上批准。二维码过期或快速连接重建后，请重新扫码。'
+export function connectionBlocker(mode: ConnectMode, value: string, copy = connectionCopy('zh')): string {
+  const mismatch = connectionMismatch(mode, value)
+  return mismatch ? copy[mismatch] : ''
+}
+
+export function formFootnote(mode: ConnectMode, value: string, copy = connectLabels('zh')) {
+  if (mode === 'remote') return copy.remoteHint
   const parsed = parse(value)
-  const credential = parsed?.credential
-    ? '二维码已包含局域网凭据。手机和电脑需要能通过这个地址互相访问。'
-    : '手机需要能访问这个地址。令牌在电脑的「设置 → 手机连接」里。'
-  if (parsed?.url.startsWith('http:'))
-    return `HTTP 连接未加密，请仅在可信网络中使用。${credential}`
-  if (parsed?.credential) return credential
-  return '手机和电脑要在同一个网络。令牌在电脑的「设置 → 手机连接」里。'
+  if (parsed?.url.startsWith('http:')) return copy.http(parsed.credential ? copy.embedded : copy.tokenHint)
+  return parsed?.credential ? copy.embedded : copy.lanHint
 }
 
 export const addressPlaceholder = (mode: ConnectMode) =>
   mode === 'remote' ? 'https://xxxx.trycloudflare.com/remote#pair=…' : 'http://192.168.1.10:3456'
 
-export const primaryTitle = (mode: ConnectMode) =>
-  mode === 'remote' ? '请求电脑授权' : '连接'
+export const primaryTitle = (mode: ConnectMode, copy = connectLabels('zh')) =>
+  mode === 'remote' ? copy.request : copy.connect
 
 /** 等电脑批准页上的等宽胶囊。 */
-export function remoteBadge(value: string) {
-  const info = inspectAddress(value)
-  return info ? `远程 · ${info.hostname}` : '远程连接'
+export function remoteBadge(value: string | { hostname?: string }, copy = connectLabels('zh')) {
+  const hostname = typeof value === 'string' ? inspectAddress(value)?.hostname : value.hostname
+  return hostname ? `${copy.badge} · ${hostname}` : copy.remote
 }
 
 /** 连接页的两个入口：默认先开扫码；欢迎页的「手动输入地址」带 `mode=manual` 直接开表单。 */
