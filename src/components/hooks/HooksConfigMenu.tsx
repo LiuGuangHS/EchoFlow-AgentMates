@@ -13,7 +13,7 @@ import { c as _c } from "react/compiler-runtime";
  * in-menu for all four types would be a maintenance burden.
  */
 import * as React from 'react';
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js';
 import { useAppState, useAppStateStore } from 'src/state/AppState.js';
 import type { CommandResultDisplay } from '../../commands.js';
@@ -22,6 +22,7 @@ import { Box, Text } from '../../ink.js';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { getHookEventMetadata, getHooksForMatcher, getMatcherMetadata, getSortedMatchersForEvent, groupHooksByEventAndMatcher } from '../../utils/hooks/hooksConfigManager.js';
 import type { IndividualHookConfig } from '../../utils/hooks/hooksSettings.js';
+import { SOURCES, type SettingSource } from '../../utils/settings/constants.js';
 import { getSettings_DEPRECATED, getSettingsForSource } from '../../utils/settings/settings.js';
 import { plural } from '../../utils/stringUtils.js';
 import { Dialog } from '../design-system/Dialog.js';
@@ -49,32 +50,31 @@ type ModeState = {
   event: HookEvent;
   hook: IndividualHookConfig;
 };
-export function HooksConfigMenu(t0) {
+export function HooksConfigMenu(t0: Props) {
   const $ = _c(100);
   const {
     toolNames,
     onExit
   } = t0;
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      mode: "select-event"
-    };
-    $[0] = t1;
-  } else {
-    t1 = $[0];
-  }
-  const [modeState, setModeState] = useState(t1);
+  const [modeState, setModeState] = useState<ModeState>({ mode: "select-event" });
   const [disabledByPolicy, setDisabledByPolicy] = useState(_temp);
   const [restrictedByPolicy, setRestrictedByPolicy] = useState(_temp2);
   let t2;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = source => {
+    t2 = (source: SettingSource) => {
       if (source === "policySettings") {
-        const settings_0 = getSettings_DEPRECATED();
-        const hooksDisabled_0 = settings_0?.disableAllHooks === true;
-        setDisabledByPolicy(hooksDisabled_0 && getSettingsForSource("policySettings")?.disableAllHooks === true);
-        setRestrictedByPolicy(getSettingsForSource("policySettings")?.allowManagedHooksOnly === true);
+        const policy = getSettingsForSource("policySettings");
+        const managedOnly = policy?.allowManagedHooksOnly === true;
+        setDisabledByPolicy(getSettings_DEPRECATED()?.disableAllHooks === true && policy?.disableAllHooks === true);
+        setRestrictedByPolicy(managedOnly);
+        if (managedOnly) {
+          setModeState(current => {
+            if (current.mode === "view-hook" && SOURCES.some(key => key === current.hook.source)) {
+              return { mode: "select-event" };
+            }
+            return current;
+          });
+        }
       }
     };
     $[1] = t2;
@@ -97,16 +97,11 @@ export function HooksConfigMenu(t0) {
     t3 = $[4];
   }
   const combinedToolNames = t3;
-  let t4;
-  if ($[5] !== appStateStore || $[6] !== combinedToolNames) {
-    t4 = groupHooksByEventAndMatcher(appStateStore.getState(), combinedToolNames);
-    $[5] = appStateStore;
-    $[6] = combinedToolNames;
-    $[7] = t4;
-  } else {
-    t4 = $[7];
-  }
-  const hooksByEventAndMatcher = t4;
+  // The grouping also reads the managed-only policy from settings.
+  const hooksByEventAndMatcher = useMemo(
+    () => groupHooksByEventAndMatcher(appStateStore.getState(), combinedToolNames),
+    [appStateStore, combinedToolNames, restrictedByPolicy],
+  );
   let t5;
   if ($[8] !== hooksByEventAndMatcher || $[9] !== selectedEvent) {
     t5 = getSortedMatchersForEvent(hooksByEventAndMatcher, selectedEvent);
@@ -259,7 +254,7 @@ export function HooksConfigMenu(t0) {
   const hooksDisabled_1 = settings_1?.disableAllHooks === true;
   let t20;
   if ($[33] !== hooksByEventAndMatcher) {
-    const byEvent = {};
+    const byEvent: Partial<Record<HookEvent, number>> = {};
     let total = 0;
     for (const [event_0, matchers] of Object.entries(hooksByEventAndMatcher)) {
       const eventCount = Object.values(matchers).reduce(_temp5, 0);
@@ -383,7 +378,7 @@ export function HooksConfigMenu(t0) {
       {
         let t21;
         if ($[61] !== combinedToolNames) {
-          t21 = event_2 => {
+          t21 = (event_2: HookEvent) => {
             if (getMatcherMetadata(event_2, combinedToolNames) !== undefined) {
               setModeState({
                 mode: "select-matcher",
@@ -422,7 +417,7 @@ export function HooksConfigMenu(t0) {
         const t21 = hookEventMetadata[modeState.event];
         let t22;
         if ($[70] !== modeState.event) {
-          t22 = matcher => {
+          t22 = (matcher: string) => {
             setModeState({
               mode: "select-hook",
               event: modeState.event,
@@ -464,7 +459,7 @@ export function HooksConfigMenu(t0) {
         const t21 = hookEventMetadata[modeState.event];
         let t22;
         if ($[79] !== modeState.event) {
-          t22 = hook_1 => {
+          t22 = (hook_1: IndividualHookConfig) => {
             setModeState({
               mode: "view-hook",
               event: modeState.event,
@@ -559,7 +554,7 @@ export function HooksConfigMenu(t0) {
 function _temp6() {
   return <Text>Esc to close</Text>;
 }
-function _temp5(sum, hooks) {
+function _temp5(sum: number, hooks: IndividualHookConfig[]) {
   return sum + hooks.length;
 }
 function _temp4(tool) {
