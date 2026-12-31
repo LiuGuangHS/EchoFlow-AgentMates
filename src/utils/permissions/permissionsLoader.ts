@@ -5,8 +5,10 @@ import { logError } from '../log.js'
 import {
   type EditableSettingSource,
   getEnabledSettingSources,
+  SOURCES,
   type SettingSource,
 } from '../settings/constants.js'
+import { validatePermissionRule } from '../settings/permissionValidation.js'
 import {
   getSettingsFilePathForSource,
   getSettingsForSource,
@@ -148,67 +150,50 @@ export type PermissionRuleFromEditableSettings = PermissionRule & {
   source: EditableSettingSource
 }
 
-// Editable sources that can be modified (excludes policySettings and flagSettings)
-const EDITABLE_SOURCES: EditableSettingSource[] = [
-  'userSettings',
-  'projectSettings',
-  'localSettings',
-]
+export function isEditableSettingsRule(
+  rule: PermissionRule,
+): rule is PermissionRuleFromEditableSettings {
+  return SOURCES.some(source => source === rule.source)
+}
 
-/**
- * Deletes a rule from the project permissions file
- * @param rule The rule to delete
- * @returns Promise resolving to a boolean indicating success
- */
+// The list presents legacy spellings such as KillShell as TaskStop.
+export function matchesPermissionRule(value: PermissionRuleValue) {
+  const target = permissionRuleValueToString(value)
+  return (entry: string) =>
+    permissionRuleValueToString(permissionRuleValueFromString(entry)) === target
+}
+
+/** True only when the settings writer published the requested removal. */
 export function deletePermissionRuleFromSettings(
   rule: PermissionRuleFromEditableSettings,
 ): boolean {
-  // Runtime check to ensure source is actually editable
-  if (!EDITABLE_SOURCES.includes(rule.source as EditableSettingSource)) {
-    return false
-  }
-
-  const ruleString = permissionRuleValueToString(rule.ruleValue)
-  const settingsData = getSettingsForSource(rule.source)
-
-  // If there's no settings data or permissions, nothing to do
-  if (!settingsData || !settingsData.permissions) {
-    return false
-  }
-
-  const behaviorArray = settingsData.permissions[rule.ruleBehavior]
-  if (!behaviorArray) {
-    return false
-  }
-
-  // Normalize raw settings entries via roundtrip parse→serialize so legacy
-  // names (e.g. "KillShell") match their canonical form ("TaskStop").
-  const normalizeEntry = (raw: string): string =>
-    permissionRuleValueToString(permissionRuleValueFromString(raw))
-
-  if (!behaviorArray.some(raw => normalizeEntry(raw) === ruleString)) {
-    return false
-  }
+  if (!isEditableSettingsRule(rule)) return false
+  const { source, ruleBehavior, ruleValue } = rule
 
   try {
-    // Keep a copy of the original permissions data to preserve unrecognized keys
-    const updatedSettingsData = {
-      ...settingsData,
-      permissions: {
-        ...settingsData.permissions,
-        [rule.ruleBehavior]: behaviorArray.filter(
-          raw => normalizeEntry(raw) !== ruleString,
-        ),
-      },
-    }
+    const rules = getSettingsForSource(source)?.permissions?.[ruleBehavior]
+    const matches = matchesPermissionRule(ruleValue)
+    if (!rules?.some(matches)) return false
 
-    const { error } = updateSettingsForSource(rule.source, updatedSettingsData)
-    if (error) {
-      // Error already logged inside updateSettingsForSource
-      return false
-    }
-
-    return true
+    // The validated cache may omit invalid entries or predate another writer.
+    // Recheck the target under the lease, preserving skipped and unrelated rows.
+    let removed = false
+    const { error } = updateSettingsForSource(source, current => {
+      const permissions = current.permissions
+      if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) {
+        return false
+      }
+      const entries: unknown = Reflect.get(permissions, ruleBehavior)
+      if (!Array.isArray(entries)) return false
+      const remaining = entries.filter(entry =>
+        typeof entry !== 'string' || !matches(entry) || !validatePermissionRule(entry).valid,
+      )
+      if (remaining.length === entries.length) return false
+      current.permissions = { ...permissions, [ruleBehavior]: remaining }
+      removed = true
+      return true
+    })
+    return removed && !error
   } catch (error) {
     logError(error)
     return false

@@ -41,7 +41,7 @@ import type {
 import {
   applyPermissionUpdate,
   applyPermissionUpdates,
-  persistPermissionUpdates,
+  persistAndApplyPermissionUpdates,
 } from './PermissionUpdate.js'
 import type {
   PermissionUpdate,
@@ -53,7 +53,8 @@ import {
 } from './permissionRuleParser.js'
 import {
   deletePermissionRuleFromSettings,
-  type PermissionRuleFromEditableSettings,
+  isEditableSettingsRule,
+  matchesPermissionRule,
   shouldAllowManagedPermissionRulesOnly,
 } from './permissionsLoader.js'
 
@@ -430,16 +431,8 @@ async function runPermissionRequestHooksForHeadlessAgent(
       const decision = hookResult.permissionRequestResult
       if (decision.behavior === 'allow') {
         const finalInput = decision.updatedInput ?? input
-        // Persist permission updates if provided
         if (decision.updatedPermissions?.length) {
-          persistPermissionUpdates(decision.updatedPermissions)
-          context.setAppState(prev => ({
-            ...prev,
-            toolPermissionContext: applyPermissionUpdates(
-              prev.toolPermissionContext,
-              decision.updatedPermissions!,
-            ),
-          }))
+          persistAndApplyPermissionUpdates(context, decision.updatedPermissions)
         }
         return {
           behavior: 'allow',
@@ -1363,6 +1356,34 @@ type EditPermissionRuleArgs = {
   setToolPermissionContext: (updatedContext: ToolPermissionContext) => void
 }
 
+export function canDeletePermissionRule(rule: PermissionRule): boolean {
+  return rule.source === 'session' || rule.source === 'cliArg' || isEditableSettingsRule(rule)
+}
+
+/** Remove the displayed rule, including any equivalent legacy spellings. */
+export function removePermissionRuleFromContext(
+  context: ToolPermissionContext,
+  rule: PermissionRule,
+): ToolPermissionContext {
+  if (!canDeletePermissionRule(rule)) {
+    throw new Error('Cannot delete permission rules from read-only settings')
+  }
+  const collection = {
+    allow: 'alwaysAllowRules',
+    deny: 'alwaysDenyRules',
+    ask: 'alwaysAskRules',
+  } as const
+  const key = collection[rule.ruleBehavior]
+  const entries = context[key][rule.source] ?? []
+  const matches = matchesPermissionRule(rule.ruleValue)
+  const remaining = entries.filter(entry => !matches(entry))
+  if (remaining.length === entries.length) return context
+  return {
+    ...context,
+    [key]: { ...context[key], [rule.source]: remaining },
+  }
+}
+
 /**
  * Delete a permission rule from the appropriate destination
  */
@@ -1371,41 +1392,15 @@ export async function deletePermissionRule({
   initialContext,
   setToolPermissionContext,
 }: EditPermissionRuleArgs & { rule: PermissionRule }): Promise<void> {
-  if (
-    rule.source === 'policySettings' ||
-    rule.source === 'flagSettings' ||
-    rule.source === 'command'
-  ) {
-    throw new Error('Cannot delete permission rules from read-only settings')
+  const updatedContext = removePermissionRuleFromContext(initialContext, rule)
+  if (updatedContext === initialContext) {
+    throw new Error('Permission rule is no longer active')
   }
 
-  const updatedContext = applyPermissionUpdate(initialContext, {
-    type: 'removeRules',
-    rules: [rule.ruleValue],
-    behavior: rule.ruleBehavior,
-    destination: rule.source as PermissionUpdateDestination,
-  })
-
-  // Per-destination logic to delete the rule from settings
-  const destination = rule.source
-  switch (destination) {
-    case 'localSettings':
-    case 'userSettings':
-    case 'projectSettings': {
-      // Note: Typescript doesn't know that rule conforms to `PermissionRuleFromEditableSettings` even when we switch on `rule.source`
-      deletePermissionRuleFromSettings(
-        rule as PermissionRuleFromEditableSettings,
-      )
-      break
-    }
-    case 'cliArg':
-    case 'session': {
-      // No action needed for in-memory sources - not persisted to disk
-      break
-    }
+  if (isEditableSettingsRule(rule) && !deletePermissionRuleFromSettings(rule)) {
+    throw new Error('Failed to delete permission rule from settings')
   }
 
-  // Update React state with updated context
   setToolPermissionContext(updatedContext)
 }
 
