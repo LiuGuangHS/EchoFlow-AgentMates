@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from 'bun:test'
+import { expect, spyOn, test, vi } from 'bun:test'
 import * as fs from 'fs'
 import { openSync, readSync, writeSync } from 'fs'
 import { PassThrough } from 'node:stream'
@@ -22,14 +22,18 @@ import {
   DiscreteEventPriority,
   LegacyRoot,
 } from 'react-reconciler/constants.js'
+import Button, { type ButtonState } from './components/Button.js'
 import { createNode, type DOMElement } from './dom.js'
+import { KeyboardEvent } from './events/keyboard-event.js'
 import { TerminalEvent } from './events/terminal-event.js'
 import { FocusManager } from './focus.js'
 import { emptyFrame } from './frame.js'
 import useApp from './hooks/use-app.js'
 import useInput from './hooks/use-input.js'
 import instances from './instances.js'
+import { INITIAL_STATE, parseMultipleKeypresses } from './parse-keypress.js'
 import reconciler, { dispatcher } from './reconciler.js'
+import * as renderer from './renderer.js'
 import { renderSync } from './root.js'
 import { CharPool, HyperlinkPool, StylePool } from './screen.js'
 import { getTerminalFocusState, resetTerminalFocusState, setTerminalFocused } from './terminal-focus-state.js'
@@ -183,6 +187,15 @@ for (const mode of ['single write', 'disconnected output', 'original exit error'
 }
 
 test('late exit observers see a completed non-TTY render', async () => {
+  const ttyFlags = new Set<boolean>()
+  const createRenderer = renderer.default
+  using observe = spyOn(renderer, 'default').mockImplementation((root, styles) => {
+    const render = createRenderer(root, styles)
+    return options => {
+      ttyFlags.add(options.isTTY)
+      return render(options)
+    }
+  })
   const output = new PassThrough()
   const app = renderSync(<ink-text>done</ink-text>, {
     stdout: output, stderr: output, exitOnCtrlC: false, patchConsole: false,
@@ -193,6 +206,8 @@ test('late exit observers see a completed non-TTY render', async () => {
     await withTimeout(pending, 1000, 'first exit observer timed out')
     await withTimeout(app.waitUntilExit(), 1000, 'late observer timed out')
     expect(output.read().toString()).toContain('done')
+    expect([...ttyFlags]).toEqual([false])
+    expect(output.listenerCount('resize')).toBe(0)
   } finally {
     app.unmount()
     output.destroy()
@@ -281,6 +296,53 @@ function mountTerminal() {
     },
   }
 }
+
+test('button activation restarts the highlight and releases it on synchronous dismissal', () => {
+  const view = mountTerminal()
+  const target = React.createRef<DOMElement>()
+  let active = false
+  let actions = 0
+  function press(sequence: string) {
+    const [[key]] = parseMultipleKeypresses(INITIAL_STATE, sequence)
+    if (!target.current || key?.kind !== 'key') throw new Error('Expected a mounted button and key')
+    const handled = !dispatcher.dispatchDiscrete(target.current, new KeyboardEvent(key))
+    reconciler.flushSyncWork()
+    return handled
+  }
+  vi.useFakeTimers()
+  try {
+    view.update(
+      <Button ref={target} onAction={() => {
+        actions++
+        if (actions === 3) view.update(null)
+      }}>
+        {(state: ButtonState) => {
+          active = state.active
+          return <ink-text>dismiss</ink-text>
+        }}
+      </Button>,
+    )
+    expect(press('x')).toBe(false)
+    expect(actions).toBe(0)
+    expect(press('\r')).toBe(true)
+    expect(active).toBe(true)
+    vi.advanceTimersByTime(60)
+    expect(press(' ')).toBe(true)
+    expect(actions).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
+    reconciler.flushSyncFromReconciler(() => vi.advanceTimersByTime(99))
+    expect(active).toBe(true)
+    reconciler.flushSyncFromReconciler(() => vi.advanceTimersByTime(1))
+    expect(active).toBe(false)
+    expect(press('\r')).toBe(true)
+    expect(actions).toBe(3)
+    expect(target.current).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    vi.useRealTimers()
+    view.dispose()
+  }
+})
 
 test('overlay registrations distinguish autocomplete from modal input and release on unmount', () => {
   const store = createStore(getDefaultAppState())

@@ -470,7 +470,7 @@ export default class Ink {
     const frame = this.renderer({
       frontFrame: this.frontFrame,
       backFrame: this.backFrame,
-      isTTY: this.options.stdout.isTTY,
+      isTTY: this.options.stdout.isTTY ?? false,
       terminalWidth,
       terminalRows,
       altScreen: this.altScreenActive,
