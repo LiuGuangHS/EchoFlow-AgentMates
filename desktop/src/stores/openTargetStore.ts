@@ -1,4 +1,5 @@
-import { create } from 'zustand'
+import { create, type StoreApi } from 'zustand'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { openTargetsApi, type OpenTarget } from '../api/openTargets'
 import { readDesktopPreference } from '../lib/legacyPreferenceMigration'
 
@@ -82,69 +83,110 @@ function choosePrimaryTarget(targets: OpenTarget[], apiPrimary: string | null, l
   return targets[0]?.id ?? null
 }
 
-export const useOpenTargetStore = create<OpenTargetState>((set, get) => ({
-  targets: [],
-  platform: null,
-  primaryTargetId: null,
-  lastSuccessfulTargetId: null,
-  editorTargetId: readOpenTargetPreferences().editorTargetId,
-  loading: false,
-  error: null,
-  fetchedAt: 0,
+export const useOpenTargetStore = create<OpenTargetState>((set, _get, store) => {
+  // The editor preference belongs to the user. Discovery and menu callbacks
+  // belong to one connection, even if a reconnect uses the same address.
+  subscribeConnection(() => set(forConnection(store)))
+  return {
+    ...forConnection(store),
+    editorTargetId: readOpenTargetPreferences().editorTargetId,
+    setEditorTargetId: (targetId) => {
+      writeOpenTargetPreferences({ version: 1, editorTargetId: targetId })
+      set({ editorTargetId: targetId })
+    },
+  }
+})
 
-  setEditorTargetId: (targetId) => {
-    writeOpenTargetPreferences({ version: 1, editorTargetId: targetId })
-    set({ editorTargetId: targetId })
-  },
+function forConnection(store: StoreApi<OpenTargetState>): Omit<OpenTargetState, 'editorTargetId' | 'setEditorTargetId'> {
+  const owner = connectionSignal()
+  let latestDiscovery = 0
+  let latestOpen = 0
 
-  ensureTargets: async () => {
-    const state = get()
-    if (state.loading) return
-    if (state.fetchedAt > 0 && Date.now() - state.fetchedAt < CLIENT_CACHE_TTL_MS) return
-    await get().refreshTargets()
-  },
+  async function refreshTargets(recovery?: { sequence: number; message: string }) {
+    if (owner.aborted) return
+    const sequence = ++latestDiscovery
+    const current = () => !owner.aborted && sequence === latestDiscovery
+    function finish(update: Partial<OpenTargetState>) {
+      if (!current()) return
+      // A subsequent open supersedes the previous failure's recovery as well.
+      if (recovery && recovery.sequence !== latestOpen) {
+        store.setState({ loading: false })
+        return
+      }
+      store.setState({ ...update, loading: false, error: recovery?.message ?? update.error ?? null })
+    }
 
-  refreshTargets: async () => {
-    set({ loading: true, error: null })
+    store.setState({ loading: true, error: null })
+    if (!current()) return
     try {
       const result = await openTargetsApi.list()
       const primaryTargetId = choosePrimaryTarget(
         result.targets,
         result.primaryTargetId,
-        get().lastSuccessfulTargetId,
+        store.getState().lastSuccessfulTargetId,
       )
-      set({
+      finish({
         targets: result.targets,
         platform: result.platform,
         primaryTargetId,
         fetchedAt: Date.now(),
-        loading: false,
-        error: null,
       })
     } catch (error) {
-      set({
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
+      finish({ fetchedAt: 0, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  return {
+    targets: [],
+    platform: null,
+    primaryTargetId: null,
+    lastSuccessfulTargetId: null,
+    loading: false,
+    error: null,
+    fetchedAt: 0,
+
+    ensureTargets: async () => {
+      if (owner.aborted) return
+      const { loading, fetchedAt } = store.getState()
+      if (!loading) {
+        if (fetchedAt > 0 && Date.now() - fetchedAt < CLIENT_CACHE_TTL_MS) return
+        void refreshTargets()
+      }
+      // Follow the current load even when a manual refresh replaces its GET.
+      if (owner.aborted || !store.getState().loading) return
+      await new Promise<void>(resolve => {
+        const unsubscribe = store.subscribe(state => {
+          if (state.loading && !owner.aborted) return
+          unsubscribe()
+          resolve()
+        })
       })
-    }
-  },
+    },
+    refreshTargets: () => refreshTargets(),
 
-  getTargetsForPath: async (path) => {
-    const result = await openTargetsApi.listForPath(path)
-    return result.targets
-  },
+    getTargetsForPath: async (path) => {
+      owner.throwIfAborted()
+      const result = await openTargetsApi.listForPath(path)
+      owner.throwIfAborted()
+      return result.targets
+    },
 
-  openTarget: async (targetId, path) => {
-    try {
-      await openTargetsApi.open(targetId, path)
-      set({ lastSuccessfulTargetId: targetId, primaryTargetId: targetId, error: null })
-    } catch (error) {
-      await get().refreshTargets()
-      set({ error: error instanceof Error ? error.message : String(error) })
-      throw error
-    }
-  },
-}))
+    openTarget: async (targetId, path) => {
+      owner.throwIfAborted()
+      const sequence = ++latestOpen
+      const current = () => !owner.aborted && sequence === latestOpen
+      try {
+        await openTargetsApi.open(targetId, path)
+        if (current()) store.setState({ lastSuccessfulTargetId: targetId, primaryTargetId: targetId, error: null })
+      } catch (error) {
+        if (current()) {
+          await refreshTargets({ sequence, message: error instanceof Error ? error.message : String(error) })
+        }
+        throw error
+      }
+    },
+  }
+}
 
 /** Called after persistence migrations, before the app renders. */
 export function initializeOpenTargetPreferences(): void {
