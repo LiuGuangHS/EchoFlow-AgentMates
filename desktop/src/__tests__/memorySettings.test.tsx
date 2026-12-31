@@ -850,7 +850,7 @@ describe('MemorySettings', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     fireEvent.change(screen.getByLabelText('Editor'), { target: { value: '# First edit' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-    expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1))
     expect(memoryApiMock.saveFile).toHaveBeenCalledWith({
       projectId: '-workspace-demo',
       path: 'MEMORY.md',
@@ -887,6 +887,7 @@ describe('MemorySettings', () => {
     expect(memoryApiMock.readFile).not.toHaveBeenCalledWith('-workspace-demo', 'notes/manual.md')
     expect(useMemoryStore.getState().draftContent).toBe('# First edit\nContinued typing')
 
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: useMemoryStore.getState().selectedFile })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(memoryApiMock.saveFile).toHaveBeenLastCalledWith({
       projectId: '-workspace-demo',
@@ -919,7 +920,10 @@ describe('MemorySettings', () => {
     expect(editor).toHaveAccessibleDescription('write failed')
     expect(editor).toHaveValue('newer draft')
     expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
-    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+    expect(memoryApiMock.readFile.mock.calls).toEqual([
+      ['-workspace-demo', 'MEMORY.md'],
+      ['-workspace-demo', 'MEMORY.md'],
+    ])
     expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1)
   })
 
@@ -942,6 +946,7 @@ describe('MemorySettings', () => {
         file: { path: 'MEMORY.md', bytes: 12, updatedAt: '2026-05-01T00:02:00.000Z' },
       })
     }))
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: useMemoryStore.getState().selectedFile })
     fireEvent.change(editor, { target: { value: 'second write' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     fireEvent.change(editor, { target: { value: 'keep my draft' } })

@@ -243,21 +243,36 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
     const { selectedProjectId, selectedFile, draftContent, isSaving } = get()
     if (!selectedProjectId || !selectedFile || isSaving) return false
     const request = ++saveRequest
+    const stillSelected = () => {
+      if (request !== saveRequest) return false
+      if (get().selectedFile === selectedFile) return true
+      set({ isSaving: false })
+      return false
+    }
     fileRequest += 1
     set({ isSaving: true, isLoadingFile: false, error: null })
     try {
+      let expectedRevision = selectedFile.revision
+      if (!expectedRevision) {
+        // A legacy read can outlive a server upgrade. Check the old bytes before
+        // adopting the current revision for the conditional write.
+        const { file } = await memoryApi.readFile(selectedProjectId, selectedFile.path)
+        if (!stillSelected()) return false
+        if (file.path !== selectedFile.path || file.updatedAt !== selectedFile.updatedAt ||
+          file.bytes !== selectedFile.bytes || file.content !== selectedFile.content) {
+          throw new Error(t('workspace.review.stale'))
+        }
+        expectedRevision = file.revision
+      }
       const { file } = await memoryApi.saveFile({
         projectId: selectedProjectId,
         path: selectedFile.path,
         content: draftContent,
         expectedUpdatedAt: selectedFile.updatedAt,
         expectedBytes: selectedFile.bytes,
-        ...(selectedFile.revision && { expectedRevision: selectedFile.revision }),
+        ...(expectedRevision && { expectedRevision }),
       })
-      if (request !== saveRequest || get().selectedFile !== selectedFile) {
-        if (request === saveRequest) set({ isSaving: false })
-        return false
-      }
+      if (!stillSelected()) return false
       set({
         selectedFile: {
           ...file,

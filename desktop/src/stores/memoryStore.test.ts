@@ -485,6 +485,62 @@ describe('memoryStore request ownership', () => {
     })
   })
 
+  it.each([
+    { content: '另', revision: 'new' },
+    { content: '另' },
+    { updatedAt: '2026-07-24T00:01:00.000Z' },
+    { bytes: 4 },
+  ])('keeps a legacy draft when the original changed before save (%j)', async change => {
+    const original = { ...file('MEMORY.md'), content: '旧', bytes: 3 }
+    useMemoryStore.setState({ selectedProjectId: 'demo', selectedFile: original, draftContent: '改' })
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: { ...original, ...change } })
+    await expect(useMemoryStore.getState().saveFile()).resolves.toBe(false)
+    expect(memoryApiMock.saveFile).not.toHaveBeenCalled()
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: original, draftContent: '改', isSaving: false, error: expect.any(String),
+    })
+  })
+
+  it('uses a newly available revision for the first save after a server upgrade', async () => {
+    const original = { ...file('MEMORY.md'), bytes: 0, content: '' }
+    const store = useMemoryStore.getState()
+    useMemoryStore.setState({ selectedProjectId: 'demo', selectedFile: original, draftContent: 'edit' })
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: { ...original, revision: 'upgraded' } })
+    memoryApiMock.saveFile.mockRejectedValueOnce(new Error('changed after the reread'))
+    await expect(store.saveFile()).resolves.toBe(false)
+    expect(memoryApiMock.readFile).toHaveBeenCalledWith('demo', original.path)
+    expect(memoryApiMock.saveFile).toHaveBeenCalledExactlyOnceWith({
+      projectId: 'demo', path: original.path, content: 'edit',
+      expectedBytes: 0, expectedUpdatedAt: original.updatedAt, expectedRevision: 'upgraded',
+    })
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: original, draftContent: 'edit', isSaving: false, error: 'changed after the reread',
+    })
+  })
+
+  it.each(['reopen', 'reconnect'])('retires a legacy save during its reread on %s', async action => {
+    const store = useMemoryStore.getState()
+    const original = { ...file('MEMORY.md'), content: 'old' }
+    const current = { ...original, content: 'new', revision: 'current' }
+    const check = deferred<{ file: typeof original }>()
+    useMemoryStore.setState({ selectedProjectId: 'demo', selectedFile: original, draftContent: 'old edit' })
+    memoryApiMock.readFile.mockReturnValueOnce(check.promise).mockResolvedValueOnce({ file: current })
+    const saving = store.saveFile()
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+    if (action === 'reconnect') {
+      endConnection()
+      store.selectProject('demo')
+    }
+    await store.openFile('demo', original.path)
+    store.updateDraft('new edit')
+    check.resolve({ file: original })
+    await expect(saving).resolves.toBe(false)
+    expect(memoryApiMock.saveFile).not.toHaveBeenCalled()
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedFile: current, draftContent: 'new edit', isSaving: false, error: null,
+    })
+  })
+
   it('uses the revision returned by each read and save and keeps a conflicting draft intact', async () => {
     const original = { ...file('MEMORY.md'), content: 'old', revision: 'read-token' }
     useMemoryStore.setState({ selectedProjectId: 'demo', files: [original] })
@@ -511,10 +567,12 @@ describe('memoryStore request ownership', () => {
     const original = { ...file('MEMORY.md'), content: 'original' }
     useMemoryStore.setState({ selectedProjectId: 'demo', selectedFile: original, draftContent: 'old edit' })
     memoryApiMock.saveFile.mockReturnValueOnce(save.promise)
-    memoryApiMock.readFile.mockResolvedValueOnce({ file: { ...file('other.md'), content: 'other' } })
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: original })
+      .mockResolvedValueOnce({ file: { ...file('other.md'), content: 'other' } })
       .mockResolvedValueOnce({ file: { ...original, content: 'reopened' } })
     const store = useMemoryStore.getState()
     const saving = store.saveFile()
+    await vi.waitFor(() => expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1))
     await store.openFile('demo', 'other.md')
     await store.openFile('demo', original.path)
     save.resolve({ ok: true, file: file('MEMORY.md') })
@@ -563,6 +621,7 @@ describe('memoryStore request ownership', () => {
       draftContent: '# First edit',
     })
 
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: useMemoryStore.getState().selectedFile })
     const firstRequest = useMemoryStore.getState().saveFile()
     useMemoryStore.getState().updateDraft('# First edit\n\nContinued typing')
     firstSave.resolve({
@@ -588,7 +647,9 @@ describe('memoryStore request ownership', () => {
     })
 
     memoryApiMock.saveFile.mockReturnValueOnce(secondSave.promise)
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: useMemoryStore.getState().selectedFile })
     const secondRequest = useMemoryStore.getState().saveFile()
+    await vi.waitFor(() => expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(2))
     expect(memoryApiMock.saveFile).toHaveBeenLastCalledWith({
       projectId: 'demo',
       path: 'MEMORY.md',
@@ -635,10 +696,12 @@ describe('memoryStore request ownership', () => {
       draftContent: '# Edited',
     })
 
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: useMemoryStore.getState().selectedFile })
     const firstSave = useMemoryStore.getState().saveFile()
     const duplicateSave = useMemoryStore.getState().saveFile()
 
-    expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(memoryApiMock.saveFile).toHaveBeenCalledTimes(1))
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
     expect(memoryApiMock.saveFile).toHaveBeenCalledWith({
       projectId: 'first',
       path: 'MEMORY.md',
