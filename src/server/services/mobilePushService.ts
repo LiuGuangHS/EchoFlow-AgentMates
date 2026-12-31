@@ -1,7 +1,10 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { decodeJsonText, parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
+import { lockDirectoryGuard, lockSync } from '../../utils/lockfile.js'
 import { CURRENT_NOTIFICATION_CHANNELS, LEGACY_NOTIFICATION_CHANNELS, LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
 import type { ScheduledRunNotice } from '../../shared/taskSchedule.js'
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
@@ -92,7 +95,9 @@ function isStoredRegistration(row: unknown): row is Registration {
 /** Empty v0 installs had no registrations; unknown extensions survive future writes. */
 export function migrateMobilePushStore(value: unknown): Stored {
   const previous = record(value) ? value : {}
-  if (typeof previous.version === 'number' && previous.version > 1) throw new Error('Unsupported mobile push store version')
+  if (previous.version !== undefined && previous.version !== 0 && previous.version !== 1) {
+    throw new Error('Unsupported mobile push store version')
+  }
   const registrations = previous.version === 1 && Array.isArray(previous.registrations)
     ? previous.registrations.filter(isStoredRegistration)
     : []
@@ -155,6 +160,7 @@ export class MobilePushService {
   private address?: { url: string; issuedAt: number; pending: Map<Registration, number> }
   private readonly addressSends = new Set<Promise<void>>()
   private stored?: Stored
+  private contents?: Buffer
   private key?: Buffer
   private previous = new Map<string, PushHistory>()
   private liveDeliveredAt = new Map<string, number>()
@@ -196,11 +202,37 @@ export class MobilePushService {
     this.expoError = detail ? `Expo 推送服务拒绝了发送（${detail}）` : '电脑连不上 Expo 推送服务（exp.host）'
   }
   private configured(row: Pick<PushInput, 'platform' | 'provider'>) { return row.provider === 'desktop' ? !!this.deps.pull && this.deps.transport.configured(row.platform, 'desktop') : this.deps.transport.configured(row.platform, row.provider) }
+  private readContents() {
+    try {
+      return readFileSync(this.file)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw new Error('Mobile push store is unavailable')
+    }
+  }
   private load() {
-    if (this.stored) return
+    const contents = this.readContents()
+    if (this.stored && isDeepStrictEqual(contents, this.contents)) return
     let stored: unknown = {}
-    try { stored = JSON.parse(readFileSync(this.file, 'utf8')) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Mobile push store is unavailable') }
-    this.stored = migrateMobilePushStore(stored)
+    if (contents) {
+      try {
+        stored = parseStoredJson(decodeJsonText(contents), { reviver: preserveStoredNumber })
+      } catch {
+        throw new Error('Mobile push store is unavailable')
+      }
+    }
+    const next = migrateMobilePushStore(stored)
+    if (this.stored) {
+      // Pending transport replies belong to a specific registration, even when
+      // a renewal keeps its ID. An unrelated device edit must not retire it.
+      const previous = new Map(this.stored.registrations.map(row => [row.id, row]))
+      next.registrations = next.registrations.map(row => {
+        const original = previous.get(row.id)
+        return original && isDeepStrictEqual(original, row) ? original : row
+      })
+      this.key = undefined
+    }
+    this.acceptStore(next, contents)
   }
   private encryptionKey() {
     if (this.key) return this.key
@@ -220,20 +252,39 @@ export class MobilePushService {
   private encrypt(token: string) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv); const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64') }
   private decrypt(value: string) { const bytes = Buffer.from(value, 'base64'); const cipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), bytes.subarray(0, 12)); cipher.setAuthTag(bytes.subarray(12, 28)); return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8') }
   private persist(registrations: Registration[]) {
-    const previous = this.stored!
-    const next = { ...previous, registrations }
+    const original = this.contents
+    const next = { ...this.stored!, registrations }
+    const contents = Buffer.from(JSON.stringify(next))
     mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 })
     const temporary = `${this.file}.${randomBytes(6).toString('hex')}.tmp`
+    const lockfilePath = this.file + '.lock'
+    const guard = lockDirectoryGuard(lockfilePath)
+    const release = lockSync(temporary, { realpath: false, lockfilePath, fs: guard.fs })
     try {
-      writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 })
+      guard.claim()
+      writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' })
+      // Older writers can replace the store without taking this lock.
+      if (!isDeepStrictEqual(this.readContents(), original)) {
+        throw new Error('Mobile push store changed during the update. Retry the operation.')
+      }
+      guard.inspect()
       renameSync(temporary, this.file)
     } catch (error) {
-      try { rmSync(temporary, { force: true }) } catch { /* Keep the original write error. */ }
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        try { rmSync(temporary, { force: true }) } catch { /* Keep the original write error. */ }
+      }
       throw error
+    } finally {
+      release()
     }
-    // A failed replace or revoke must leave the last committed receipt usable.
+    this.acceptStore(next, contents)
+  }
+  private acceptStore(next: Stored, contents: Buffer | undefined) {
+    const previous = this.stored
     this.stored = next
-    const current = new Set(registrations.map(row => row.id))
+    this.contents = contents
+    if (!previous) return
+    const current = new Set(next.registrations.map(row => row.id))
     for (const row of previous.registrations) {
       if (current.has(row.id)) continue
       this.previous.delete(row.id)
@@ -243,8 +294,11 @@ export class MobilePushService {
   }
   private removeRegistration(registration: Registration) {
     // A transport reply can arrive after a renewal that kept the same ID.
+    this.load()
     const rows = this.stored!.registrations
-    if (rows.includes(registration)) this.persist(rows.filter(row => row !== registration))
+    if (!rows.includes(registration)) return false
+    this.persist(rows.filter(row => row !== registration))
+    return true
   }
   private owner(input: PushInput, context: PushOwner) { return context.remoteDeviceId ? `remote:${context.remoteDeviceId}` : `lan:${hash(input.deviceToken ?? input.token)}` }
   private deliveryToken(row: Registration) {
@@ -310,8 +364,7 @@ export class MobilePushService {
     // A LAN Live Activity has its parent device's owner hash. Its own opaque
     // activity token still proves single-registration ownership when it ends.
     if (!found || !sameOwner || found.tokenHash !== hash(token)) return false
-    this.removeRegistration(found)
-    return true
+    return this.removeRegistration(found)
   }
   unregisterDevice(token: string, hostId: string, context: PushOwner) {
     this.load()

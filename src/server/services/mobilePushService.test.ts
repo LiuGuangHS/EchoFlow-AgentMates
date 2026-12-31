@@ -507,6 +507,129 @@ test('v1 registration extensions survive reload and re-registration', () => {
   void next.stop()
 })
 
+test.each(['renew', 'revoke', 'revoke device', 'expire'])('store migration blocks a cached %s after a future version replaces the file', async action => {
+  const f = fixture()
+  const phone = input()
+  const receipt = f.service.register(phone, {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  const original = readFileSync(file)
+  const future = '{"version":2,"registrations":[],"future":true}'
+  writeFileSync(file + '.new', future)
+  renameSync(file + '.new', file)
+  if (action === 'expire') {
+    f.advance(receipt.expiresAt! - f.now())
+    await f.service.tick()
+    expect(f.service.status().error).toBeDefined()
+  } else {
+    const change = () => {
+      if (action === 'renew') return f.service.register(phone, {})
+      if (action === 'revoke') return f.service.unregister(receipt.id!, phone.token, {})
+      return f.service.unregisterDevice(phone.token, phone.hostId, {})
+    }
+    expect(change).toThrow('Unsupported mobile push store version')
+  }
+  expect(readFileSync(file, 'utf8')).toBe(future)
+  writeFileSync(file, original)
+  expect(f.service.unregister(receipt.id!, phone.token, {})).toBe(true)
+})
+
+function secondWriter(f: ReturnType<typeof fixture>, now = f.now) {
+  const service = new MobilePushService({
+    directory: f.directory, now, transport: f.transport, activities: () => [], summary: async () => null,
+  })
+  cleanups.push(() => { void service.stop() })
+  return service
+}
+
+test('two writers preserve other registrations and never restore revoked receipts from cache', async () => {
+  const f = fixture()
+  const first = f.service.register(input(), {})
+  const other = secondWriter(f)
+  const sibling = input({ token: 'b'.repeat(64), hostId: 'other' })
+  const second = other.register(sibling, {})
+  expect(f.service.register(input(), {}).id).toBe(first.id)
+  expect(await f.service.sendTest(sibling.token, sibling.hostId, {})).toEqual({ status: 'sent' })
+  expect(other.unregister(first.id!, input().token, {})).toBe(true)
+  expect(f.service.register(input(), {}).id).not.toBe(first.id)
+  expect(f.service.unregister(second.id!, sibling.token, {})).toBe(true)
+})
+
+test.each(['renewal', 'sibling'])('a late invalid-token response respects a concurrent %s from another writer', async change => {
+  const f = fixture()
+  const first = f.service.register(input(), {})
+  const delayed = Promise.withResolvers<'invalidToken'>()
+  f.transport.send = () => delayed.promise
+  const pending = f.service.sendTest(input().token, input().hostId, {})
+  const next = secondWriter(f).register(change === 'renewal' ? input() : input({ token: 'b'.repeat(64) }), {})
+  expect(next.id === first.id).toBe(change === 'renewal')
+  delayed.resolve('invalidToken')
+  expect((await pending).status).toBe('failed')
+  const stored = JSON.parse(readFileSync(path.join(f.directory, 'mobile-push.json'), 'utf8'))
+  expect(stored.registrations.map((row: { id: string }) => row.id)).toEqual([next.id])
+})
+
+test('a concurrent store change during registration aborts publication and permits a fresh retry', () => {
+  const f = fixture()
+  const original = f.service.register(input(), {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  let replace = true
+  const other = secondWriter(f, () => {
+    if (replace) {
+      replace = false
+      writeFileSync(file, '{"version":1,"registrations":[],"other":true}')
+    }
+    return f.now()
+  })
+  expect(() => other.register(input(), {})).toThrow()
+  expect(readFileSync(file, 'utf8')).toBe('{"version":1,"registrations":[],"other":true}')
+  expect(readdirSync(f.directory).sort()).toEqual(['mobile-push.json', 'mobile-push.json.key'])
+  expect(other.register(input(), {}).id).not.toBe(original.id)
+  expect(JSON.parse(readFileSync(file, 'utf8')).other).toBe(true)
+})
+
+test('a competing store lock blocks revocation without consuming the receipt or releasing the lock', () => {
+  const f = fixture()
+  const receipt = f.service.register(input(), {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  const before = readFileSync(file)
+  mkdirSync(file + '.lock')
+  try {
+    expect(() => f.service.unregister(receipt.id!, input().token, {})).toThrow()
+    expect(readFileSync(file)).toEqual(before)
+  } finally {
+    rmdirSync(file + '.lock')
+  }
+  expect(f.service.unregister(receipt.id!, input().token, {})).toBe(true)
+})
+
+test('store and registration extensions retain exact numbers across reorder and receipt replacement', () => {
+  const f = fixture()
+  const receipt = f.service.register(input(), {})
+  const sibling = input({ token: 'b'.repeat(64), hostId: 'other' })
+  f.service.register(sibling, {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  stored.counter = 'large'
+  stored.registrations[0].future = { id: 'precise' }
+  writeFileSync(file, JSON.stringify(stored).replace('"large"', '9007199254740993').replace('"precise"', '1.0000000000000001'))
+  const next = secondWriter(f)
+  expect(next.register(input(), {}).id).toBe(receipt.id)
+  expect(next.register(input({ hostId: 'new-host' }), {}).id).not.toBe(receipt.id)
+  expect(next.unregisterDevice(sibling.token, sibling.hostId, {})).toBe(1)
+  const raw = readFileSync(file, 'utf8')
+  expect(raw).toMatch(/"counter":\s*9007199254740993\b/)
+  expect(raw).toMatch(/"future":\s*\{\s*"id":\s*1\.0000000000000001\b/)
+})
+
+test.each(['"version":1.0000000000000001', '"version":2,"version":1'])('store migration refuses an ambiguous schema %s', version => {
+  const f = fixture()
+  const file = path.join(f.directory, 'mobile-push.json')
+  const raw = '{' + version + ',"registrations":[]}'
+  writeFileSync(file, raw)
+  expect(() => f.service.register(input(), {})).toThrow()
+  expect(readFileSync(file, 'utf8')).toBe(raw)
+  expect(readdirSync(f.directory)).toEqual(['mobile-push.json'])
+})
 
 test('a legacy receipt survives renewal and restart, then stops authorizing deletes after a host change', async () => {
   const f = fixture()
