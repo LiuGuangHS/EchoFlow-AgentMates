@@ -90,18 +90,23 @@ export async function answerAssistantUsageRequests(options: Record<string, unkno
   const { getSessionUsageSnapshot } = await import('../cost-tracker.js')
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let answered = false
-  for await (const line of lines) {
-    if (!line) continue
-    const frame = normalizeSDKInput(safeParseJSONWithoutCache(line, false))
-    if (!isStdinMessage(frame)) return false
-    if (frame.type === 'keep_alive') continue
-    if (frame.type !== 'control_request' || frame.request.subtype !== 'get_session_usage') return false
-    const reply: SDKControlResponse = {
-      type: 'control_response',
-      response: { subtype: 'success', request_id: frame.request_id, response: getSessionUsageSnapshot() },
+  try {
+    for await (const line of lines) {
+      if (!line) continue
+      const frame = normalizeSDKInput(safeParseJSONWithoutCache(line, false))
+      if (!isStdinMessage(frame)) return false
+      if (frame.type === 'keep_alive') continue
+      if (frame.type !== 'control_request' || frame.request.subtype !== 'get_session_usage') return false
+      const reply: SDKControlResponse = {
+        type: 'control_response',
+        response: { subtype: 'success', request_id: frame.request_id, response: getSessionUsageSnapshot() },
+      }
+      writeToStdout(ndjsonSafeStringify(reply) + '\n')
+      answered = true
     }
-    writeToStdout(ndjsonSafeStringify(reply) + '\n')
-    answered = true
+    return answered
+  } finally {
+    // Early rejection can leave the SDK pipe open after iteration ends.
+    lines.close()
   }
-  return answered
 }

@@ -10,8 +10,12 @@ function resolveDiscovery(
   if ('__stubMissing' in source || typeof source.discoverAssistantSessions !== 'function') return null
   return async () => {
     const sessions = await source.discoverAssistantSessions()
-    if (!Array.isArray(sessions) || sessions.some(session => typeof session?.id !== 'string' || !session.id.trim())) {
-      throw new Error('Invalid assistant session list.')
+    if (!Array.isArray(sessions)) throw new Error('Invalid assistant session list.')
+    // The single-session path reads index zero directly. Array.some skips holes.
+    for (const session of sessions) {
+      if (typeof session?.id !== 'string' || !session.id.trim()) {
+        throw new Error('Invalid assistant session list.')
+      }
     }
     return sessions
   }
