@@ -337,8 +337,8 @@ async function countSystemTokens(
     }),
   )
 
-  const systemPromptTokens = systemTokenCounts.reduce(
-    (sum: number, tokens) => sum + (tokens || 0),
+  const systemPromptTokens = systemPromptSections.reduce(
+    (sum, section) => sum + section.tokens,
     0,
   )
 

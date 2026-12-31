@@ -27,6 +27,7 @@ import * as settings from '../settings/settings.js'
 import { resetSettingsCache } from '../settings/settingsCache.js'
 import {
   agentWorktreeUnavailableReason,
+  assertSafeWorktreeLocation,
   cleanupStaleAgentWorktrees,
   createAgentWorktree,
   createAgentWorktreeIfSupported,
@@ -170,6 +171,12 @@ describe('createAgentWorktree', () => {
       process.env.CLAUDE_CONFIG_DIR = originalConfigDir
     }
     rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  test('refuses a missing repository even when its parent exists', async () => {
+    const missing = join(tempDir, 'missing-repository')
+    await expect(assertSafeWorktreeLocation(missing)).rejects.toThrow('cannot resolve the repository root')
+    expect(existsSync(missing)).toBe(false)
   })
 
   test('creates agent worktree branches without upstream tracking config', async () => {

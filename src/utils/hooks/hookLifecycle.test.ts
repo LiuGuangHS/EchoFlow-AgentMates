@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { getEventListeners } from 'node:events'
 import axios from 'axios'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { getIsInteractive, getSessionId, setIsInteractive } from '../../bootstrap/state.js'
 import { clearThreadGoalHook, ensureThreadGoalHookFromTranscript, getThreadGoal, setThreadGoalHook } from '../../goals/goalState.js'
 import * as queryModule from '../../query.js'
 import { handleStopHooks } from '../../query/stopHooks.js'
 import * as api from '../../services/api/claude.js'
-import type { AppState } from '../../state/AppState.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { toArray } from '../generators.js'
 import { executePreToolHooks, executeStopHooks } from '../hooks.js'
 import * as queue from '../messageQueueManager.js'
+import { createAssistantMessage, createCommandInputMessage } from '../messages.js'
 import * as shell from '../ShellCommand.js'
+import { asSystemPrompt } from '../systemPromptType.js'
 import { addFunctionHook, addSessionHook } from './sessionHooks.js'
 import { execPromptHook } from './execPromptHook.js'
 import { execHttpHook } from './execHttpHook.js'
@@ -20,20 +23,13 @@ import { execAgentHook } from './execAgentHook.js'
 const interactive = getIsInteractive()
 const thread = getSessionId()
 let context: ToolUseContext
-let state: AppState
 const length = mock(() => {})
 
 beforeEach(() => {
   setIsInteractive(false)
   length.mockClear()
-  state = { sessionHooks: new Map(), tasks: {}, toolPermissionContext: { mode: 'default' } } as AppState
-  context = {
-    abortController: new AbortController(),
-    getAppState: () => state,
-    setAppState: (update: (before: AppState) => AppState) => { state = update(state) },
-    options: { tools: [], mainLoopModel: 'fixture' },
-    setResponseLength: length,
-  } as unknown as ToolUseContext
+  context = createToolUseContext(getDefaultAppState(), { mainLoopModel: 'fixture' })
+  context.setResponseLength = length
 })
 
 afterEach(() => {
@@ -47,28 +43,25 @@ function deferredEvaluator() {
   const output = Promise.withResolvers<string>()
   const query = spyOn(api, 'queryModelWithoutStreaming').mockImplementation(async ({ signal }) => {
     started.resolve(signal)
-    return { message: { content: [{ type: 'text', text: await output.promise }] } } as never
+    return createAssistantMessage({ content: await output.promise })
   })
   return { started, output, query }
 }
 
 async function runStop() {
-  const pending = handleStopHooks([], [], [] as never, {}, {}, context, 'sdk')
-  const messages = []
+  const pending = handleStopHooks([], [], asSystemPrompt([]), {}, {}, context, 'sdk')
+  type StopEvent = typeof pending extends AsyncIterable<infer Event> ? Event : never
+  const messages: StopEvent[] = []
   let next = await pending.next()
-  while (!next.done) {
+  while (next.done !== true) {
     messages.push(next.value)
     next = await pending.next()
   }
   return { result: next.value, text: JSON.stringify(messages) }
 }
 
-async function collect(timeout?: number) {
-  const results = []
-  for await (const item of executeStopHooks('default', context.abortController.signal, timeout, false, undefined, context, [])) {
-    results.push(item)
-  }
-  return results
+function collect(timeout?: number) {
+  return toArray(executeStopHooks('default', context.abortController.signal, timeout, false, undefined, context, []))
 }
 
 test('PreToolUse reports a shared input serialization failure for each matching command', async () => {
@@ -156,7 +149,7 @@ test('ordinary completion clears the only configured Goal timer and removes the 
   expect(text.match(/Goal marked complete/g)).toHaveLength(1)
   expect(getThreadGoal(thread)).toBeNull()
   expect(ensureThreadGoalHookFromTranscript(context, thread, [
-    { type: 'system', content: '<local-command-stdout>Goal set: finish</local-command-stdout>' } as never,
+    createCommandInputMessage('<local-command-stdout>Goal set: finish</local-command-stdout>'),
   ])).toBeNull()
   const timers = scheduled.mock.calls.flatMap((args, i) => args[1] === 45000 ? [scheduled.mock.results[i]?.value] : [])
   expect(timers).toHaveLength(1)
@@ -167,19 +160,19 @@ test('ordinary completion clears the only configured Goal timer and removes the 
 test('a cancelled agent hook releases the child registration while the provider is still reading', async () => {
   const started = Promise.withResolvers<void>()
   const late = Promise.withResolvers<void>()
-  spyOn(queryModule, 'query').mockImplementation(async function* () {
+  spyOn(queryModule, 'query').mockImplementation(async function* (): ReturnType<typeof queryModule.query> {
     started.resolve()
     await late.promise
-    return undefined as never
+    return { reason: 'completed' }
   })
   const parent = context.abortController
   const pending = execAgentHook({ type: 'agent', prompt: 'fixture', model: 'fixture' },
     'Stop', 'Stop', '{}', parent.signal, context, undefined, [])
   await Promise.race([started.promise, pending])
-  expect(state.sessionHooks.size).toBe(1)
+  expect(context.getAppState().sessionHooks.size).toBe(1)
   parent.abort()
   const early = await Promise.race([pending, Bun.sleep(100).then(() => null)])
-  const registered = state.sessionHooks.size
+  const registered = context.getAppState().sessionHooks.size
   late.resolve()
   await pending
   expect(early?.outcome).toBe('cancelled')
@@ -210,12 +203,14 @@ test('hard stop while asyncRewake drains a completed child prevents a late wake'
   const output = Promise.withResolvers<string>()
   const cleaned = Promise.withResolvers<void>()
   const notification = spyOn(queue, 'enqueuePendingNotification').mockImplementation(() => {})
-  spyOn(shell, 'wrapSpawn').mockImplementation(() => ({
-    result: Promise.resolve({ code: 2, stdout: '', stderr: '', interrupted: false }),
-    status: 'completed',
-    taskOutput: { getStdout: () => { reading.resolve(); return output.promise }, getStderr: () => '' },
-    cleanup: () => cleaned.resolve(),
-  } as unknown as shell.ShellCommand))
+  const command = shell.createFailedCommand('fixture')
+  command.result = Promise.resolve({ code: 2, stdout: '', stderr: '', interrupted: false })
+  spyOn(command.taskOutput, 'getStdout').mockImplementation(() => {
+    reading.resolve()
+    return output.promise
+  })
+  spyOn(command, 'cleanup').mockImplementation(() => cleaned.resolve())
+  spyOn(shell, 'wrapSpawn').mockReturnValue(command)
   addSessionHook(context.setAppState, thread, 'Stop', '', { type: 'command', command: 'cat', asyncRewake: true })
   await collect()
   await reading.promise
@@ -241,7 +236,8 @@ test('parallel function hooks share the caller budget individually and detach on
   expect(cancelled).toBe(true)
   expect(results.some(item => item.blockingError)).toBe(false)
   expect(JSON.stringify(results)).toContain('fixture failure')
-  expect(getEventListeners(signal!, 'abort')).toHaveLength(0)
+  if (!signal) throw new Error('The late function hook did not receive a signal')
+  expect(getEventListeners(signal, 'abort')).toHaveLength(0)
   expect(getEventListeners(context.abortController.signal, 'abort')).toHaveLength(0)
 })
 

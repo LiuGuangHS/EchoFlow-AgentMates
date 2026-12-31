@@ -277,12 +277,9 @@ export async function assertSafeWorktreeLocation(
     }
   }
 
-  let canonicalRepoRoot: string
-  try {
-    canonicalRepoRoot = await realpath(resolvedRepoRoot)
-  } catch (error) {
-    refuse(`cannot resolve the repository root: ${errorMessage(error)}`)
-  }
+  const canonicalRepoRoot = await realpath(resolvedRepoRoot).catch(error =>
+    refuse(`cannot resolve the repository root: ${errorMessage(error)}`),
+  )
 
   let existingAncestor = displayPath
   while (true) {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { strictEqual } from 'node:assert/strict'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -144,7 +145,7 @@ describe('managedEnv', () => {
       delete process.env.ANTHROPIC_MODEL
       await fs.writeFile(file, '\uFEFF{"env":{"ANTHROPIC_MODEL":"real-model"}}')
       apply()
-      expect(process.env.ANTHROPIC_MODEL).toBe('real-model')
+      strictEqual(process.env.ANTHROPIC_MODEL, 'real-model')
     },
   )
 
@@ -179,7 +180,7 @@ describe('managedEnv', () => {
       deleteEnvWithLegacy(process.env, 'SESSION_ID')
       delete process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
       apply()
-      expect(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN).toBe('1')
+      strictEqual(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN, '1')
     },
   )
 

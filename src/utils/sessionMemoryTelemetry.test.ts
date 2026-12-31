@@ -62,9 +62,10 @@ if (!mode) {
   const project = process.cwd()
   const home = process.env.HOME
   const configDir = process.env.CLAUDE_CONFIG_DIR
-  if (!home || configDir !== join(home, '.claude') || project !== realpathSync(join(home, 'project'))) {
+  if (!home || !configDir || configDir !== join(home, '.claude') || project !== realpathSync(join(home, 'project'))) {
     throw new Error('Expected an isolated session memory project')
   }
+  const sessionFile = join(configDir, 'session-memory', 'context.md')
   const enabled = feature('MEMORY_SHAPE_TELEMETRY') ? true : false
   expect(enabled).toBe(mode !== 'off')
 
@@ -173,7 +174,7 @@ if (!mode) {
     const context = createToolUseContext(getDefaultAppState())
     registerSessionFileAccessHooks()
     try {
-      const session = { file_path: join(configDir, 'session-memory', 'context.md') }
+      const session = { file_path: sessionFile }
       const read = executePostToolHooks('Read', 'session-tool', session, {}, context)
       expect((await read.next()).done).toBe(true)
       expect(events).toHaveBeenCalledWith('tengu_session_memory_accessed', {})

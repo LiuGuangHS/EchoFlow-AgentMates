@@ -56,7 +56,10 @@ test('normalizes interleaved agent progress without counting or resetting the pa
   expect(frames.map(frame => frame.type === 'assistant' && frame.parent_tool_use_id)).toEqual([
     null, 'agent-call', 'agent-call', null, 'agent-call',
   ])
-  const envelopes = frames.map(({ session_id, uuid }) => ({ session_id, uuid }))
+  const envelopes = frames.map(({ session_id, uuid }) => {
+    if (session_id === undefined || uuid === undefined) throw new Error('Missing normalized frame identifiers')
+    return { session_id, uuid }
+  })
   expect(frames.map(transform)).toEqual([
     { ...envelopes[0], type: 'streamlined_tool_use_summary', tool_summary: 'Read 1 file' },
     { ...envelopes[1], type: 'streamlined_tool_use_summary', tool_summary: 'Read 1 file' },

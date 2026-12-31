@@ -9,14 +9,23 @@ function mockArchiveAuth(options?: { token?: string; orgUUID?: string }) {
   const refresh = spyOn(auth, 'checkAndRefreshOAuthTokenIfNeeded').mockResolvedValue(false)
   spyOn(auth, 'getClaudeAIOAuthTokens').mockReturnValue(
     options?.token === undefined
-      ? undefined
-      : { accessToken: options.token } as ReturnType<typeof auth.getClaudeAIOAuthTokens>,
+      ? null
+      : {
+          accessToken: options.token,
+          refreshToken: null,
+          expiresAt: null,
+          scopes: [oauthConfig.CLAUDE_AI_INFERENCE_SCOPE],
+          subscriptionType: null,
+          rateLimitTier: null,
+        },
   )
   const organization = spyOn(oauthClient, 'getOrganizationUUID')
     .mockResolvedValue(options?.orgUUID ?? null)
+  const config = oauthConfig.getOauthConfig()
   spyOn(oauthConfig, 'getOauthConfig').mockReturnValue({
+    ...config,
     BASE_API_URL: 'https://api.example.test',
-  } as ReturnType<typeof oauthConfig.getOauthConfig>)
+  })
   return { refresh, organization }
 }
 
