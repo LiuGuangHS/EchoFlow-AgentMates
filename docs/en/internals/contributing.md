@@ -92,29 +92,37 @@ The root, IM adapters and desktop projects use the root TypeScript 7.1.2 compile
 
 Mobile and the site each use their own lockfile and `typecheck` script. Generate the docs manifest before checking the site. Select the language service for each project in your editor. For desktop, use the root native TypeScript 7 language server to match CI.
 
-For a local comparison, use the same Node and TypeScript versions and the same frozen dependency installation on both sides. In each checkout, place the root and required subproject `node_modules` at their project-relative paths. Use real directories or hard-link individual files. A directory symlink can resolve paths into the other checkout. A v3 baseline includes the comparison script digest. Regenerate it when the compiler version, comparison script or baseline format changes.
+Use the candidate script, the same Node version, platform and compiler for every run. Put the root and participating subproject dependencies at their project-relative paths in each checkout. Use real directories or hard-link individual files. A directory symlink can resolve paths into another checkout. A v3 baseline records the script digest, effective compiler options, project, installation inputs and dependency resolutions. Regenerate baselines when the checker, compiler or installation inputs change.
 
-Start at the candidate root. Set `BASE_DIR` to the absolute path of the clean baseline checkout, `BASE_SHA` to the expected full baseline commit and `TYPE_BASELINE` to an unused absolute path for a temporary JSON file. Both runs use the candidate's comparison script so older baselines also work.
+Run the Bash commands below from the candidate root. Set `BASE_SHA` to the full baseline commit. Use absolute paths for checkout directories and temporary JSON files. Start with clean baseline checkouts and unused output paths.
+
+- `BASE_DIR` contains the baseline sources with the same frozen dependencies as the candidate. Set `TYPE_BASELINE` to the output path.
+- To measure dependency changes too, check out the same commit in `PREVIOUS_DIR`, install from its original lockfiles and set `PREVIOUS_BASELINE` to a separate output path. Use the ordinary comparison when both installations resolve identical dependency inputs.
 
 ```bash
 (
   set -eu
   candidate="$PWD"
+  checker=(bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts"
+    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts")
   export PR_BASE_REF="$BASE_SHA"
-  cd "$BASE_DIR"
-  migration=()
-  if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
-    migration=(--compiler-options-from "$candidate/tsconfig.json")
+  migration=(--compiler-options-from "$candidate/tsconfig.json")
+  previous=()
+  if [[ -n "${PREVIOUS_DIR:-}" ]]; then
+    cd "$PREVIOUS_DIR"
+    "${checker[@]}" --write-previous-install "$PREVIOUS_BASELINE" "${migration[@]}"
+    previous=(--previous-install "$PREVIOUS_BASELINE")
   fi
-  bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts" \
-    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
-    --write-baseline "$TYPE_BASELINE" "${migration[@]}"
+  cd "$BASE_DIR"
+  "${checker[@]}" --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
-  bun run check:types --baseline "$TYPE_BASELINE"
+  bun run check:types --baseline "$TYPE_BASELINE" "${previous[@]}"
 )
 ```
 
-For this upgrade, `--compiler-options-from` translates only the old base directory, the strictness default and the TypeScript extension option. The baseline retains its own file patterns and path mappings. Review changes to root files, transitive sources and dependencies, including any scope warnings. Check the environment if the commit, project, compiler options or installed dependencies differ. The local command exits nonzero on new diagnostics. With `0 new`, the total can still include existing diagnostics.
+Pass `--compiler-options-from` when writing baselines even with the same compiler version. It supports migrating the old root `baseUrl`, strictness default and TypeScript extension option, and enabling `strictNullChecks`. The baseline retains its own file patterns and path mappings. Disabling existing null checks or changing other compiler options stops the comparison. Review changes to root files, transitive sources and dependencies, including any scope warnings. Check the environment if the commit, project, compiler options or installed dependencies differ.
+
+`new` counts new source diagnostics with both revisions using candidate dependencies. With `--previous-install`, the report also counts diagnostics introduced and removed by the dependency change, confirmed survivors and ambiguous matches. New diagnostics and confirmed survivors fail the command. Review duplicates with mixed origins individually. When installation inputs change, nightly reuses candidate dependencies and marks the dependency impact as `unverified` after a successful source comparison. Use the three-way check above to verify it. A result of `0 new` can include historical diagnostics.
 
 ### Local Pre-Push Reminder
 

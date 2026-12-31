@@ -92,29 +92,37 @@ PR 和主线在 `local_index_checks` 为真时，由 `policy-enforcement` 单独
 
 移动端与站点按各自锁文件运行 `typecheck`，站点先生成文档清单。编辑器按工程选择语言服务。桌面使用根目录的原生 TypeScript 7 服务可与 CI 对齐。
 
-本地复验时，两边使用相同的 Node、TypeScript 和同一次冻结安装的依赖。在两个检出目录中，按各自项目的相对路径放置根目录及所需子项目的 `node_modules`。使用真实目录或逐文件硬链接，避免整目录软链接把解析路径指向另一份检出。v3 基线记录比较脚本的摘要。编译器版本、比较脚本或基线格式变化时重新生成。
+本地比较使用同一份候选脚本、Node 版本、平台和编译器。每个检出目录的根依赖和参与检查的子工程依赖都要放在各自的相对路径上。使用真实目录或逐文件硬链接。整目录软链接会让解析路径跨出检出目录。v3 基线记录脚本、有效编译选项、工程、安装输入和依赖解析结果。更换比较器、编译器或安装输入时重建基线。
 
-从候选根目录运行下列命令。将 `BASE_DIR` 设为干净基线检出的绝对路径，`BASE_SHA` 设为预期的完整基线提交，`TYPE_BASELINE` 设为尚不存在的临时 JSON 文件的绝对路径。两次都使用候选的比较脚本，旧基线也可参与。
+从候选根目录运行以下 Bash 命令。指定完整的 `BASE_SHA`，检出目录和临时 JSON 文件均使用绝对路径。基线检出须干净，输出文件须尚未创建。
+
+- `BASE_DIR` 是基线源码，使用与候选相同的冻结依赖。指定 `TYPE_BASELINE` 保存结果。
+- 若还要核对依赖升级带来的诊断，另将同一提交检出到 `PREVIOUS_DIR`，按该提交的原锁安装，并指定 `PREVIOUS_BASELINE` 保存结果。两套安装实际参与解析的依赖相同时，使用普通比较即可。
 
 ```bash
 (
   set -eu
   candidate="$PWD"
+  checker=(bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts"
+    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts")
   export PR_BASE_REF="$BASE_SHA"
-  cd "$BASE_DIR"
-  migration=()
-  if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
-    migration=(--compiler-options-from "$candidate/tsconfig.json")
+  migration=(--compiler-options-from "$candidate/tsconfig.json")
+  previous=()
+  if [[ -n "${PREVIOUS_DIR:-}" ]]; then
+    cd "$PREVIOUS_DIR"
+    "${checker[@]}" --write-previous-install "$PREVIOUS_BASELINE" "${migration[@]}"
+    previous=(--previous-install "$PREVIOUS_BASELINE")
   fi
-  bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts" \
-    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
-    --write-baseline "$TYPE_BASELINE" "${migration[@]}"
+  cd "$BASE_DIR"
+  "${checker[@]}" --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
-  bun run check:types --baseline "$TYPE_BASELINE"
+  bun run check:types --baseline "$TYPE_BASELINE" "${previous[@]}"
 )
 ```
 
-跨本次升级时，`--compiler-options-from` 仅转换旧版根路径、严格模式默认值与 TypeScript 扩展名选项。基线沿用原有文件范围和路径映射。核对入口、传递源码和依赖的增删，排查范围收窄警告。来源、工程、编译选项或已安装依赖不匹配时重新核实环境。出现新增诊断时，本地比较命令以非零状态退出。`0 new` 时总数仍可能包含已有诊断。
+写基线时，即使编译器版本相同也传入 `--compiler-options-from`。该选项只支持迁移旧根配置的 `baseUrl`、严格模式默认值和 TypeScript 扩展名选项，以及开启 `strictNullChecks`。基线沿用原有文件范围和路径映射。关闭已启用的空值检查或改变其他编译选项会中止比较。检查入口、传递源码、依赖的增删和范围收窄警告。来源、工程、编译选项或依赖不匹配时先核实环境。
+
+`new` 表示在同一套候选依赖下新增的源码诊断。`--previous-install` 还报告依赖切换引入、消除、确定残留和归属不明的条数。新增或确定残留会让命令失败，混合来源的重复诊断须逐条核对。安装输入变化时，nightly 复用候选依赖，成功比较后把依赖影响标为 `unverified`。此时用上述三方对照补验。`0 new` 仍可包含历史诊断。
 
 ### 本机 Push 前提醒
 

@@ -249,14 +249,15 @@ jobs:
             fi
           done
           echo "Comparing $PR_BASE_REF to $(git rev-parse HEAD) with Node $(node --version) and Bun $(bun --version)"
-          if ! git diff --quiet "$PR_BASE_REF" HEAD -- bun.lock '*/bun.lock' '*/package-lock.json' 'patches/*.patch' '*/patches/*.patch'; then
+          # Older release candidates predate the checker's install-input report.
+          if ! grep -q -- 'dependency_diagnostics=unverified' "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts" &&
+            ! git diff --quiet "$PR_BASE_REF" HEAD -- bun.lock '*/bun.lock' '*/package-lock.json' 'patches/*.patch' '*/patches/*.patch'; then
             echo "::notice::Lockfiles or patches changed. Both source revisions use candidate dependencies. Review dependency-only diagnostics separately."
+            echo 'dependency_diagnostics=unverified' >> "$GITHUB_OUTPUT"
           fi
           checker=(node --max-old-space-size=6144 "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts")
           migration=()
-          compiler_pin() { node -p 'require(process.argv[1]).devDependencies?.typescript' "$1/package.json"; }
-          if [[ "$(compiler_pin "$GITHUB_WORKSPACE")" != "$(compiler_pin "$scratch/base")" ]] &&
-            grep -q -- '--compiler-options-from' "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts"; then
+          if grep -q -- '--compiler-options-from' "$GITHUB_WORKSPACE/scripts/pr/type-diagnostics.ts"; then
             migration=(--compiler-options-from "$GITHUB_WORKSPACE/tsconfig.json")
           fi
           (cd "$scratch/base" && time "${checker[@]}" --write-baseline "$scratch/baseline.json" "${migration[@]}")
@@ -271,6 +272,10 @@ jobs:
           import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
           const steps = JSON.parse(process.env.LANE_RESULTS)
           const results = Object.entries(steps).flatMap(([id, step]) => {
+            if (id === 'type-diagnostics' && step.outputs?.dependency_diagnostics === 'unverified') {
+              const outcome = step.outcome === 'success' ? 'unverified' : step.outcome
+              return [{ id, outcome, reason: 'Both revisions used candidate dependencies. Dependency-only changes still require a comparison with the previous installation.' }]
+            }
             if (id !== 'desktop-ui-smoke') return [{ id, outcome: step.outcome }]
             if (!step.outputs?.ui_results) {
               const outcome = step.outcome === 'skipped' ? 'skipped' : 'unverified'

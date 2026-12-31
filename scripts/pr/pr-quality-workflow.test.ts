@@ -1164,6 +1164,38 @@ describe('full quality workflow', () => {
     }
   })
 
+  test('nightly reports unverified dependency changes without hiding a failed source comparison', () => {
+    const steps = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic'].steps!
+    const summary = steps.find(step => step.name === 'Summarize every nightly lane')!
+    const script = summary.run!.split("<<'NODE'\n")[1]!.split('\nNODE')[0]!
+    const root = mkdtempSync(join(tmpdir(), 'nightly-diagnostics-'))
+    try {
+      for (const outcome of ['success', 'failure']) {
+        const reports = {
+          'type-diagnostics': { outcome, outputs: { dependency_diagnostics: 'unverified' } },
+          'server': { outcome: 'success' },
+        }
+        const env = createSandboxedTestEnvironment(join(root, 'home'), {
+          GITHUB_STEP_SUMMARY: join(root, 'summary.md'),
+          LANE_RESULTS: JSON.stringify(reports),
+        })
+        const result = spawnSync('node', ['--input-type=module'], { cwd: root, env, encoding: 'utf8', input: script })
+        expect(result.status, result.stderr).toBe(0)
+        expect(JSON.parse(readFileSync(join(root, 'artifacts/nightly-summary.json'), 'utf8'))).toEqual([
+          {
+            id: 'type-diagnostics',
+            outcome: outcome === 'success' ? 'unverified' : 'failure',
+            reason: expect.stringContaining('candidate dependencies'),
+          },
+          { id: 'server', outcome: 'success' },
+        ])
+      }
+      expect(readFileSync(join(root, 'summary.md'), 'utf8')).toContain('candidate dependencies')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('full quality keeps the diagnostic report advisory and publishes its result', () => {
     const steps = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic'].steps!
     const runtime = steps.find(step => step.id === 'diagnostic-node')
@@ -1174,6 +1206,10 @@ describe('full quality workflow', () => {
     expect(report?.['continue-on-error']).toBe(true)
     expect(report?.if).toContain("steps.dependencies.outcome == 'success'")
     expect(report?.if).toContain("steps.diagnostic-node.outcome == 'success'")
+    const docs = steps.findIndex(step => step.run === 'bun run check:docs')
+    expect(docs).toBeGreaterThanOrEqual(0)
+    expect(docs).toBeLessThan(steps.indexOf(report!))
+    expect(JSON.parse(readFileSync('package.json', 'utf8')).scripts['check:docs']).toContain('npm --prefix site ci')
     expect(report?.run).not.toMatch(/\b(?:npm|bun) (?:ci|install)\b/)
     expect(steps.find(step => step.name === 'Upload nightly artifacts')?.with?.path).toContain('artifacts/type-diagnostics.log')
   })

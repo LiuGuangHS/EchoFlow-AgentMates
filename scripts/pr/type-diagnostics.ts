@@ -1,22 +1,26 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { parse, type ParseError } from 'jsonc-parser'
 import { version } from 'typescript'
 import {
   findAncestor, getTokenAtPosition, isArrayBindingPattern, isArrayLiteralExpression, isBinaryExpression,
   isBindingElement, isBindingPattern, isCallExpression, isCaseClause, isClassLikeDeclaration,
-  isConditionalExpression, isExportDeclaration, isExpressionStatement, isFunctionLike, isFunctionLikeDeclaration,
+  isConditionalExpression, isExportDeclaration, isExpressionStatement, isForOfStatement, isFunctionLike,
   isIfStatement, isImportDeclaration, isImportExpression, isImportSpecifier, isImportTypeNode, isInterfaceDeclaration,
-  isJsxAttribute, isJsxExpression, isJsxOpeningLikeElement, isJsxText, isLiteralTypeNode, isNewExpression, isPropertyAccessExpression,
-  isParameterDeclaration, isParenthesizedExpression, isPropertyAssignment, isPropertyDeclaration, isPropertySignatureDeclaration,
-  isReturnStatement, isSignatureDeclaration, isStatement, isStringLiteralLikeNode,
+  isJsxAttribute, isJsxElement, isJsxExpression, isJsxSelfClosingElement, isJsxText, isLiteralTypeNode,
+  isNamedExports, isNamedImports, isNewExpression, isNumericLiteral, isPropertyAccessExpression,
+  isLogicalOperator, isParameterDeclaration, isParenthesizedExpression, isPropertyAssignment, isPropertyDeclaration, isPropertySignatureDeclaration,
+  isReturnStatement, isSignatureDeclaration, isStatement, isStringLiteral, isStringLiteralLikeNode,
   isSwitchStatement, isToken, isTypeAliasDeclaration, isTypeNode, isVariableDeclaration,
-  type FileReference, type Node, type SourceFile,
+  LanguageVariant, SyntaxKind, type FileReference, type Node, type SourceFile,
 } from 'typescript/ast'
+import { getLeadingCommentRanges } from 'typescript/ast/scanner'
 import {
-  API, flattenDiagnosticMessage, formatDiagnostics, sortAndDeduplicateDiagnostics,
+  API, flattenDiagnosticMessage, formatDiagnostics, JsxEmit, ModuleKind, sortAndDeduplicateDiagnostics,
   type Diagnostic, type ParsedCommandLine, type Program,
 } from 'typescript/sync'
 
@@ -83,12 +87,108 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-// Both invocations use the candidate's checker and frozen installation, even
-// when cwd is the historical checkout with a different compiler and lockfile.
-function candidateInstallInputs() {
-  const directory = resolve(import.meta.dirname, '../..')
+const candidateDirectory = resolve(import.meta.dirname, '../..')
+const runtime = [process.version, process.platform, process.arch].join('/')
+const nativePackage = '@typescript/typescript-' + process.platform + '-' + process.arch
+
+function lockedPackages(lock: string) {
+  const errors: ParseError[] = []
+  const content: unknown = parse(readFileSync(lock, 'utf8'), errors, { allowTrailingComma: true })
+  if (errors.length || !isRecord(content) || !isRecord(content.packages)) {
+    throw new Error(`Invalid dependency lock: ${lock}`)
+  }
+  return content.packages
+}
+
+function checkCompilerLock(packages: Record<string, unknown>) {
+  for (const name of ['typescript', nativePackage]) {
+    const entry = packages[name]
+    if (!Array.isArray(entry) || entry[0] !== `${name}@${version}`) {
+      throw new Error(`Expected candidate TypeScript ${name}@${version} in bun.lock`)
+    }
+  }
+}
+
+function nativeCompilerDigest() {
+  const requireCompiler = createRequire(import.meta.resolve('typescript/package.json'))
+  const manifest = requireCompiler.resolve(nativePackage + '/package.json')
+  const native: unknown = JSON.parse(readFileSync(manifest, 'utf8'))
+  if (!isRecord(native) || native.name !== nativePackage || native.version !== version) {
+    throw new Error(`Expected candidate TypeScript native package ${nativePackage}@${version}`)
+  }
+  const executable = process.platform === 'win32' ? 'tsc.exe' : 'tsc'
+  return hash(readFileSync(resolve(dirname(manifest), 'lib', executable)))
+}
+
+// The historical and candidate locks can describe different packages in the same checkout-relative locations.
+function checkInstalledPackages(
+  lock: string,
+  manifest: Record<string, unknown>,
+  program: ProjectInputs,
+  unchecked: Set<string>,
+  previous: boolean,
+) {
+  const directory = dirname(resolve(root, lock))
+  const prefix = directory === root ? '' : relativePath(directory) + '/'
+  const installed = new Map<string, string>()
+  for (const path of unchecked) {
+    if (!path.startsWith(prefix + 'node_modules/')) continue
+    const match = /^.*node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(path.slice(prefix.length))
+    if (!match) continue
+    installed.set(match[0], match[1])
+    unchecked.delete(path)
+  }
+  if (!installed.size && !program.sources.some(path => path.startsWith(prefix))) return
+
+  const direct = {
+    ...(isRecord(manifest.dependencies) ? manifest.dependencies : {}),
+    ...(isRecord(manifest.devDependencies) ? manifest.devDependencies : {}),
+  }
+  for (const name of Object.keys(direct)) installed.set('node_modules/' + name, name)
+  if (!installed.size) return
+  const kind = previous ? 'historical' : 'candidate'
+  const lockPath = resolve(previous ? root : candidateDirectory, lock)
+  if (!existsSync(lockPath)) throw new Error(`Missing ${kind} dependency lock: ${lock}`)
+  const packages = lockedPackages(lockPath)
+  if (!previous && lock === 'bun.lock' && program.compiler) checkCompilerLock(packages)
+  const bun = lock.endsWith('bun.lock')
+  for (const [path, name] of installed) {
+    const entry = packages[bun ? path.replaceAll('node_modules/', '') : path]
+    const bunSpec = bun && Array.isArray(entry) ? entry[0] : undefined
+    const npm = !bun && isRecord(entry) ? entry : undefined
+    const file = resolve(directory, path, 'package.json')
+    if ((!npm && typeof bunSpec !== 'string') || !existsSync(file)) {
+      throw new Error(`Missing ${kind} dependency: ${name} in ${lock}`)
+    }
+    const metadata: unknown = JSON.parse(readFileSync(checkedInputPath(file), 'utf8'))
+    if (!isRecord(metadata) || metadata.name !== name || typeof metadata.version !== 'string') {
+      throw new Error(`Invalid ${kind} dependency ${name} in ${lock}`)
+    }
+    // npm links the bundled harness package by directory. A copy with the same version is insufficient.
+    if (npm?.link === true) {
+      if (typeof npm.resolved !== 'string' || outsideCheckout(npm.resolved) ||
+          realpathSync.native(dirname(file)) !== realpathSync.native(resolve(directory, npm.resolved))) {
+        throw new Error(`Expected ${kind} dependency link ${name} in ${lock}`)
+      }
+      continue
+    }
+    // Bun records the xlsx tarball URL in place of a package version.
+    const spec = direct[name]
+    if (typeof spec === 'string' && spec.startsWith('https://') && bunSpec === `${name}@${spec}`) continue
+    const expected = npm ? `${name}@${npm.version}` : bunSpec
+    if (`${name}@${metadata.version}` !== expected) {
+      throw new Error(`Expected ${kind} dependency ${expected} in ${lock}`)
+    }
+  }
+}
+
+function loadInstallation(directory: string) {
   const inputs: Record<string, string> = {}
-  if (resolve(directory, 'scripts/pr') !== import.meta.dirname) return inputs
+  const projects = new Map<string, Record<string, unknown>>()
+  let compiler: string | undefined
+  if (directory === candidateDirectory && resolve(directory, 'scripts/pr') !== import.meta.dirname) {
+    return { inputs, projects, compiler }
+  }
   const fields = [
     'packageManager', 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies',
     'peerDependenciesMeta', 'overrides', 'resolutions', 'trustedDependencies', 'patchedDependencies', 'workspaces',
@@ -99,16 +199,26 @@ function candidateInstallInputs() {
   ]) {
     const lockPath = resolve(directory, lock)
     if (existsSync(lockPath)) inputs[checkedInputPath(lockPath, directory)] = hash(readFileSync(lockPath))
+    const patches = resolve(dirname(lockPath), 'patches')
+    if (existsSync(patches)) {
+      checkedInputPath(patches, directory)
+      for (const name of readdirSync(patches).filter(name => name.endsWith('.patch'))) {
+        const patch = resolve(patches, name)
+        inputs[checkedInputPath(patch, directory)] = hash(readFileSync(patch))
+      }
+    }
     const file = resolve(dirname(lockPath), 'package.json')
     if (!existsSync(file)) continue
     const path = checkedInputPath(file, directory)
     const manifest: unknown = JSON.parse(readFileSync(file, 'utf8'))
     if (!isRecord(manifest)) throw new Error(`Invalid manifest: ${path}`)
-    if (path === 'package.json') {
+    if (directory === candidateDirectory && path === 'package.json') {
       for (const deps of [manifest.dependencies, manifest.devDependencies, manifest.optionalDependencies]) {
-        if (isRecord(deps) && 'typescript' in deps && deps.typescript !== version) {
+        if (!isRecord(deps) || !('typescript' in deps)) continue
+        if (deps.typescript !== version) {
           throw new Error(`Expected candidate TypeScript pinned to the loaded version ${version}, got ${deps.typescript}`)
         }
+        compiler = nativeCompilerDigest()
       }
     }
     // Object order and unrelated package scripts do not affect dependency selection.
@@ -117,15 +227,16 @@ function candidateInstallInputs() {
       if (!isRecord(value)) return value
       return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
     }))
+    if (inputs[lock] || manifest.dependencies || manifest.devDependencies) projects.set(lock, manifest)
     if (!('patchedDependencies' in manifest)) continue
     if (!isRecord(manifest.patchedDependencies)) throw new Error(`Invalid patchedDependencies in ${path}`)
     for (const patch of Object.values(manifest.patchedDependencies)) {
       if (typeof patch !== 'string') throw new Error(`Invalid patch path in ${path}`)
       const patchPath = resolve(dirname(file), patch)
-      inputs[checkedInputPath(patchPath, directory)] = hash(readFileSync(patchPath))
+      inputs[checkedInputPath(patchPath, directory)] ??= hash(readFileSync(patchPath))
     }
   }
-  return inputs
+  return { inputs, projects, compiler }
 }
 
 // Use the parser's token boundaries so spaces in regexes and template tails survive.
@@ -137,7 +248,12 @@ function tokens(file: SourceFile, start: number, end: number) {
       node.getChildren(file).forEach(visit)
       return
     }
-    const from = Math.max(start, isJsxText(node) ? node.pos : node.getStart(file))
+    const tokenStart = isJsxText(node) ? node.pos : node.getStart(file)
+    if (isStringLiteral(node) && start <= tokenStart && node.end <= end) {
+      result.push(JSON.stringify(node.text))
+      return
+    }
+    const from = Math.max(start, tokenStart)
     const text = file.text.slice(from, Math.min(end, node.end))
     if (text) result.push(text)
   }
@@ -182,32 +298,42 @@ function bindingPath(program: Program, file: SourceFile, token: Node) {
     // branches. Keep the guard and arm, without hashing either branch body.
     if (isIfStatement(parent) && parent.expression !== node) {
       path.push([node === parent.thenStatement ? 'then' : 'else', ...guardTokens(file, parent.expression)])
+    } else if (isForOfStatement(parent) && node === parent.statement) {
+      path.push(['for-of', ...guardTokens(file, parent.expression)])
     } else if (isConditionalExpression(parent) && (node === parent.whenTrue || node === parent.whenFalse)) {
       path.push([node === parent.whenTrue ? '?' : ':', ...guardTokens(file, parent.condition)])
+    } else if (isBinaryExpression(parent) && node === parent.right &&
+        (isLogicalOperator(parent.operatorToken.kind) || parent.operatorToken.kind === SyntaxKind.QuestionQuestionToken)) {
+      path.push([String(parent.operatorToken.kind), ...guardTokens(file, parent.left)])
     } else if (isParameterDeclaration(node) && isSignatureDeclaration(parent)) {
       path.push(['parameter', String(parent.parameters.indexOf(node))])
     }
-    if (isFunctionLikeDeclaration(node) && (isCallExpression(parent) || isNewExpression(parent))) {
-      const position = parent.arguments?.findIndex(arg => arg === node)
-      if (position !== undefined && position >= 0) {
+    if (isCallExpression(parent) || isNewExpression(parent)) {
+      const args = parent.arguments ?? []
+      const position = args.findIndex(arg => arg === node)
+      if (position >= 0) {
         const callee = tokens(file, parent.getStart(file), parent.expression.end)
-        path.push(['callback', String(position), ...callee])
-        // A preceding literal can select the callback overload. Ordinary labels
-        // such as test descriptions have a broad contextual type.
-        for (let i = 0; i < position; i++) {
-          const arg = parent.arguments?.[i]
-          if (!arg || !isStringLiteralLikeNode(arg)) continue
+        path.push(['argument', String(position), ...callee])
+        for (const type of parent.typeArguments ?? []) {
+          path.push(['typeArgument', ...tokens(file, type.getStart(file), type.end)])
+        }
+        // A literal on either side can select a generic payload or callback
+        // overload. Ordinary labels and test descriptions have broad types.
+        for (const [i, arg] of args.entries()) {
+          if (i === position || !(isStringLiteralLikeNode(arg) || isNumericLiteral(arg) ||
+              arg.kind === SyntaxKind.TrueKeyword || arg.kind === SyntaxKind.FalseKeyword)) continue
           const eventName = i === 0 && isCallExpression(parent) && listenerMethods.has(callee[callee.length - 1])
-          if (eventName || program.getProject().checker.getContextualType(arg)?.isStringLiteralType()) {
-            path.push(['callbackKey', String(i), arg.text])
+          if (eventName || program.getProject().checker.getContextualType(arg)?.isLiteralType()) {
+            path.push(['argumentKey', String(i), ...tokens(file, arg.getStart(file), arg.end)])
           }
         }
       }
     }
     if (isArrayLiteralExpression(parent) || isArrayBindingPattern(parent)) {
       path.push(['element', String(parent.elements.findIndex(element => element === node))])
-    } else if (isJsxOpeningLikeElement(node)) {
-      path.push(['jsx', ...tokens(file, node.tagName.getStart(file), node.tagName.end)])
+    } else if (isJsxElement(node) || isJsxSelfClosingElement(node)) {
+      const tag = isJsxElement(node) ? node.openingElement.tagName : node.tagName
+      path.push(['jsx', ...tokens(file, tag.getStart(file), tag.end)])
     } else if (isImportDeclaration(node) && isStringLiteralLikeNode(node.moduleSpecifier)) {
       path.push(['import', node.moduleSpecifier.text])
     } else {
@@ -218,11 +344,58 @@ function bindingPath(program: Program, file: SourceFile, token: Node) {
   return path
 }
 
-function isModuleSpecifier(node: Node) {
+// A missing package is a file-level resolution problem. Preserve multiplicity
+// and the kind of import when several lazy call sites share one loader.
+function moduleKind(node: Node) {
   const parent = node.parent
-  if (isImportDeclaration(parent) || isExportDeclaration(parent)) return parent.moduleSpecifier === node
-  if (isLiteralTypeNode(parent)) return isImportTypeNode(parent.parent) && parent.parent.argument === parent
-  return isCallExpression(parent) && isImportExpression(parent.expression) && parent.arguments[0] === node
+  if (isImportDeclaration(parent) && parent.moduleSpecifier === node) {
+    const clause = parent.importClause
+    const bindings = clause?.namedBindings
+    if (clause?.phaseModifier === SyntaxKind.TypeKeyword ||
+        (!clause?.name && bindings && isNamedImports(bindings) && bindings.elements.length &&
+          bindings.elements.every(item => item.isTypeOnly))) return 'type import'
+    return 'import'
+  }
+  if (isExportDeclaration(parent) && parent.moduleSpecifier === node) {
+    const bindings = parent.exportClause
+    if (parent.isTypeOnly || (bindings && isNamedExports(bindings) && bindings.elements.length &&
+        bindings.elements.every(item => item.isTypeOnly))) return 'type export'
+    return 'export'
+  }
+  if (isLiteralTypeNode(parent) && isImportTypeNode(parent.parent) && parent.parent.argument === parent) return 'type query'
+  if (isCallExpression(parent) && isImportExpression(parent.expression) && parent.arguments[0] === node) return 'dynamic import'
+}
+
+function diagnosticContext(program: Program, file: SourceFile, diagnostic: Diagnostic, line: number) {
+  const { code, pos, end } = diagnostic
+  const token = getTokenAtPosition(file, pos)
+  if (code === 2307 && isStringLiteralLikeNode(token)) {
+    const kind = moduleKind(token)
+    if (kind) return [[kind, token.text]]
+  }
+  // Keep the receiving API and argument position even when the argument
+  // is itself a call or a property. Stop before a surrounding test callback.
+  const argument = findAncestor(token, node => {
+    if (isStatement(node) || isFunctionLike(node)) return 'quit'
+    const parent = node.parent
+    return node.end >= end && !!parent && (isCallExpression(parent) || isNewExpression(parent)) &&
+      !!parent.arguments?.some(arg => arg === node)
+  })
+  const anchor = findAncestor(token, node => isFunctionLike(node) ? 'quit' : node.end >= end && (
+    node === argument || isImportSpecifier(node) || isTypeNode(node) || isParameterDeclaration(node) ||
+    (node.parent && (isArrayLiteralExpression(node.parent) || isBindingElement(node.parent))) ||
+    (isJsxExpression(node) && !isJsxAttribute(node.parent)) || isBinaryExpression(node) ||
+    isCallExpression(node) || isNewExpression(node) || isVariableDeclaration(node) ||
+    isPropertyAccessExpression(node) || isPropertyAssignment(node) || isJsxAttribute(node) || isImportDeclaration(node) ||
+    isExpressionStatement(node) || isReturnStatement(node)
+  ))
+  const lines = file.getLineStarts()
+  return [
+    tokens(file, anchor?.getStart(file) ?? lines[line], pos),
+    tokens(file, pos, end),
+    tokens(file, end, anchor?.end ?? lines[line + 1] ?? file.end),
+    ...bindingPath(program, file, token),
+  ]
 }
 
 const sourceHashes = new WeakMap<SourceFile, string>()
@@ -239,40 +412,10 @@ function fingerprint(program: Program, diagnostic: Diagnostic) {
     if (!file) throw new Error(`Missing diagnostic source: ${path}`)
     source = sourceHashes.get(file) ?? hash(path + '\0' + file.text)
     sourceHashes.set(file, source)
-    const token = getTokenAtPosition(file, pos)
-    // TS2307 identifies the missing module independently of imported names and quote style.
-    const missingModule = code === 2307 && isStringLiteralLikeNode(token) && isModuleSpecifier(token)
-    // Keep the receiving API and argument position even when the argument
-    // is itself a call or a property. Stop before a surrounding test callback.
-    const argument = findAncestor(token, node => {
-      if (isStatement(node) || isFunctionLike(node)) return 'quit'
-      const parent = node.parent
-      return node.end >= end && !!parent && (isCallExpression(parent) || isNewExpression(parent)) &&
-        !!parent.arguments?.some(arg => arg === node)
-    })
-    const anchor = missingModule ? token : findAncestor(token, node => isFunctionLike(node) ? 'quit' : node.end >= end && (
-      node === argument || isImportSpecifier(node) || isTypeNode(node) || isParameterDeclaration(node) ||
-      (node.parent && (isArrayLiteralExpression(node.parent) || isBindingElement(node.parent))) ||
-      (isJsxExpression(node) && !isJsxAttribute(node.parent)) || isBinaryExpression(node) ||
-      isCallExpression(node) || isNewExpression(node) || isVariableDeclaration(node) ||
-      isPropertyAccessExpression(node) || isPropertyAssignment(node) || isJsxAttribute(node) || isImportDeclaration(node) ||
-      isExpressionStatement(node) || isReturnStatement(node)
-    ))
-    const lines = file.getLineStarts()
-    const index = diagnostic.startPosition.line
-    context = [
-      tokens(file, anchor?.getStart(file) ?? lines[index], pos),
-      missingModule ? [token.text] : tokens(file, pos, end),
-      tokens(file, end, anchor?.end ?? lines[index + 1] ?? file.end),
-      ...bindingPath(program, file, token),
-    ]
-    const call = argument?.parent
-    if (call && (isCallExpression(call) || isNewExpression(call))) {
-      context.push(tokens(file, call.getStart(file), call.expression.end))
-      context.push([String(call.arguments?.findIndex(arg => arg === argument))])
-    }
+    context = diagnosticContext(program, file, diagnostic, diagnostic.startPosition.line)
   }
   return {
+    file: path ?? null,
     source,
     exact: hash(JSON.stringify([path, code, message, pos, end])),
     anchor: hash(JSON.stringify([path, code, message, context])),
@@ -304,32 +447,70 @@ function compilerOptions(config: ParsedCommandLine, directory = root) {
   ))
 }
 
-// Only translate options affected by the TS 5 to 7 migration. Copying the
-// candidate's paths or file patterns could hide a new resolution failure.
-function loadConfig(api: API, optionsFrom?: string) {
+function legacyCompiler(installation: ReturnType<typeof loadInstallation>) {
+  const deps = installation.projects.get('bun.lock')?.devDependencies
+  const pin = isRecord(deps) ? deps.typescript : undefined
+  if (typeof pin !== 'string' || !/^[56]\.\d+\.\d+$/.test(pin)) return
+  const entry = installation.inputs['bun.lock'] && lockedPackages('bun.lock').typescript
+  if (!Array.isArray(entry) || entry[0] !== 'typescript@' + pin) {
+    throw new Error(`Expected historical TypeScript ${pin} in bun.lock`)
+  }
+  return Number(pin[0])
+}
+
+// Keep the historical file selection and path mappings. Only translate the
+// legacy root configuration and opt into the candidate's stronger null checks.
+function loadConfig(api: API, installation: ReturnType<typeof loadInstallation>, optionsFrom?: string) {
   const original = api.parseConfigFile(configFileName)
   if (!optionsFrom) return original
   const targetPath = resolve(optionsFrom)
   const target = api.parseConfigFile(targetPath)
   if (target.errors.length) throw new Error(formatDiagnostics(target.errors, api))
+  const expected = compilerOptions(target, dirname(targetPath))
+  if (isDeepStrictEqual(compilerOptions(original), expected)) return original
   const options = original.options
+  const legacy = legacyCompiler(installation)
   // TS normalizes Windows paths to forward slashes, while process.cwd() uses backslashes.
-  if ('baseUrl' in options && typeof options.baseUrl === 'string' &&
+  if (legacy && 'baseUrl' in options && typeof options.baseUrl === 'string' &&
       configPath(options.baseUrl) === '.' && !('baseUrl' in target.options)) {
     delete options.baseUrl
   }
-  if (options.strict === undefined && target.options.strict === false) options.strict = false
-  if (options.allowImportingTsExtensions === undefined && target.options.allowImportingTsExtensions) {
+  if (legacy === 5 && options.strict === undefined && target.options.strict === false) options.strict = false
+  // TS 6+ defaults to strict. Preserve the target's explicit or inherited form.
+  if (target.options.strictNullChecks ?? target.options.strict ?? true) {
+    options.strictNullChecks = target.options.strictNullChecks
+  }
+  if (legacy && options.allowImportingTsExtensions === undefined && target.options.allowImportingTsExtensions) {
     options.allowImportingTsExtensions = true
   }
   if (options.allowJs && !target.options.allowJs && original.fileNames.some(file => /\.[cm]?jsx?$/.test(file))) {
     throw new Error('Migration would drop project inputs')
   }
-  if (!isDeepStrictEqual(compilerOptions(original), compilerOptions(target, dirname(targetPath)))) {
+  if (!isDeepStrictEqual(compilerOptions(original), expected)) {
     throw new Error('Diagnostic baseline compiler options mismatch during migration')
   }
   console.log(`Comparing baseline sources with compiler options from ${optionsFrom}`)
   return original
+}
+
+// TS 7 omits the automatic JSX import from SourceFile.imports. Consult the
+// program's own resolution cache so package exports and redirects still apply.
+function jsxRuntimeImport(source: SourceFile, options: ParsedCommandLine['options']) {
+  if (source.languageVariant !== LanguageVariant.JSX) return
+  let moduleName = options.jsxImportSource
+  let runtime: string | undefined
+  for (const { pos, end, kind } of getLeadingCommentRanges(source.text, 0) ?? []) {
+    if (kind !== SyntaxKind.MultiLineCommentTrivia) continue
+    const comment = source.text.slice(pos, end)
+    for (const [, directive, value] of comment.matchAll(/@jsx(Runtime|ImportSource)\s+([^\s*]+)/gi)) {
+      if (directive.toLowerCase() === 'runtime') runtime = value
+      else moduleName = value
+    }
+  }
+  const automatic = options.jsx === JsxEmit.ReactJSX || options.jsx === JsxEmit.ReactJSXDev
+  if (runtime === 'classic' || (!automatic && !moduleName && runtime !== 'automatic')) return
+  const suffix = options.jsx === JsxEmit.ReactJSXDev ? 'jsx-dev-runtime' : 'jsx-runtime'
+  return (moduleName ?? 'react') + '/' + suffix
 }
 
 // The same two declarations may be loaded on both sides while an unchanged
@@ -338,7 +519,7 @@ function dependencyResolutions(api: API, config: ParsedCommandLine, program: Pro
   const resolutions: Record<string, string | null> = {}
   function record(key: string, resolved?: string) {
     const target = resolved ? relativePath(resolved) : null
-    // Unresolved bare imports must stay unresolved with the same installation.
+    // An unresolved request must not start resolving to an installed package.
     // Local path aliases are source changes, handled by the diagnostics below.
     if (target === null || target.split('/').includes('node_modules')) resolutions[key] = target
   }
@@ -355,21 +536,41 @@ function dependencyResolutions(api: API, config: ParsedCommandLine, program: Pro
       resolver.dispose()
     }
   }
+  const moduleKind = config.options.module
+  const usesNodeModuleFormat = moduleKind !== undefined && moduleKind >= ModuleKind.Node16 && moduleKind <= ModuleKind.NodeNext
   for (let offset = 0; offset < files.length; offset += 32) {
     const imports: { file: string; name: string; index: number }[] = []
+    const runtimes: { file: string; name: string; mode: ModuleKind }[] = []
     const references: { file: string; ref: FileReference }[] = []
     for (const file of files.slice(offset, offset + 32)) {
       const source = program.getSourceFile(file)
       if (!source) throw new Error(`Missing TypeScript source: ${file}`)
-      const installed = file.split('/').includes('node_modules')
       source.imports.forEach((node, index) => {
-        if (isStringLiteralLikeNode(node) && !node.text.startsWith('node:') && (installed || !node.text.startsWith('.'))) {
+        if (isStringLiteralLikeNode(node) && !node.text.startsWith('node:')) {
           imports.push({ file, name: node.text, index })
         }
       })
+      const runtime = jsxRuntimeImport(source, config.options)
+      if (runtime) {
+        // An explicit import can populate the other condition in the same cache.
+        // Only the emitted JSX import's mode identifies this request.
+        const metadata = program.getSourceFileMetadata(file)
+        const format = usesNodeModuleFormat || metadata?.packageJsonType || /\.[cm]js$/.test(file)
+          ? metadata?.impliedNodeFormat : moduleKind
+        const mode = format === ModuleKind.CommonJS ? ModuleKind.CommonJS : ModuleKind.ESNext
+        runtimes.push({ file, name: runtime, mode })
+        // Bundler resolution can also cache the request without export conditions.
+        if (!usesNodeModuleFormat) runtimes.push({ file, name: runtime, mode: ModuleKind.None })
+      }
       for (const ref of source.typeReferenceDirectives) references.push({ file, ref })
     }
     api.clearSourceFileCache()
+    if (runtimes.length) {
+      const results = api.batch(...runtimes.map(({ file, name, mode }) => program.getResolvedModule.gen(file, name, mode)))
+      runtimes.forEach(({ file, name, mode }, i) => {
+        record(JSON.stringify([file, name, mode, 'jsx']), results[i]?.resolvedFileName)
+      })
+    }
     if (imports.length) {
       const modes = api.batch(...imports.map(({ file, index }) => program.getModeForResolutionAtIndex.gen(file, index)))
       const results = api.batch(...imports.map(({ file, name }, i) => program.getResolvedModule.gen(file, name, modes[i])))
@@ -389,7 +590,7 @@ function dependencyResolutions(api: API, config: ParsedCommandLine, program: Pro
   return resolutions
 }
 
-function projectInputs(api: API, config: ParsedCommandLine, program: Program) {
+function projectInputs(api: API, config: ParsedCommandLine, program: Program, candidateInstall: ReturnType<typeof loadInstallation>) {
   const sources: string[] = []
   const dependencies: Record<string, string> = {}
   const manifests = new Set<string>()
@@ -425,7 +626,8 @@ function projectInputs(api: API, config: ParsedCommandLine, program: Program) {
       references: config.projectReferences?.map(ref => relativePath(ref.path)) ?? [],
     },
     compilerOptions: compilerOptions(config),
-    installInputs: candidateInstallInputs(),
+    installInputs: candidateInstall.inputs,
+    compiler: candidateInstall.compiler,
     scope: configScope(config),
     inputs: config.fileNames.map(relativePath).sort(),
     sources: sources.sort(),
@@ -451,14 +653,29 @@ function validHash(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 }
 
-function readBaseline(path: string, expectedCommit: string | undefined, current: ReturnType<typeof projectInputs>) {
-  const data = JSON.parse(readFileSync(path, 'utf8'))
+type Fingerprint = ReturnType<typeof fingerprint>
+type ProjectInputs = ReturnType<typeof projectInputs>
+type Baseline = ProjectInputs & {
+  version: number
+  typescript: string
+  runtime: string
+  installation: 'previous' | 'candidate'
+  checker: string
+  sourceCommit: string
+  sourceInstallInputs: Record<string, string>
+  diagnostics: Fingerprint[]
+}
+
+function readBaseline(path: string, expectedCommit: string | undefined, current: ProjectInputs, installation: Baseline['installation']) {
+  const data: Baseline = JSON.parse(readFileSync(path, 'utf8'))
   if (data?.version !== 3 || data.typescript !== version || !Array.isArray(data.diagnostics)) {
     throw new Error(`Expected a v3 diagnostic baseline for TypeScript ${version}. Rebuild with --write-baseline <new-file.json>`)
   }
   if (data.checker !== checker) {
     throw new Error('Different comparison script. Rebuild with --write-baseline using the candidate script')
   }
+  if (data.runtime !== runtime) throw new Error(`Expected diagnostic runtime ${runtime}, got ${data.runtime}`)
+  if (data.compiler !== current.compiler) throw new Error('Diagnostic baseline native compiler mismatch')
   if (!isDeepStrictEqual(data.installInputs, current.installInputs)) {
     throw new Error('Different candidate install inputs. Refresh frozen dependencies and rebuild with --write-baseline')
   }
@@ -469,17 +686,36 @@ function readBaseline(path: string, expectedCommit: string | undefined, current:
   if (data.sourceCommit !== expected) {
     throw new Error(`Baseline source commit ${data.sourceCommit} does not match PR_BASE_REF ${expected}`)
   }
+  if (data.installation !== installation) {
+    throw new Error(`Expected ${installation} installation. Rebuild with ${installation === 'previous' ? '--write-previous-install' : '--write-baseline'}`)
+  }
   if (!isDeepStrictEqual(data.project, current.project)) throw new Error('Diagnostic baseline project mismatch')
   if (!isDeepStrictEqual(data.compilerOptions, current.compilerOptions)) throw new Error('Diagnostic baseline compiler options mismatch')
-  const counts = new Map<string, number>()
-  const recordedSources = new Set<string>()
   for (const item of data.diagnostics) {
-    if (!validHash(item?.source) || !validHash(item.exact) || !validHash(item.anchor)) {
+    if (!validHash(item?.source) || !validHash(item.exact) || !validHash(item.anchor) ||
+        (item.file !== null && (typeof item.file !== 'string' || outsideCheckout(item.file) || item.file !== relativePath(item.file)))) {
       throw new Error('Invalid diagnostic fingerprint')
     }
-    recordedSources.add(item.source)
-    for (const key of [item.exact, item.anchor]) counts.set(key, (counts.get(key) ?? 0) + 1)
   }
+  if (!isRecord(data.sourceInstallInputs) || !Object.values(data.sourceInstallInputs).every(validHash)) {
+    throw new Error('Invalid baseline source installation inputs')
+  }
+  if (!isRecord(data.dependencies)) throw new Error('Invalid baseline dependencies')
+  for (const [file, digest] of Object.entries(data.dependencies)) {
+    if (outsideCheckout(file) || file !== relativePath(file) || !file.split('/').includes('node_modules') || !validHash(digest)) {
+      throw new Error('Invalid dependency digest')
+    }
+  }
+  if (!isRecord(data.resolutions)) throw new Error('Invalid baseline dependency resolutions')
+  for (const [key, target] of Object.entries(data.resolutions)) {
+    if (target !== null && (typeof target !== 'string' || !Object.hasOwn(data.dependencies, target))) {
+      throw new Error(`Invalid baseline dependency resolution: ${key}`)
+    }
+  }
+  return data
+}
+
+function checkInputs(data: Baseline, current: ProjectInputs) {
   for (const key of ['files', 'include', 'exclude'] as const) {
     const previous = data.scope?.[key]
     if (!stringList(previous)) throw new Error(`Invalid baseline ${key}`)
@@ -493,53 +729,133 @@ function readBaseline(path: string, expectedCommit: string | undefined, current:
     console.warn('TypeScript input scope narrowed: existing files dropped from the project')
   }
   compareFiles('sources', data.sources, current.sources)
-  if (!data.dependencies || typeof data.dependencies !== 'object' || Array.isArray(data.dependencies)) {
-    throw new Error('Invalid baseline dependencies')
-  }
   compareFiles('dependencies', Object.keys(data.dependencies), Object.keys(current.dependencies))
   for (const [file, digest] of Object.entries(data.dependencies)) {
-    if (!file.split('/').includes('node_modules') || !validHash(digest)) throw new Error('Invalid dependency digest')
     // An import may have gone away. The same installation must still be present.
     const installed = current.dependencies[file] ?? (existsSync(file) ? hash(readFileSync(checkedInputPath(file))) : undefined)
     if (installed !== digest) throw new Error(`Diagnostic baseline dependency mismatch: ${file}`)
   }
-  if (!data.resolutions || typeof data.resolutions !== 'object' || Array.isArray(data.resolutions)) {
-    throw new Error('Invalid baseline dependency resolutions')
-  }
   for (const [key, target] of Object.entries(data.resolutions)) {
-    if (target !== null && (typeof target !== 'string' || !Object.hasOwn(data.dependencies, target))) {
-      throw new Error(`Invalid baseline dependency resolution: ${key}`)
-    }
     const installed = current.resolutions[key]
     if (installed !== undefined && installed !== target) {
       throw new Error(`TypeScript dependency resolution changed: ${key}: ${target} -> ${installed}`)
     }
   }
-  // Each file uses exactly one matching rule. Unchanged callers can acquire
-  // an identical error at a different location after a declaration changes.
-  return ({ source, exact, anchor }: ReturnType<typeof fingerprint>) => {
-    const key = recordedSources.has(source) ? exact : anchor
-    const remaining = counts.get(key) ?? 0
-    if (!remaining) return false
-    counts.set(key, remaining - 1)
-    return true
+}
+
+// Each file uses one matching rule. An unchanged caller can acquire the same
+// error at a different location when a dependency changes its overloads.
+function matchDiagnostics(previous: Fingerprint[], current: Fingerprint[], induced = new Set<Fingerprint>()) {
+  const sources = new Set(previous.map(item => item.source))
+  const counts = new Map<string, { total: number, induced: number, used: number }>()
+  for (const item of previous) {
+    for (const key of [item.exact, item.anchor]) {
+      const count = counts.get(key) ?? { total: 0, induced: 0, used: 0 }
+      count.total++
+      if (induced.has(item)) count.induced++
+      counts.set(key, count)
+    }
   }
+  const added = new Set<Fingerprint>()
+  const remaining = new Set<Fingerprint>()
+  const mixed = new Set<Fingerprint>()
+  for (const item of current) {
+    const key = sources.has(item.source) ? item.exact : item.anchor
+    const count = counts.get(key)
+    if (!count || count.used === count.total) {
+      added.add(item)
+      continue
+    }
+    count.used++
+    if (count.induced === count.total) remaining.add(item)
+    // An edit can merge an older error and a newly exposed one under the
+    // same anchor. The order of diagnostics cannot identify which survived.
+    else if (count.induced) mixed.add(item)
+  }
+  let minimum = remaining.size
+  let ambiguous = 0
+  for (const { total, induced, used } of counts.values()) {
+    if (!used || !induced || induced === total) continue
+    const certain = Math.max(0, used - (total - induced))
+    minimum += certain
+    ambiguous += Math.min(induced, used) - certain
+  }
+  return { added, remaining, mixed, minimum, ambiguous }
+}
+
+function dependencyChanges(previousPath: string, baseline: Baseline) {
+  const previous = readBaseline(previousPath, baseline.sourceCommit, baseline, 'previous')
+  if (!isDeepStrictEqual(previous.inputs, baseline.inputs) ||
+      !isDeepStrictEqual(previous.sources, baseline.sources) ||
+      !isDeepStrictEqual(previous.scope, baseline.scope) ||
+      !isDeepStrictEqual(previous.sourceInstallInputs, baseline.sourceInstallInputs)) {
+    throw new Error('Previous installation must use the same baseline sources, configuration and manifests')
+  }
+  if (isDeepStrictEqual(previous.dependencies, baseline.dependencies) &&
+      isDeepStrictEqual(previous.resolutions, baseline.resolutions)) {
+    throw new Error('No distinct historical dependency inputs. Verify the previous frozen install or use --baseline alone.')
+  }
+  const { added } = matchDiagnostics(previous.diagnostics, baseline.diagnostics)
+  const removed = previous.diagnostics.length + added.size - baseline.diagnostics.length
+  return { added, removed }
+}
+
+function reportChanges(api: API, program: Program, baseline: Baseline, inputs: ProjectInputs, diagnostics: Diagnostic[], previousPath?: string) {
+  const changes = previousPath ? dependencyChanges(previousPath, baseline) : undefined
+  const current = diagnostics.map(diagnostic => fingerprint(program, diagnostic))
+  const result = matchDiagnostics(baseline.diagnostics, current, changes?.added)
+  function show(items: Set<Fingerprint>) {
+    if (items.size) console.error(formatDiagnostics(diagnostics.filter((_, i) => items.has(current[i])), api))
+  }
+  console.log(`TypeScript ${version}: ${diagnostics.length} diagnostics, ${result.added.size} new`)
+  show(result.added)
+  if (changes) {
+    console.log(`Dependency changes: ${changes.added.size} introduced, ${changes.removed} removed, ` +
+      `${result.minimum} remaining, ${result.ambiguous} ambiguous`)
+    show(result.remaining)
+    if (result.mixed.size) {
+      console.warn('Review matching diagnostics with mixed origins after source edits:')
+      show(result.mixed)
+    }
+    const files = new Set([...inputs.sources, ...Object.keys(inputs.dependencies)])
+    const dropped = [...changes.added].filter(item => item.file && !files.has(item.file))
+    const unverified = dropped.filter(item => item.file && baseline.sources.includes(item.file) && existsSync(item.file))
+    if (unverified.length) {
+      console.error(`${unverified.length} dependency diagnostics unverified in existing source files outside the project`)
+      process.exitCode = 1
+    }
+    if (dropped.length) {
+      console.warn(`${dropped.length} dependency diagnostics left the checked files: ` +
+        JSON.stringify([...new Set(dropped.map(item => item.file))]))
+    }
+  } else if (!isDeepStrictEqual(baseline.sourceInstallInputs, baseline.installInputs)) {
+    console.warn('Installation inputs changed. Both source revisions use candidate dependencies. ' +
+      'Dependency-only diagnostics are unverified. Use --previous-install to compare the previous frozen installation.')
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'dependency_diagnostics=unverified\n')
+  }
+  if (result.added.size || result.minimum) process.exitCode = 1
 }
 
 function check(api: API) {
-  const [option, path, flag, optionsFrom, extra] = process.argv.slice(2)
-  const migration = option === '--write-baseline' && flag === '--compiler-options-from' && optionsFrom
-  if (!path || extra !== undefined || (flag && !migration) || (option !== '--baseline' && option !== '--write-baseline')) {
-    throw new Error('Usage: bun run check:types (--write-baseline <file.json> [--compiler-options-from <tsconfig>] | --baseline <file.json>)')
+  const [option, path, flag, reference, extra] = process.argv.slice(2)
+  const previous = option === '--write-previous-install'
+  const writing = previous || option === '--write-baseline'
+  const allowedFlag = writing ? '--compiler-options-from' : '--previous-install'
+  if (!path || path.startsWith('--') || extra !== undefined ||
+      (flag !== undefined && (flag !== allowedFlag || !reference || reference.startsWith('--'))) ||
+      (!writing && option !== '--baseline')) {
+    throw new Error('Usage: bun run check:types ((--write-baseline | --write-previous-install) <file.json> [--compiler-options-from <tsconfig>] | --baseline <file.json> [--previous-install <file.json>])')
   }
   const ref = process.env.PR_BASE_REF?.trim()
   const expectedCommit = ref ? resolveCommit(ref) : undefined
-  const sourceCommit = option === '--write-baseline' ? resolveCommit('HEAD') : undefined
+  const sourceCommit = writing ? resolveCommit('HEAD') : undefined
   if (sourceCommit && expectedCommit && sourceCommit !== expectedCommit) {
     throw new Error(`Baseline HEAD ${sourceCommit} does not match PR_BASE_REF ${expectedCommit}`)
   }
   if (sourceCommit) checkSource(sourceCommit)
-  const config = loadConfig(api, optionsFrom)
+  const candidateInstall = loadInstallation(candidateDirectory)
+  const sourceInstall = writing && root !== candidateDirectory ? loadInstallation(root) : candidateInstall
+  const config = loadConfig(api, sourceInstall, writing ? reference : undefined)
   if (config.errors.length) throw new Error(formatDiagnostics(config.errors, api))
   config.options.noEmit = true
   const program = api.createProgram(config.fileNames, config.options, { projectReferences: config.projectReferences })
@@ -550,22 +866,33 @@ function check(api: API) {
     // Invalid compiler settings or missing global libraries invalidate both sides.
     const invalid = setup.filter(diagnostic => !diagnostic.fileName || diagnostic.fileName.endsWith('.json'))
     if (invalid.length) throw new Error(formatDiagnostics(invalid, api))
-    const current = projectInputs(api, config, program)
-    const matchesBaseline = option === '--baseline' ? readBaseline(path, expectedCommit, current) : undefined
+    const current = projectInputs(api, config, program, candidateInstall)
+    const baseline = writing ? undefined : readBaseline(path, expectedCommit, current, 'candidate')
+    const installation = previous ? sourceInstall : candidateInstall
+    if (previous && candidateInstall.compiler) checkCompilerLock(lockedPackages(resolve(candidateDirectory, 'bun.lock')))
+    const unchecked = new Set(Object.keys(current.dependencies))
+    if (baseline && reference) {
+      // C can stop importing a dependency used by B. Its package must still match the candidate lock.
+      for (const file of Object.keys(baseline.dependencies)) unchecked.add(file)
+    }
+    for (const [lock, manifest] of installation.projects) {
+      checkInstalledPackages(lock, manifest, current, unchecked, previous)
+    }
+    if (unchecked.size && (previous || (baseline && reference))) {
+      throw new Error('Missing dependency lock for ' + unchecked.values().next().value)
+    }
+    if (baseline) checkInputs(baseline, current)
     const diagnostics = sortAndDeduplicateDiagnostics([
       ...setup, ...program.getSyntacticDiagnostics(), ...program.getSemanticDiagnostics(),
       ...(config.options.declaration || config.options.composite ? program.getDeclarationDiagnostics() : []),
     ])
-    if (matchesBaseline) {
-      const added = diagnostics.filter(diagnostic => !matchesBaseline(fingerprint(program, diagnostic)))
-      console.log(`TypeScript ${version}: ${diagnostics.length} diagnostics, ${added.length} new`)
-      if (added.length) {
-        console.error(formatDiagnostics(added, api))
-        process.exitCode = 1
-      }
+    if (baseline) {
+      reportChanges(api, program, baseline, current, diagnostics, reference)
     } else if (sourceCommit) {
-      const data = {
-        version: 3, typescript: version, checker, sourceCommit, ...current,
+      const data: Baseline = {
+        version: 3, typescript: version, runtime, checker, sourceCommit, ...current,
+        installation: previous ? 'previous' : 'candidate',
+        sourceInstallInputs: sourceInstall.inputs,
         diagnostics: diagnostics.map(diagnostic => fingerprint(program, diagnostic)),
       }
       checkSource(sourceCommit, current.sources)
