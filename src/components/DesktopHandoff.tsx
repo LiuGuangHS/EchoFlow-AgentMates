@@ -24,13 +24,13 @@ type Props = {
     display?: CommandResultDisplay;
   }) => void;
 };
-export function DesktopHandoff(t0) {
+export function DesktopHandoff(t0: Props) {
   const $ = _c(20);
   const {
     onDone
   } = t0;
-  const [state, setState] = useState("checking");
-  const [error, setError] = useState(null);
+  const [state, setState] = useState<DesktopHandoffState>('checking')
+  const [error, setError] = useState<string | null>(null)
   const [downloadMessage, setDownloadMessage] = useState("");
   let t1;
   if ($[0] !== error || $[1] !== onDone || $[2] !== state) {
@@ -64,49 +64,47 @@ export function DesktopHandoff(t0) {
     t1 = $[3];
   }
   useInput(t1);
-  let t2;
-  let t3;
-  if ($[4] !== onDone) {
-    t2 = () => {
-      const performHandoff = async function performHandoff() {
-        setState("checking");
-        const installStatus = await getDesktopInstallStatus();
-        if (installStatus.status === "not-installed") {
-          setDownloadMessage("Claude Desktop is not installed.");
-          setState("prompt-download");
-          return;
-        }
-        if (installStatus.status === "version-too-old") {
-          setDownloadMessage(`Claude Desktop needs to be updated (found v${installStatus.version}, need v1.1.2396+).`);
-          setState("prompt-download");
-          return;
-        }
-        setState("flushing");
-        await flushSessionStorage();
-        setState("opening");
-        const result = await openCurrentSessionInDesktop();
-        if (!result.success) {
-          setError(result.error ?? "Failed to open Claude Desktop");
-          setState("error");
-          return;
-        }
-        setState("success");
-        setTimeout(_temp2, 500, onDone);
-      };
-      performHandoff().catch(err => {
-        setError(errorMessage(err));
-        setState("error");
-      });
-    };
-    t3 = [onDone];
-    $[4] = onDone;
-    $[5] = t2;
-    $[6] = t3;
-  } else {
-    t2 = $[5];
-    t3 = $[6];
-  }
-  useEffect(t2, t3);
+  const complete = React.useEffectEvent(onDone)
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    async function performHandoff() {
+      const installStatus = await getDesktopInstallStatus()
+      if (!active) return
+      if (installStatus.status === 'not-installed') {
+        setDownloadMessage('Claude Desktop is not installed.')
+        setState('prompt-download')
+        return
+      }
+      if (installStatus.status === 'version-too-old') {
+        setDownloadMessage(`Claude Desktop needs to be updated (found v${installStatus.version}, need v1.1.2396+).`)
+        setState('prompt-download')
+        return
+      }
+      setState('flushing')
+      await flushSessionStorage()
+      if (!active) return
+      setState('opening')
+      const result = await openCurrentSessionInDesktop()
+      if (!active) return
+      if (!result.success) {
+        setError(result.error ?? 'Failed to open Claude Desktop')
+        setState('error')
+        return
+      }
+      setState('success')
+      timer = setTimeout(_temp2, 500, complete)
+    }
+    void performHandoff().catch(err => {
+      if (!active) return
+      setError(errorMessage(err))
+      setState('error')
+    })
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [])
   if (state === "error") {
     let t4;
     if ($[7] !== error) {
@@ -183,7 +181,7 @@ export function DesktopHandoff(t0) {
   }
   return t6;
 }
-async function _temp2(onDone_0) {
+async function _temp2(onDone_0: Props['onDone']) {
   onDone_0("Session transferred to Claude Desktop", {
     display: "system"
   });

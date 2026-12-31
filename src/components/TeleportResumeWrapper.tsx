@@ -3,7 +3,11 @@ import React, { useEffect } from 'react';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
 import type { TeleportRemoteResponse } from 'src/utils/conversationRecovery.js';
 import type { CodeSession } from 'src/utils/teleport/api.js';
-import { type TeleportSource, useTeleportResume } from '../hooks/useTeleportResume.js';
+import {
+  type TeleportResumeError,
+  type TeleportSource,
+  useTeleportResume,
+} from '../hooks/useTeleportResume.js'
 import { Box, Text } from '../ink.js';
 import { useKeybinding } from '../keybindings/useKeybinding.js';
 import { ResumeTask } from './ResumeTask.js';
@@ -20,7 +24,7 @@ interface TeleportResumeWrapperProps {
  * Wrapper component that manages the full teleport resume flow,
  * including session selection, loading state, and error handling
  */
-export function TeleportResumeWrapper(t0) {
+export function TeleportResumeWrapper(t0: TeleportResumeWrapperProps) {
   const $ = _c(25);
   const {
     onComplete,
@@ -34,6 +38,7 @@ export function TeleportResumeWrapper(t0) {
     resumeSession,
     isResuming,
     error,
+    clearError,
     selectedSession
   } = useTeleportResume(source);
   let t2;
@@ -53,29 +58,21 @@ export function TeleportResumeWrapper(t0) {
     t3 = $[2];
   }
   useEffect(t2, t3);
-  let t4;
-  if ($[3] !== error || $[4] !== onComplete || $[5] !== onError || $[6] !== resumeSession) {
-    t4 = async session => {
-      const result = await resumeSession(session);
-      if (result) {
-        onComplete(result);
-      } else {
-        if (error) {
-          if (onError) {
-            onError(error.message, error.formattedMessage);
-          }
-        }
-      }
-    };
-    $[3] = error;
-    $[4] = onComplete;
-    $[5] = onError;
-    $[6] = resumeSession;
-    $[7] = t4;
-  } else {
-    t4 = $[7];
-  }
-  const handleSelect = t4;
+  const handleSelect = React.useCallback(async (session: CodeSession) => {
+    const result = await resumeSession(session)
+    if (result) onComplete(result)
+  }, [resumeSession, onComplete])
+
+  // A null result can also mean a superseded attempt. Only the hook's new
+  // error should notify the current handler, once per failure.
+  const reportError = React.useEffectEvent((failure: TeleportResumeError) => {
+    if (!onError) return
+    clearError()
+    onError(failure.message, failure.formattedMessage)
+  })
+  useEffect(() => {
+    if (error) reportError(error)
+  }, [error])
   let t5;
   if ($[8] !== onCancel) {
     t5 = () => {
@@ -88,19 +85,15 @@ export function TeleportResumeWrapper(t0) {
     t5 = $[9];
   }
   const handleCancel = t5;
-  const t6 = !!error && !onError;
-  let t7;
-  if ($[10] !== t6) {
-    t7 = {
-      context: "Global",
-      isActive: t6
-    };
-    $[10] = t6;
-    $[11] = t7;
-  } else {
-    t7 = $[11];
-  }
-  useKeybinding("app:interrupt", handleCancel, t7);
+  const showInlineError = !!error && !onError
+  useKeybinding('app:interrupt', handleCancel, {
+    context: 'Global',
+    isActive: showInlineError,
+  })
+  useKeybinding('confirm:no', handleCancel, {
+    context: 'Confirmation',
+    isActive: showInlineError,
+  })
   if (isResuming && selectedSession) {
     let t8;
     if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
@@ -119,7 +112,7 @@ export function TeleportResumeWrapper(t0) {
     }
     return t9;
   }
-  if (error && !onError) {
+  if (showInlineError) {
     let t8;
     if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
       t8 = <Text bold={true} color="error">Failed to resume session</Text>;

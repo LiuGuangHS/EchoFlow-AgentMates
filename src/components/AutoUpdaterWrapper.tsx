@@ -4,7 +4,8 @@ import * as React from 'react';
 import type { AutoUpdaterResult } from '../utils/autoUpdater.js';
 import { isAutoUpdaterDisabled } from '../utils/config.js';
 import { logForDebugging } from '../utils/debug.js';
-import { getCurrentInstallationType } from '../utils/doctorDiagnostic.js';
+import { getCurrentInstallationType, type InstallationType } from '../utils/doctorDiagnostic.js';
+import { logError } from '../utils/log.js'
 import { AutoUpdater } from './AutoUpdater.js';
 import { NativeAutoUpdater } from './NativeAutoUpdater.js';
 import { PackageManagerAutoUpdater } from './PackageManagerAutoUpdater.js';
@@ -16,7 +17,7 @@ type Props = {
   showSuccessMessage: boolean;
   verbose: boolean;
 };
-export function AutoUpdaterWrapper(t0) {
+export function AutoUpdaterWrapper(t0: Props) {
   const $ = _c(17);
   const {
     isUpdating,
@@ -26,8 +27,7 @@ export function AutoUpdaterWrapper(t0) {
     showSuccessMessage,
     verbose
   } = t0;
-  const [useNativeInstaller, setUseNativeInstaller] = React.useState(null);
-  const [isPackageManager, setIsPackageManager] = React.useState(null);
+  const [installationType, setInstallationType] = React.useState<InstallationType | null>(null)
   let t1;
   let t2;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
@@ -37,12 +37,11 @@ export function AutoUpdaterWrapper(t0) {
           logForDebugging("AutoUpdaterWrapper: Skipping detection, auto-updates disabled");
           return;
         }
-        const installationType = await getCurrentInstallationType();
-        logForDebugging(`AutoUpdaterWrapper: Installation type: ${installationType}`);
-        setUseNativeInstaller(installationType === "native");
-        setIsPackageManager(installationType === "package-manager");
+        const detected = await getCurrentInstallationType()
+        logForDebugging(`AutoUpdaterWrapper: Installation type: ${detected}`)
+        setInstallationType(detected)
       };
-      checkInstallation();
+      void checkInstallation().catch(logError)
     };
     t2 = [];
     $[0] = t1;
@@ -52,10 +51,10 @@ export function AutoUpdaterWrapper(t0) {
     t2 = $[1];
   }
   React.useEffect(t1, t2);
-  if (useNativeInstaller === null || isPackageManager === null) {
+  if (installationType == null) {
     return null;
   }
-  if (isPackageManager) {
+  if (installationType === 'package-manager') {
     let t3;
     if ($[2] !== autoUpdaterResult || $[3] !== isUpdating || $[4] !== onAutoUpdaterResult || $[5] !== onChangeIsUpdating || $[6] !== showSuccessMessage || $[7] !== verbose) {
       t3 = <PackageManagerAutoUpdater verbose={verbose} onAutoUpdaterResult={onAutoUpdaterResult} autoUpdaterResult={autoUpdaterResult} isUpdating={isUpdating} onChangeIsUpdating={onChangeIsUpdating} showSuccessMessage={showSuccessMessage} />;
@@ -71,7 +70,7 @@ export function AutoUpdaterWrapper(t0) {
     }
     return t3;
   }
-  const Updater = useNativeInstaller ? NativeAutoUpdater : AutoUpdater;
+  const Updater = installationType === 'native' ? NativeAutoUpdater : AutoUpdater
   let t3;
   if ($[9] !== Updater || $[10] !== autoUpdaterResult || $[11] !== isUpdating || $[12] !== onAutoUpdaterResult || $[13] !== onChangeIsUpdating || $[14] !== showSuccessMessage || $[15] !== verbose) {
     t3 = <Updater verbose={verbose} onAutoUpdaterResult={onAutoUpdaterResult} autoUpdaterResult={autoUpdaterResult} isUpdating={isUpdating} onChangeIsUpdating={onChangeIsUpdating} showSuccessMessage={showSuccessMessage} />;

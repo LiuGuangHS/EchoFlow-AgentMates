@@ -1,5 +1,6 @@
 import '../../preload.ts'
 import { expect, mock, spyOn, test } from 'bun:test'
+import { homedir, tmpdir } from 'node:os'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
 import * as hooks from 'usehooks-ts'
@@ -8,10 +9,16 @@ import * as analytics from '../services/analytics/index.js'
 import * as updater from '../utils/autoUpdater.js'
 import * as config from '../utils/config.js'
 import * as doctor from '../utils/doctorDiagnostic.js'
+import { env } from '../utils/env.js'
+import * as exec from '../utils/execFileNoThrow.js'
 import * as local from '../utils/localInstaller.js'
+import * as log from '../utils/log.js'
 import * as native from '../utils/nativeInstaller/index.js'
+import * as managers from '../utils/nativeInstaller/packageManagers.js'
 import * as settings from '../utils/settings/settings.js'
+import { withTimeout } from '../utils/sleep.js'
 import { AutoUpdater } from './AutoUpdater.js'
+import { AutoUpdaterWrapper } from './AutoUpdaterWrapper.js'
 import { NativeAutoUpdater } from './NativeAutoUpdater.js'
 
 function offlineUpdates() {
@@ -108,4 +115,84 @@ test('busy updaters and disabled native updates skip the version and installatio
   expect(io.latest).not.toHaveBeenCalled()
   expect(io.cap).not.toHaveBeenCalled()
   expect(io.installNative).not.toHaveBeenCalled()
+})
+
+test('global permission probes run the matching manager from home and reject unavailable prefixes', async () => {
+  using errors = spyOn(log, 'logError').mockImplementation(() => {})
+  using bun = spyOn(env, 'isRunningWithBun').mockReturnValue(true)
+  using run = spyOn(exec, 'execFileNoThrowWithCwd')
+    .mockResolvedValueOnce({ code: 0, stdout: tmpdir() + '\n', stderr: '' })
+    .mockResolvedValueOnce({ code: 1, stdout: tmpdir(), stderr: 'unavailable' })
+    .mockResolvedValueOnce({ code: 0, stdout: ' \n', stderr: '' })
+    .mockRejectedValue(new Error('probe failed'))
+  expect(await updater.checkGlobalInstallPermissions()).toEqual({ hasPermissions: true, npmPrefix: tmpdir() })
+  expect(run).toHaveBeenCalledWith('bun', ['pm', 'bin', '-g'], { cwd: homedir() })
+  bun.mockReturnValue(false)
+  const denied = { hasPermissions: false, npmPrefix: null }
+  expect(await updater.checkGlobalInstallPermissions()).toEqual(denied)
+  expect(run).toHaveBeenLastCalledWith('npm', ['-g', 'config', 'get', 'prefix'], { cwd: homedir() })
+  expect(await updater.checkGlobalInstallPermissions()).toEqual(denied)
+  expect(await updater.checkGlobalInstallPermissions()).toEqual(denied)
+  expect(run).toHaveBeenCalledTimes(4)
+})
+
+test.each(['native', 'package-manager', 'npm-local', 'unknown'] as const)(
+  'the updater waits for detection before choosing the %s path',
+  async kind => {
+    using io = offlineUpdates()
+    const detection = Promise.withResolvers<doctor.InstallationType>()
+    io.detect.mockReturnValue(detection.promise)
+    const started = Promise.withResolvers<void>()
+    const unavailable = async () => {
+      started.resolve()
+      return null
+    }
+    io.latest.mockImplementation(unavailable)
+    io.installNative.mockImplementation(async () => {
+      started.resolve()
+      return { wasUpdated: false, latestVersion: null }
+    })
+    using manager = spyOn(managers, 'getPackageManager').mockResolvedValue('homebrew')
+    using release = spyOn(updater, 'getLatestVersionFromGcs').mockImplementation(unavailable)
+    await using app = renderTestTerminal(
+      <AutoUpdaterWrapper isUpdating={false} onChangeIsUpdating={mock()} onAutoUpdaterResult={mock()}
+        autoUpdaterResult={null} showSuccessMessage verbose />,
+    )
+    await setImmediate()
+    expect(io.detect).toHaveBeenCalledTimes(1)
+    expect(io.latest).not.toHaveBeenCalled()
+    expect(io.installNative).not.toHaveBeenCalled()
+    expect(manager).not.toHaveBeenCalled()
+    detection.resolve(kind)
+    await withTimeout(started.promise, 2000, 'Detection did not select an updater')
+    expect(io.installNative).toHaveBeenCalledTimes(kind === 'native' ? 1 : 0)
+    expect(release).toHaveBeenCalledTimes(kind === 'package-manager' ? 1 : 0)
+    expect(io.latest).toHaveBeenCalledTimes(kind === 'npm-local' || kind === 'unknown' ? 1 : 0)
+    expect(io.installLocal).not.toHaveBeenCalled()
+    expect(io.installGlobal).not.toHaveBeenCalled()
+  },
+)
+
+test('a rejected installation check leaves the updater idle', async () => {
+  using io = offlineUpdates()
+  const failure = new Error('cannot detect installer')
+  io.detect.mockRejectedValue(failure)
+  using errors = spyOn(log, 'logError').mockImplementation(() => {})
+  using manager = spyOn(managers, 'getPackageManager').mockResolvedValue('unknown')
+  using release = spyOn(updater, 'getLatestVersionFromGcs').mockResolvedValue(null)
+  const changed = mock()
+  const result = mock()
+  await using app = renderTestTerminal(
+    <AutoUpdaterWrapper isUpdating={false} onChangeIsUpdating={changed} onAutoUpdaterResult={result}
+      autoUpdaterResult={null} showSuccessMessage verbose />,
+  )
+  await setImmediate()
+  expect(io.detect).toHaveBeenCalledTimes(1)
+  expect(errors).toHaveBeenCalledWith(failure)
+  expect(changed).not.toHaveBeenCalled()
+  expect(result).not.toHaveBeenCalled()
+  expect(io.latest).not.toHaveBeenCalled()
+  expect(io.installNative).not.toHaveBeenCalled()
+  expect(manager).not.toHaveBeenCalled()
+  expect(release).not.toHaveBeenCalled()
 })

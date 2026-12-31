@@ -3,6 +3,7 @@ import { c as _c } from "react/compiler-runtime";
 import React, { useCallback, useEffect, useState } from 'react';
 import { checkIsGitClean, checkNeedsClaudeAiLogin } from 'src/utils/background/remote/preconditions.js';
 import { gracefulShutdownSync } from 'src/utils/gracefulShutdown.js';
+import { logError } from '../utils/log.js'
 import { Box, Text } from '../ink.js';
 import { ConsoleOAuthFlow } from './ConsoleOAuthFlow.js';
 import { Select } from './CustomSelect/index.js';
@@ -14,60 +15,47 @@ type TeleportErrorProps = {
   errorsToIgnore?: ReadonlySet<TeleportLocalErrorType>;
 };
 
-// Module-level sentinel so the default parameter has stable identity.
-// Previously `= new Set()` created a fresh Set every render, which put
-// a new object in checkErrors' deps and caused the mount effect to
-// re-fire on every render.
+// A fresh default Set would restart the prerequisite check on every render.
 const EMPTY_ERRORS_TO_IGNORE: ReadonlySet<TeleportLocalErrorType> = new Set();
-export function TeleportError(t0) {
+export function TeleportError(t0: TeleportErrorProps) {
   const $ = _c(18);
   const {
     onComplete,
     errorsToIgnore: t1
   } = t0;
   const errorsToIgnore = t1 === undefined ? EMPTY_ERRORS_TO_IGNORE : t1;
-  const [currentError, setCurrentError] = useState(null);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
-  let t2;
-  if ($[0] !== errorsToIgnore || $[1] !== onComplete) {
-    t2 = async () => {
-      const currentErrors = await getTeleportErrors();
-      const filteredErrors = new Set(Array.from(currentErrors).filter(error => !errorsToIgnore.has(error)));
-      if (filteredErrors.size === 0) {
-        onComplete();
-        return;
+  const [currentError, setCurrentError] = useState<TeleportLocalErrorType | 'checkFailed' | null>(null)
+  const [isLoggingIn, setIsLoggingIn] = useState(false)
+  const [attempt, checkErrors] = React.useReducer((value: number) => value + 1, 0)
+  const cancelled = React.useRef(false)
+  const onCancel = useCallback(() => {
+    cancelled.current = true
+    gracefulShutdownSync(0)
+  }, [])
+
+  useEffect(() => {
+    if (cancelled.current) return
+    let active = true
+    setCurrentError(null)
+    void getTeleportErrors().then(errors => {
+      if (!active || cancelled.current) return
+      for (const ignored of errorsToIgnore) errors.delete(ignored)
+      if (errors.size === 0) {
+        onComplete()
+      } else if (errors.has('needsLogin')) {
+        setCurrentError('needsLogin')
+      } else if (errors.has('needsGitStash')) {
+        setCurrentError('needsGitStash')
       }
-      if (filteredErrors.has("needsLogin")) {
-        setCurrentError("needsLogin");
-      } else {
-        if (filteredErrors.has("needsGitStash")) {
-          setCurrentError("needsGitStash");
-        }
-      }
-    };
-    $[0] = errorsToIgnore;
-    $[1] = onComplete;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const checkErrors = t2;
-  let t3;
-  let t4;
-  if ($[3] !== checkErrors) {
-    t3 = () => {
-      checkErrors();
-    };
-    t4 = [checkErrors];
-    $[3] = checkErrors;
-    $[4] = t3;
-    $[5] = t4;
-  } else {
-    t3 = $[4];
-    t4 = $[5];
-  }
-  useEffect(t3, t4);
-  const onCancel = _temp;
+    }, reason => {
+      if (!active || cancelled.current) return
+      logError(reason)
+      setCurrentError('checkFailed')
+    })
+    return () => {
+      active = false
+    }
+  }, [attempt, errorsToIgnore, onComplete])
   let t5;
   if ($[6] !== checkErrors) {
     t5 = () => {
@@ -119,6 +107,10 @@ export function TeleportError(t0) {
     return null;
   }
   switch (currentError) {
+    case 'checkFailed':
+      return <Dialog title="Unable to check teleport prerequisites" color="error" onCancel={onCancel}>
+        <Select options={[{ label: 'Exit', value: 'exit' }]} onChange={onCancel} />
+      </Dialog>
     case "needsGitStash":
       {
         let t9;
@@ -173,9 +165,6 @@ export function TeleportError(t0) {
  * Gets current teleport errors that need to be resolved
  * @returns Set of teleport error types that need to be handled
  */
-function _temp() {
-  gracefulShutdownSync(0);
-}
 export async function getTeleportErrors(): Promise<Set<TeleportLocalErrorType>> {
   const errors = new Set<TeleportLocalErrorType>();
   const [needsLogin, isGitClean] = await Promise.all([checkNeedsClaudeAiLogin(), checkIsGitClean()]);

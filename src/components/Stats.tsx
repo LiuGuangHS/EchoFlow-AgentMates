@@ -137,7 +137,9 @@ function StatsContent(t0: StatsContentProps) {
   const [statsCache, setStatsCache] = useState<Partial<Record<StatsDateRange, ClaudeCodeStats>>>(t1);
   const [isLoadingFiltered, setIsLoadingFiltered] = useState(false);
   const [activeTab, setActiveTab] = useState<'Overview' | 'Models'>("Overview");
-  const [copyStatus, setCopyStatus] = useState(null);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null)
+  const cancelCopyStatus = React.useRef<(() => void) | null>(null)
+  useEffect(() => () => cancelCopyStatus.current?.(), [])
   let t2;
   let t3;
   if ($[1] !== dateRange || $[2] !== statsCache) {
@@ -217,7 +219,8 @@ function StatsContent(t0: StatsContentProps) {
         setDateRange(getNextDateRange(dateRange));
       }
       if (key.ctrl && input === "s" && displayStats) {
-        handleScreenshot(displayStats, activeTab, setCopyStatus);
+        cancelCopyStatus.current?.()
+        cancelCopyStatus.current = handleScreenshot(displayStats, activeTab, setCopyStatus)
       }
     };
     $[8] = activeTab;
@@ -1045,14 +1048,31 @@ function generateXAxisLabels(data: DailyModelTokens[], _chartWidth: number, yAxi
 }
 
 // Screenshot functionality
-async function handleScreenshot(stats: ClaudeCodeStats, activeTab: 'Overview' | 'Models', setStatus: (status: string | null) => void): Promise<void> {
-  setStatus('copying…');
-  const ansiText = renderStatsToAnsi(stats, activeTab);
-  const result = await copyAnsiToClipboard(ansiText);
-  setStatus(result.success ? 'copied!' : 'copy failed');
-
-  // Clear status after 2 seconds
-  setTimeout(setStatus, 2000, null);
+function handleScreenshot(
+  stats: ClaudeCodeStats,
+  activeTab: 'Overview' | 'Models',
+  setStatus: (status: string | null) => void,
+): () => void {
+  let active = true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  async function copy() {
+    setStatus('copying…')
+    let success: boolean
+    try {
+      const result = await copyAnsiToClipboard(renderStatsToAnsi(stats, activeTab))
+      success = result.success
+    } catch {
+      success = false
+    }
+    if (!active) return
+    setStatus(success ? 'copied!' : 'copy failed')
+    timer = setTimeout(setStatus, 2000, null)
+  }
+  void copy()
+  return () => {
+    active = false
+    clearTimeout(timer)
+  }
 }
 function renderStatsToAnsi(stats: ClaudeCodeStats, activeTab: 'Overview' | 'Models'): string {
   const lines: string[] = [];

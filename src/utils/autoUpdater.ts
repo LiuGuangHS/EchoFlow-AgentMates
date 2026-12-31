@@ -271,18 +271,11 @@ async function releaseLock(): Promise<void> {
 async function getInstallationPrefix(): Promise<string | null> {
   // Run from home directory to avoid reading project-level .npmrc/.bunfig.toml
   const isBun = env.isRunningWithBun()
-  let prefixResult = null
-  if (isBun) {
-    prefixResult = await execFileNoThrowWithCwd('bun', ['pm', 'bin', '-g'], {
-      cwd: homedir(),
-    })
-  } else {
-    prefixResult = await execFileNoThrowWithCwd(
-      'npm',
-      ['-g', 'config', 'get', 'prefix'],
-      { cwd: homedir() },
-    )
-  }
+  const prefixResult = await execFileNoThrowWithCwd(
+    isBun ? 'bun' : 'npm',
+    isBun ? ['pm', 'bin', '-g'] : ['-g', 'config', 'get', 'prefix'],
+    { cwd: homedir() },
+  )
   if (prefixResult.code !== 0) {
     logError(new Error(`Failed to check ${isBun ? 'bun' : 'npm'} permissions`))
     return null

@@ -1,5 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
-import { useCallback, useState } from 'react';
+import { useEffect, useRef, useState } from 'react'
 import { setTeleportedSessionInfo } from 'src/bootstrap/state.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from 'src/services/analytics/index.js';
 import type { TeleportRemoteResponse } from 'src/utils/conversationRecovery.js';
@@ -12,14 +12,19 @@ export type TeleportResumeError = {
   isOperationError: boolean;
 };
 export type TeleportSource = 'cliArg' | 'localCommand';
-export function useTeleportResume(source) {
+export function useTeleportResume(source: TeleportSource) {
   const $ = _c(8);
   const [isResuming, setIsResuming] = useState(false);
-  const [error, setError] = useState(null);
-  const [selectedSession, setSelectedSession] = useState(null);
+  const [error, setError] = useState<TeleportResumeError | null>(null)
+  const [selectedSession, setSelectedSession] = useState<CodeSession | null>(null)
+  const currentAttempt = useRef(0)
+  useEffect(() => () => {
+    currentAttempt.current++
+  }, [])
   let t0;
   if ($[0] !== source) {
-    t0 = async session => {
+    t0 = async (session: CodeSession): Promise<TeleportRemoteResponse | null> => {
+      const attempt = ++currentAttempt.current
       setIsResuming(true);
       setError(null);
       setSelectedSession(session);
@@ -27,16 +32,16 @@ export function useTeleportResume(source) {
         source: source as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         session_id: session.id as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
       });
-      ;
       try {
-        const result = await teleportResumeCodeSession(session.id);
+        const result = await teleportResumeCodeSession(session.id)
+        if (attempt !== currentAttempt.current) return null
         setTeleportedSessionInfo({
           sessionId: session.id
         });
         setIsResuming(false);
         return result;
-      } catch (t1) {
-        const err = t1;
+      } catch (err) {
+        if (attempt !== currentAttempt.current) return null
         const teleportError = {
           message: err instanceof TeleportOperationError ? err.message : errorMessage(err),
           formattedMessage: err instanceof TeleportOperationError ? err.formattedMessage : undefined,
