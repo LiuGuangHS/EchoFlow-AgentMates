@@ -26,7 +26,7 @@ function resolveSearch<Pending>(
     typeof search.startSkillDiscoveryPrefetch !== 'function' ||
     typeof search.collectSkillDiscoveryPrefetch !== 'function'
   ) return null
-  return check.isSkillSearchEnabled() ? search : null
+  return check.isSkillSearchEnabled() === true ? search : null
 }
 
 export function getSkillSearch() {
@@ -90,8 +90,13 @@ function resolveRemoteSkill(
     typeof telemetry.logRemoteSkillLoaded !== 'function'
   ) return null
   const slug = state.stripCanonicalPrefix(name)
-  if (slug === null) return null
-  return { slug, meta: state.getDiscoveredRemoteSkill(slug), loader, telemetry }
+  if (typeof slug !== 'string' || !slug.trim()) return null
+
+  // A recognized remote name with an incomplete discovery must still take
+  // the undiscovered-skill path, even when a local command has the same name.
+  const discovered = state.getDiscoveredRemoteSkill(slug)
+  const meta = typeof discovered?.url === 'string' && discovered.url.trim() ? discovered : undefined
+  return { slug, meta, loader, telemetry }
 }
 
 export function getRemoteSkill(name: string) {

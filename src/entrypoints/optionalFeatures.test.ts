@@ -1,22 +1,32 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment, removeTestSandbox } from '../../scripts/pr/test-environment.js'
 import { startMockLlmServer } from '../../scripts/quality-gate/mock-llm/server.js'
 
 // Bun folds feature() when loading the entrypoint, so use a fresh process.
-async function runCli(flags: string[], args: string[], input = '', env: Record<string, string> = {}) {
+async function runCli(
+  flags: string[],
+  args: string[],
+  input = '',
+  env: Record<string, string> = {},
+  fixture?: { preload: string, prepare(cwd: string): void },
+) {
   const home = mkdtempSync(join(tmpdir(), 'cli-features-'))
   const root = join(import.meta.dir, '../..')
   try {
+    const cwd = fixture ? join(home, 'project') : home
+    fixture?.prepare(cwd)
     const child = Bun.spawn([
       process.execPath, '--no-env-file', '--no-install', '--preload', join(root, 'preload.ts'),
+      ...(fixture ? ['--preload', fixture.preload] : []),
       '--feature=TRANSCRIPT_CLASSIFIER', ...flags.map(flag => '--feature=' + flag),
       join(root, 'src/entrypoints/cli.tsx'), ...args,
     ], {
-      cwd: home,
+      cwd,
       env: createSandboxedTestEnvironment(home, {
+        PATH: process.env.PATH ?? '',
         ANTHROPIC_API_KEY: 'offline-feature-fixture',
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -77,6 +87,49 @@ test('unavailable proactive control returns an error without breaking the SDK st
   ])
   expect(events.some(event => event.type === 'user' || event.type === 'assistant')).toBe(false)
 }, 20_000)
+
+test.each(['default', 'EXPERIMENTAL_SKILL_SEARCH', 'BG_SESSIONS', 'UDS_INBOX'])(
+  'ordinary skills remain listed and executable with %s', async flag => {
+    const result = await runCli(flag === 'default' ? [] : [flag], [
+      '--print', '--no-session-persistence', '--model', 'fixture-model',
+      '--verbose', '--output-format', 'stream-json',
+      '--allowedTools', 'Skill(offline-review)', '--max-turns', '3', 'review my work',
+    ], '', {
+      // The CLI intentionally suppresses skill listings in test mode.
+      NODE_ENV: 'production',
+      // All builds use the inbox suite's offline two-turn Skill scenario.
+      UDS_INBOX_FIXTURE: 'skill',
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+      CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0',
+      CLAUDE_CODE_MAX_RETRIES: '0',
+      DISABLE_AUTOUPDATER: '1',
+    }, {
+      preload: join(import.meta.dir, 'udsInbox.fixture.ts'),
+      prepare(cwd) {
+        const dir = join(cwd, '.claude', 'skills', 'offline-review')
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(join(dir, 'SKILL.md'), [
+          '---', 'name: offline-review', 'description: Check local fixture files',
+          '---', 'Report LOCAL_REVIEW_MARKER.',
+        ].join('\n'))
+      },
+    })
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0)
+    expect(result.stderr.trim()).toBe('model\nmodel')
+    const frames = result.stdout.trim().split('\n').map(line => JSON.parse(line))
+    const init = frames.find(frame => frame.type === 'system' && frame.subtype === 'init')
+    expect(init.skills).toContain('offline-review')
+    const receipts = frames.filter(frame => frame.type === 'user')
+      .flatMap(frame => frame.message.content)
+      .filter(block => block.type === 'tool_result')
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0].tool_use_id).toBe('read_local')
+    expect(receipts[0].is_error).not.toBe(true)
+    expect(frames.filter(frame => frame.type === 'result')).toMatchObject([
+      { is_error: false, result: 'fixture reply' },
+    ])
+  }, 20_000,
+)
 
 test('unavailable compression modules preserve SDK context estimates and the next user turn', async () => {
   const server = startMockLlmServer(() => ({
