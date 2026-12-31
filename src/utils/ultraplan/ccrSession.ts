@@ -183,7 +183,7 @@ export class ExitPlanModeScanner {
 export type PollResult = {
   plan: string
   rejectCount: number
-  /** 'local' = user clicked teleport (execute here, archive remote). 'remote' = user approved in-CCR execution (don't archive). */
+  /** 'local' returns a draft only. 'remote' means the web session owns execution. */
   executionTarget: 'local' | 'remote'
 }
 
@@ -230,10 +230,9 @@ export async function pollForApprovedExitPlanMode(
       const transient = isTransientNetworkError(e)
       if (!transient || ++failures >= MAX_CONSECUTIVE_FAILURES) {
         throw new UltraplanPollError(
-          e instanceof Error ? e.message : String(e),
+          'Could not poll the remote session',
           'network_or_unknown',
           scanner.rejectCount,
-          { cause: e },
         )
       }
       await sleep(POLL_INTERVAL_MS)
@@ -243,19 +242,24 @@ export async function pollForApprovedExitPlanMode(
     let result: ScanResult
     try {
       result = scanner.ingest(newEvents)
-    } catch (e) {
+    } catch {
       throw new UltraplanPollError(
-        e instanceof Error ? e.message : String(e),
+        'Could not read the remote plan decision',
         'extract_marker_missing',
         scanner.rejectCount,
       )
     }
     if (result.kind === 'approved') {
+      // An in-flight web approval takes precedence over an earlier handoff.
+      // The task owner still checks that the same session is running.
       return {
         plan: result.plan,
         rejectCount: scanner.rejectCount,
         executionTarget: 'remote',
       }
+    }
+    if (shouldStop?.()) {
+      throw new UltraplanPollError('poll stopped by caller', 'stopped', scanner.rejectCount)
     }
     if (result.kind === 'teleport') {
       return {
@@ -343,7 +347,7 @@ function extractApprovedPlan(content: ToolResultBlockParam['content']): string {
       return text.slice(idx + marker.length).trimEnd()
     }
   }
-  throw new Error(
-    `ExitPlanMode approved but tool_result has no "## Approved Plan:" marker — remote may have hit the empty-plan or isAgent branch. Content preview: ${text.slice(0, 200)}`,
-  )
+  // A successful ExitPlanMode also covers empty plans and agent approvals.
+  // The web session may already be executing. Its result text is private.
+  return ''
 }

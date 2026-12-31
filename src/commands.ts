@@ -106,9 +106,9 @@ const webCmd = feature('CCR_REMOTE_SETUP')
 const subscribePr = feature('KAIROS_GITHUB_WEBHOOKS')
   ? require('./commands/subscribe-pr.js').default
   : null
-const ultraplan = feature('ULTRAPLAN')
-  ? require('./commands/ultraplan.js').default
-  : null
+const ultraplanModule: typeof import('./commands/ultraplan.js') | null =
+  feature('ULTRAPLAN') ? require('./commands/ultraplan.js') : null
+const ultraplan: Command | null = ultraplanModule?.default ?? null
 const torch = feature('TORCH') ? require('./commands/torch.js').default : null
 const peersCmd = feature('UDS_INBOX')
   ? (
@@ -208,6 +208,9 @@ const usageReport: Command = {
 import oauthRefresh from './commands/oauth-refresh/index.js'
 import debugToolCall from './commands/debug-tool-call/index.js'
 import { getSettingSourceName } from './utils/settings/constants.js'
+import type { AppState } from './state/AppStateStore.js'
+import type { PromptInputMode } from './types/textInputTypes.js'
+import { isAgentProfileCommandSupported } from './utils/agentProfile.js'
 import {
   type Command,
   getCommandName,
@@ -742,6 +745,25 @@ export function findCommand(
 
 export function hasCommand(commandName: string, commands: Command[]): boolean {
   return findCommand(commandName, commands) !== undefined
+}
+
+// A skill or alias may win slash resolution. Only the built-in can claim prose.
+export function canTriggerUltraplan(
+  commands: Command[],
+  mode: PromptInputMode,
+  state: Pick<AppState, 'ultraplanSessionUrl' | 'ultraplanLaunching'>,
+): boolean {
+  return (
+    mode === 'prompt' &&
+    !state.ultraplanSessionUrl &&
+    !state.ultraplanLaunching &&
+    ultraplan !== null &&
+    isCommandEnabled(ultraplan) &&
+    ultraplan.userInvocable !== false &&
+    isAgentProfileCommandSupported(ultraplan) &&
+    meetsAvailabilityRequirement(ultraplan) &&
+    findCommand('ultraplan', commands) === ultraplan
+  )
 }
 
 export function getCommand(commandName: string, commands: Command[]): Command {

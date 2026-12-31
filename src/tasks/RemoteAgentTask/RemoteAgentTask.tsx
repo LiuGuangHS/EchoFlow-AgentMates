@@ -2,6 +2,8 @@ import type { ToolUseBlock } from '@anthropic-ai/sdk/resources';
 import { getRemoteSessionUrl } from '../../constants/product.js';
 import { OUTPUT_FILE_TAG, REMOTE_REVIEW_PROGRESS_TAG, REMOTE_REVIEW_TAG, STATUS_TAG, SUMMARY_TAG, TASK_ID_TAG, TASK_NOTIFICATION_TAG, TASK_TYPE_TAG, TOOL_USE_ID_TAG, ULTRAPLAN_TAG } from '../../constants/xml.js';
 import type { SDKAssistantMessage, SDKMessage } from '../../entrypoints/agentSdkTypes.js';
+import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from '../../services/analytics/index.js'
+import type { AppState } from '../../state/AppStateStore.js'
 import type { SetAppState, Task, TaskContext, TaskStateBase } from '../../Task.js';
 import { createTaskStateBase, generateTaskId } from '../../Task.js';
 import { TodoWriteTool } from '../../tools/TodoWriteTool/TodoWriteTool.js';
@@ -18,7 +20,7 @@ import { registerTask, updateTaskState } from '../../utils/task/framework.js';
 import { fetchSession } from '../../utils/teleport/api.js';
 import { archiveRemoteSession, pollRemoteSessionEvents } from '../../utils/teleport.js';
 import type { TodoList } from '../../utils/todo/types.js';
-import type { UltraplanPhase } from '../../utils/ultraplan/ccrSession.js';
+import { ExitPlanModeScanner, type ScanResult, type UltraplanPhase } from '../../utils/ultraplan/ccrSession.js';
 export type RemoteAgentTaskState = TaskStateBase & {
   type: 'remote_agent';
   remoteTaskType: RemoteTaskType;
@@ -408,10 +410,11 @@ export function registerRemoteAgentTask(options: {
     context,
     toolUseId,
     isRemoteReview,
-    isUltraplan,
+    isUltraplan: planFlag,
     isLongRunning,
     remoteTaskMetadata
   } = options;
+  const isUltraplan = remoteTaskType === 'ultraplan' ? true : planFlag
   const taskId = generateTaskId('remote_agent');
 
   // Create the output file before registering the task.
@@ -453,11 +456,7 @@ export function registerRemoteAgentTask(options: {
     remoteTaskMetadata
   });
 
-  // Ultraplan lifecycle is owned by startDetachedPoll in ultraplan.tsx. Generic
-  // polling still runs so session.log populates for the detail view's progress
-  // counts; the result-lookup guard below prevents early completion.
-  // TODO(#23985): fold ExitPlanModeScanner into this poller, drop startDetachedPoll.
-  const stopPolling = startRemoteSessionPolling(taskId, context);
+  const stopPolling = startRemoteSessionPolling(taskState, context);
   return {
     taskId,
     sessionId: session.id,
@@ -519,23 +518,45 @@ async function restoreRemoteAgentTasksImpl(context: TaskContext): Promise<void> 
       todoList: [],
       log: [],
       isRemoteReview: meta.isRemoteReview,
-      isUltraplan: meta.isUltraplan,
+      isUltraplan: meta.remoteTaskType === 'ultraplan' ? true : meta.isUltraplan,
       isLongRunning: meta.isLongRunning,
       startTime: meta.spawnedAt,
       pollStartedAt: Date.now(),
       remoteTaskMetadata: meta.remoteTaskMetadata as RemoteTaskMetadata | undefined
     };
     registerTask(taskState, context.setAppState);
-    void initTaskOutput(meta.taskId);
-    startRemoteSessionPolling(meta.taskId, context);
+    // A resumed plan only displays in-memory progress. Its output path may
+    // already exist from a previous run and must not be reopened for writes.
+    if (!taskState.isUltraplan) void initTaskOutput(meta.taskId)
+    startRemoteSessionPolling(taskState, context);
   }
+}
+
+export function getRunningRemoteTask(
+  state: AppState,
+  taskId: string,
+  expectedUltraplanSessionId?: string,
+): RemoteAgentTaskState | undefined {
+  const task = state.tasks[taskId]
+  if (task?.type !== 'remote_agent' || task.id !== taskId || task.status !== 'running') return
+  if (expectedUltraplanSessionId !== undefined &&
+      (!task.isUltraplan || task.sessionId !== expectedUltraplanSessionId)) return
+  return task
 }
 
 /**
  * Start polling for remote session updates.
  * Returns a cleanup function to stop polling.
  */
-function startRemoteSessionPolling(taskId: string, context: TaskContext): () => void {
+function startRemoteSessionPolling(
+  { id: taskId, sessionId, isUltraplan }: RemoteAgentTaskState,
+  context: TaskContext,
+): () => void {
+  const planScanner = isUltraplan ? new ExitPlanModeScanner() : undefined
+  function currentTask() {
+    const task = getRunningRemoteTask(context.getAppState(), taskId)
+    if (task && task.sessionId === sessionId && task.isUltraplan === isUltraplan) return task
+  }
   let isRunning = true;
   const POLL_INTERVAL_MS = 1000;
   const REMOTE_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
@@ -552,17 +573,41 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
   const poll = async (): Promise<void> => {
     if (!isRunning) return;
     try {
-      const appState = context.getAppState();
-      const task = appState.tasks?.[taskId] as RemoteAgentTaskState | undefined;
-      if (!task || task.status !== 'running') {
+      const task = currentTask()
+      if (!task) {
         // Task was killed externally (TaskStopTool) or already terminal.
         // Session left alive so the claude.ai URL stays valid — the run_hunt.sh
         // post_stage() calls land as assistant events there, and the user may
         // want to revisit them after closing the terminal. TTL reaps it.
         return;
       }
-      const response = await pollRemoteSessionEvents(task.sessionId, lastEventId);
+      const response = await pollRemoteSessionEvents(sessionId, lastEventId);
+      if (!isRunning || !currentTask()) return
       lastEventId = response.lastEventId;
+      if (planScanner) {
+        // The faster detail stream can see a decision before the approval poll.
+        // This is also the only stream after --resume.
+        const result = planScanner.ingest(response.newEvents)
+        if (result.kind === 'approved' || result.kind === 'terminated') {
+          recordUltraplanDecision(taskId, sessionId, context.setAppState, result, planScanner.rejectCount)
+          return
+        }
+        if (response.sessionStatus === 'archived') {
+          recordUltraplanDecision(taskId, sessionId, context.setAppState, { kind: 'archived' }, planScanner.rejectCount)
+          return
+        }
+        const progress = ultraplanProgress(response.newEvents)
+        if (progress.length) {
+          updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t => ({
+            ...t, log: [...t.log, ...progress],
+          }))
+        }
+        if (result.kind === 'teleport') {
+          recordUltraplanDecision(taskId, sessionId, context.setAppState, result, planScanner.rejectCount)
+        }
+        if (isRunning) setTimeout(poll, POLL_INTERVAL_MS)
+        return
+      }
       const logGrew = response.newEvents.length > 0;
       if (logGrew) {
         accumulatedLog = [...accumulatedLog, ...response.newEvents];
@@ -603,11 +648,8 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         }
       }
 
-      // Ultraplan: result(success) fires after every CCR turn, so it must not
-      // drive completion — startDetachedPoll owns that via ExitPlanMode scan.
-      // Long-running monitors (autofix-pr) emit result per notification cycle,
-      // so the same skip applies.
-      const result = task.isUltraplan || task.isLongRunning ? undefined : accumulatedLog.findLast(msg => msg.type === 'result');
+      // Long-running monitors (autofix-pr) emit result per notification cycle.
+      const result = task.isLongRunning ? undefined : accumulatedLog.findLast(msg => msg.type === 'result');
 
       // For remote-review: <remote-review> in hook_progress stdout is the
       // bughunter path's completion signal. Scan only the delta to stay O(new);
@@ -758,7 +800,9 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         return; // Stop polling
       }
     } catch (error) {
-      logError(error);
+      // Transport errors can carry the full remote response.
+      if (!isRunning || !currentTask()) return
+      logError(planScanner ? new Error('Ultraplan progress poll failed') : error)
       // Reset so an API error doesn't let non-consecutive idle polls accumulate.
       consecutiveIdlePolls = 0;
 
@@ -798,6 +842,134 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
   };
 }
 
+// Only tool names and counts are used by UltraplanSessionDetail. In particular,
+// neither a tool input nor a tool result may reach task logs or TaskOutput.
+function ultraplanProgress(events: SDKMessage[]): SDKAssistantMessage[] {
+  const progress: SDKAssistantMessage[] = []
+  for (const event of events) {
+    if (event.type !== 'assistant') continue
+    const content = event.message.content
+      .filter(block => block.type === 'tool_use')
+      .map(({ id, name }) => ({ type: 'tool_use' as const, id, name, input: {} }))
+    if (content.length) {
+      progress.push({
+        type: 'assistant', session_id: event.session_id, uuid: event.uuid,
+        parent_tool_use_id: event.parent_tool_use_id, message: { role: 'assistant', content },
+      })
+    }
+  }
+  return progress
+}
+
+// Claim the terminal transition before cleanup. An old dialog carries its
+// displayed session ID, whereas TaskStop targets the current task by ID.
+function finishRemoteTask(
+  taskId: string,
+  setAppState: SetAppState,
+  status: 'killed' | 'completed' | 'failed',
+  expectedUltraplanSessionId?: string,
+): RemoteAgentTaskState | undefined {
+  let finished: RemoteAgentTaskState | undefined
+  setAppState(prev => {
+    const task = getRunningRemoteTask(prev, taskId, expectedUltraplanSessionId)
+    if (!task) return prev
+    const choice = prev.ultraplanPendingChoice
+    const ownsChoice = choice?.taskId === taskId && choice.sessionId === task.sessionId
+    if (status === 'failed' && ownsChoice) return prev
+    finished = task
+    const next = {
+      ...prev,
+      tasks: {
+        ...prev.tasks,
+        [taskId]: { ...task, status, notified: true, endTime: Date.now() },
+      },
+    }
+    if (task.isUltraplan) {
+      if (ownsChoice) next.ultraplanPendingChoice = undefined
+      if ((!choice || ownsChoice) && prev.ultraplanSessionUrl === getRemoteTaskSessionUrl(task.sessionId)) {
+        next.ultraplanSessionUrl = undefined
+      }
+    }
+    return next
+  })
+  if (finished) {
+    void evictTaskOutput(taskId)
+    void removeRemoteAgentMetadata(taskId)
+  }
+  return finished
+}
+
+// Both polls can observe the same event. Commit and notify exactly once,
+// using only the task and session that initiated the request.
+export function recordUltraplanDecision(
+  taskId: string,
+  sessionId: string,
+  setAppState: SetAppState,
+  decision: Extract<ScanResult, { kind: 'approved' | 'teleport' }> | { kind: 'terminated' } | { kind: 'archived' },
+  rejectCount: number,
+): void {
+  const url = getRemoteTaskSessionUrl(sessionId)
+  let owner: RemoteAgentTaskState | undefined
+  if (decision.kind === 'teleport') {
+    // A returned draft stays in memory. It grants no execution permission.
+    setAppState(prev => {
+      const task = getRunningRemoteTask(prev, taskId, sessionId)
+      if (!task || prev.ultraplanLaunching || prev.ultraplanPendingChoice ||
+          (prev.ultraplanSessionUrl && prev.ultraplanSessionUrl !== url)) return prev
+      owner = task
+      return {
+        ...prev,
+        tasks: { ...prev.tasks, [taskId]: { ...task, ultraplanPhase: 'plan_ready' } },
+        ultraplanSessionUrl: url,
+        ultraplanPendingChoice: { taskId, sessionId, plan: decision.plan },
+      }
+    })
+  } else {
+    const status = decision.kind === 'terminated' ? 'failed' : 'completed'
+    owner = finishRemoteTask(taskId, setAppState, status, sessionId)
+    if (!owner) return
+    if (decision.kind === 'terminated' || decision.kind === 'archived') {
+      const message = decision.kind === 'terminated'
+        ? 'Ultraplan failed: remote session ended before approval.'
+        : 'Ultraplan session archived.'
+      enqueuePendingNotification({ value: message + '\n\nSession: ' + url, mode: 'task-notification' })
+      return
+    }
+    enqueuePendingNotification({
+      value: [
+        `Ultraplan approved — executing in Claude Code on the web. Follow along at: ${url}`,
+        '',
+        'Results will land as a pull request when the remote session finishes. There is nothing to do here.',
+      ].join('\n'),
+      mode: 'task-notification',
+    })
+  }
+  if (!owner) return
+  logEvent('tengu_ultraplan_approved', {
+    duration_ms: Date.now() - owner.pollStartedAt,
+    plan_length: decision.plan.length,
+    reject_count: rejectCount,
+    execution_target: (decision.kind === 'approved' ? 'remote' : 'local') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+}
+
+export function killRemoteAgentTask(
+  taskId: string,
+  setAppState: SetAppState,
+  expectedUltraplanSessionId?: string,
+): boolean {
+  const killed = finishRemoteTask(taskId, setAppState, 'killed', expectedUltraplanSessionId)
+  if (!killed) return false
+  emitTaskTerminatedSdk(taskId, 'stopped', {
+    toolUseId: killed.toolUseId,
+    summary: killed.description,
+  })
+  if (killed.sessionId) {
+    void archiveRemoteSession(killed.sessionId).catch(() => logForDebugging('RemoteAgentTask archive failed'))
+  }
+  return true
+}
+
 /**
  * RemoteAgentTask - Handles remote Claude.ai session execution.
  *
@@ -809,41 +981,7 @@ export const RemoteAgentTask: Task = {
   name: 'RemoteAgentTask',
   type: 'remote_agent',
   async kill(taskId, setAppState) {
-    let toolUseId: string | undefined;
-    let description: string | undefined;
-    let sessionId: string | undefined;
-    let killed = false;
-    updateTaskState<RemoteAgentTaskState>(taskId, setAppState, task => {
-      if (task.status !== 'running') {
-        return task;
-      }
-      toolUseId = task.toolUseId;
-      description = task.description;
-      sessionId = task.sessionId;
-      killed = true;
-      return {
-        ...task,
-        status: 'killed',
-        notified: true,
-        endTime: Date.now()
-      };
-    });
-
-    // Close the task_started bookend for SDK consumers. The poll loop's
-    // early-return when status!=='running' won't emit a notification.
-    if (killed) {
-      emitTaskTerminatedSdk(taskId, 'stopped', {
-        toolUseId,
-        summary: description
-      });
-      // Archive the remote session so it stops consuming cloud resources.
-      if (sessionId) {
-        void archiveRemoteSession(sessionId).catch(e => logForDebugging(`RemoteAgentTask archive failed: ${String(e)}`));
-      }
-    }
-    void evictTaskOutput(taskId);
-    void removeRemoteAgentMetadata(taskId);
-    logForDebugging(`RemoteAgentTask ${taskId} killed, archiving session ${sessionId ?? 'unknown'}`);
+    killRemoteAgentTask(taskId, setAppState);
   }
 };
 

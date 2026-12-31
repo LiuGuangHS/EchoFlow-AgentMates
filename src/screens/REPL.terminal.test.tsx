@@ -1,4 +1,5 @@
 import '../../preload.ts'
+import { feature } from 'bun:bundle'
 import { expect, mock, spyOn, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
@@ -8,6 +9,7 @@ import { createToolUseContext, permissionTool } from '../../tests/fixtures/toolU
 import * as activity from '../bootstrap/state.js'
 import * as costCommand from '../commands/cost/cost.js'
 import showCost from '../commands/cost/index.js'
+import { launchUltraplan } from '../commands/ultraplan.js'
 import * as select from '../components/CustomSelect/select.js'
 import * as survey from '../components/FeedbackSurvey/useMemorySurvey.js'
 import * as layout from '../components/FullscreenLayout.js'
@@ -27,6 +29,7 @@ import * as startup from '../hooks/notifs/useStartupNotification.js'
 import { handleInteractivePermission } from '../hooks/toolPermission/handlers/interactiveHandler.js'
 import { createPermissionContext, createPermissionQueueOps } from '../hooks/toolPermission/PermissionContext.js'
 import * as api from '../hooks/useApiKeyVerification.js'
+import * as taskNavigation from '../hooks/useBackgroundTaskNavigation.js'
 import * as ide from '../hooks/useIDEIntegration.js'
 import * as inbox from '../hooks/useInboxPoller.js'
 import * as logging from '../hooks/useLogMessages.js'
@@ -47,15 +50,18 @@ import * as mcp from '../services/mcp/MCPConnectionManager.js'
 import * as notifier from '../services/notifier.js'
 import * as sleep from '../services/preventSleep.js'
 import * as tips from '../services/tips/tipScheduler.js'
-import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
+import { type AppStateStore, AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
+import { getRemoteTaskSessionUrl } from '../tasks/RemoteAgentTask/RemoteAgentTask.js'
 import * as tools from '../tools.js'
 import { WorkflowTool } from '../tools/WorkflowTool/WorkflowTool.js'
 import type { Message } from '../types/message.js'
 import * as auth from '../utils/auth.js'
+import * as remote from '../utils/background/remote/remoteSession.js'
 import * as housekeeping from '../utils/backgroundHousekeeping.js'
 import * as memory from '../utils/claudemd.js'
 import * as config from '../utils/config.js'
+import * as queue from '../utils/messageQueueManager.js'
 import { createAssistantMessage } from '../utils/messages.js'
 import * as mtls from '../utils/mtls.js'
 import * as gates from '../utils/permissions/bypassPermissionsKillswitch.js'
@@ -64,12 +70,19 @@ import * as sessions from '../utils/sessionStorage.js'
 import { withTimeout } from '../utils/sleep.js'
 import * as detection from '../utils/swarm/backends/detection.js'
 import { getLeaderSetToolPermissionContext, getLeaderToolUseConfirmQueue } from '../utils/swarm/leaderPermissionBridge.js'
+import * as output from '../utils/task/diskOutput.js'
+import * as teleport from '../utils/teleport.js'
+import { approval, privatePlan, sessionId, testUltraplanBuild } from '../utils/ultraplan/__tests__/fixtures.js'
 import * as workflowConsent from '../utils/workflows/autoModeConsent.js'
 import { REPL } from './REPL.js'
 
 type Submit = (text: string) => Promise<void>
 type Action = 'suspend' | 'dismiss survey' | 'wait after /cost' | 'type after /cost'
-  | { remoteSessionConfig?: RemoteSessionConfig, waitForTranscript?: string, run: (submit: Submit) => Promise<void> }
+  | {
+      remoteSessionConfig?: RemoteSessionConfig
+      waitForTranscript?: string
+      run: (submit: Submit, store: AppStateStore, rendered: Promise<void>) => Promise<void>
+    }
 
 async function openSession(action: Action, name?: string) {
   const events = new EventEmitter()
@@ -192,7 +205,7 @@ async function openSession(action: Action, name?: string) {
         await setImmediate()
         await prompt().onSubmit!(value)
         await setImmediate()
-      })
+      }, store, transcript.promise)
       // The prompt can echo the draft before the remote reply and Ink's next frame.
       if (expectedText) await withTimeout(transcript.promise, 1_500, 'Terminal did not display: ' + expectedText)
     } else if (action === 'dismiss survey') {
@@ -297,11 +310,11 @@ function watchChoices() {
     }, [props])
     return <Select {...props} />
   })
-  function choice(value: 'yes' | 'no') {
+  function choice(value: 'yes' | 'no' | 'stop' | 'back') {
     const option = menu?.options.find(item => item.value === value)
     const change = menu?.onChange
     if (!option || option.disabled || menu?.isDisabled || menu?.disableSelection || !change) {
-      throw new Error('Missing permission choice: ' + value)
+      throw new Error('Missing dialog choice: ' + value)
     }
     return () => change(option.value)
   }
@@ -324,6 +337,8 @@ function watchChoices() {
     },
     get visible() { return !!menu },
     get values() { return menu?.options.map(item => item.value) },
+    get back() { return choice('back') },
+    get stop() { return choice('stop') },
     get approve() { return choice('yes') },
     get deny() { return choice('no') },
     cancel() {
@@ -332,6 +347,76 @@ function watchChoices() {
     },
     [Symbol.dispose]() { watch.mockRestore() },
   }
+}
+
+testUltraplanBuild(import.meta.path)
+if (feature('ULTRAPLAN')) {
+  test('Ultraplan returns while tasks are open, leaves input usable and waits for explicit stop', async () => {
+    using navigation = spyOn(taskNavigation, 'useBackgroundTaskNavigation')
+    using dialog = watchChoices()
+    using eligible = spyOn(remote, 'checkBackgroundRemoteSessionEligibility').mockResolvedValue([])
+    using create = spyOn(teleport, 'teleportToRemote').mockResolvedValue({ id: sessionId, title: 'Review' })
+    using archive = spyOn(teleport, 'archiveRemoteSession').mockResolvedValue(undefined)
+    using init = spyOn(output, 'initTaskOutput').mockImplementation(async id => output.getTaskOutputPath(id))
+    using write = spyOn(sessions, 'writeRemoteAgentMetadata').mockResolvedValue(undefined)
+    using remove = spyOn(sessions, 'deleteRemoteAgentMetadata').mockResolvedValue(undefined)
+    using notify = spyOn(queue, 'enqueuePendingNotification').mockImplementation(() => {})
+    const detail = Promise.withResolvers<teleport.PollRemoteSessionResponse>()
+    const decision = Promise.withResolvers<teleport.PollRemoteSessionResponse>()
+    using poll = spyOn(teleport, 'pollRemoteSessionEvents')
+      .mockReturnValueOnce(detail.promise)
+      .mockReturnValue(decision.promise)
+    const url = getRemoteTaskSessionUrl(sessionId)
+    const session = await openSession({
+      waitForTranscript: 'Local execution is unavailable',
+      async run(submit, store, rendered) {
+        await launchUltraplan({
+          getAppState: store.getState, setAppState: store.setState,
+          signal: new AbortController().signal, blurb: '', seedPlan: 'draft',
+        })
+        await setImmediate()
+        expect(create).toHaveBeenCalledTimes(1)
+        const openTasks = () => navigation.mock.calls.at(-1)?.[0]?.onOpenBackgroundTasks?.()
+        openTasks()
+        await dialog.waitForPrompt()
+        expect(dialog.values).toEqual(['open', 'stop', 'back'])
+        decision.resolve(approval('local'))
+        await setImmediate()
+        const choice = store.getState().ultraplanPendingChoice
+        expect(choice).toMatchObject({ sessionId, plan: privatePlan })
+        expect(dialog.values).toEqual(['open', 'stop', 'back'])
+        const prompt = await dialog.waitForPrompt()
+        dialog.stop()
+        const confirmation = await dialog.waitForPrompt(prompt)
+        dialog.back()
+        await dialog.waitForPrompt(confirmation)
+        dialog.back()
+        await dialog.waitForDismissal()
+        await withTimeout(rendered, 1_500, 'Missing Ultraplan handoff notice')
+        await submit('/cost')
+        expect(store.getState().ultraplanPendingChoice).toBe(choice)
+        expect(store.getState().ultraplanSessionUrl).toBe(url)
+        expect(store.getState().tasks[choice!.taskId]?.status).toBe('running')
+        expect(archive).not.toHaveBeenCalled()
+        expect(notify).not.toHaveBeenCalled()
+        openTasks()
+        const next = await dialog.waitForPrompt()
+        dialog.stop()
+        await dialog.waitForPrompt(next)
+        dialog.stop()
+        await dialog.waitForDismissal()
+        detail.resolve(approval('local'))
+        await setImmediate()
+        expect(store.getState().ultraplanPendingChoice).toBeUndefined()
+        expect(store.getState().ultraplanSessionUrl).toBeUndefined()
+        expect(archive.mock.calls).toEqual([[sessionId]])
+      },
+    })
+    expect(session.text).toContain('Stop ultraplan')
+    expect(session.text).not.toContain(privatePlan)
+    expect(JSON.stringify(session.messages)).toContain('/cost')
+    expect(JSON.stringify([notify.mock.calls, session.messages])).not.toContain(privatePlan)
+  })
 }
 
 class PermissionSocket extends EventTarget {

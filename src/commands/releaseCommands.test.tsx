@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import React from 'react'
 import { renderTestTerminal } from '../../tests/fixtures/terminal.js'
 import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { canTriggerUltraplan } from '../commands.js'
 import { MCPSettings } from '../components/mcp/index.js'
 import { MCPReconnect } from '../components/mcp/MCPReconnect.js'
 import type { Root } from '../ink.js'
@@ -88,10 +89,34 @@ test('/think-back requests the official plugin and reports marketplace failures'
 
 test('ultraplan stays disabled and keeps draft and request outside the bundled instructions', async () => {
   expect(isCommandEnabled(ultraplan)).toBe(false)
+  expect(canTriggerUltraplan([ultraplan], 'prompt', {})).toBe(false)
   const prompt = await Bun.file(new URL('../utils/ultraplan/prompt.txt', import.meta.url)).text()
   expect(buildUltraplanPrompt('request', 'draft')).toBe(
     ['Here is a draft plan to refine:', '', 'draft', '', prompt.trimEnd(), '', 'request'].join('\n'),
   )
+})
+
+test('an old /ultraplan command can report the active session without scheduling a launch', async () => {
+  spyOn(auth, 'hasAnthropicApiKeyAuth').mockReturnValue(false)
+  spyOn(analytics, 'logEvent').mockImplementation(() => {})
+  const url = 'https://example.invalid/session_plan'
+  const tools = createToolUseContext({ ...getDefaultAppState(), ultraplanSessionUrl: url }, {
+    commands: [ultraplan], isNonInteractiveSession: false,
+  })
+  const context: ProcessUserInputContext = {
+    ...tools,
+    options: { ...tools.options, theme: 'dark', ideInstallationStatus: null },
+    setMessages: mock(), onChangeAPIKey: mock(),
+  }
+  const before = context.getAppState()
+  for (const input of ['/ultraplan', '/ultraplan another']) {
+    const result = await processSlashCommand(input, [], [], [], context, mock())
+    expect(result.shouldQuery).toBe(false)
+    expect(result.messages.at(-1)).toMatchObject({
+      type: 'system', subtype: 'local_command', content: expect.stringContaining(url),
+    })
+    expect(context.getAppState()).toBe(before)
+  }
 })
 
 test('setup skips demo sessions but reaches onboarding for a new interactive user', async () => {

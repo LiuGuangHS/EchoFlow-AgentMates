@@ -11,6 +11,7 @@ import { logEvent } from 'src/services/analytics/index.js'
 import { getContentText } from 'src/utils/messages.js'
 import { getSessionId } from '../../bootstrap/state.js'
 import {
+  canTriggerUltraplan,
   findCommand,
   getCommandName,
   isBridgeSafeCommand,
@@ -534,9 +535,10 @@ async function processUserInputBase(
   // isBridgeSafeCommand, clear the skip so the gate below opens. If it's a
   // known-but-unsafe command (local-jsx UI or terminal-only), short-circuit
   // with a helpful message rather than letting the model see raw "/config".
+  const slashInput = inputString?.startsWith('/') ? inputString : null
   let effectiveSkipSlash = skipSlashCommands
-  if (bridgeOrigin && !attached && inputString !== null && inputString.startsWith('/')) {
-    const parsed = parseSlashCommand(inputString)
+  if (bridgeOrigin && !attached && slashInput !== null) {
+    const parsed = parseSlashCommand(slashInput)
     const cmd = parsed
       ? findCommand(parsed.commandName, context.options.commands)
       : undefined
@@ -547,7 +549,7 @@ async function processUserInputBase(
         const msg = `/${getCommandName(cmd)} isn't available over Remote Control.`
         return {
           messages: [
-            createUserMessage({ content: inputString, uuid }),
+            createUserMessage({ content: slashInput, uuid }),
             createCommandInputMessage(
               `<local-command-stdout>${msg}</local-command-stdout>`,
             ),
@@ -575,13 +577,11 @@ async function processUserInputBase(
   // React batches both into one render, no flash).
   if (
     feature('ULTRAPLAN') &&
-    mode === 'prompt' &&
     !context.options.isNonInteractiveSession &&
     inputString !== null &&
     !effectiveSkipSlash &&
-    !inputString.startsWith('/') &&
-    !context.getAppState().ultraplanSessionUrl &&
-    !context.getAppState().ultraplanLaunching &&
+    slashInput === null &&
+    canTriggerUltraplan(context.options.commands, mode, context.getAppState()) &&
     hasUltraplanKeyword(preExpansionInput ?? inputString)
   ) {
     logEvent('tengu_ultraplan_keyword', {})
@@ -605,7 +605,7 @@ async function processUserInputBase(
   const shouldExtractAttachments =
     !skipAttachments &&
     inputString !== null &&
-    (mode !== 'prompt' || effectiveSkipSlash || !inputString.startsWith('/'))
+    (mode !== 'prompt' || effectiveSkipSlash || slashInput === null)
 
   queryCheckpoint('query_attachment_loading_start')
   const attachmentMessages = shouldExtractAttachments
@@ -639,14 +639,10 @@ async function processUserInputBase(
 
   // Slash commands
   // Skip for remote bridge messages — input from CCR clients is plain text
-  if (
-    inputString !== null &&
-    !effectiveSkipSlash &&
-    inputString.startsWith('/')
-  ) {
+  if (slashInput !== null && !effectiveSkipSlash) {
     const { processSlashCommand } = await import('./processSlashCommand.js')
     const slashResult = await processSlashCommand(
-      inputString,
+      slashInput,
       precedingInputBlocks,
       imageContentBlocks,
       attachmentMessages,

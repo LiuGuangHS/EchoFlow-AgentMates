@@ -1,5 +1,7 @@
-import { expect, mock, spyOn, test } from 'bun:test'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
 import React from 'react'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import type { Command, PromptCommand } from '../../commands.js'
 import { ultrareview } from '../../commands/review.js'
 import * as notices from '../../context/notifications.js'
 import { VoiceProvider } from '../../context/voice.js'
@@ -21,9 +23,12 @@ import { createStore } from '../../state/store.js'
 import { createTaskStateBase } from '../../Task.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import * as teams from '../../utils/agentSwarmsEnabled.js'
+import * as auth from '../../utils/auth.js'
 import * as config from '../../utils/config.js'
+import { processUserInput, type ProcessUserInputContext } from '../../utils/processUserInput/processUserInput.js'
 import * as detection from '../../utils/swarm/backends/detection.js'
 import * as mailbox from '../../utils/teammateMailbox.js'
+import { testUltraplanBuild } from '../../utils/ultraplan/__tests__/fixtures.js'
 import * as status from './Notifications.js'
 import PromptInput from './PromptInput.js'
 
@@ -39,6 +44,7 @@ function PressKey({ sequence }: { sequence: string }) {
 function prompt(input: string, options: {
   agent?: string
   columns?: number
+  commands?: Command[]
   reviewEnabled?: boolean
   press?: string
   state?: Partial<AppState>
@@ -68,7 +74,7 @@ function prompt(input: string, options: {
     ),
   ]
   try {
-    const commands = ultrareview.isEnabled?.() ? [ultrareview] : []
+    const commands = options.commands ?? (ultrareview.isEnabled?.() ? [ultrareview] : [])
     const { screen } = renderToScreen(
       <TerminalSizeContext.Provider value={{ columns, rows: 24 }}>
         <TerminalWriteProvider value={() => {}}>
@@ -104,7 +110,7 @@ function prompt(input: string, options: {
     )
     expect(lines.some(line => line.includes(input))).toBe(true)
     const review = addNotification.mock.calls.map(([n]) => n).filter(n => n.key === 'ultrareview-active')
-    return { lines, review, onSubmit, onInputChange, addNotification, setShowBashesDialog, store }
+    return { screen, lines, review, onSubmit, onInputChange, addNotification, setShowBashesDialog, store }
   } finally {
     for (const spy of spies.reverse()) spy.mockRestore()
   }
@@ -130,6 +136,82 @@ test('ultrareview only suggests the follow-up command for an active directive', 
   expect(prompt('Explain "ultrareview"', { reviewEnabled: true }).review).toEqual([])
   expect(prompt('Run /ultrareview', { reviewEnabled: true }).review).toEqual([])
   expect(prompt('Please ultrareview the edits').review).toEqual([])
+})
+
+testUltraplanBuild(import.meta.path)
+describe('Ultraplan input', () => {
+  const input = 'please ultraplan this'
+  const expand = mock<PromptCommand['getPromptForCommand']>(async args => [
+    { type: 'text', text: `User skill received ${args}` },
+  ])
+  const skill: Command = {
+    type: 'prompt', name: 'ultraplan', source: 'userSettings', description: 'User skill',
+    progressMessage: 'loading', contentLength: 0, getPromptForCommand: expand,
+  }
+
+  function interactiveContext(commands: Command[]): ProcessUserInputContext {
+    const toolContext = createToolUseContext(getDefaultAppState(), { commands, isNonInteractiveSession: false })
+    const context: ProcessUserInputContext = {
+      ...toolContext,
+      options: { ...toolContext.options, theme: 'dark', ideInstallationStatus: null },
+      setMessages: update => { context.messages = update(context.messages) },
+      onChangeAPIKey: mock(),
+    }
+    return context
+  }
+
+  test('Ultraplan keyword stays unhighlighted and submits without a launch notice', () => {
+    const view = prompt(input, { commands: [skill], press: '\r' })
+    const row = view.lines.findIndex(line => line.includes(input))
+    expect(row).toBeGreaterThanOrEqual(0)
+    const start = row * view.screen.width + view.lines[row]!.indexOf('ultraplan')
+    const styles = Array.from('ultraplan', (_, i) => cellAtIndex(view.screen, start + i).styleId)
+    expect(new Set(styles).size).toBe(1)
+    expect(view.addNotification.mock.calls.map(([notice]) => notice.key)).not.toContain('ultraplan-active')
+    expect(view.onSubmit.mock.calls.map(([text]) => text)).toEqual([input])
+  })
+
+  test.each(['absent', 'disabled'])('Ultraplan keyword preserves the original query when the command is %s', async state => {
+    const { default: builtin } = await import('../../commands/ultraplan.js')
+    expect(builtin.isEnabled()).toBe(false)
+    const context = interactiveContext(state === 'absent' ? [] : [builtin])
+    const result = await processUserInput({ input, mode: 'prompt', context, setToolJSX: mock() })
+    expect(result.shouldQuery).toBe(true)
+    expect(result.messages[0]).toMatchObject({ type: 'user', message: { content: input } })
+    expect(context.getAppState()).not.toHaveProperty('ultraplanLaunchPending')
+  })
+
+  test('Ultraplan rejects a direct slash invocation from a stale command list', async () => {
+    using key = spyOn(auth, 'hasAnthropicApiKeyAuth').mockReturnValue(false)
+    const { default: builtin } = await import('../../commands/ultraplan.js')
+    const context = interactiveContext([builtin])
+    const result = await processUserInput({
+      input: '/ultraplan this', mode: 'prompt', context, setToolJSX: mock(),
+    })
+    expect(result.shouldQuery).toBe(false)
+    expect(result.messages.at(-1)).toMatchObject({
+      type: 'system', subtype: 'local_command', content: expect.stringContaining('/ultraplan is unavailable'),
+    })
+    expect(context.getAppState()).not.toHaveProperty('ultraplanLaunchPending')
+    expect(context.getAppState().ultraplanLaunching).toBeUndefined()
+  })
+
+  test('Ultraplan keyword leaves the namesake user skill to explicit slash invocations', async () => {
+    using key = spyOn(auth, 'hasAnthropicApiKeyAuth').mockReturnValue(false)
+    const context = interactiveContext([skill])
+    const options = { mode: 'prompt', context, setToolJSX: mock() } as const
+    const ordinary = await processUserInput({ ...options, input })
+    expect(expand).not.toHaveBeenCalled()
+    expect(ordinary.shouldQuery).toBe(true)
+    expect(ordinary.messages[0]).toMatchObject({ type: 'user', message: { content: input } })
+    const explicit = await processUserInput({ ...options, input: '/ultraplan this' })
+    expect(expand.mock.calls.map(([args]) => args)).toEqual(['this'])
+    expect(explicit.shouldQuery).toBe(true)
+    expect(explicit.messages).toContainEqual(expect.objectContaining({
+      type: 'user', isMeta: true,
+      message: expect.objectContaining({ content: [{ type: 'text', text: 'User skill received this' }] }),
+    }))
+  })
 })
 
 const teamContext: AppState['teamContext'] = {
