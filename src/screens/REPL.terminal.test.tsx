@@ -69,12 +69,14 @@ import { REPL } from './REPL.js'
 
 type Submit = (text: string) => Promise<void>
 type Action = 'suspend' | 'dismiss survey' | 'wait after /cost' | 'type after /cost'
-  | { remoteSessionConfig?: RemoteSessionConfig, showTranscript?: boolean, run: (submit: Submit) => Promise<void> }
+  | { remoteSessionConfig?: RemoteSessionConfig, waitForTranscript?: string, run: (submit: Submit) => Promise<void> }
 
 async function openSession(action: Action, name?: string) {
   const events = new EventEmitter()
   const raw = mock<(chunk: string) => void>()
   const idleCheck = Promise.withResolvers<void>()
+  const transcript = Promise.withResolvers<void>()
+  const expectedText = typeof action === 'object' ? action.waitForTranscript : undefined
   const selected = Promise.withResolvers<void>()
   const answer = mock((_choice: string) => selected.resolve())
   const wrote: string[] = []
@@ -94,6 +96,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(auth, 'hasAnthropicApiKeyAuth').mockReturnValue(false),
     spyOn(auth, 'isClaudeAISubscriber').mockReturnValue(false),
     spyOn(config, 'getGlobalConfig').mockReturnValue(settings),
+    spyOn(config, 'saveGlobalConfig').mockImplementation(() => {}),
     spyOn(activity, 'getLastInteractionTime').mockImplementation(() => {
       idleCheck.resolve()
       return lastInteraction
@@ -104,6 +107,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(sleep, 'startPreventSleep').mockImplementation(() => {}),
     spyOn(sleep, 'stopPreventSleep').mockImplementation(() => {}),
     spyOn(tips, 'getTipToShowOnSpinner').mockResolvedValue(undefined),
+    spyOn(onboarding, 'incrementProjectOnboardingSeenCount').mockImplementation(() => {}),
     spyOn(onboarding, 'maybeMarkProjectOnboardingComplete').mockImplementation(() => {}),
     spyOn(housekeeping, 'startBackgroundHousekeeping').mockImplementation(() => {}),
     spyOn(history, 'addToHistory').mockImplementation(() => {}),
@@ -127,7 +131,7 @@ async function openSession(action: Action, name?: string) {
     spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification: mock(), removeNotification: mock() }),
     // Keep the actual prompt and survey mounted, with the transcript on demand.
     spyOn(mcp, 'MCPConnectionManager').mockImplementation(({ children }) => children),
-    ...(typeof action === 'object' && action.showTranscript ? [] : [
+    ...(expectedText ? [] : [
       spyOn(layout, 'FullscreenLayout').mockImplementation(({ bottom, overlay }) => <>{bottom}{overlay}</>),
     ]),
     spyOn(footer, 'PromptInputFooterLeftSide').mockReturnValue(null),
@@ -146,7 +150,11 @@ async function openSession(action: Action, name?: string) {
   const stderr = new PassThrough()
   let title: string | string[]
   let text = ''
-  stdout.on('data', chunk => { text += chunk })
+  const output = () => stripAnsi(text).replace(/\s+/g, ' ').trim()
+  stdout.on('data', chunk => {
+    text += chunk
+    if (expectedText && output().includes(expectedText)) transcript.resolve()
+  })
   const store = createStore(getDefaultAppState())
   const originalTitle = process.title
   let app: ReturnType<typeof renderSync> | undefined
@@ -185,6 +193,8 @@ async function openSession(action: Action, name?: string) {
         await prompt().onSubmit!(value)
         await setImmediate()
       })
+      // The prompt can echo the draft before the remote reply and Ink's next frame.
+      if (expectedText) await withTimeout(transcript.promise, 1_500, 'Terminal did not display: ' + expectedText)
     } else if (action === 'dismiss survey') {
       prompt().onChange('0')
       await withTimeout(selected.promise, 1_500, 'Survey dismissal timed out')
@@ -229,7 +239,7 @@ async function openSession(action: Action, name?: string) {
     stdout.destroy()
     stderr.destroy()
   }
-  return { title, wrote, events, alerts, messages, text: stripAnsi(text).replace(/\s+/g, ' ').trim() }
+  return { title, wrote, events, alerts, messages, text: output() }
 }
 
 test('a new session shows its title and accepts 0 to dismiss an open memory survey', async () => {
@@ -384,10 +394,14 @@ test('an unconfirmed remote submission stays visible and warns before a manual r
   using post = spyOn(RemoteSessionManager.prototype, 'sendMessage').mockResolvedValue(false)
   const session = await openSession({
     remoteSessionConfig: { sessionId: 'session', orgUuid: 'org', getAccessToken: () => 'fixture' },
-    showTranscript: true,
+    waitForTranscript: 'Delivery unconfirmed. Check the remote session before resending.',
     run: submit => submit('remote submission fixture'),
   }, 'Remote draft')
   expect(post).toHaveBeenCalledTimes(1)
+  expect(session.messages).toMatchObject([
+    { type: 'user', uuid: post.mock.calls[0]![1]!.uuid },
+    { type: 'system', level: 'warning', content: 'Delivery unconfirmed. Check the remote session before resending.' },
+  ])
   expect(session.text).toContain('remote submission fixture')
   expect(session.text).toContain('Delivery unconfirmed. Check the remote session before resending.')
 })
