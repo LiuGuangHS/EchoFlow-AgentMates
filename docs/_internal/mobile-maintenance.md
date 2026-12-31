@@ -73,13 +73,15 @@ iOS 和 Android 共用 React Native、Expo 58 和 Expo Router。所选设备持�
 
 [WorkspaceView](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/WorkspaceView.kt) 用系统 WebView 打开[包内资源](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/WorkspaceAssets.kt)，关闭网页直接联网、文件访问和 DOM 存储。Expo 持有地址与凭据，[原生桥](../../mobile/src/core/workspaceBridge.ts)核对允许的接口、参数、设备和连接。换设备、换址或凭据变化时重建对应页面。手机浏览器通过桌面托管的 `/m/` 使用 H5，局域网令牌或远程配对 Cookie 归浏览器。
 
-- [工作区存储](../../mobile/src/state/workspaceStorage.ts)按设备和来源项目保存新稿，按设备和会话保存首发、续稿和队列。打开另一项目读取该项目的草稿，改投只改变当前草稿的执行目标。外观偏好跟随手机，已打开的标签按设备恢复。[原生草稿](../../mobile/src/ui/newtask/taskDraft.ts)的文字、材料、引用和创建请求号只在当前进程保留。
+- [工作区存储](../../mobile/src/state/workspaceStorage.ts)按设备和来源项目保存新稿，按设备和会话保存首发、续稿和队列。打开另一项目读取该项目的草稿，改投只改变当前草稿的执行目标。外观偏好跟随手机，已打开的标签按设备恢复。
+- Android 在工作区资源可用且具备私有存储读写接口时，将[原生草稿](../../mobile/src/state/nativeTaskDrafts.ts)保存在应用的免备份目录。原生页与内嵌工作区共用设备的版本 1 清单，原生稿独立保存文字、材料、引用、团队选择、目录和创建回执。遇到未知清单版本时停止写回。移除配对电脑时沿用该设备的工作区清理流程。iOS、浏览器 H5 和缺少上述能力的 Android 包仍只在当前进程或页面内保留原生稿。
+- 启用上述存储的 Android 包会在[原生新任务](../../mobile/src/ui/newtask/NewTask.tsx)发起创建前保存草稿和请求号。重启后点「找回原会话」按原请求核对，本机服务启动实例变化时先核对最近会话。已有会话可点「打开已创建的会话」。[原生聊天](../../mobile/src/app/chat/[id].tsx)核对首条消息及材料，冷恢复只还原待核对内容，确认未送达后再手动发送。材料缺失时保留文字并提示重新添加。
 - [创建请求](../../desktop/src/components/chat/useDraftSessionCreation.tsx)丢失回执后，同稿手动重试先找回原会话。服务端校验原身份、目录、启动参数及占位会话是否仍可用。无法确认时先核对原设备历史，用户明确确认后才另建。首条消息已交接时核对会话记录、输入框与待发送队列。
 
 **工作区与原生面板交接**
 
 - 顶栏四格和「全部设置」里的「手机功能，通知、文件与管理」打开面板。[设置目录](../../desktop/src/pages/settings/settingsNavigation.ts)提供手机设置、系统通知、系统权限、关于和后台活动。[搜索](../../desktop/src/pages/settings/SettingsSearch.tsx)另可打开设备列表。面板齿轮回工作区「通用」，设备卡可定位模型、权限、思考强度、AI 代答与定时任务。
-- [导航](../../mobile/src/ui/navigation.ts)只将目标交给同设备已就绪的工作区。最近、项目、搜索、后台活动和定时结果可回聊天。[面板搜索](../../mobile/src/ui/home/HomeSearch.tsx)可从「全部项目」或指定项目新建，另有「原生新任务」「继续原生草稿」和「原生打开」。待首发、留有原生草稿或材料、旧会话标识不兼容时保留原生流程。系统返回从归档退至搜索、面板和原工作区。
+- [导航](../../mobile/src/ui/navigation.ts)只将目标交给同设备已就绪的工作区。最近、项目、搜索、后台活动和定时结果可回聊天。[面板搜索](../../mobile/src/ui/home/HomeSearch.tsx)可从「全部项目」或指定项目新建，另有「原生新任务」「继续原生草稿」和「原生打开」。待首发、留有原生草稿或材料、旧会话标识不兼容时保留原生流程。纯附件首问丢失全部材料时，点原设备的对应会话仍进入原生聊天查看缺件提示。系统返回从归档退至搜索、面板和原工作区。
 - 新会话默认权限在本机和 LAN 可改，外出连接只读。输入框的执行权限用于当前草稿或会话，自动模式和跳过权限需确认。AI 代答只处理提问。配对电脑的 Computer Use 经全局同意后覆盖所有受支持应用，仍需满足电脑系统权限。
 - [工作区文件树](../../desktop/src/components/workbench/PhoneWorkspaceFiles.tsx)在本机通过「导入」打开原生「所有文件」。[系统选择器](../../mobile/src/core/workspaceImport.ts)单次选取一个文件，复核目录后保存副本，返回原树定位。聊天附件从输入框「＋」添加。配对电脑的 Git 审查只读，PR 和 CI 详情从任务面板或原生聊天进入。[项目文件](../../mobile/src/core/workspaceDownload.ts)下载上限为 20 MiB，[工作区生成文件](../../src/shared/phoneWorkspace.ts)导出上限为 9 MiB，均按单文件计。
 

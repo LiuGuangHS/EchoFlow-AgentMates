@@ -1,6 +1,87 @@
 import { test } from 'bun:test'
 import { phoneScreen } from './test/phoneScreen'
 
+test('only the exact native session with missing material keeps its route after a cold start', () => {
+  phoneScreen(`
+    const { router } = require('expo-router')
+    router.dismissTo = path => navigation.push(path)
+    const { bindWorkspaceSettings, canOpenSessionInWorkspace, openSession, openWorkspaceTarget } = require('./src/ui/navigation')
+    const { Drafts } = require('./src/state/storage')
+    const { clearHostComposers, parkedComposer } = require('./src/ui/chat/queue')
+    const { taskDraftStore } = require('./src/ui/newtask/taskDraft')
+    const records = new Map()
+    const storage = {
+      async getItem(key) { return records.get(key) ?? null },
+      async setItem(key, data) { records.set(key, data) },
+      async removeItem() { assert.fail('routing must not delete files') },
+    }
+    const host = 'desk'
+    const sessionId = 'existing'
+    const key = host + ':' + sessionId
+    const initial = new Drafts(storage)
+    const store = taskDraftStore(initial, host)
+    await store.native.load()
+    const attachments = [{ id: 'a', type: 'file', name: '附件', data: 'YQ==', bytes: 1 }]
+    const draft = store.save({ ...store.load('/项目'), attachments })
+    const requestId = '12345678-1234-4123-8123-000000000001'
+    store.setRequestId(draft.key, requestId, { requestId, permissionMode: 'default', workDir: '/项目' })
+    assert.equal(await store.transfer(draft, sessionId, '/项目', false), 'stored')
+    // The unassigned project key is also the string "desk:new". It is not a session receipt.
+    store.save({ ...store.load(''), attachments })
+    await store.native.flush()
+    clearHostComposers(host)
+    const opened = []
+    const bind = (host, drafts) => bindWorkspaceSettings(host, assert.fail, { drafts, open: target => opened.push(target) })
+    const warm = bind(host, initial)
+    assert.equal(canOpenSessionInWorkspace(host, sessionId), true)
+    warm()
+    records.delete('desk.1')
+    records.delete('desk.2')
+    const original = records.get(host)
+    const drafts = new Drafts(storage)
+    const native = drafts.native(host)
+    await native.load()
+    assert.equal(drafts.get(key), undefined)
+    assert.equal(parkedComposer(key), undefined)
+    assert.equal(native.get(key).missing, true)
+    assert.equal(native.get('desk:new').missing, true)
+    const release = bind(host, drafts)
+    assert.equal(canOpenSessionInWorkspace(host, sessionId), false)
+    assert.equal(openWorkspaceTarget(host, { type: 'session', sessionId }), false)
+    openSession(host, sessionId)
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host, id: sessionId } })
+    assert.deepEqual(opened, [])
+    assert.equal(canOpenSessionInWorkspace(host, 'new'), true)
+    assert.equal(canOpenSessionInWorkspace(host, 'another'), true)
+    release()
+    await drafts.native('other').load()
+    const other = bind('other', drafts)
+    openSession('other', sessionId)
+    other()
+    assert.equal(records.get(host), original)
+    const future = JSON.stringify({ ...JSON.parse(original), version: 2 })
+    records.set(host, future)
+    const unsupported = new Drafts(storage)
+    await unsupported.native(host).load()
+    const unknown = bind(host, unsupported)
+    assert.equal(unsupported.native(host).ready, false)
+    assert.equal(canOpenSessionInWorkspace(host, sessionId), true)
+    assert.equal(await unsupported.native(host).flush(), false)
+    assert.equal(records.get(host), future)
+    unknown()
+    const replacement = new Drafts(storage)
+    records.set(host, JSON.stringify({ version: 1, preferences: {}, drafts: {}, sessionDrafts: {}, sequence: 0 }))
+    await replacement.native(host).load()
+    const current = bind(host, replacement)
+    openSession(host, sessionId)
+    current()
+    assert.deepEqual(navigation, ['/', '/'])
+    assert.deepEqual(opened, [{ type: 'session', sessionId }, { type: 'session', sessionId }])
+    assert.ok(original.includes(requestId))
+    assert.equal(native.get(key).creation.requestId, requestId)
+  `)
+})
+
 test('同号登记按文档失效，旧注销和发送时发生的重绑不能把页面退到新工作区', () => {
   phoneScreen(`
     const { router } = require('expo-router')

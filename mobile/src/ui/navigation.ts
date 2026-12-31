@@ -24,7 +24,7 @@ export function goHome() {
 }
 
 type WorkspaceTargets = {
-  drafts: Pick<Drafts, 'get'>
+  drafts: Pick<Drafts, 'get'> & Partial<Pick<Drafts, 'native'>>
   open(target: PhoneWorkspaceTarget): void
   imported?(sessionId: string, path: string): void
 }
@@ -85,7 +85,11 @@ function workspaceForTarget(host: string, target: PhoneWorkspaceTarget, phoneRoo
     // Older IDs outside the renderer's socket format must stay on their native route.
     if (!/^[\w-]{1,64}$/.test(target.sessionId) || peekPendingTask(host, target.sessionId)) return
     const key = host + ':' + target.sessionId
-    if (workspace.targets.drafts.get(key) || parkedComposer(key)) return
+    const { drafts } = workspace.targets
+    if (drafts.get(key) || parkedComposer(key)) return
+    // 纯附件首问缺件后只剩回执。未选目录的新稿也可能占用同名键。
+    const first = drafts.native?.(host)?.get(key)
+    if (first?.missing && first.sessionId === target.sessionId) return
   }
   if (target.type === 'new') {
     const draft = nativeNewTaskDraft(host, target.workDir, phoneRoot)

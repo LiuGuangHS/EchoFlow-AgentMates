@@ -1,7 +1,9 @@
 import type { Host, Storage } from '../core/types'
 import { normalizeHostUrl } from '../core/connection'
+import { phoneId } from '../core/localRuntime'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 import { WorkspaceStorage, type WorkspaceStorageIssue } from './workspaceStorage'
+import { NativeTaskDrafts } from './nativeTaskDrafts'
 
 export type { Storage } from '../core/types'
 export type Registry = { version: 1; hosts: Host[]; selectedId: string | null }
@@ -19,9 +21,19 @@ function safeMetadata(value: Record<string, unknown>) {
 
 export class Drafts {
   private values = new Map<string, string>()
+  private tasks = new Map<string, NativeTaskDrafts>()
   readonly workspace: WorkspaceStorage
-  constructor(storage?: Storage, reportError?: (reason: WorkspaceStorageIssue) => void) {
+  constructor(private storage?: Storage, reportError?: (reason: WorkspaceStorageIssue) => void) {
     this.workspace = new WorkspaceStorage(storage, reportError)
+  }
+  native(id: string) {
+    if (!this.storage || (id !== phoneId && !/^[a-zA-Z0-9_-]{1,100}$/.test(id))) return
+    let tasks = this.tasks.get(id)
+    if (!tasks) {
+      tasks = new NativeTaskDrafts(id, this)
+      this.tasks.set(id, tasks)
+    }
+    return tasks
   }
   get(key: string) {
     return this.values.get(key)
@@ -33,6 +45,8 @@ export class Drafts {
     this.values.delete(key)
   }
   removeHost(id: string) {
+    this.tasks.get(id)?.retire()
+    this.tasks.delete(id)
     for (const key of this.values.keys())
       if (key.startsWith(`${id}:`)) this.values.delete(key)
     return this.workspace.removeHost(id)

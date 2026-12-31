@@ -1,11 +1,14 @@
 import { test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { phoneScreen } from '../test/phoneScreen'
 
 const fixture = `
   const { ApiError } = require('./src/core/client')
   const { peekPendingTask } = require('./src/core/pendingTask')
   const { Drafts } = require('./src/state/storage')
-  const reads = [], creates = [], recoveries = [], drafts = new Drafts(), authChecks = [], requests = []
+  const reads = [], creates = [], recoveries = [], drafts = new Drafts(route.storage), authChecks = [], requests = []
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
   let sequence = 0
   const getRandomValues = bytes => bytes.fill(++sequence)
@@ -16,6 +19,7 @@ const fixture = `
   let host = { name: 'Fixture', auth: route.host === '@phone' ? 'lan' : 'remote', id: route.host ?? 'h' }
   let configured = host.id === '@phone' && !route.missing
   route.host = host.id
+  if (route.storage && !route.deferDrafts) await drafts.native(host.id).load()
   route.dir ??= host.id === '@phone' ? '' : '/project'
   const connection = () => ({
     host, get(path, options) {
@@ -53,7 +57,7 @@ const fixture = `
   mock.module('./src/state/AppContext', () => ({
     useConnection: () => ({ host, client, credential: 'fixture' }),
     useApp: () => ({
-      ready: true, registry: {}, drafts,
+      ready: true, registry: {}, drafts, phoneInstance: route.instance,
       phoneProject: host.id === '@phone' && !route.starting ? '/private/project' : undefined,
     }),
   }))
@@ -180,7 +184,7 @@ const commandChat = `
   }))
   Object.assign(route, navigation[0].params)
   client = connection()
-  client.history = async () => ({ messages: [] })
+  client.history = async () => ({ messages: route.history ?? [], page: route.historyPage })
   const { default: Chat } = require('./src/app/chat/[id]')
   page = screen(() => {
     const chatPage = Chat()
@@ -194,6 +198,473 @@ const commandChat = `
   }
   const messages = () => wire.filter(frame => frame.type === 'user_message')
 `
+
+// Each screen process starts with fresh module maps. Only the private device files survive.
+function coldScreens(...scenarios: string[]) {
+  const directory = mkdtempSync(join(tmpdir(), 'native-first-task-'))
+  try {
+    for (const scenario of scenarios) phoneScreen(`
+      const fs = require('node:fs')
+      const root = ${JSON.stringify(directory)}
+      const item = key => {
+        assert.match(key, /^(?:@phone|@ui|[a-zA-Z0-9_-]{1,100})(?:\\.[0-9]+)?$/)
+        return root + '/' + key
+      }
+      const read = key => fs.existsSync(item(key)) ? fs.readFileSync(item(key), 'utf8') : null
+      route.storage = {
+        async getItem(key) { return read(key) },
+        async setItem(key, value) { fs.writeFileSync(item(key), value) },
+        async removeItem(key) { fs.rmSync(item(key), { force: true }) },
+      }
+    ` + scenario)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test('cold native projects keep separate drafts and recover only the committed create request', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    where().onPath('/其他')
+    box().onDraft('另一份原稿')
+    where().onPath('/project')
+    await tick()
+    where().onBranch('release')
+    where().onWorktree(true)
+    view(RunSheet).onMode('bypassPermissions')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.ok(read(host.id)?.includes(creates[0].requestId))
+    assert.ok(!read(host.id).includes('fixture'))
+    fs.writeFileSync(root + '/expected', JSON.stringify(creates[0]))
+  `, mounted + materials + `
+    check('draft-A', [file], refs, true)
+    await tick()
+    assert.match(view('InlineError').text, /核对/)
+    assert.equal(creates.length + recoveries.length, 0)
+    where().onPath('/其他')
+    check('另一份原稿')
+    where().onPath('/project')
+    assert.equal(view(RunSheet).mode, 'default')
+    box().onDraft('修订后的首问')
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(recoveries.length, 1)
+    const expected = JSON.parse(fs.readFileSync(root + '/expected', 'utf8'))
+    assert.equal(recoveries[0].requestId, expected.requestId)
+    assert.deepEqual(recoveries[0].input, expected.input)
+    recoveries[0].resolve({ sessionId: 'original', workDir: '/worktree' })
+    await tick()
+    assert.equal(navigation[0].params.id, 'original')
+    assert.equal(peekPendingTask(host.id, 'original'), undefined)
+    assert.equal(drafts.get('h:original'), '修订后的首问')
+    page.dispose()
+  `, "route.host = 'another'\n" + mounted + materials + `
+    check('')
+    assert.equal(drafts.get('h:original'), undefined)
+    page.dispose()
+  `)
+})
+
+test('cold native late creation stays attached to the old project and is opened manually without a second POST', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    where().onPath('/newer')
+    box().onDraft('另一项目')
+    creates[0].resolve({ sessionId: 'late', workDir: '/project' })
+    await tick()
+    assert.equal(peekPendingTask(host.id, 'late'), undefined)
+    assert.deepEqual(navigation, [])
+    check('另一项目')
+    page.dispose()
+  `, mounted + materials + `
+    check('draft-A', [file], refs, true)
+    const previous = find(page.render(), 'TextButton', '打开已创建的会话').props
+    where().onPath('/newer')
+    check('另一项目')
+    previous.onPress()
+    assert.deepEqual(navigation, [])
+    where().onPath('/project')
+    find(page.render(), 'TextButton', '打开已创建的会话').props.onPress()
+    await tick()
+    assert.equal(creates.length + recoveries.length, 0)
+    assert.equal(navigation[0].params.id, 'late')
+    assert.equal(peekPendingTask(host.id, 'late'), undefined)
+    assert.equal(drafts.get('h:late'), 'draft-A')
+    page.dispose()
+  `)
+})
+
+test('cold native creation never overwrites a draft already open on the returned session', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    drafts.set('h:existing', '新会话中的另一份草稿')
+    creates[0].resolve({ sessionId: 'existing' })
+    await tick()
+    check('draft-A', [file], refs, true)
+    assert.equal(drafts.get('h:existing'), '新会话中的另一份草稿')
+    assert.equal(peekPendingTask('h', 'existing'), undefined)
+    assert.deepEqual(navigation, [])
+    assert.match(view('InlineError').text, /会话已创建/)
+    assert.ok(read(host.id).includes('existing'))
+    find(page.render(), 'TextButton', '打开已创建的会话').props.onPress()
+    assert.equal(navigation[0].params.id, 'existing')
+    page.dispose()
+  `)
+})
+
+test('a late native success outranks a conflicting recovery response for the same request', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    reopen()
+    check('draft-A', [file], refs, true)
+    await tick()
+    box().onSend()
+    reads[1].resolve(repo)
+    await tick()
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    creates[0].resolve({ sessionId: 'existing' })
+    await tick()
+    recoveries[0].reject(new ApiError('conflict', 409))
+    await tick()
+    assert.equal(view(ConfirmSheet).visible, false)
+    assert.equal(creates.length, 1)
+    assert.deepEqual(navigation, [])
+    find(page.render(), 'TextButton', '打开已创建的会话').props.onPress()
+    await tick()
+    assert.equal(navigation[0].params.id, 'existing')
+    assert.equal(peekPendingTask('h', 'existing'), undefined)
+    page.dispose()
+  `)
+})
+
+test('cold native changes during creation cannot turn an ambiguous POST into a second create', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    box().onAttachments([])
+    creates[0].reject(new ApiError('timeout', 0))
+    await tick()
+    check('draft-A', [], refs, true)
+    assert.ok(read(host.id).includes(creates[0].requestId))
+    page.dispose()
+  `, mounted + materials + `
+    check('draft-A', [], refs, true)
+    await tick()
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(recoveries.length, 1)
+    recoveries[0].reject(new ApiError('unknown', 409))
+    await tick()
+    assert.equal(view(ConfirmSheet).visible, true)
+    view(ConfirmSheet).onClose()
+    check('draft-A', [], refs, true)
+    page.dispose()
+  `)
+})
+
+test('cold native definitive rejection releases only the request and a failed handoff never auto-sends', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].reject(new ApiError('rejected', 400, 'BAD_REQUEST'))
+    await tick()
+    check('draft-A', [file], refs, true)
+    assert.ok(!read(host.id).includes(creates[0].requestId))
+    page.dispose()
+  `, "route.deferDrafts = true\n" + mounted + materials + `
+    client = null
+    check('')
+    assert.equal(box().disabled, true)
+    await drafts.native(host.id).load()
+    client = connection()
+    page.render()
+    await tick()
+    check('draft-A', [file], refs, true)
+    assert.equal(recoveries.length, 0)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    route.storage.setItem = async () => { throw Error('cannot commit receipt') }
+    creates[0].resolve({ sessionId: 'received' })
+    await tick()
+    assert.ok(read(host.id).includes(creates[0].requestId))
+    assert.match(view('InlineError').text, /会话已创建/)
+    assert.equal(peekPendingTask(host.id, 'received'), undefined)
+    assert.deepEqual(navigation, [])
+    find(page.render(), 'TextButton', '打开已创建的会话').props.onPress()
+    assert.equal(navigation[0].params.id, 'received')
+    assert.equal(drafts.get('h:received'), 'draft-A')
+    page.dispose()
+  `)
+})
+
+test('cold native phone project selection keeps an originally unassigned draft readable after editing by name', () => {
+  const local = "route.host = '@phone'; route.instance = 'one'\n"
+  coldScreens(local + mounted + `
+    view('FieldRow').onChangeText('甲')
+    box().onDraft('原文')
+    reopen('/private/project/甲')
+    assert.equal(box().draft, '原文')
+    box().onDraft('修改')
+    await tick()
+    page.dispose()
+  `, local + mounted + `
+    assert.equal(box().draft, '修改')
+    assert.equal(box().workDir, '/private/project/甲')
+    assert.equal(creates.length + recoveries.length, 0)
+    page.dispose()
+  `)
+})
+
+test('cold native launch never reuses a local creation on a different runtime instance', () => {
+  const local = "route.host = '@phone'; route.dir = '/private/project/甲'\n"
+  coldScreens(local + "route.instance = 'one'\n" + mounted + materials + `
+    fill(box())
+    await tick()
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+  `, local + "route.instance = 'two'\n" + mounted + materials + `
+    check('draft-A', [file], refs, true)
+    assert.equal(box().workDir, '/private/project/甲')
+    await tick()
+    box().onSend()
+    await tick()
+    assert.equal(creates.length + recoveries.length, 0)
+    assert.ok(view(ConfirmSheet).visible)
+    view(ConfirmSheet).onClose()
+    check('draft-A', [file], refs, true)
+    page.dispose()
+  `)
+})
+
+const connectedChat = commandChat + `
+  await settle()
+  socket.onopen()
+  socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: false, next: 1, last: 0 })
+  socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+  socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+  socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+  await settle()
+`
+
+const nativeChat = mounted + materials + `
+  globalThis.requestAnimationFrame = () => 0
+  host.auth = 'lan'
+  host.url = 'http://127.0.0.1:3456'
+  client.sameConnection = other => other.host === host
+  Object.assign(file, { type: 'image', name: '原图.png', mimeType: 'image/png' })
+`
+
+test('cold native attachment-only first task reaches the missing material notice through the ordinary session action', () => {
+  coldScreens(nativeChat + `
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    assert.ok(peekPendingTask(host.id, 'created'))
+    fs.rmSync(item('h.1'))
+    page.dispose()
+  `, nativeChat + `
+    const { bindWorkspaceSettings, openSession, canOpenSessionInWorkspace } = require('./src/ui/navigation')
+    const opened = []
+    require('expo-router').router.dismissTo = path => navigation.push(path)
+    const release = bindWorkspaceSettings(host.id, assert.fail, { drafts, open: target => opened.push(target) })
+    openSession(host.id, 'created')
+    assert.deepEqual(opened, [])
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { host: host.id, id: 'created' } }])
+    page.dispose()
+  ` + connectedChat + `
+    check('')
+    assert.match(find(box().above, 'Callout').props.children.join(''), /材料未能恢复/)
+    assert.equal(creates.length + recoveries.length + messages().length, 0)
+    box().onAttachments([file])
+    check('', [file])
+    assert.equal(box().onSend(), true)
+    await settle()
+    assert.equal(messages().length, 1)
+    socket.receive({ seq: 4, type: 'user_message_replay', content: messages()[0].content })
+    await settle()
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    assert.equal(canOpenSessionInWorkspace(host.id, 'created'), true)
+    release()
+    page.dispose()
+  `)
+})
+
+test('cold native first history cannot retire a later edit even when the text is changed back', () => {
+  coldScreens(nativeChat + `
+    box().onDraft('原文')
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'created' })
+    await tick()
+    page.dispose()
+  `, nativeChat + `
+    route.history = [{ id: 'old', type: 'user', timestamp: '2026-01-01T00:00:00Z', content: '原文' }]
+    route.historyPage = { historyComplete: false, hasMore: false, nextCursor: null, omittedOversizedEntries: 1 }
+    navigation.push({ params: { id: 'created', host: 'h' } })
+    page.dispose()
+  ` + connectedChat + `
+    check('原文')
+    assert.equal(messages().length, 0)
+    page.dispose()
+  `, nativeChat + `
+    route.dir = '/changed'
+    route.history = [{ id: 'old', type: 'user', timestamp: '2026-01-01T00:00:00Z', content: '原文' }]
+    navigation.push({ params: { id: 'created', host: 'h' } })
+    page.dispose()
+  ` + connectedChat + `
+    check('原文')
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    page.dispose()
+  `, nativeChat + `
+    navigation.push({ params: { id: 'created', host: 'h' } })
+    page.dispose()
+  ` + connectedChat + `
+    check('原文')
+    box().onDraft('改稿')
+    box().onDraft('原文')
+    await tick()
+    page.dispose()
+  `, nativeChat + `
+    route.history = [{ id: 'old', type: 'user', timestamp: '2026-01-01T00:00:00Z', content: '原文' }]
+    navigation.push({ params: { id: 'created', host: 'h' } })
+    page.dispose()
+  ` + connectedChat + `
+    check('原文')
+    assert.equal(messages().length, 0)
+    box().onDraft('确认后手动发送')
+    assert.equal(box().onSend(), true)
+    await settle()
+    assert.equal(messages().length, 1)
+    socket.receive({ seq: 4, type: 'user_message_replay', content: '确认后手动发送' })
+    await settle()
+    check('')
+    page.dispose()
+  `, mounted + `
+    assert.equal(drafts.get('h:created'), undefined)
+    page.dispose()
+  `)
+})
+
+test('cold native first delivery opens the existing session for reconciliation without replay', () => {
+  coldScreens(nativeChat + `
+    fill(box())
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    const task = peekPendingTask(host.id, 'created')
+    assert.ok(task)
+    page.dispose()
+  ` + connectedChat + `
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...task.runtime })
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(box().draft, '')
+    fs.writeFileSync(root + '/sent', JSON.stringify(messages()[0]))
+    page.dispose()
+  `, nativeChat + `
+    check('')
+    await tick()
+    assert.equal(peekPendingTask(host.id, 'created'), undefined)
+    find(page.render(), 'TextButton', '打开已创建的会话').props.onPress()
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: 'created', host: 'h' } }])
+    assert.equal(creates.length + recoveries.length, 0)
+    page.dispose()
+  ` + connectedChat + `
+    check('draft-A', [file], refs, true)
+    assert.equal(messages().length, 0)
+    assert.ok(!wire.some(frame => frame.type === 'set_runtime_config'))
+    const sent = JSON.parse(fs.readFileSync(root + '/sent', 'utf8'))
+    socket.receive({ seq: 4, type: 'user_message_replay', content: sent.content,
+      sessionReferences: sent.sessionReferences })
+    await settle()
+    // An unsolicited replay carries no image bytes. Text alone cannot retire this draft.
+    check('draft-A', [file], refs, true)
+    assert.equal(messages().length, 0)
+    page.dispose()
+  `, nativeChat + `
+    const sent = JSON.parse(fs.readFileSync(root + '/sent', 'utf8'))
+    route.history = [{ id: 'user-1', type: 'user', timestamp: '2026-01-01T00:00:00Z',
+      sessionReferences: sent.sessionReferences, content: [
+        { type: 'text', text: sent.content },
+        { type: 'image', source: { type: 'base64', media_type: file.mimeType, data: file.data } },
+      ] }]
+    navigation.push({ params: { id: 'created', host: 'h' } })
+    page.dispose()
+  ` + connectedChat + `
+    check('')
+    assert.equal(messages().length, 0)
+    page.dispose()
+  `, mounted + `
+    assert.equal(drafts.get('h:created'), undefined)
+    assert.equal(find(page.render(), 'TextButton', '打开已创建的会话'), undefined)
+    page.dispose()
+  `)
+})
+
+test('cold native creation waits for storage and keeps text when a material file disappears', () => {
+  coldScreens(mounted + materials + `
+    fill(box())
+    await tick()
+    const gate = Promise.withResolvers()
+    const save = route.storage.setItem
+    route.storage.setItem = async (key, data) => {
+      if (key === host.id) await gate.promise
+      await save(key, data)
+    }
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 0)
+    gate.reject(new Error('storage full'))
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.match(view('InlineError').text, /保存/)
+    check('draft-A', [file], refs, true)
+    fs.rmSync(item('h.1'))
+    page.dispose()
+  `, mounted + materials + `
+    check('draft-A', [], refs, true)
+    assert.match(view('Footnote').children, /材料/)
+    assert.equal(creates.length + recoveries.length, 0)
+    page.dispose()
+  `)
+})
 
 test.each(['workflow:audit', 'agent:reviewer'])('native %s quick pick sends once on first and continuing turns', command => {
   phoneScreen('route.command = ' + JSON.stringify(command) + '\n' + mounted + materials + `

@@ -441,7 +441,7 @@ export function useApp() {
   return context
 }
 export function useConnection(id?: string) {
-  const { registry, credential: credentialOf, phoneInstance, workspaceAvailable } = useApp()
+  const { registry, credential: credentialOf, phoneInstance, workspaceAvailable, drafts } = useApp()
   const host = registry.hosts.find(
     (item) => item.id === (id ?? registry.selectedId)
   )
@@ -470,6 +470,12 @@ export function useConnection(id?: string) {
       try {
         const credential = await credentialOf(host.id)
         if (!current()) return
+        // Restore native drafts before navigation decides whether the WebView can own this target.
+        const tasks = credential && drafts.native(host.id)
+        if (tasks) {
+          await tasks.load()
+          if (!current()) return
+        }
         resolved = true
         setRestored({
           host,
@@ -507,7 +513,7 @@ export function useConnection(id?: string) {
       clearTimeout(timer)
       listener.remove()
     }
-  }, [host, credentialOf, selection])
+  }, [host, credentialOf, selection, drafts])
   const current = restored?.host === host ? restored : null
   const credential = current?.credential ?? undefined
   const localInstance = host?.id === phoneId ? phoneInstance : undefined

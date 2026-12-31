@@ -36,7 +36,7 @@ import {
   runtimeChoices,
   runtimeMatches,
 } from '../../core/chatActions'
-import { matchesPendingTarget, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
+import { firstTaskHistoryItem, matchesPendingTarget, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
 import { equivalentChatItem, SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
@@ -237,13 +237,17 @@ function ChatSession({
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
   const {
-    drafts, startPhone, phoneBusy, phoneError, phoneProject, registry, workspaceAvailable,
+    drafts, startPhone, phoneBusy, phoneError, phoneProject, phoneInstance, registry, workspaceAvailable,
     ready: loadedRegistry, error: registryError,
   } = useApp()
   const local = hostId === phoneId
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const draftKey = `${hostId}:${id}`
+  const native = drafts.native?.(hostId)
+  const stored = native?.get(draftKey)
+  const first = stored?.sessionId === id ? stored : undefined
+  const loadingFirst = useRef(!!native && !native.ready)
   const [draftOwner] = useState(() => composerLifetime(hostId))
   const deleted = useRef(false)
   const mutating = useRef<'writing' | 'pending' | 'changed' | undefined>(undefined)
@@ -267,6 +271,12 @@ function ChatSession({
   })
   const { draft, attachments, references = [], team, queue } = composer
   const leaving = useRef(composer)
+  const firstEditor = useRef(composer)
+  // A warm chat may already hold a follow-up while the first turn still awaits its receipt.
+  const firstRecord = useRef(initialTask || (first && first.draft === draft && first.team === team &&
+    first.attachments.length === attachments.length && first.references.length === references.length) ? first : undefined)
+  const firstSlot = useRef(parkedComposer(draftKey))
+  const submittedFirst = useRef<{ id: string; record: NonNullable<typeof first> } | undefined>(undefined)
   const firstDelivery = useRef<{
     item: ChatItem
     submitted: ComposerQueueState
@@ -373,6 +383,36 @@ function ChatSession({
     replaceComposer(next)
     saveComposerDraft(draftKey, next, drafts)
   }
+  function editDraft(changes: Partial<ComposerQueueState>) {
+    const previous = leaving.current
+    if (previous === firstEditor.current && firstRecord.current && native?.get(draftKey) !== firstRecord.current) return
+    changeDraft(changes)
+    // A later follow-up must not replace the outstanding first delivery.
+    if (previous === leaving.current || previous !== firstEditor.current || !firstRecord.current) return
+    firstRecord.current = native?.editSession(draftKey, firstRecord.current, leaving.current)
+    firstEditor.current = leaving.current
+  }
+  function restoreFirst(submitted: ComposerQueueState) {
+    if (firstRecord.current && native?.get(draftKey) !== firstRecord.current) return
+    changeDraft(submitted)
+    if (firstEditor.current === submitted) firstEditor.current = leaving.current
+  }
+  function trackFirst(submitted: ComposerQueueState, item?: ChatItem) {
+    if (firstRecord.current && firstEditor.current === submitted && item?.type === 'user' && item.pending)
+      submittedFirst.current = { id: item.id, record: firstRecord.current }
+  }
+  useLayoutEffect(() => {
+    // Deep links can mount the chat before the device credential and private drafts are loaded.
+    if (!loadingFirst.current || !native?.ready || draftOwner.aborted) return
+    loadingFirst.current = false
+    if (!first || initialTask || leaving.current !== firstEditor.current || deleted.current) return
+    const { draft, attachments, references, team } = first
+    const next = { draft, attachments, references, team, queue: [] }
+    firstRecord.current = first
+    firstSlot.current = parkedComposer(draftKey)
+    firstEditor.current = next
+    replaceComposer(next)
+  }, [client, native, draftKey, draftOwner, first, initialTask, replaceComposer])
   function clearDraft(nextQueue = leaving.current.queue) {
     changeDraft({
       draft: '', selectedCommand: undefined, commandTarget: undefined,
@@ -409,10 +449,26 @@ function ChatSession({
     recoverEdit()
   })
   const checkFirstDelivery = useEffectEvent((value?: ChatState) => {
+    if (firstRecord.current && native?.get(draftKey) !== firstRecord.current) {
+      firstDelivery.current = undefined
+      submittedFirst.current = undefined
+      return
+    }
+    // Temporary input IDs are scoped to this transport. A replacement must prove delivery from history.
+    const submitted = submittedFirst.current
+    if (!value) submittedFirst.current = undefined
+    else if (submitted && !draftOwner.aborted && !deleted.current) {
+      const item = value.items.findLast(entry => entry.id === submitted.id)
+      if (item?.delivery === 'confirmed' && !item.pending && !item.awaitingReplay) {
+        native?.clear(draftKey, submitted.record)
+        if (firstRecord.current === submitted.record) firstRecord.current = undefined
+        submittedFirst.current = undefined
+      }
+    }
     const receipt = firstDelivery.current
     if (!receipt || !mounted.current || draftOwner.aborted || deleted.current) return
     if (!value) {
-      if (receipt.phase === 'pending') changeDraft(receipt.submitted)
+      if (receipt.phase === 'pending') restoreFirst(receipt.submitted)
       firstDelivery.current = { ...receipt, phase: 'replaced' }
       setNotice(firstDeliveryNotice)
       return
@@ -431,7 +487,7 @@ function ChatSession({
     // 服务端拒绝会解除 pending，但这条本地消息仍在等回放确认。
     if (item?.delivery === 'uncertain' || (item?.awaitingReplay && value.error)) {
       if (receipt.phase === 'pending') {
-        changeDraft(receipt.submitted)
+        restoreFirst(receipt.submitted)
         firstDelivery.current = { ...receipt, phase: 'restored' }
       }
       return
@@ -723,6 +779,28 @@ function ChatSession({
   const ready = connection === 'ready'
   const workbenchClient = ready && workbench?.client === client ? client : null
   const workbenchEpoch = workbench?.epoch ?? 0
+  const reconcileFirst = useEffectEvent(() => {
+    if (!native || !first || !native.needsReview(first) || first.edited || first.missing ||
+        firstRecord.current !== first || native.get(draftKey) !== first || leaving.current !== firstEditor.current ||
+        parkedComposer(draftKey) !== firstSlot.current || (drafts.get(draftKey) ?? '') !== first.draft ||
+        draftOwner.aborted || deleted.current || mutating.current || !workbenchClient ||
+        connectionEpoch.current !== workbenchEpoch || transport.current?.state.sessionId !== id ||
+        (local && first.creation?.instanceId !== phoneInstance) ||
+        session?.id !== id || (first.sessionDir && first.sessionDir !== session.workDir)) return
+    const page = transport.current.historyPage?.page
+    if (page && (page.nextCursor || page.hasMore || !page.historyComplete || page.omittedOversizedEntries || page.contentTruncated)) return
+    const item = state.items.find(item => item.type === 'user' && !item.parentToolUseId && !item.teammateFrom)
+    if (!item || item.pending || item.awaitingReplay || item.guideId || item.isError ||
+        (item.delivery ? item.delivery !== 'confirmed' : !item.sourceMessageId)) return
+    const expected = firstTaskHistoryItem(hostId, id, first)
+    if (!expected || !equivalentChatItem(item, expected)) return
+    native.clear(draftKey, first)
+    firstRecord.current = undefined
+    clearDraft()
+  })
+  useEffect(() => {
+    reconcileFirst()
+  }, [first, workbenchClient, workbenchEpoch, session, state.items])
   // An explicit host route may stay mounted while the selected computer changes.
   useLayoutEffect(() => dismissMessageMenu, [dismissMessageMenu, client, registry.selectedId, hostId, id, ready, workbenchEpoch])
   const browserAvailable = !!workbenchClient && state.browserTabs !== undefined && (!local || state.browserTabs.length > 0)
@@ -1215,11 +1293,12 @@ function ChatSession({
       const submitted = leaving.current
       let cleared: ComposerQueueState
       const onRejected = () => {
-        if (transport.current === channel && leaving.current === cleared) changeDraft(submitted)
+        if (transport.current === channel && leaving.current === cleared) restoreFirst(submitted)
       }
       if (!channel?.send(message, { firstTask: true, onRejected }))
         throw new Error('首条任务没发出去，确认连接后手动发送。')
       const pending = channel.state.items.at(-1)
+      trackFirst(submitted, pending)
       clearDraft()
       cleared = leaving.current
       if (pending?.type === 'user' && pending.pending)
@@ -1450,6 +1529,12 @@ function ChatSession({
   /** Returns true when the draft was sent or queued (and is being cleared). */
   function submit(): boolean {
     if (!mounted.current || workspaceMissing || draftOwner.aborted || deleted.current || mutating.current || leaving.current !== composer) return false
+    if (firstRecord.current && firstEditor.current === composer && (firstRecord.current !== first ||
+        !workbenchClient || !session || session.id !== id || workbenchEpoch !== connectionEpoch.current ||
+        (first.sessionDir && first.sessionDir !== session.workDir) || native?.get(draftKey) !== first)) {
+      setError('请先核对原会话和工作目录，首条消息尚未发送。')
+      return false
+    }
     if (selectedCommand && (workbench?.client !== client || workbenchEpoch !== connectionEpoch.current)) return false
     cancelFirstTask(handoff.current)
     try {
@@ -1472,6 +1557,7 @@ function ChatSession({
         return true
       }
       if (dispatch(message, setError, restoreRejected(item))) {
+        trackFirst(composer, transport.current?.state.items.at(-1))
         clearDraft()
         showLatest()
         setNotice('')
@@ -1585,6 +1671,7 @@ function ChatSession({
     const parked = parkedComposer(draftKey)
     const text = drafts.get(draftKey)
     const pending = peekPendingTask(hostId, id)
+    const savedFirst = native?.get(draftKey)
     let confirmed = false
     try {
       // 同步作废旧按钮和续传流。即使删除失败，也要等新通道重读后才能再次确认。
@@ -1598,6 +1685,7 @@ function ChatSession({
       if (parkedComposer(draftKey) === parked && drafts.get(draftKey) === text) {
         drafts.delete(draftKey)
         clearParkedComposer(draftKey)
+        if (savedFirst?.sessionId === id) native?.clear(draftKey, savedFirst)
       }
       if (pending) takePendingTask(hostId, id, pending)
       if (mounted.current) {
@@ -1972,6 +2060,13 @@ function ChatSession({
           : null
   const liveTabs = state.browserTabs?.filter(tab => tab.state !== 'closed')
   const noticeArea = [
+    first && native?.needsReview(first) && firstRecord.current === first && firstEditor.current === composer ? (
+      <Callout key="recovered-first" tone="info">
+        会话已创建。请先核对记录，确认首条消息未送达后再手动发送。
+        {first.missing ? '部分材料未能恢复，请重新添加。' : ''}
+        {first.pickAgain ? '请在当前连接上重新选择命令。' : ''}
+      </Callout>
+    ) : null,
     agy?.state === 'resume' ? (
       <Callout key="resume">请先在电脑上恢复 Antigravity 会话。</Callout>
     ) : null,
@@ -2467,19 +2562,19 @@ function ChatSession({
             workDir={session?.workDir ?? undefined}
             runtime={runtime}
             references={references}
-            onReferences={(value) => changeDraft({ references: value })}
+            onReferences={(value) => editDraft({ references: value })}
             draft={draft}
-            onDraft={(draft, selection) => changeDraft({
+            onDraft={(draft, selection) => editDraft({
               draft, ...editComposerCommand(leaving.current, draft, selection, client, session?.workDir),
             })}
             attachments={attachments}
             onAttachments={(value) => {
               // 换了材料，之前关于材料的错误就过时了。
-              changeDraft({ attachments: value })
+              editDraft({ attachments: value })
               setError('')
             }}
             team={team}
-            onTeam={(value) => changeDraft({ team: value })}
+            onTeam={(value) => editDraft({ team: value })}
             computer={computer}
             lean={lean}
             empty={!hasItems}

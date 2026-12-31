@@ -14,6 +14,9 @@ type Document = {
   sessionDrafts: Record<string, SavedDraft>
   followupDrafts?: Record<string, SavedDraft>
   queues?: Record<string, SavedDraft>
+  // Native editors share the device commit and file allocator, never the WebView snapshot.
+  nativeDrafts?: Record<string, SavedDraft>
+  nativeActive?: string
   activeDraft?: string
   sequence: number
 }
@@ -33,6 +36,7 @@ class WorkspaceDocument {
   private queued = false
   private committing?: Promise<boolean>
   private saveFailed = false
+  private nativeIncomplete = false
 
   constructor(private id: string, private storage?: Storage, private reportError?: (reason: WorkspaceStorageIssue) => void) {}
 
@@ -49,20 +53,33 @@ class WorkspaceDocument {
     if (raw === null) return
     const data: Document = JSON.parse(raw)
     if (!data || data.version !== 1 || !Number.isSafeInteger(data.sequence) || data.sequence < 0 ||
-        ![data.preferences, data.drafts, data.sessionDrafts, data.followupDrafts ?? {}, data.queues ?? {}].every(record =>
+        ![data.preferences, data.drafts, data.sessionDrafts, data.followupDrafts ?? {}, data.queues ?? {}, data.nativeDrafts ?? {}].every(record =>
           record && typeof record === 'object' && !Array.isArray(record))) {
       throw new Error('工作区数据无法读取，请检查应用版本。')
     }
     const files = new Map<number, string>()
+    const native = new Set(Object.values(data.nativeDrafts ?? {}))
     let missingAttachment = false
     for (const draft of [
       ...Object.values(data.drafts), ...Object.values(data.sessionDrafts),
       ...Object.values(data.followupDrafts ?? {}), ...Object.values(data.queues ?? {}),
+      ...native,
     ]) {
       const { file } = draft
       if (file === undefined) continue
-      if (!Number.isSafeInteger(file) || file < 1 || file > data.sequence) throw new Error('草稿附件记录无效。')
-      const contents = await storage.getItem(this.id + '.' + file)
+      const valid = Number.isSafeInteger(file) && file > 0 && file <= data.sequence && !(native.has(draft) && files.has(file))
+      if (!valid && !native.has(draft)) throw new Error('草稿附件记录无效。')
+      let contents = null
+      if (valid) {
+        try {
+          contents = await storage.getItem(this.id + '.' + file)
+        } catch (error) {
+          if (!native.has(draft)) throw error
+          // Keep the reference for a subsequent read. The composer still carries its expected count.
+          missingAttachment = true
+          continue
+        }
+      }
       if (contents === null) {
         delete draft.file
         missingAttachment = true
@@ -78,7 +95,7 @@ class WorkspaceDocument {
     if (missingAttachment) this.reportError?.('attachment')
   }
 
-  project(kind: 'drafts' | 'sessionDrafts' | 'followupDrafts') {
+  project(kind: 'drafts' | 'sessionDrafts' | 'followupDrafts' | 'nativeDrafts') {
     const entries = Object.entries(this.value[kind] ?? {})
     if (!entries.length) return
     return Object.fromEntries(entries.map(([key, { composer, file }]) => {
@@ -86,6 +103,30 @@ class WorkspaceDocument {
       if (file !== undefined) draft.attachments = this.files.get(file)
       return [key, draft]
     }))
+  }
+
+  updateNative(key: string, value: PhoneDraft | null, active?: string, from?: string) {
+    const entries = this.value.nativeDrafts ??= {}
+    const previous = entries[from ?? key]
+    if (from) delete entries[from]
+    if (value) {
+      const file = this.updateFile(previous?.file, value.attachments)
+      entries[key] = { ...previous, composer: value.composer, file }
+    } else {
+      if (previous?.file !== undefined) this.files.delete(previous.file)
+      delete entries[key]
+    }
+    this.value.nativeActive = active
+    this.save()
+  }
+
+  private updateFile(file: number | undefined, attachments?: string) {
+    if (attachments === undefined) return file
+    if (file !== undefined) this.files.delete(file)
+    if (attachments === '[]') return
+    const id = ++this.value.sequence
+    this.files.set(id, attachments)
+    return id
   }
 
   queues() {
@@ -153,12 +194,7 @@ class WorkspaceDocument {
         delete this.value.drafts[origin]
         if (this.value.activeDraft === origin) delete this.value.activeDraft
       }
-      let file = source?.file
-      if (typeof attachments === 'string') {
-        if (file !== undefined) this.files.delete(file)
-        file = attachments === '[]' ? undefined : ++this.value.sequence
-        if (file !== undefined) this.files.set(file, attachments)
-      }
+      const file = this.updateFile(source?.file, typeof attachments === 'string' ? attachments : undefined)
       // Project paths are data, including names such as "__proto__".
       Object.defineProperty(drafts, key, {
         value: { ...source, composer, file }, writable: true, configurable: true, enumerable: true,
@@ -180,13 +216,27 @@ class WorkspaceDocument {
       this.queued = false
       const snapshot = JSON.stringify(this.value)
       const files = new Map(this.files)
+      let incomplete: Document | undefined
       for (const [id, contents] of files) {
         if (this.saved.has(id)) continue
-        await storage.setItem(this.id + '.' + id, contents)
+        try {
+          await storage.setItem(this.id + '.' + id, contents)
+        } catch (error) {
+          // A failed native attachment must not take its text or receipt with it. Never
+          // publish a pointer to an uncommitted file or acknowledge this as a full save.
+          const fallback: Document = incomplete ?? JSON.parse(snapshot)
+          const draft = Object.values(fallback.nativeDrafts ?? {}).find(entry => entry.file === id)
+          if (!draft) throw error
+          delete draft.file
+          incomplete = fallback
+          continue
+        }
         // Keep this file accounted for even if the manifest cannot be committed.
         this.saved.add(id)
       }
-      await storage.setItem(this.id, snapshot)
+      await storage.setItem(this.id, incomplete ? JSON.stringify(incomplete) : snapshot)
+      if (incomplete && !this.nativeIncomplete) this.reportError?.('attachment')
+      this.nativeIncomplete = !!incomplete
       this.saveFailed = false
       return files
     }).catch(() => {
@@ -216,6 +266,15 @@ class WorkspaceDocument {
     return this.committing ?? Promise.resolve(true)
   }
 
+  async flushNative(key?: string) {
+    if (this.nativeIncomplete && !this.committing) this.save()
+    if (!await this.flush()) return false
+    if (!this.nativeIncomplete) return true
+    if (!key) return false
+    const file = this.value.nativeDrafts?.[key]?.file
+    return file === undefined || this.saved.has(file)
+  }
+
   async remove() {
     this.queued = false
     await this.pending
@@ -233,9 +292,32 @@ export class WorkspaceStorage {
     this.appearance = new WorkspaceDocument('@ui', storage, reportError)
   }
 
-  bind(id: string) {
+  private device(id: string) {
     const device = this.devices.get(id) ?? new WorkspaceDocument(id, this.storage, this.reportError)
     this.devices.set(id, device)
+    return device
+  }
+
+  /** A native sheet can cover a live workspace. Loading it must not replace the bridge owner. */
+  async loadNative(id: string) {
+    const device = this.device(id)
+    const current = () => this.devices.get(id) === device
+    const removing = this.removals.get(id)
+    if (removing) await removing
+    await device.load()
+    if (!current()) return
+    return {
+      active: device.value.nativeActive,
+      entries: device.project('nativeDrafts'),
+      update(key: string, value: PhoneDraft | null, active?: string, from?: string) {
+        if (current()) device.updateNative(key, value, active, from)
+      },
+      flush: async (key?: string) => current() && await device.flushNative(key) && current(),
+    }
+  }
+
+  bind(id: string) {
+    const device = this.device(id)
     const previous = this.owner
     const owner = { id, controller: new AbortController() }
     this.owner = owner

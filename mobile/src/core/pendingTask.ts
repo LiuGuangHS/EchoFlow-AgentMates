@@ -1,8 +1,8 @@
 import { matchPromptCommand, type PromptCommandSelection } from '../../../src/shared/promptCommand'
-import type { ComposerReference } from './composerReferences'
-import { visibleMessageText, type ComposerAttachment } from './chatComposer'
+import { serializeComposer, sessionTargets, type ComposerReference } from './composerReferences'
+import { buildComposerMessage, visibleMessageText, type ComposerAttachment } from './chatComposer'
 import type { ApiClient } from './client'
-import type { PermissionMode, RuntimeConfig, Session } from './types'
+import type { ChatItem, PermissionMode, RuntimeConfig, Session } from './types'
 
 export type PendingTask = {
   target?: {
@@ -81,4 +81,25 @@ export function clearHostPendingTasks(hostId: string) {
 export function pendingTaskDraft(task: PendingTask) {
   const text = visibleMessageText(task.content)
   return { text: task.displayText ?? text, team: text !== task.content }
+}
+
+/** Rebuild the submitted content for history comparison only, never a live connection or send grant. */
+export function firstTaskHistoryItem(
+  host: string,
+  session: string,
+  value: { draft: string; attachments: ComposerAttachment[]; references: ComposerReference[]; team: boolean },
+): ChatItem | undefined {
+  try {
+    const message = buildComposerMessage(
+      serializeComposer(value.draft, value.references), value.attachments, value.team,
+      sessionTargets(value.references, host, session),
+    )
+    return {
+      id: session, type: 'user', text: message.content,
+      attachments: message.attachments, sessionReferences: message.sessionReferences,
+    }
+  } catch {
+    // A missing attachment or stale reference cannot prove delivery.
+    return
+  }
 }

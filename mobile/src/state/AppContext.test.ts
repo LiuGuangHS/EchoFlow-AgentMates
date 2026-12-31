@@ -69,6 +69,7 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     const metadata = new Map([['agentmates.hosts', JSON.stringify({ version: 1, hosts: [hostA, hostB], selectedId: hostA.id })]])
     const secrets = new Map([['agentmates.host.fixture-a', 'native_fake-a'], ['agentmates.host.fixture-b', 'fake-lan-b']])
     let readMetadata = async key => metadata.get(key) ?? null
+    let browserLocation = null
     mock.module(${JSON.stringify(import.meta.resolve('../../modules/agentmates-duty'))}, () => ({ default: null }))
     ${setup}
     const originalMetadata = metadata.get('agentmates.hosts')
@@ -98,7 +99,7 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     }))
     const revocations = []
     mock.module(${JSON.stringify(import.meta.resolve('./devicePushToken'))}, () => ({ getDevicePushToken() {}, getExpoPushToken() {} }))
-    mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null, reconnectH5() {} }))
+    mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: !!browserLocation, h5Location: () => browserLocation, reconnectH5() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential, instanceId) => ({
       host, credential, instanceId, async verify() { assert.equal(instanceId, receipt.instanceId) },
       async request(path, options) {
@@ -943,6 +944,80 @@ test('a saved pairing survives failed device selection, restart and retry withou
       ['secret-set', 'agentmates.host.fixture-a'],
     ])
   `, 'android', 'metadata.clear(); secrets.clear()')
+})
+
+test('iOS, H5 and Android without the private workspace bridge keep native drafts in memory', () => {
+  const setup = `
+    const calls = []
+    runtime.workspaceAvailable = true
+    runtime.getWorkspaceItem = async key => { calls.push(['read', key]); return null }
+    runtime.setWorkspaceItem = async key => { calls.push(['write', key]) }
+  `
+  const body = `
+    const { taskDraftStore } = require('../src/ui/newtask/taskDraft')
+    const { drafts, registry } = context.value
+    selected = registry.selectedId
+    assert.equal((await render()).client.host.id, selected)
+    const store = taskDraftStore(drafts, selected)
+    assert.equal(store.native, undefined)
+    const draft = store.save({ ...store.load('/资料'), draft: '仅在内存' })
+    store.setRequestId(draft.key, 'memory-only')
+    const reopened = taskDraftStore(drafts, selected)
+    assert.equal(reopened.load('/资料').draft, '仅在内存')
+    assert.equal(reopened.requestId(draft.key), 'memory-only')
+    await flush()
+    assert.deepEqual(calls, [])
+  `
+  runCase(body, 'ios', setup)
+  runCase(body, 'android', setup + 'runtime.workspaceAvailable = false')
+  runCase(body, 'android', setup + 'delete runtime.setWorkspaceItem')
+  runCase(body, 'android', setup + 'delete runtime.getWorkspaceItem')
+  runCase(body + "assert.equal(selected, 'h5')", 'web', setup + `
+    browserLocation = { origin: 'https://fixture.invalid', hostname: 'fixture.invalid' }
+    const pairing = new Map([['agentmates-h5-server-url', browserLocation.origin], ['agentmates-h5-token', 'fixture']])
+    globalThis.window = { localStorage: {
+      getItem: key => pairing.get(key) ?? null,
+      setItem: key => calls.push(['write', key]), removeItem: key => calls.push(['remove', key]),
+    } }
+    globalThis.fetch = () => { calls.push(['fetch']); throw Error('unexpected request') }
+  `)
+})
+
+test('Android publishes a connection only after its own native draft is ready for route selection', () => {
+  runCase(`
+    const { drafts } = context.value
+    const key = hostA.id + ':new:/资料'
+    const page = drafts.workspace.bind(hostB.id)
+    assert.equal((await render()).client, null)
+    assert.equal(drafts.get(key), undefined)
+    assert.deepEqual(deviceReads, [hostA.id])
+    selected = hostB.id
+    assert.deepEqual((await render()).client.host, hostB)
+    first.resolve(JSON.stringify({
+      version: 1, sequence: 0, preferences: {}, drafts: {}, sessionDrafts: {},
+      nativeActive: key, nativeDrafts: { [key]: { composer: JSON.stringify({
+        origin: key, path: '/资料', draft: '待核对', attachmentCount: 0, references: [], project: '', team: false,
+      }) } },
+    }))
+    await flush()
+    assert.equal((await render()).client.host.id, hostB.id)
+    assert.equal(drafts.get(hostB.id + ':new:/资料'), undefined)
+    selected = hostA.id
+    assert.equal((await render()).client.host.id, hostA.id)
+    assert.equal(drafts.get(key), '待核对')
+    assert.deepEqual(deviceReads, [hostA.id, hostB.id])
+    assert.equal(page.current(), true)
+    assert.deepEqual(page.snapshot(), {})
+  `, 'android', `
+    const first = Promise.withResolvers()
+    const deviceReads = []
+    runtime.workspaceAvailable = true
+    runtime.getWorkspaceItem = async key => {
+      deviceReads.push(key)
+      return key === hostA.id ? first.promise : null
+    }
+    runtime.setWorkspaceItem = async () => assert.fail('restoring a draft must be read-only')
+  `)
 })
 
 test('the Android workspace uses private app storage and reports an unavailable attachment and save failure', () => {
