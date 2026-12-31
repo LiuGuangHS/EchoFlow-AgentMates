@@ -1187,10 +1187,10 @@ const corruption077 = {
 }
 const export077 = 'echoflow-code-diagnostics-2026-01-02T03-04-05-006Z.tar.gz'
 const diagnosticFiles077 = [
-  { path: 'README.txt', content: 'EchoFlow Code diagnostics bundle\n\n' },
+  { path: 'README.txt', content: `${PRODUCT_IDENTITY.storageName} diagnostics bundle\n\n` },
   { path: 'app-info.json', content: '{"appVersion":"0.7.7"}\n' },
   { path: 'diagnostics.jsonl', content: '' },
-  { path: 'recent-errors.md', content: '# EchoFlow Code recent diagnostics\n' },
+  { path: 'recent-errors.md', content: `# ${PRODUCT_IDENTITY.storageName} recent diagnostics\n` },
   { path: 'runtime-errors.log', content: '' },
   { path: 'cli-diagnostics.jsonl', content: cliEvent077 },
   { path: 'electron-host.log', content: 'opened\n' },
