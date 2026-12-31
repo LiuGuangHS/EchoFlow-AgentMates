@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -113,7 +114,10 @@ describe('SenseVoiceRecognizer', () => {
   it('stops an idle worker and starts a fresh one for the next request', async () => {
     const recognizer = create({ idleTimeoutMs: 100 })
     await recognizer.transcribe(wav, 'zh', signal())
-    const [first] = await lines('starts.log')
+    // The worker logged its PID before serving the request. Observe it in
+    // the same turn, before yielding to the recognizer's idle timer.
+    const first = readFileSync(join(dir, 'starts.log'), 'utf8').trim()
+    expect(recognizer.running).toBe(true)
     expect(alive(Number(first))).toBe(true)
 
     await until(() => !alive(Number(first)))
@@ -122,6 +126,7 @@ describe('SenseVoiceRecognizer', () => {
     await recognizer.transcribe(wav, 'zh', signal())
     const starts = await lines('starts.log')
     expect(starts).toHaveLength(2)
+    expect(starts[0]).toBe(first)
     expect(starts[1]).not.toBe(first)
   })
 
