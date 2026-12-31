@@ -73,6 +73,12 @@ function userContent(block: AnthropicContentBlock, names: Set<string>): Block[] 
   return result
 }
 
+function isBedrockReasoningValue(value: string | undefined): value is string {
+  return typeof value === 'string' && value.length > 0 &&
+    !value.startsWith(GEMINI_THOUGHT_SIGNATURE_PREFIX) &&
+    !LEGACY_GEMINI_THOUGHT_SIGNATURE_PREFIXES.some(prefix => value.startsWith(prefix))
+}
+
 function convertMessages(body: AnthropicRequest, withTools: boolean, claude: boolean): Message[] {
   const names = new Set<string>()
   const mistral = /(?:^|[./])mistral\./i.test(body.model)
@@ -84,12 +90,12 @@ function convertMessages(body: AnthropicRequest, withTools: boolean, claude: boo
     for (const block of blocks) {
       switch (block.type) {
         case 'thinking':
-          if (block.signature && !block.signature.startsWith(GEMINI_THOUGHT_SIGNATURE_PREFIX) && !LEGACY_GEMINI_THOUGHT_SIGNATURE_PREFIXES.some(prefix => block.signature.startsWith(prefix))) {
+          if (isBedrockReasoningValue(block.signature)) {
             content.push({ reasoningContent: { reasoningText: { text: block.thinking, signature: block.signature } } })
           }
           break
         case 'redacted_thinking':
-          if (claude && block.data && !block.data.startsWith(GEMINI_THOUGHT_SIGNATURE_PREFIX) && !LEGACY_GEMINI_THOUGHT_SIGNATURE_PREFIXES.some(prefix => block.data.startsWith(prefix))) {
+          if (claude && isBedrockReasoningValue(block.data)) {
             content.push({ reasoningContent: { redactedContent: block.data } })
           }
           break

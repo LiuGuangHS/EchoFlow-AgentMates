@@ -6,7 +6,9 @@ import { join } from 'node:path'
 import { ProviderService } from '../services/providerService.js'
 import { handleProxyRequest } from './handler.js'
 import { OUTPUT_BUDGET_SOURCE_HEADER } from '../../services/api/outputBudget.js'
+import { LEGACY_GEMINI_THOUGHT_SIGNATURE_PREFIXES } from '../../shared/brandCompatibility.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import { encodeGeminiThoughtSignature } from './transform/anthropicToGemini.js'
 
 describe('saved provider request compatibility reaches the upstream wire', () => {
   let fixture: string
@@ -24,7 +26,97 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
     await rm(fixture, { recursive: true, force: true })
   })
 
+  test('Bedrock keeps compatible reasoning history when switching models', async () => {
+    const claude = 'us.anthropic.claude-fixture:0'
+    const nova = 'amazon.nova-lite-v1:0'
+    const provider = await new ProviderService().addProvider({
+      presetId: 'custom', name: 'Fixture', baseUrl: 'https://fixture.invalid', apiKey: 'fake-key',
+      apiFormat: 'bedrock_converse', models: { main: claude, haiku: nova, sonnet: claude, opus: claude },
+    })
+    const incompatible = [
+      undefined, null, '', 42, encodeGeminiThoughtSignature('foreign'),
+      ...LEGACY_GEMINI_THOUGHT_SIGNATURE_PREFIXES.map(prefix => prefix + 'legacy'),
+    ]
+    const history = [
+      { role: 'user', content: 'start' },
+      { role: 'assistant', content: [
+        ...incompatible.flatMap(value => [
+          { type: 'thinking', thinking: 'omit', signature: value },
+          { type: 'redacted_thinking', data: value },
+        ]),
+        { type: 'thinking', thinking: 'signed', signature: 'fixture-signature' },
+        { type: 'redacted_thinking', data: 'AQID' },
+        { type: 'text', text: 'answer' },
+      ] },
+      { role: 'user', content: 'continue' },
+    ]
+    const calls: unknown[] = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (_input, init) => {
+      const body: unknown = JSON.parse(String(init?.body))
+      if (!body || typeof body !== 'object' || !('messages' in body)) throw new Error('Missing Converse messages')
+      calls.push(body.messages)
+      return Response.json({ output: { message: { content: [{ text: 'ok' }] } }, stopReason: 'end_turn' })
+    })
+    try {
+      for (const model of [claude, nova]) {
+        const req = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
+          method: 'POST', body: JSON.stringify({ model, max_tokens: 64, messages: history }),
+        })
+        const response = await handleProxyRequest(req, new URL(req.url))
+        expect(await response.json()).toMatchObject({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' })
+        expect(response.status).toBe(200)
+        expect(calls.at(-1)).toEqual([
+          { role: 'user', content: [{ text: 'start' }] },
+          { role: 'assistant', content: [
+            { reasoningContent: { reasoningText: { text: 'signed', signature: 'fixture-signature' } } },
+            ...(model === claude ? [{ reasoningContent: { redactedContent: 'AQID' } }] : []),
+            { text: 'answer' },
+          ] },
+          { role: 'user', content: [{ text: 'continue' }] },
+        ])
+      }
+      expect(calls).toHaveLength(2)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
   for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+    test(`${apiFormat} maps explicit policy codes and preserves other upstream errors without replay`, async () => {
+      const provider = await new ProviderService().addProvider({
+        presetId: 'custom', name: 'Fixture', baseUrl: 'https://fixture.invalid/v1', apiKey: 'fake-key', apiFormat,
+        models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
+      })
+      const policy = { code: 'content_policy_violation', message: 'Fixture rejected' }
+      const originalFetch = globalThis.fetch
+      try {
+        for (const [status, raw, isPolicy] of [
+          [400, JSON.stringify({ error: policy }), true],
+          [200, JSON.stringify({ response: { error: policy } }), true],
+          [429, '{"error":{"code":"content_policy_violation"', false],
+          [422, JSON.stringify({ error: { code: 'invalid_model', message: 'content_policy' } }), false],
+          [503, '', false],
+        ] as const) {
+          const upstream = mock(async () => new Response(raw, { status }))
+          globalThis.fetch = offlineFetch(upstream)
+          const req = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
+            method: 'POST', body: JSON.stringify({ model: 'fixture', max_tokens: 64, messages: [{ role: 'user', content: 'fixture' }] }),
+          })
+          const response = await handleProxyRequest(req, new URL(req.url))
+          expect(response.status).toBe(isPolicy ? 403 : status)
+          expect(await response.json()).toEqual({
+            type: 'error',
+            error: isPolicy ? { type: 'permission_error', ...policy }
+              : { type: 'api_error', message: `Upstream returned HTTP ${status}: ${raw}` },
+          })
+          expect(upstream).toHaveBeenCalledTimes(1)
+        }
+      } finally {
+        globalThis.fetch = originalFetch
+      }
+    })
+
     test(`${apiFormat} applies provider default, preserves an explicit small budget, and consumes its local header`, async () => {
       const endpoint = apiFormat === 'openai_chat' ? 'chat/completions' : 'responses'
       const baseUrl = `https://fixture.invalid/gateway/v4/${endpoint}?route=west`

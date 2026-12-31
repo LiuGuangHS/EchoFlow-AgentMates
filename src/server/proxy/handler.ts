@@ -1009,6 +1009,15 @@ async function handleAnthropicCompatible(
   }
 }
 
+function parseOpenAIPolicyError(text: string) {
+  try {
+    return getOpenAIPolicyError(JSON.parse(text))
+  } catch {
+    // Unstructured upstream failures keep their existing error classification.
+    return null
+  }
+}
+
 async function handleOpenaiChat(
   body: AnthropicRequest,
   baseUrl: string,
@@ -1164,12 +1173,7 @@ async function handleOpenaiChat(
       }
       return resent
     }
-    let policyError = null
-    try {
-      policyError = getOpenAIPolicyError(JSON.parse(errText))
-    } catch {
-      // Unstructured upstream failures keep their existing error classification.
-    }
+    const policyError = parseOpenAIPolicyError(errText)
     const errorBody = {
       type: 'error',
       error: policyError ? { type: 'permission_error', ...policyError } : {
@@ -1504,12 +1508,7 @@ async function handleOpenaiResponses(
   if (!upstream.ok) {
     const detail = await upstream.text().catch(() => '')
     const errText = azure ? cloudErrorRedactor(apiKey, auth)(detail) : detail
-    let policyError = null
-    try {
-      policyError = getOpenAIPolicyError(JSON.parse(errText))
-    } catch {
-      // Unstructured upstream failures keep their existing error classification.
-    }
+    const policyError = parseOpenAIPolicyError(errText)
     const errorBody = {
       type: 'error',
       error: policyError ? { type: 'permission_error', ...policyError } : {
