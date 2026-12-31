@@ -212,6 +212,31 @@ describe('EchoFlowOpenAIOAuthService — session management', () => {
     expect(service.getSession('unknown-state')).toBeNull()
   })
 
+  test('replacing and disposing a waiting sign-in releases the listener without reporting a failure', async () => {
+    using logged = spyOn(console, 'error').mockImplementation(() => {})
+    const previous = await service.startSession({ serverPort: 54321 })
+    const next = await service.startSession({ serverPort: 54321 })
+    expect(service.getSession(previous.state)).toBeNull()
+    expect(service.getSession(next.state)).toBe(next)
+    service.dispose()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(next.expiresTimer).toBeUndefined()
+    expect(next.authCodeListener).toBeUndefined()
+    expect(logged).not.toHaveBeenCalled()
+  })
+
+  test('a listener error with cancellation wording is still reported', async () => {
+    using logged = spyOn(console, 'error').mockImplementation(() => {})
+    const session = await service.startSession({ serverPort: 54321 })
+    session.authCodeListener?.close(new Error('OAuth sign-in was cancelled'))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(service.getSession(session.state)).toBeNull()
+    expect(logged).toHaveBeenCalledWith(
+      '[EchoFlowOpenAIOAuthService] OAuth callback listener failed:',
+      'OAuth sign-in was cancelled',
+    )
+  })
+
   test('consumeSession removes session after fetch', async () => {
     const session = await service.startSession({ serverPort: 54321 })
     expect(service.consumeSession(session.state)).not.toBeNull()
@@ -457,6 +482,10 @@ describe('EchoFlowOpenAIOAuthService — session management', () => {
       expect(res.body).toContain('Authorization code not found')
       await new Promise((resolve) => setTimeout(resolve, 0))
       expect(service.getSession(session.state)).toBeNull()
+      expect(consoleSpy).toHaveBeenCalledWith(
+        '[EchoFlowOpenAIOAuthService] OAuth callback listener failed:',
+        'No authorization code received',
+      )
     } finally {
       consoleSpy.mockRestore()
     }

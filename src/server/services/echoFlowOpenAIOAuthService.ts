@@ -61,6 +61,8 @@ type OpenAIRefreshFn = (
 ) => Promise<OpenAIOAuthTokenResponse>
 
 const SESSION_TTL_MS = 5 * 60 * 1000
+// Only a close initiated by this service is expected to reject the pending callback.
+const CALLBACK_CANCELLED = new Error('OAuth sign-in was cancelled')
 
 const HTML_SUCCESS = `<!doctype html>
 <html><head><meta charset="utf-8"><title>OpenAI Login Success</title>
@@ -271,6 +273,7 @@ export class EchoFlowOpenAIOAuthService {
         }
       })
       .catch((err) => {
+        if (err === CALLBACK_CANCELLED) return
         if (this.sessions.get(session.state) === session) {
           this.closeSession(session)
           this.sessions.delete(session.state)
@@ -291,7 +294,7 @@ export class EchoFlowOpenAIOAuthService {
 
   private closeSession(session: OpenAIOAuthSession): void {
     this.clearSessionTimer(session)
-    session.authCodeListener?.close()
+    session.authCodeListener?.close(CALLBACK_CANCELLED)
     session.authCodeListener = undefined
   }
 
