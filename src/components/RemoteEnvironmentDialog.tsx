@@ -23,12 +23,12 @@ type Props = {
   onDone: (message?: string) => void;
 };
 type LoadingState = 'loading' | 'updating' | null;
-export function RemoteEnvironmentDialog(t0) {
+export function RemoteEnvironmentDialog(t0: Props) {
   const $ = _c(27);
   const {
     onDone
   } = t0;
-  const [loadingState, setLoadingState] = useState("loading");
+  const [loadingState, setLoadingState] = useState<LoadingState>('loading')
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = [];
@@ -36,10 +36,10 @@ export function RemoteEnvironmentDialog(t0) {
   } else {
     t1 = $[0];
   }
-  const [environments, setEnvironments] = useState(t1);
-  const [selectedEnvironment, setSelectedEnvironment] = useState(null);
-  const [selectedEnvironmentSource, setSelectedEnvironmentSource] = useState(null);
-  const [error, setError] = useState(null);
+  const [environments, setEnvironments] = useState<EnvironmentResource[]>(t1)
+  const [selectedEnvironment, setSelectedEnvironment] = useState<EnvironmentResource | null>(null)
+  const [selectedEnvironmentSource, setSelectedEnvironmentSource] = useState<SettingSource | null>(null)
+  const [error, setError] = useState<string | null>(null)
   let t2;
   let t3;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
@@ -82,7 +82,7 @@ export function RemoteEnvironmentDialog(t0) {
   useEffect(t2, t3);
   let t4;
   if ($[3] !== environments || $[4] !== onDone) {
-    t4 = function handleSelect(value) {
+    t4 = function handleSelect(value: string) {
       if (value === "cancel") {
         onDone();
         return;
@@ -93,11 +93,15 @@ export function RemoteEnvironmentDialog(t0) {
         onDone("Error: Selected environment not found");
         return;
       }
-      updateSettingsForSource("localSettings", {
+      const result = updateSettingsForSource("localSettings", {
         remote: {
           defaultEnvironmentId: selectedEnv.environment_id
         }
       });
+      if (result.error) {
+        onDone(`Error: Failed to set default remote environment: ${result.error.message}`)
+        return
+      }
       onDone(`Set default remote environment to ${chalk.bold(selectedEnv.name)} (${selectedEnv.environment_id})`);
     };
     $[3] = environments;

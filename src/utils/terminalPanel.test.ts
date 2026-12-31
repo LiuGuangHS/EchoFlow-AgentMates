@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import * as childProcess from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -22,17 +23,48 @@ test('Alt+J reattaches to one tmux session after fallback and closes its server 
   const commands: string[][] = []
   let creationFails = true
   let exists = false
-  const run = (command: string, args: string[]) => {
+  type SpawnArgs<Options> =
+    | [options?: Options]
+    | [args?: readonly string[], options?: Options]
+  function run(
+    command: string,
+    ...args: SpawnArgs<childProcess.SpawnSyncOptionsWithBufferEncoding>
+  ): childProcess.SpawnSyncReturns<NonSharedBuffer>
+  function run(
+    command: string,
+    ...args: SpawnArgs<childProcess.SpawnSyncOptionsWithStringEncoding>
+  ): childProcess.SpawnSyncReturns<string>
+  function run(
+    command: string,
+    ...args: SpawnArgs<childProcess.SpawnSyncOptions>
+  ): ReturnType<typeof childProcess.spawnSync>
+  function run(
+    command: string,
+    argsOrOptions: readonly string[] | childProcess.SpawnSyncOptions = [],
+    options?: childProcess.SpawnSyncOptions,
+  ): childProcess.SpawnSyncReturns<string | NonSharedBuffer | null> {
     if (command !== 'tmux' && command !== shell) throw new Error('Unexpected shell launch')
+    const args: readonly string[] = Array.isArray(argsOrOptions) ? argsOrOptions : []
+    const settings = options ?? argsOrOptions
     commands.push([command, ...args])
     const missing = args.includes('has-session') && !exists
     if (args.includes('new-session')) exists = !creationFails
     if (command === shell) screens.push('direct')
     if (args.includes('attach-session')) screens.push('tmux')
     const failed = missing || (args.includes('new-session') && creationFails)
-    return { pid: 1, output: [], stdout: '', stderr: '', status: failed ? 1 : 0, signal: null }
+    const encoding = 'encoding' in settings ? settings.encoding : undefined
+    const empty = encoding && encoding !== 'buffer' ? '' : Buffer.alloc(0)
+    const stream = 'stdio' in settings && settings.stdio === 'inherit' ? null : empty
+    return {
+      pid: 1,
+      output: [null, stream, stream],
+      stdout: stream,
+      stderr: stream,
+      status: failed ? 1 : 0,
+      signal: null,
+    }
   }
-  const spawn = spyOn(childProcess, 'spawnSync').mockImplementation(run as typeof childProcess.spawnSync)
+  const spawn = spyOn(childProcess, 'spawnSync').mockImplementation(run)
   const detached = Object.assign(new EventEmitter(), { unref() {} })
   const shutdown = spyOn(childProcess, 'spawn').mockReturnValue(detached as childProcess.ChildProcess)
   const register = spyOn(cleanup, 'registerCleanup').mockReturnValue(() => {})
@@ -62,7 +94,7 @@ test('Alt+J reattaches to one tmux session after fallback and closes its server 
     expect(commands.filter(args => args.includes('new-session'))).toHaveLength(1)
     const bindings = commands.filter(args => args.includes('bind-key'))
     expect(bindings).toHaveLength(1)
-    const binding = bindings[0]!
+    const [binding] = bindings
     expect(binding.slice(0, 7)).toEqual(['tmux', '-L', socket, 'bind-key', '-n', 'M-j', 'detach-client'])
     const status = binding.indexOf('status-right')
     expect(binding.slice(status - 2, status + 2)).toEqual([
@@ -70,7 +102,7 @@ test('Alt+J reattaches to one tmux session after fallback and closes its server 
     ])
     expect(register).toHaveBeenCalledTimes(1)
     expect(shutdown).not.toHaveBeenCalled()
-    const [cleanupPanel] = register.mock.calls[0]!
+    const [[cleanupPanel]] = register.mock.calls
     await cleanupPanel()
     expect(shutdown.mock.calls).toEqual([[
       'tmux', ['-L', socket, 'kill-server'], { detached: true, stdio: 'ignore' },

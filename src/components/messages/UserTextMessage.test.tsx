@@ -32,7 +32,7 @@ if (!fixture) {
       ], {
         cwd: home,
         env: createSandboxedTestEnvironment(home, {
-          PATH: process.env.PATH,
+          PATH: process.env.PATH ?? '',
           USER_TEXT_MESSAGE_FIXTURE: scenario,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
           DISABLE_TELEMETRY: '1',

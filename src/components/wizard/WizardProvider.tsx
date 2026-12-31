@@ -16,7 +16,10 @@ export function WizardProvider<T extends Record<string, unknown>>(t0: WizardProv
     showStepCounter = true
   } = t0;
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
-  const [wizardData, setWizardData] = useState<T>(() => ({ ...initialData }));
+  // WizardProviderProps only permits an omitted draft when T accepts an empty object.
+  const [wizardData, setWizardData] = useState<T>(() =>
+    initialData === undefined ? {} as T : { ...initialData },
+  )
   const [isCompleted, setIsCompleted] = useState(false);
   const [navigationHistory, setNavigationHistory] = useState<number[]>([]);
   useExitOnCtrlCDWithKeybindings();

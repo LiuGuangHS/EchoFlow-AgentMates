@@ -14,6 +14,7 @@ import { highlightMatch } from '../utils/highlightMatch.js';
 import { readFileInRange } from '../utils/readFileInRange.js';
 import { FuzzyPicker } from './design-system/FuzzyPicker.js';
 import { LoadingState } from './design-system/LoadingState.js';
+import type { SuggestionItem } from './PromptInput/PromptInputFooterSuggestions.js'
 type Props = {
   onDone: () => void;
   onInsert: (text: string) => void;
@@ -68,7 +69,7 @@ export function QuickOpenDialog(t0: Props) {
       currentResults.current = pending
       setResults(pending)
       if (!q.trim()) return
-      generateFileSuggestions(q, true).catch(() => []).then(items => {
+      generateFileSuggestions(q, true).catch((): SuggestionItem[] => []).then(items => {
         if (currentResults.current !== pending) return
         const paths = items
           .filter(({ id, displayText }) => id.startsWith('file-') && displayText && !displayText.endsWith(path.sep))

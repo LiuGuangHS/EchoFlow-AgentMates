@@ -62,7 +62,9 @@ function WorkflowsDialog({
     return [...all].sort((a, b) => b.startTime - a.startTime)
   }, [tasks])
 
-  const [focus, setFocus] = useState(() => runs[0] && workflowTarget(runs[0]))
+  const [focus, setFocus] = useState<ReturnType<typeof workflowTarget> | undefined>(
+    () => runs[0] && workflowTarget(runs[0]),
+  )
   const cursor = focus ? runs.findIndex(run => matchesWorkflow(run, focus)) : -1
   const focused = runs[cursor]
   const selected = showDetail && focused

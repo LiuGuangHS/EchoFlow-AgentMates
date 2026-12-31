@@ -190,13 +190,13 @@ async function interactivePanel(node: React.ReactElement) {
 }
 
 test('wizard steps receive their own draft and merge edits before the final submission', async () => {
-  type Draft = { name: string; model?: string }
+  type Draft = { name: string; model?: string; ['__proto__']: { keep: boolean } }
   type RequiredDraftProps = WizardProviderProps<Draft>
   expectTypeOf<typeof MethodStep>().not.toExtend<WizardStepComponent<ScheduledTaskWizardData>>()
   expectTypeOf<typeof NameStep>().not.toExtend<WizardStepComponent<AgentWizardData>>()
   expectTypeOf<Omit<RequiredDraftProps, 'initialData'>>().not.toExtend<RequiredDraftProps>()
   expectTypeOf<ReturnType<typeof useWizard>>().not.toExtend<{ wizardData: unknown }>()
-  const original = Object.freeze({ name: 'previous' })
+  const original = Object.freeze({ name: 'previous', ['__proto__']: { keep: true } })
   const submitted = Promise.withResolvers<Draft>()
   const done = mock((data: Draft) => submitted.resolve(data))
   function Edit({ wizardData, setWizardData, updateWizardData, goNext }: WizardContextValue<Draft>) {
@@ -218,7 +218,8 @@ test('wizard steps receive their own draft and merge edits before the final subm
   expect(done).not.toHaveBeenCalled()
   await panel.press('\r')
   await withTimeout(submitted.promise, 1000, 'The last step did not submit the draft')
-  expect(done.mock.calls).toEqual([[{ name: 'previous-edited', model: 'local' }]])
+  expect(done.mock.calls).toEqual([[{ name: 'previous-edited', model: 'local', ['__proto__']: { keep: true } }]])
+  expect(Object.getPrototypeOf(done.mock.calls[0][0])).toBe(Object.prototype)
   expect(original.name).toBe('previous')
 })
 

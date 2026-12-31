@@ -1,5 +1,4 @@
 import figures from 'figures';
-import type { Dirent } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as React from 'react';
@@ -119,28 +118,22 @@ async function removeFailedPlugin({ id, scope }: FailedPluginInfo) {
   clearAllCaches()
 }
 
-/**
- * Get list of base file names (without .md extension) from a directory
- * @param dirPath The directory path to list files from
- * @returns Array of base file names without .md extension
- * @example
- * // Given directory contains: agent-sdk-verifier-py.md, agent-sdk-verifier-ts.md, README.txt
- * await getBaseFileNames('/path/to/agents')
- * // Returns: ['agent-sdk-verifier-py', 'agent-sdk-verifier-ts']
- */
-async function getBaseFileNames(dirPath: string): Promise<string[]> {
+// Manifest paths can designate either an individual Markdown file or a directory.
+async function getBaseFileNames(componentPath: string): Promise<string[]> {
   try {
-    const entries = await fs.readdir(dirPath, {
-      withFileTypes: true
-    });
-    return entries.filter((entry: Dirent) => entry.isFile() && entry.name.endsWith('.md')).map((entry: Dirent) => {
-      // Remove .md extension specifically
-      const baseName = path.basename(entry.name, '.md');
-      return baseName;
-    });
+    const stats = await fs.stat(componentPath)
+    if (stats.isFile() && componentPath.endsWith('.md')) {
+      return [path.basename(componentPath, '.md')]
+    }
+    if (!stats.isDirectory()) return []
+    const entries = await fs.readdir(componentPath, { withFileTypes: true })
+    return entries
+      .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+      .map(entry => path.basename(entry.name, '.md'))
+      .sort()
   } catch (error) {
     const errorMsg = errorMessage(error);
-    logForDebugging(`Failed to read plugin components from ${dirPath}: ${errorMsg}`, {
+    logForDebugging(`Failed to read plugin components from ${componentPath}: ${errorMsg}`, {
       level: 'error'
     });
     logError(toError(error));
@@ -238,7 +231,7 @@ function PluginComponentsDisplay({
         const pluginEntry = marketplaceData.plugins.find(p => p.name === plugin.name);
         if (pluginEntry) {
           // Combine commands from both sources
-          const commandPathList = [];
+          const commandPathList: string[] = []
           if (plugin.commandsPath) {
             commandPathList.push(plugin.commandsPath);
           }
@@ -248,8 +241,11 @@ function PluginComponentsDisplay({
 
           // Get base file names from all command paths
           const commandList = Object.keys(plugin.commandsMetadata ?? {})
+          // Named sources already appear under the manifest's slash command.
+          const namedSources = new Set(Object.values(plugin.commandsMetadata ?? {})
+            .flatMap(command => command.source ? [path.join(plugin.path, command.source)] : []))
           for (const commandPath of commandPathList) {
-            if (typeof commandPath === 'string') {
+            if (typeof commandPath === 'string' && !namedSources.has(commandPath)) {
               // commandPath is already a full path
               const baseNames = await getBaseFileNames(commandPath);
               commandList.push(...baseNames);
@@ -257,7 +253,7 @@ function PluginComponentsDisplay({
           }
 
           // Combine agents from both sources
-          const agentPathList = [];
+          const agentPathList: string[] = []
           if (plugin.agentsPath) {
             agentPathList.push(plugin.agentsPath);
           }
@@ -276,7 +272,7 @@ function PluginComponentsDisplay({
           }
 
           // Combine skills from both sources
-          const skillPathList = [];
+          const skillPathList: string[] = []
           if (plugin.skillsPath) {
             skillPathList.push(plugin.skillsPath);
           }
