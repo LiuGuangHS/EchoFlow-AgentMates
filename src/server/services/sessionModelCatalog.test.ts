@@ -12,6 +12,24 @@ const accounts = { claude: false, openai: false, grok: false, deepseek: false }
 const parent = { providerId: 'first', modelId: 'shared-model', effortLevel: 'high' }
 
 describe('session model catalog and strict runtime identity', () => {
+  test('keeps free models bound to the free provider and excludes retired slot aliases', () => {
+    const free: SavedProvider = {
+      ...provider('free'),
+      apiKey: '',
+      credentialSource: {
+        kind: 'echoflow-main-free', tokenId: 'private-id', tokenName: 'private-name',
+        freeModels: ['free-extra', 'shared-model'],
+      },
+    }
+    const catalog = buildSessionModelCatalog([provider('paid'), free], accounts, 'paid')
+    const select = (model: string) => resolveSessionRuntimeFromCatalog({ providerId: 'free', model }, parent, catalog)
+    expect(select('free-extra')).toEqual({ providerId: 'free', modelId: 'free-extra' })
+    expect(select('default')).toEqual({ providerId: 'free', modelId: 'shared-model' })
+    expect(() => select('small-model')).toThrow('unavailable')
+    expect(() => select('haiku')).toThrow('unavailable')
+    expect(JSON.stringify(catalog)).not.toContain('private-')
+  })
+
   test('the official Fable alias resolves to 5.2 medium while earlier explicit versions remain selectable', () => {
     const catalog = buildSessionModelCatalog([], { ...accounts, claude: true })
     const select = (model: string) => resolveSessionRuntimeFromCatalog({ providerId: 'claude-official', model }, parent, catalog)

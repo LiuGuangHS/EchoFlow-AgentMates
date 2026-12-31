@@ -1,5 +1,8 @@
 import type { SessionRuntimeSelection, SessionModelOption } from '../../shared/sessionDelegation.js'
+import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { resolveModelReasoningProfile, getModelReasoningCapabilityOverride } from '../../shared/modelReasoning.js'
+import { applyAccountCatalog } from '../../shared/pairedProviderCatalog.js'
+import { mappedProviderModels } from '../../shared/providerModelSlots.js'
 import { ProviderService } from './providerService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
@@ -69,6 +72,32 @@ export function buildSessionModelCatalog(saved: SavedProvider[], accounts: { cla
   if (accounts.grok) for (const model of GROK_MODEL_CATALOG) add('grok-official', 'Grok Official', model.value, model.label, model.value === GROK_DEFAULT_MAIN_MODEL, model.reasoningEfforts ?? [], model.reasoningEffort)
   if (accounts.deepseek) for (const [i, model] of DEEPSEEK_ACCOUNT_MODEL_CATALOG.entries()) add('deepseek-account', 'DeepSeek Account', model.id, model.name, i === 0)
   for (const provider of saved) {
+    const source = provider.credentialSource
+    if (source?.kind === 'echoflowsihub-app-oauth' || source?.kind === 'echoflow-main-free') {
+      // The bound catalog determines availability. Slots only supply aliases and the default.
+      const { mapping, byId } = mappedProviderModels(provider, slot => slot)
+      applyAccountCatalog(provider, byId)
+      const presetEnv = getPresetDefaultEnv(provider.presetId)
+      const providerKind = getPresetReasoningProviderKind(provider.presetId)
+      for (const { id, labels: aliases } of byId.values()) {
+        const format = source.kind === 'echoflowsihub-app-oauth'
+          ? resolveEchoFlowSiHubFormat(source, id)
+          : resolveProviderApiFormat(provider)
+        if (!format) continue
+        const capabilities = getModelReasoningCapabilityOverride(id, mapping, presetEnv)
+        const profile = resolveModelReasoningProfile(id, format, capabilities, providerKind)
+        const isProviderDefault = id === mapping.main
+        if (isProviderDefault) aliases.push('default')
+        result.push({
+          providerId: provider.id, providerName: provider.name, modelId: id, modelName: id,
+          isProviderDefault, isDefault: isProviderDefault && provider.id === activeProviderId,
+          ...(aliases.length ? { aliases } : {}),
+          supportedEfforts: [...(profile?.supportedReasoningEfforts ?? [])],
+          ...(profile?.defaultReasoningEffort ? { defaultEffort: profile.defaultReasoningEffort } : {}),
+        })
+      }
+      continue
+    }
     const format = resolveProviderApiFormat(provider)
     for (const slot of slots) {
       let modelId = provider.models[slot]?.trim()

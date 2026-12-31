@@ -2,6 +2,10 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { handleModelsApi } from '../api/models.js'
+import { conversationService } from './conversationService.js'
+import { resolveCollaborationRuntime } from './sessionCollaborationHost.js'
+import { listSessionModels } from './sessionModelCatalog.js'
 import { ProviderService } from './providerService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
@@ -46,6 +50,69 @@ function input(): ScheduledSessionTaskInput {
   }
 }
 const endpoint = { serverHost: '127.0.0.1', serverPort: 1 }
+
+const siHub = {
+  ...provider('dedicated'), presetId: 'echoflowsihub', apiKey: '',
+  credentialSource: {
+    kind: 'echoflowsihub-app-oauth', subject: 'private-user', bindingId: 'private-binding',
+    models: [
+      { id: 'glm-5.3', protocol: 'openai_responses' },
+      { id: 'fixture-model', protocol: 'anthropic_messages' },
+    ],
+  },
+} satisfies SavedProvider
+
+test('collaboration inherits the exact SiHub chat model outside the mapped slots', async () => {
+  spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({ providers: [siHub], activeId: siHub.id, providerOrder: [] })
+  const url = new URL('http://localhost/api/models')
+  const response = await handleModelsApi(new Request(url), url, ['api', 'models'])
+  expect(await response.json()).toMatchObject({ models: [{ id: 'fixture-model' }, { id: 'glm-5.3' }] })
+  const runtime = { providerId: siHub.id, modelId: 'glm-5.3', effortLevel: 'high' }
+  spyOn(conversationService, 'getSessionRuntimeSelection').mockReturnValue(runtime)
+  try {
+    expect(await resolveCollaborationRuntime('parent', {})).toEqual(runtime)
+    expect(await resolveCollaborationRuntime('parent', { runtime })).toEqual(runtime)
+    await expect(resolveCollaborationRuntime('parent', { providerId: siHub.id, model: 'GLM-5.3' }))
+      .rejects.toMatchObject({ code: 'SESSION_MODEL_UNAVAILABLE' })
+    const catalog = await listSessionModels()
+    expect(catalog.map(model => model.modelId)).toEqual(['fixture-model', 'glm-5.3'])
+    expect(catalog[0]).toMatchObject({ isDefault: true, aliases: expect.arrayContaining(['main', 'default', 'opus']) })
+    expect(catalog[1]).toMatchObject({ isProviderDefault: false, isDefault: false })
+    expect(catalog[1]?.defaultEffort).toBeUndefined()
+    expect(JSON.stringify(catalog)).not.toContain('private-')
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  } finally {
+    handler.__resetWebSocketHandlerStateForTests()
+  }
+})
+
+test('scheduled SiHub selection keeps the bound provider when the active provider offers the same model', async () => {
+  const active = provider('active')
+  active.models.main = 'glm-5.3'
+  spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({ providers: [active, siHub], activeId: active.id, providerOrder: [] })
+  const request = input()
+  request.task.providerId = siHub.id
+  request.task.model = 'glm-5.3'
+  expect(await executeScheduledSessionTask(request, endpoint)).toMatchObject({ status: 'completed' })
+  expect(sessionService.appendSessionMetadata).toHaveBeenCalledWith('created', expect.objectContaining({
+    runtimeProviderId: siHub.id, runtimeModelId: 'glm-5.3', permissionMode: 'default',
+  }))
+  expect(globalThis.fetch).not.toHaveBeenCalled()
+})
+
+test.each(['fixture-model', 'opus', undefined])('a removed SiHub default cannot start a scheduled session via %s', async model => {
+  const removed = {
+    ...siHub,
+    credentialSource: { ...siHub.credentialSource, models: siHub.credentialSource.models.filter(model => model.id !== 'fixture-model') },
+  }
+  spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({ providers: [provider('active'), removed], activeId: 'active', providerOrder: [] })
+  const request = input()
+  request.task.providerId = removed.id
+  request.task.model = model
+  expect(await executeScheduledSessionTask(request, endpoint)).toMatchObject({ status: 'failed', error: expect.stringContaining('unavailable') })
+  expect(sessionService.createSession).not.toHaveBeenCalled()
+  expect(handler.submitScheduledTaskTurn).not.toHaveBeenCalled()
+})
 
 // Use the actual model catalog and resolver: mocking resolveSessionRuntime hid
 // the original null/default fallback in the task-page creation path.
