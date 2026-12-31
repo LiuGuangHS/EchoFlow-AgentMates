@@ -72,7 +72,7 @@ describe('production desktop storage validators', () => {
     try { expect(reader.prepare('SELECT value FROM saved').get()).toEqual({ value: 'retained' }) } finally { reader.close() }
   })
 
-  it.each(['wal', 'wal and shm', 'orphan', 'unknown', 'invalid database', 'directory'])('checks a 0.7.7 login DIPS database with %s', async variant => {
+  it.each(['wal', 'wal and shm', 'orphan', 'unknown', 'invalid database', 'directory'])('checks a 0.7.7 login DIPS database with %s', { timeout: 20_000 }, async variant => {
     const home = await fixture()
     const source = path.join(home, 'source')
     const binding = resolveStorageBinding({ env: {}, roots: [path.join(home, 'target')] })

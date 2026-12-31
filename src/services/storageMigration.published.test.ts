@@ -252,16 +252,34 @@ test('0.7.7 desktop keeps its own account files and leaves the shared configurat
   expect(await fs.readFile(outside, 'utf8')).toBe('other client')
 })
 
+const pushRegistration = {
+  id: 'test-registration', owner: 'fixture', platform: 'android', hostId: 'offline',
+  tokenHash: 'a'.repeat(64), encryptedToken: 'fixture', expiresAt: 2_000_000_000_000,
+  preferences: { decisions: true, completed: false, errors: true },
+  quietHours: { enabled: false, start: '22:00', end: '07:00' }, timeZone: 'UTC',
+}
+
+test('0.7.7 retains the original push store and key when one registration has invalid preferences', async () => {
+  const f = await fixture()
+  const invalid = { ...pushRegistration, id: 'other', preferences: { ...pushRegistration.preferences, errors: 'false' } }
+  const contents = JSON.stringify({ version: 1, registrations: [pushRegistration, invalid] })
+  const key = 'x'.repeat(32)
+  const file = join(f.directory, 'mobile-push.json')
+  await fs.writeFile(file, contents)
+  await fs.writeFile(file + '.key', key)
+  await expect(prepareStorageMigration(f)).rejects.toThrow('invalid 0.7.7 desktop data')
+  expect((await executeStorageMigration(f)).state).toBe('blocked')
+  expect(await fs.readFile(file, 'utf8')).toBe(contents)
+  expect(await fs.readFile(file + '.key', 'utf8')).toBe(key)
+  expect(await fs.exists(join(f.binding.internalDir, 'mobile-push.json'))).toBe(false)
+  expect(await fs.exists(join(f.binding.internalDir, 'mobile-push.json.key'))).toBe(false)
+})
+
 test.each(['empty', 'registered'])('0.7.7 archive, pet position, team history and %s push store retain their original fields', async kind => {
   const f = await fixture()
   await indexedHistory(f)
   const archive = { schemaVersion: 1, sessions: { [session]: { archived: true, extension: true } } }
-  const registrations = kind === 'registered' ? [{
-    id: 'test-registration', owner: 'fixture', platform: 'android', hostId: 'offline',
-    tokenHash: 'a'.repeat(64), encryptedToken: 'fixture', expiresAt: 2_000_000_000_000,
-    preferences: { decisions: true, completed: false, errors: true },
-    quietHours: { enabled: false, start: '22:00', end: '07:00' }, timeZone: 'UTC',
-  }] : []
+  const registrations = kind === 'registered' ? [pushRegistration] : []
   const files = new Map([
     ['session-archives.json', JSON.stringify(archive)],
     ['pet-window.json', JSON.stringify({ x: -530, y: 72, region: { x: 2, y: 1, width: 84, height: 110 } })],

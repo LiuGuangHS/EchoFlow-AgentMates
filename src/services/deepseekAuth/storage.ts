@@ -3,7 +3,7 @@ import * as path from 'path'
 import {
   DEEPSEEK_PLATFORM_ORIGIN,
   getDeepSeekPlatformOrigin,
-} from './client.js'
+} from './platformOrigin.js'
 import type { DeepSeekOAuthTokens } from './types.js'
 
 export const DEEPSEEK_OAUTH_FILE_ENV_KEY = 'DEEPSEEK_OAUTH_FILE'

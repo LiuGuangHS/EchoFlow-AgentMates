@@ -3,14 +3,9 @@ import { createHash, randomUUID, sign } from 'node:crypto'
 import { connect, type ClientHttp2Session } from 'node:http2'
 import { getNetworkProxyFetchOptions, loadNetworkSettings } from './networkSettings.js'
 import { readEnvWithLegacy } from '../../shared/brandCompatibility.js'
+import type { MobilePushPlatform, MobilePushProvider } from './mobilePushStore.js'
 
-export type MobilePushPlatform = 'ios' | 'android'
-/**
- * How a phone receives pushes. Absent: this computer signs APNs / FCM itself and
- * needs the publisher's credentials. `expo`: the Expo Push Service holds them, so
- * any computer can send. `desktop`: the phone keeps pulling from this computer.
- */
-export type MobilePushProvider = 'expo' | 'desktop'
+export type { MobilePushPlatform, MobilePushProvider } from './mobilePushStore.js'
 export type PushDelivery = { token: string; platform: MobilePushPlatform; kind: 'notification' | 'liveActivity'; provider?: MobilePushProvider; payload: Record<string, unknown> }
 type QueueFilter = (payload: Record<string, unknown>) => boolean
 export type PushTransport = {

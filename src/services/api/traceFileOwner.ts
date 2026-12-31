@@ -1,7 +1,7 @@
 import { constants, promises as fs, type Stats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { parseStoredJson } from '../../utils/jsonRead.js'
-import type { TraceCallRecord, TraceEventRecord } from './traceCapture.js'
+import type { TraceCallRecord, TraceEventRecord } from './traceCaptureTypes.js'
 
 export const TRACE_RECORD_BYTES_LIMIT = 2 * 1024 * 1024
 

@@ -8,6 +8,7 @@ import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server
 import { migratePublicAccessStore } from '../server/publicAccessStore'
 import { captureSourceFingerprint, deserializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
 import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations'
+import { migrateMobilePushStore } from '../server/services/mobilePushStore'
 import { migrateCollaborationStore } from '../server/services/sessionCollaborationStore'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
@@ -2154,10 +2155,7 @@ async function provePublishedDesktopFiles(
     const push = await read('mobile-push.json', 1)
     const key = identities.get('mobile-push.json.key')
     if ('schemaVersion' in push || !Array.isArray(push.registrations) || (push.registrations.length && !key)) throw invalid()
-    if (push.registrations.length) {
-      const { migrateMobilePushStore } = await import('../server/services/mobilePushService.js')
-      if (migrateMobilePushStore(push).registrations.length !== push.registrations.length) throw invalid()
-    }
+    if (migrateMobilePushStore(push).registrations.length !== push.registrations.length) throw invalid()
     if (key) {
       if (key.size !== 32) throw invalid()
       allowed.add('mobile-push.json.key')
