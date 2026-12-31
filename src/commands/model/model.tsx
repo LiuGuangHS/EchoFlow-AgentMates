@@ -5,7 +5,7 @@ import type { CommandResultDisplay } from '../../commands.js';
 import { ModelPicker } from '../../components/ModelPicker.js';
 import { COMMON_HELP_ARGS, COMMON_INFO_ARGS } from '../../constants/xml.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, logEvent } from '../../services/analytics/index.js';
-import { useAppState, useSetAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js';
 import type { LocalJSXCommandCall } from '../../types/command.js';
 import type { EffortLevel } from '../../utils/effort.js';
 import { isBilledAsExtraUsage } from '../../utils/extraUsage.js';
@@ -59,7 +59,7 @@ function ModelPickerWrapper(t0) {
       if (effort !== undefined) {
         message = message + ` with ${chalk.bold(effort)} effort`;
       }
-      let wasFastModeToggledOn = undefined;
+      let wasFastModeToggledOn: boolean | undefined = undefined;
       if (isFastModeEnabled()) {
         clearFastModeCooldown();
         if (!isFastModeSupportedByModel(model) && isFastMode) {
@@ -136,10 +136,10 @@ function SetModelAndClose({
     display?: CommandResultDisplay;
   }) => void;
 }): React.ReactNode {
-  const isFastMode = useAppState(s => s.fastMode);
-  const setAppState = useSetAppState();
+  const store = useAppStateStore();
   const model = args === 'default' ? null : args;
   React.useEffect(() => {
+    let cancelled = false;
     async function handleModelChange(): Promise<void> {
       if (model && !isModelAllowed(model)) {
         onDone(`Model '${model}' is not available. Your organization restricts model selection.`, {
@@ -182,6 +182,7 @@ function SetModelAndClose({
           valid,
           error: error_0
         } = await validateModel(model);
+        if (cancelled) return;
         if (valid) {
           setModel(model);
         } else {
@@ -190,29 +191,31 @@ function SetModelAndClose({
           });
         }
       } catch (error) {
+        if (cancelled) return;
         onDone(`Failed to validate model: ${(error as Error).message}`, {
           display: 'system'
         });
       }
     }
     function setModel(modelValue: string | null): void {
-      setAppState(prev => ({
+      const isFastMode = store.getState().fastMode;
+      store.setState(prev => ({
         ...prev,
         mainLoopModel: modelValue,
         mainLoopModelForSession: null
       }));
       let message = `Set model to ${chalk.bold(renderModelLabel(modelValue))}`;
-      let wasFastModeToggledOn = undefined;
+      let wasFastModeToggledOn: boolean | undefined = undefined;
       if (isFastModeEnabled()) {
         clearFastModeCooldown();
         if (!isFastModeSupportedByModel(modelValue) && isFastMode) {
-          setAppState(prev_0 => ({
+          store.setState(prev_0 => ({
             ...prev_0,
             fastMode: false
           }));
           wasFastModeToggledOn = false;
           // Do not update fast mode in settings since this is an automatic downgrade
-        } else if (isFastModeSupportedByModel(modelValue) && isFastMode) {
+        } else if (isFastMode && isFastModeAvailable()) {
           message += ` · Fast mode ON`;
           wasFastModeToggledOn = true;
         }
@@ -227,7 +230,10 @@ function SetModelAndClose({
       onDone(message);
     }
     void handleModelChange();
-  }, [model, onDone, setAppState]);
+    return () => {
+      cancelled = true;
+    };
+  }, [model, onDone, store]);
   return null;
 }
 function isKnownAlias(model: string): boolean {
