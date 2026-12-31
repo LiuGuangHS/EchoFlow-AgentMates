@@ -338,9 +338,15 @@ describe('AdapterSettings config saving', () => {
     renderAdapterSettings({}, { fetchConfig, hasLoaded: false, error: 'fixture load failed' })
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
     expect(screen.getByRole('alert')).toHaveTextContent('Could not load')
+    const retry = screen.getByRole('button', { name: 'Retry' })
+    retry.focus()
+    expect(retry).toHaveFocus()
+    expect(retry).toHaveAccessibleDescription(/Could not load/)
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(fetchConfig).toHaveBeenCalledTimes(2)
     act(() => useAdapterStore.setState({ error: null, hasLoaded: true, config: { telegram: { botToken: '****1234' } } }))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(retry).not.toBeInTheDocument()
     expect(screen.getByLabelText('Bot Token')).toHaveValue('****1234')
   })
 
@@ -795,6 +801,30 @@ describe('AdapterSettings account unbind confirmation', () => {
     })
   })
 
+  it('describes a failed WhatsApp unbind only on its own action until the retry succeeds', async () => {
+    const unbind = vi.fn().mockRejectedValueOnce(new Error('private detail')).mockResolvedValueOnce(undefined)
+    const account = { accountJid: 'fixture@s.whatsapp.net', bindingId: 'first' }
+    renderAdapterSettings({ whatsapp: account }, { unbindWhatsAppAccount: unbind })
+    fireEvent.click(screen.getByRole('tab', { name: 'WhatsApp' }))
+    const name = 'Unbind WhatsApp account'
+    const action = screen.getByRole('button', { name })
+    async function confirm() {
+      fireEvent.click(action)
+      const dialog = within(screen.getByRole('dialog', { name }))
+      await act(async () => { fireEvent.click(dialog.getByRole('button', { name })) })
+    }
+    await confirm()
+    action.focus()
+    expect(action).toHaveFocus()
+    expect(action).toHaveAccessibleDescription(/Could not confirm the WhatsApp removal/)
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private detail')
+    expect(screen.getByRole('button', { name: 'Rescan' })).not.toHaveAccessibleDescription()
+    await confirm()
+    expect(unbind.mock.calls).toEqual([[account], [account]])
+    expect(action).not.toHaveAttribute('aria-describedby')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it.each([undefined, 'first'])('freezes WhatsApp confirmation across rebinding (previous %s)', async bindingId => {
     const accountJid = '15550000000@s.whatsapp.net'
     const fetchConfig = vi.fn(async () => {})
@@ -813,6 +843,7 @@ describe('AdapterSettings account unbind confirmation', () => {
       expect(post).toHaveBeenCalledExactlyOnceWith('/api/adapters/whatsapp/unbind', { accountJid, bindingId: bindingId ?? null })
       expect(screen.getByRole('alert')).toHaveTextContent('WhatsApp')
       expect(useAdapterStore.getState().config.whatsapp?.bindingId).toBe('replacement')
+      expect(screen.getByRole('button', { name })).not.toHaveAccessibleDescription()
       expect(fetchConfig).toHaveBeenCalledTimes(2)
     } finally { post.mockRestore() }
   })

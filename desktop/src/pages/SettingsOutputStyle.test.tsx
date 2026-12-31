@@ -38,6 +38,7 @@ vi.mock('../api/h5Access', () => ({
 
 vi.mock('../lib/desktopNotifications', () => ({
   getDesktopNotificationPermission: vi.fn().mockResolvedValue('unsupported'),
+  getDesktopNotificationPlatform: () => 'unknown',
   notifyDesktop: vi.fn(),
   openDesktopNotificationSettings: vi.fn(),
   requestDesktopNotificationPermission: vi.fn().mockResolvedValue('unsupported'),
@@ -252,9 +253,11 @@ describe('Settings output style', () => {
       await act(async () => changeDirectory('/next'))
       expect(screen.getByText('Fixture read failed')).toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Select output style' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Select output style' })).toHaveAccessibleDescription('Fixture read failed')
       expect(screen.queryByText('Loading output styles...')).not.toBeInTheDocument()
       expect(screen.queryByText('Project custom voice')).not.toBeInTheDocument()
       await act(async () => changeDirectory('/repo'))
+      expect(screen.getByRole('button', { name: 'Select output style' })).not.toHaveAttribute('aria-describedby')
       expect(openPicker()).toHaveTextContent('Project Style')
     })
   })

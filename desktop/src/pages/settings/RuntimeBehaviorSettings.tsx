@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
+import { forwardRef, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { Brain, ChevronDown } from 'lucide-react'
 import { settingsApi } from '@/api/settings'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
@@ -149,6 +149,7 @@ function OutputStyleRow({ detailed }: { detailed: boolean }) {
   const t = useTranslation()
   const settings = useSettingsStore()
   const { outputStyle, outputStyleScope, outputStyleError } = settings
+  const errorId = useId()
   const {
     outputStyleKey, outputStyles: desktopOutputStyles, outputStylesDisabled,
     outputStylePlaceholder, handleOutputStyleChange,
@@ -188,7 +189,7 @@ function OutputStyleRow({ detailed }: { detailed: boolean }) {
             {!workspace && <span className="min-w-0">{outputStyleScopeHint}</span>}
           </div>
           <p>{t('settings.general.outputStyleRestartHint')}</p>
-          {outputStyleError && <p role="alert" className="text-[var(--color-error)]">
+          {outputStyleError && <p id={errorId} role="alert" className="text-[var(--color-error)]">
             {workspace ? t('publicAccess.genericError') : outputStyleError}
           </p>}
         </div>
@@ -207,6 +208,7 @@ function OutputStyleRow({ detailed }: { detailed: boolean }) {
         trigger={
           <PickerButton
             aria-label={t('settings.general.outputStyleSelectLabel')}
+            aria-describedby={outputStyleError ? errorId : undefined}
             disabled={outputStylesDisabled}
           >
             {outputStylesDisabled && !workspace
@@ -248,6 +250,7 @@ function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
   const permissionMode = useSettingsStore(state => state.permissionMode)
   const [pending, setPending] = useState(() => workspace && pendingPermissions.get(owner))
   const [failed, setFailed] = useState(false)
+  const errorId = useId()
 
   useEffect(() => {
     if (!pending) return
@@ -275,7 +278,7 @@ function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
     <SettingsRow
       title={title}
       description={t('settings.general.defaultPermissionHint')}
-      footer={failed && <p role="alert" className="text-xs text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
+      footer={failed && <p id={errorId} role="alert" className="text-xs text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
     >
       {workspace?.remote ? (
         <output tabIndex={-1} aria-label={title} className="flex items-center gap-2 text-sm">
@@ -283,14 +286,16 @@ function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
           <Badge size="sm">{t('settings.agents.readOnly')}</Badge>
         </output>
       ) : (
-        <PermissionModeSelector
-          value={permissionMode}
-          disabled={!!pending}
-          onChange={save}
-          workDir={t('settings.general.defaultPermissionScope')}
-          menuPlacement="bottom"
-          menuAlign="right"
-        />
+        <div role="group" aria-label={title} aria-describedby={failed ? errorId : undefined} className="min-w-0">
+          <PermissionModeSelector
+            value={permissionMode}
+            disabled={!!pending}
+            onChange={save}
+            workDir={t('settings.general.defaultPermissionScope')}
+            menuPlacement="bottom"
+            menuAlign="right"
+          />
+        </div>
       )}
     </SettingsRow>
   )

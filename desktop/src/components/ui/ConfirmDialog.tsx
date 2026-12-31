@@ -8,6 +8,7 @@ type ConfirmDialogProps = {
   title: string
   body: ReactNode
   confirmLabel: string
+  confirmDescribedBy?: string
   cancelLabel: string
   confirmVariant?: 'primary' | 'danger'
   loading?: boolean
@@ -20,6 +21,7 @@ export function ConfirmDialog({
   title,
   body,
   confirmLabel,
+  confirmDescribedBy,
   cancelLabel,
   confirmVariant = 'danger',
   loading = false,
@@ -39,6 +41,7 @@ export function ConfirmDialog({
         },
         {
           label: confirmLabel,
+          describedBy: confirmDescribedBy,
           onClick: onConfirm,
           variant: confirmVariant,
           loading,

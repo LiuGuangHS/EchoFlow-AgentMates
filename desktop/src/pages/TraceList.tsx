@@ -47,6 +47,7 @@ export function TraceList() {
   const [deleteTarget, setDeleteTarget] = useState<TraceSessionListItem | null>(null)
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  const deleteErrorId = useId()
   const activeRequest = useRef<AbortController | null>(null)
   const refreshAfterChange = useRef<(() => void) | null>(null)
   const host = getDesktopHost()
@@ -318,10 +319,11 @@ export function TraceList() {
         body={deleteTarget && (
           <div className="text-sm leading-6 text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
             <p>{t('trace.list.deleteConfirmBody', { title: getTraceTitle(deleteTarget, t) })}</p>
-            {deleteError && <p role="alert" className="mt-2 text-[var(--color-error)]">{deleteError}</p>}
+            {deleteError && <p id={deleteErrorId} role="alert" className="mt-2 text-[var(--color-error)]">{deleteError}</p>}
           </div>
         )}
         confirmLabel={t('common.delete')}
+        confirmDescribedBy={deleteError ? deleteErrorId : undefined}
         cancelLabel={t('common.cancel')}
         loading={deletingSessionId !== null}
       />

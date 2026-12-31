@@ -7,6 +7,7 @@ type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost'
 export type ActionDialogAction = {
   label: string
   onClick: () => void | Promise<void>
+  describedBy?: string
   variant?: ButtonVariant
   loading?: boolean
   disabled?: boolean
@@ -47,6 +48,7 @@ export function ActionDialog({
               type="button"
               variant={action.variant ?? 'secondary'}
               onClick={() => void action.onClick()}
+              aria-describedby={action.describedBy}
               loading={action.loading}
               disabled={busy || action.disabled}
             >

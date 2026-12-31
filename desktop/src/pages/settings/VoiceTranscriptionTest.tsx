@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Mic, Square } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { connectionSignal } from '@/api/connectionLifetime'
@@ -72,6 +72,7 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
   const canStart = ready && captureSupported
   const [phase, setPhase] = useState<Phase>('idle')
   const [errorKey, setErrorKey] = useState<TranslationKey | null>(null)
+  const errorId = useId()
   const [transcript, setTranscript] = useState<VoiceTranscript | null>(null)
   const [correction, setCorrection] = useState<CorrectionResult | null>(null)
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null)
@@ -278,6 +279,7 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
           icon={<Mic size={14} strokeWidth={1.75} aria-hidden="true" />}
           loading={phase === 'starting'}
           disabled={!canStart || phase === 'starting'}
+          aria-describedby={errorKey ? errorId : undefined}
           onClick={() => void start()}
         >
           {phase === 'starting' ? t('voice.settings.test.starting') : t('voice.settings.test.start')}
@@ -285,7 +287,7 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
       )}
 
       {errorKey ? (
-        <p role="alert" className="text-[13px] leading-5 text-[var(--color-error)]">
+        <p id={errorId} role="alert" className="text-[13px] leading-5 text-[var(--color-error)]">
           {t(paired && errorKey === 'voice.composer.error.notReady' ? 'voice.composer.error.unknownProvider' : errorKey)}
         </p>
       ) : null}

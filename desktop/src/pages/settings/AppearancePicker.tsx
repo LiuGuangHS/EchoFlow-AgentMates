@@ -69,7 +69,7 @@ export function AppearancePicker() {
                     >
                       <PaletteSample mode={value} />
                       <span className="flex max-w-full items-center justify-center gap-1 [overflow-wrap:anywhere]">
-                        {selected && <Check aria-hidden="true" size={14} strokeWidth={2.5} className="shrink-0 text-[var(--color-brand)]" />}
+                        {selected && <Check aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-brand)]" />}
                         {label}
                       </span>
                     </button>

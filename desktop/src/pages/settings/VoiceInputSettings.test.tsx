@@ -1158,6 +1158,17 @@ describe('VoiceInputSettings transcription test', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('The selected speech engine is unavailable.')
     expect(screen.queryByText(/Check Settings → Voice input/)).toBeNull()
     expect(screen.getByLabelText('Play back the recording')).toBeVisible()
+    const retry = trigger('Start test')
+    retry.focus()
+    expect(retry).toHaveFocus()
+    expect(retry).toHaveAccessibleDescription('The selected speech engine is unavailable.')
+    start.mockResolvedValue(fakeRecording())
+    api.transcribe.mockResolvedValueOnce(TRANSCRIPT)
+    fireEvent.click(retry)
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    expect(await screen.findByTestId('voice-transcript')).toHaveTextContent(TRANSCRIPT.text)
+    expect(trigger('Start test')).not.toHaveAttribute('aria-describedby')
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('asks for phone microphone access only on demand and keeps a refusal local', async () => {

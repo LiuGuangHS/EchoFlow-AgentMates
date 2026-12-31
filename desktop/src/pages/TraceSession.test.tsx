@@ -11,6 +11,7 @@ import type { TraceSessionRevision } from '../api/traces'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { clearTraceCallCache } from '../lib/trace/callCache'
+import * as clipboard from '../lib/clipboard'
 import { Section, resetTraceSectionState } from '../components/trace/detail/Section'
 import type { MessageEntry } from '../types/session'
 import type { TraceCallRecord, TraceSession as TraceSessionData } from '../types/trace'
@@ -512,6 +513,20 @@ describe('TraceSession', () => {
     expect(tree.getByText('User message')).toBeInTheDocument()
     expect(tree.getByText('claude-sonnet-4-5')).toBeInTheDocument()
     expect(tree.getByText('Bash')).toBeInTheDocument()
+  })
+
+  it('uses the standard stroke on the failed session ID copy indicator', async () => {
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(false)
+    try {
+      await renderReady()
+      const button = within(screen.getByTestId('trace-header')).getByRole('button', { name: 'Copy session ID' })
+      await act(async () => { fireEvent.click(button) })
+      expect(copy).toHaveBeenCalledExactlyOnceWith(SESSION_ID)
+      expect(button).toHaveAccessibleDescription('Copy failed.')
+      expect(button.querySelector('svg')).toHaveAttribute('stroke-width', '1.75')
+    } finally {
+      copy.mockRestore()
+    }
   })
 
   it('groups timeline rows by turn with user message previews', async () => {

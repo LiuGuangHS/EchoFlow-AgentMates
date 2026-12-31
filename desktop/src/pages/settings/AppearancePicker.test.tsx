@@ -28,6 +28,9 @@ it('keeps both system preferences behind a custom preview until the preview is d
 
     act(() => useThemeStore.setState({ preview: false }))
     expect(screen.getAllByRole('button', { pressed: true }).map(button => button.textContent)).toEqual(['Paper', 'Ink Blue'])
+    for (const selected of screen.getAllByRole('button', { pressed: true })) {
+      expect(selected.querySelector('svg')).toHaveAttribute('stroke-width', '1.75')
+    }
     fireEvent.click(screen.getByRole('button', { name: 'Celadon' }))
     expect(setTheme).toHaveBeenCalledExactlyOnceWith('celadon')
   } finally {

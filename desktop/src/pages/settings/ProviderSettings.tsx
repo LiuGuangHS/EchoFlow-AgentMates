@@ -1662,6 +1662,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
   const t = useTranslation()
   const baseUrlInputId = useId()
   const apiKeyInputId = useId()
+  const saveErrorId = useId()
   const contextFieldsId = useId()
   const contextSummaryId = useId()
   const jsonHintId = useId()
@@ -1820,6 +1821,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
     })
   }, [provider, isSubmitting, onClose])
   const [saveError, setSaveError] = useState<TranslationKey | null>(null)
+  const credentialErrorId = saveError === 'h5Settings.credentialRequired' ? saveErrorId : undefined
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null)
   const [isTesting, setIsTesting] = useState(false)
   const testRequestRef = useRef(0)
@@ -2552,7 +2554,13 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
       footer={
         <>
           <Button variant="secondary" className={touch ? 'min-h-11' : undefined} onClick={handleClose} disabled={isSubmitting}>{t('common.cancel')}</Button>
-          <Button className={touch ? 'min-h-11' : undefined} onClick={handleSubmit} disabled={!canSubmit || isSubmitting} loading={isSubmitting}>
+          <Button
+            className={touch ? 'min-h-11' : undefined}
+            onClick={handleSubmit}
+            disabled={!canSubmit || isSubmitting}
+            loading={isSubmitting}
+            aria-describedby={saveError ? saveErrorId : undefined}
+          >
             {mode === 'create' ? t('common.add') : t('common.save')}
           </Button>
         </>
@@ -2563,7 +2571,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
         touch && '[&_input:not([type=checkbox])]:min-h-11 [&_select]:min-h-11 [&_button]:min-h-11 [&_button]:min-w-11',
       )}>
         {browserMode && !getPhoneWorkspace()?.projectRoot && <p className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('h5Settings.providerPrivacy')}</p>}
-        {saveError && <p role="alert" className="text-[13px] text-[var(--color-error)]">{t(saveError)}</p>}
+        {saveError && <p id={saveErrorId} role="alert" className="text-[13px] text-[var(--color-error)]">{t(saveError)}</p>}
         {/* Preset chips */}
         {mode === 'create' && !echoFlowDraft && (
           <div>
@@ -2646,6 +2654,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           <div className="relative">
             <Input
               id={apiKeyInputId}
+              aria-describedby={credentialErrorId}
               size={touch ? 'xl' : 'lg'}
               autoComplete="off"
               spellCheck={false}
@@ -3094,10 +3103,16 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           </div>
         </div>}
 
-        <ProviderImageGenerationFields
-          value={imageGeneration}
-          onChange={setImageGeneration}
-        />
+        <div
+          role="group"
+          aria-label={t('settings.providers.imageGenerationEnabled')}
+          aria-describedby={imageGeneration.enabled ? credentialErrorId : undefined}
+        >
+          <ProviderImageGenerationFields
+            value={imageGeneration}
+            onChange={setImageGeneration}
+          />
+        </div>
 
         <div className="flex flex-col gap-2 border-t border-[var(--color-border)] pt-4">
           <div className="flex items-center gap-1">

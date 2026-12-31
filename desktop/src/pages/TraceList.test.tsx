@@ -434,10 +434,21 @@ describe('TraceList', () => {
     const dialog = confirmTraceDelete(row)
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('trace is locked')
+    const remove = within(dialog).getByRole('button', { name: 'Delete' })
+    remove.focus()
+    expect(remove).toHaveFocus()
+    expect(remove).toHaveAccessibleDescription('trace is locked')
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).not.toHaveAccessibleDescription()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(row).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(tracesApi.list).toHaveBeenCalledTimes(1)
+    fireEvent.click(within(row).getByRole('button', { name: 'Delete trace' }))
+    const retry = within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+    expect(retry).not.toHaveAttribute('aria-describedby')
+    await act(async () => { fireEvent.click(retry) })
+    expect(tracesApi.deleteSession).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('invalidates a pending page after deletion and keeps the remaining rows if refresh fails', async () => {

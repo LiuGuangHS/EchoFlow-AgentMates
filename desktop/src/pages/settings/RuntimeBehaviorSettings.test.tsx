@@ -43,6 +43,56 @@ function connect(host: string) {
   })
 }
 
+it('associates a failed output style with the picker through refocus and clears it on retry', async () => {
+  connect('lan')
+  vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+  const save = vi.spyOn(settingsApi, 'updateUser')
+    .mockRejectedValueOnce(new Error('private host detail'))
+    .mockResolvedValueOnce({ ok: true })
+  render(<RuntimeBehaviorSettings inline />)
+  const picker = screen.getByRole('button', { name: '选择输出风格' })
+  async function choose() {
+    fireEvent.click(picker)
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: /学习型/ })) })
+  }
+  await choose()
+  expect(screen.getByRole('alert')).toHaveTextContent('操作失败，请重试。')
+  picker.blur()
+  picker.focus()
+  expect(picker).toHaveFocus()
+  expect(picker).toHaveAccessibleDescription('操作失败，请重试。')
+  expect(screen.queryByText('private host detail')).toBeNull()
+  await choose()
+  expect(save).toHaveBeenCalledTimes(2)
+  expect(picker).not.toHaveAttribute('aria-describedby')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('describes only the default permission control group after a refused save', async () => {
+  connect('lan')
+  const save = vi.spyOn(settingsApi, 'setPermissionMode')
+    .mockRejectedValueOnce(new Error('private host detail'))
+    .mockResolvedValueOnce({ ok: true, mode: 'plan' })
+  render(<RuntimeBehaviorSettings inline />)
+  const picker = screen.getByRole('button', { name: '询问权限' })
+  async function choose() {
+    fireEvent.click(picker)
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: '计划模式' })) })
+  }
+  await choose()
+  expect(screen.getByRole('alert')).toHaveTextContent('操作失败，请重试。')
+  picker.focus()
+  expect(picker).toHaveFocus()
+  const group = screen.getByRole('group', { name: '默认会话权限' })
+  expect(group).toContainElement(picker)
+  expect(group).toHaveAccessibleDescription('操作失败，请重试。')
+  expect(screen.getByRole('button', { name: '选择输出风格' })).not.toHaveAccessibleDescription()
+  await choose()
+  expect(save.mock.calls).toEqual([['plan'], ['plan']])
+  expect(group).not.toHaveAttribute('aria-describedby')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
 it('discards a permission confirmation opened on the previous connection', () => {
   const request = connect('lan')
   render(<RuntimeBehaviorSettings inline />)

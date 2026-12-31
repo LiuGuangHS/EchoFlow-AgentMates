@@ -388,6 +388,7 @@ function AdapterSettingsForm() {
   const imTabs = useSegmentedTabs(activeIm)
   const imPanel = { ...imTabs.panelProps(activeIm), className: 'divide-y divide-[var(--color-border)]' }
   const { field, save } = useAdapterDraft(config, updateConfig)
+  const loadErrorId = useId()
   const saveErrorId = useId()
 
   // Server —— serverUrl 不再暴露在 UI 里（见下方 Server URL 注释），
@@ -425,7 +426,12 @@ function AdapterSettingsForm() {
   const [whatsappStatus, setWhatsappStatus] = useState('')
   const [isWhatsAppBinding, setIsWhatsAppBinding] = useState(false)
   const [isUnbindingWhatsAppAccount, setIsUnbindingWhatsAppAccount] = useState(false)
-  const [whatsappUnbindFailed, setWhatsappUnbindFailed] = useState(false)
+  const whatsappUnbindErrorId = useId()
+  const [failedWhatsAppUnbind, setFailedWhatsAppUnbind] = useState<WhatsAppConfirmation | null>(null)
+  // A failed confirmation is still announced if the account was rebound in the meantime.
+  const currentUnbindFailed = failedWhatsAppUnbind &&
+    failedWhatsAppUnbind.accountJid === config.whatsapp?.accountJid &&
+    failedWhatsAppUnbind.bindingId === (config.whatsapp?.bindingId ?? null)
 
   // DingTalk
   const [dtClientId, setDtClientId] = field('dtClientId', config.dingtalk?.clientId ?? '', 'dingtalk')
@@ -806,7 +812,7 @@ function AdapterSettingsForm() {
   }, [startWechatLogin])
 
   const handleWhatsAppBind = useCallback(async () => {
-    setWhatsappUnbindFailed(false)
+    setFailedWhatsAppUnbind(null)
     setIsWhatsAppBinding(true)
     setWhatsappStatus('')
     try {
@@ -882,7 +888,7 @@ function AdapterSettingsForm() {
   const handleUnbindWhatsAppAccount = useCallback(async () => {
     if (!pendingWhatsApp || isUnbindingWhatsAppAccount) return
     setIsUnbindingWhatsAppAccount(true)
-    setWhatsappUnbindFailed(false)
+    setFailedWhatsAppUnbind(null)
     setWhatsappStatus('')
     setWhatsappQrUrl(null)
     setWhatsappSessionKey(null)
@@ -890,7 +896,7 @@ function AdapterSettingsForm() {
       await unbindWhatsAppAccount(pendingWhatsApp)
       setWhatsappStatus(t('settings.adapters.whatsappUnbound'))
     } catch {
-      setWhatsappUnbindFailed(true)
+      setFailedWhatsAppUnbind(pendingWhatsApp)
     } finally {
       setIsUnbindingWhatsAppAccount(false)
       setIsWhatsAppBinding(false)
@@ -1041,8 +1047,8 @@ function AdapterSettingsForm() {
   if (loadError) {
     return (
       <div className="flex flex-wrap items-center gap-3">
-        <span role="alert" className="text-sm text-[var(--color-error)]">{t('settings.adapters.loadFailed')}</span>
-        <Button size="sm" variant="secondary" onClick={() => void fetchConfig()}>{t('common.retry')}</Button>
+        <span id={loadErrorId} role="alert" className="text-sm text-[var(--color-error)]">{t('settings.adapters.loadFailed')}</span>
+        <Button size="sm" variant="secondary" aria-describedby={loadErrorId} onClick={() => void fetchConfig()}>{t('common.retry')}</Button>
       </div>
     )
   }
@@ -1539,12 +1545,18 @@ function AdapterSettingsForm() {
                         {config.whatsapp?.accountJid ? t('settings.adapters.whatsappRebind') : t('settings.adapters.whatsappBind')}
                       </Button>
                       {config.whatsapp?.accountJid && (
-                        <Button variant="danger-ghost" size="sm" loading={isUnbindingWhatsAppAccount} onClick={() => {
-                          const account = config.whatsapp
-                          if (account?.accountJid) setPendingAdapterUnbind({
-                            accountJid: account.accountJid, bindingId: account.bindingId ?? null,
-                          })
-                        }}>
+                        <Button
+                          variant="danger-ghost"
+                          size="sm"
+                          loading={isUnbindingWhatsAppAccount}
+                          aria-describedby={currentUnbindFailed ? whatsappUnbindErrorId : undefined}
+                          onClick={() => {
+                            const account = config.whatsapp
+                            if (account?.accountJid) setPendingAdapterUnbind({
+                              accountJid: account.accountJid, bindingId: account.bindingId ?? null,
+                            })
+                          }}
+                        >
                           {t('settings.adapters.whatsappUnbindAccount')}
                         </Button>
                       )}
@@ -1561,8 +1573,8 @@ function AdapterSettingsForm() {
                 {!whatsappQrUrl && whatsappStatus && (
                   <p className={`mt-2 pl-5 ${STATUS_TEXT}`}>{whatsappStatus}</p>
                 )}
-                {whatsappUnbindFailed && (
-                  <p role="alert" className="mt-2 pl-5 text-xs text-[var(--color-error)]">{t('settings.adapters.whatsappUnbindFailed')}</p>
+                {failedWhatsAppUnbind && (
+                  <p id={whatsappUnbindErrorId} role="alert" className="mt-2 pl-5 text-xs text-[var(--color-error)]">{t('settings.adapters.whatsappUnbindFailed')}</p>
                 )}
               </div>
 

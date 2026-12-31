@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { settingsApi } from '@/api/settings'
 import { SettingsBlock, SettingsGroup, SettingsSection } from '@/components/settings/SettingsSection'
@@ -25,6 +25,7 @@ export function SessionRetentionSettings({ owner }: { owner: AbortSignal }) {
   const [input, setInput] = useState(String(savedDays))
   const [preview, renderPreview] = useState<Preview>()
   const activePreview = useRef<Preview>()
+  const confirmationErrorId = useId()
 
   function setPreview(next?: Preview) {
     activePreview.current = next
@@ -187,10 +188,11 @@ export function SessionRetentionSettings({ owner }: { owner: AbortSignal }) {
               <p className="text-[var(--color-text-secondary)]">
                 {translate('settings.general.sessionRetentionPreview', { count: String(confirmation.files) })}
               </p>
-              {confirmation.error && <p role="alert" className="text-[var(--color-error)]">{confirmation.error}</p>}
+              {confirmation.error && <p id={confirmationErrorId} role="alert" className="text-[var(--color-error)]">{confirmation.error}</p>}
             </div>
           )}
           confirmLabel={translate('settings.general.sessionRetentionConfirmAction')}
+          confirmDescribedBy={confirmation.error ? confirmationErrorId : undefined}
           cancelLabel={translate('common.cancel')}
           confirmVariant="danger"
           loading={confirmation.saving}

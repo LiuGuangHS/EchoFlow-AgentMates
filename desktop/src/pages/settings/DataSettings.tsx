@@ -72,6 +72,8 @@ export function DataSettings() {
   )
 }
 
+type RedactionSwitch = 'enabled' | 'personalInfo'
+
 function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: boolean }) {
   const translate = useTranslation()
   const enabledLabel = translate('settings.general.localRedactionEnabled')
@@ -79,28 +81,33 @@ function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: b
   const setLocalRedaction = useSettingsStore(state => state.setLocalRedaction)
   const [wordDraft, setWordDraft] = useState<string>()
   const [wordError, setWordError] = useState<string>()
-  const [saveError, setSaveError] = useState<string>()
+  const [saveError, setSaveError] = useState<{ field: RedactionSwitch; message: string }>()
   const revision = useRef(0)
 
-  async function save(settings: typeof localRedaction, words?: string) {
+  async function save(settings: typeof localRedaction, source: RedactionSwitch | { words: string }) {
     if (owner.aborted) return
     const version = ++revision.current
     setSaveError(undefined)
-    if (words !== undefined) setWordError(undefined)
+    if (typeof source !== 'string') setWordError(undefined)
     try {
       await setLocalRedaction(normalizeLocalRedactionSettings(settings))
     } catch (error) {
       if (owner.aborted || version !== revision.current) return
       const message = phone ? translate('publicAccess.genericError') : error instanceof Error ? error.message : String(error)
-      if (words === undefined) {
-        setSaveError(message)
+      if (typeof source === 'string') {
+        setSaveError({ field: source, message })
       } else {
-        setWordDraft(words)
+        setWordDraft(source.words)
         setWordError(message)
       }
     }
   }
 
+  // If both writes roll back, only the main switch remains to describe the failure.
+  const describePersonalInfo = localRedaction.enabled && saveError?.field === 'personalInfo'
+  const feedback = saveError && (
+    <span role="alert" className="block text-[var(--color-error)]">{saveError.message}</span>
+  )
   return (
     <SettingsSection
       title={translate('settings.general.localRedactionTitle')}
@@ -112,9 +119,9 @@ function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: b
             <Switch
               className={phone ? 'min-h-11' : undefined}
               label={enabledLabel}
-              description={translate('settings.general.localRedactionEnabledHint')}
+              description={<>{translate('settings.general.localRedactionEnabledHint')} {!describePersonalInfo && feedback}</>}
               checked={localRedaction.enabled}
-              onChange={enabled => void save({ ...localRedaction, enabled })}
+              onChange={enabled => void save({ ...localRedaction, enabled }, 'enabled')}
             />
           </div>
         </SettingsBlock>
@@ -124,8 +131,9 @@ function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: b
               <Switch
                 className={phone ? 'min-h-11' : undefined}
                 label={translate('settings.general.localRedactionPersonalInfo')}
+                description={describePersonalInfo && feedback}
                 checked={localRedaction.personalInfo}
-                onChange={personalInfo => void save({ ...localRedaction, personalInfo })}
+                onChange={personalInfo => void save({ ...localRedaction, personalInfo }, 'personalInfo')}
               />
             </SettingsBlock>
             <SettingsBlock>
@@ -136,7 +144,7 @@ function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: b
                 onChange={event => {
                   const words = event.currentTarget.value
                   setWordDraft(words)
-                  void save({ ...localRedaction, customWords: words.split(/\r?\n/) }, words)
+                  void save({ ...localRedaction, customWords: words.split(/\r?\n/) }, { words })
                 }}
                 onBlur={() => {
                   if (!wordError) setWordDraft(undefined)
@@ -146,11 +154,6 @@ function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: b
               />
             </SettingsBlock>
           </>
-        )}
-        {saveError && (
-          <SettingsBlock>
-            <p role="alert" className="text-xs text-[var(--color-error)]">{saveError}</p>
-          </SettingsBlock>
         )}
       </SettingsGroup>
     </SettingsSection>
