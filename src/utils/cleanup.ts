@@ -1,3 +1,4 @@
+import type { CacheObject } from 'cacache'
 import * as fs from 'fs/promises'
 import type { Stats } from 'node:fs'
 import { homedir } from 'os'
@@ -517,6 +518,14 @@ export async function cleanupOldDebugLogs(): Promise<CleanupResult> {
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
 
+// Keep entries from different registries separate, even for the same package.
+function npmPackageCacheGroup(key: string) {
+  const tarball = /^(pacote:tarball:@anthropic-ai\/claude-[\w.-]+)@[^@\s/]+$/.exec(key)
+  if (tarball) return tarball[1]
+  const request = /^(make-fetch-happen:request-cache:https?:\/\/[^?#\s]+\/@anthropic-ai\/(claude-[\w.-]+))\/-\/\2-[\w.+-]+\.tgz$/.exec(key)
+  return request?.[1]
+}
+
 /**
  * Clean up old npm cache entries for Anthropic packages.
  * This helps reduce disk usage since we publish many dev versions per day.
@@ -557,25 +566,18 @@ export async function cleanupNpmCacheForAnthropicPackages(): Promise<void> {
     // Previous implementation used cacache.verify() which does a full
     // integrity check + GC of the ENTIRE cache — O(all content blobs).
     // On large caches this took 60+ seconds and blocked the event loop.
-    const stream = cacache.ls.stream(npmCachePath)
-    const anthropicEntries: { key: string; time: number }[] = []
-    for await (const entry of stream as AsyncIterable<{
-      key: string
-      time: number
-    }>) {
-      if (entry.key.includes('@anthropic-ai/claude-')) {
-        anthropicEntries.push({ key: entry.key, time: entry.time })
-      }
-    }
-
-    // Group by package name (everything before the last @version separator)
-    const byPackage = new Map<string, { key: string; time: number }[]>()
-    for (const entry of anthropicEntries) {
-      const atVersionIdx = entry.key.lastIndexOf('@')
-      const pkgName =
-        atVersionIdx > 0 ? entry.key.slice(0, atVersionIdx) : entry.key
+    // ls.stream emits individual records. Its declaration describes the aggregate cache.
+    const stream: AsyncIterable<unknown> = cacache.ls.stream(npmCachePath)
+    const byPackage = new Map<string, Pick<CacheObject, 'key' | 'time'>[]>()
+    for await (const entry of stream) {
+      if (!entry || typeof entry !== 'object' || !('key' in entry) || !('time' in entry)) continue
+      const { key, time } = entry
+      if (typeof key !== 'string' || typeof time !== 'number' ||
+          !Number.isSafeInteger(time) || time <= 0 || time > startTime) continue
+      const pkgName = npmPackageCacheGroup(key)
+      if (!pkgName) continue
       const existing = byPackage.get(pkgName) ?? []
-      existing.push(entry)
+      existing.push({ key, time })
       byPackage.set(pkgName, existing)
     }
 
