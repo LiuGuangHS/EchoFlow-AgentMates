@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { appendFile, mkdtemp, mkdir, open, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdtemp, mkdir, open, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { SessionService } from './sessionService.js'
+import { withSessionArchiveLock, writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES } from './boundedSessionHistory.js'
@@ -12,6 +13,7 @@ import { createSessionProjector } from './localIndex/sessionProjector.js'
 import { readSessionEntriesByLocator } from './localIndex/sessionEntries.js'
 import { WorkspaceService } from './workspaceService.js'
 import { withResolvers } from '../../utils/withResolvers.js'
+import { __resetWebSocketHandlerStateForTests, handleWebSocket, type SessionConnection } from '../ws/handler.js'
 
 const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 let directory: string
@@ -41,6 +43,130 @@ const body = 'x'.repeat(HISTORY_SEMANTIC_RECORD_BYTES + 1)
 async function seed(entries: unknown[]) {
   await writeFile(file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n')
 }
+
+async function clearFromClient() {
+  const result = withResolvers<{ type: string; subtype?: string; code?: string; message?: string }>()
+  const client: SessionConnection = {
+    data: { sessionId, connectedAt: Date.now(), channel: 'client', sdkToken: null, serverHost: '127.0.0.1', serverPort: 1234 },
+    send(payload) {
+      const event = JSON.parse(String(payload))
+      if (event.type === 'error' || event.subtype === 'session_cleared') result.resolve(event)
+      return 1
+    },
+    close() {},
+  }
+  try {
+    handleWebSocket.open(client)
+    handleWebSocket.message(client, JSON.stringify({ type: 'user_message', content: '/clear' }))
+    return await result.promise
+  } finally {
+    __resetWebSocketHandlerStateForTests()
+  }
+}
+
+test('/clear retains oversized metadata patches across a cold restart and drops oversized turns', async () => {
+  const workDir = join(directory, 'work')
+  const extra = join(directory, 'extra')
+  await mkdir(workDir)
+  await mkdir(extra)
+  const expertise = { version: 1, ids: ['research', 'coding'] }
+  const selection = {
+    workDir, additionalDirectories: [extra], cliRuntimeId: 'bundled', permissionMode: 'plan',
+    runtimeProviderId: 'fixture', runtimeModelId: 'model', effortLevel: 'high', openAIFastMode: false,
+  }
+  const futureExtension = { nested: ['引号",}\\\\', null, { type: 'user' }] }
+  await seed([
+    { type: 'session-meta', workDir: directory, older: true, futureExtension: 'superseded' },
+    { padding: body, type: 'session-meta', ...selection, expertise: { ...expertise, extra: 'keep' }, futureExtension, latest: 'old' },
+    { message: { role: 'user', content: body }, nested: { type: 'session-meta', private: 'discard-this' }, type: 'user' },
+    { type: 'session-meta', latest: 'new' },
+  ])
+  expect(await new SessionService().getSessionLaunchInfo(sessionId)).toMatchObject({
+    ...selection, expertise, transcriptMessageCount: 1,
+  })
+  expect(await clearFromClient()).toMatchObject({ type: 'system_notification', subtype: 'session_cleared' })
+  expect(await new SessionService().getSessionLaunchInfo(sessionId)).toMatchObject({
+    ...selection, expertise, transcriptMessageCount: 0,
+  })
+  const cleared = await readFile(file, 'utf8')
+  expect(cleared.includes('discard-this')).toBe(false)
+  const rows = cleared.trim().split('\n').map(line => JSON.parse(line))
+  expect(rows.map(row => row.type)).toEqual(['file-history-snapshot', 'session-meta'])
+  expect(rows[1].padding === body).toBe(true)
+  expect(rows[1]).toMatchObject({ older: true, latest: 'new', futureExtension, expertise: { ...expertise, extra: 'keep' } })
+})
+
+test('/clear refuses an unclassified oversized record even with a known archive decision', async () => {
+  await seed([
+    { type: 'session-meta', workDir: directory },
+    { padding: body, nested: { type: 'user' }, futureExtension: { keep: true } },
+  ])
+  await withSessionArchiveLock(directory, async () => writeSessionArchive(directory, sessionId, false))
+  const original = await readFile(file)
+  const result = await clearFromClient()
+  expect(result).toMatchObject({ type: 'error', code: 'SESSION_CLEAR_FAILED' })
+  expect(result.message).toMatch(/oversized/i)
+  expect((await readFile(file)).equals(original)).toBe(true)
+})
+
+test('/clear preserves raw extension bytes across buffer splits and resets replaced runtime settings', async () => {
+  const binding = {
+    schemaVersion: 1, engineId: 'antigravity', driverId: 'antigravity-acp', installationId: 'system-agy',
+    cwd: directory, extension: { keep: true },
+  }
+  const previous = JSON.stringify({
+    type: 'session-meta', workDir: directory, runtimeProviderId: 'old', runtimeModelId: 'old',
+    effortLevel: 'high', claudeFastMode: true, ultracode: true,
+  })
+  const prefix = previous + '\r\n{"padding":"'
+  const raw = '"扩展\\u0022": { "sequence":9007199254740993123, "nested":[{}, "a\\\",:}"] }'
+  const patch = JSON.stringify({
+    type: 'session-meta', runtimeProviderId: null, runtimeModelId: 'current',
+    executionBinding: { ...binding, nativeSessionId: 'discard-native' },
+  })
+  // Split the key in the first UTF-8 character. The final row has no LF.
+  const padding = 'p'.repeat(HISTORY_SEMANTIC_RECORD_BYTES + 64 * 1024 - Buffer.byteLength(prefix) - 4)
+  await writeFile(file, prefix + padding + '",' + raw + ',"__proto__":{"keep":true},' + patch.slice(1))
+  await new SessionService().clearSessionTranscript(sessionId, directory)
+  const saved = await readFile(file, 'utf8')
+  expect(saved.includes(raw)).toBe(true)
+  expect(saved.includes('discard-native')).toBe(false)
+  const meta = JSON.parse(saved.trim().split('\n')[1] ?? '')
+  expect(Object.hasOwn(meta, '__proto__')).toBe(true)
+  expect(meta.__proto__).toEqual({ keep: true })
+  const launch = await new SessionService().getSessionLaunchInfo(sessionId)
+  expect(launch).toMatchObject({ runtimeProviderId: null, runtimeModelId: 'current', executionBinding: binding })
+  expect(launch?.effortLevel).toBeUndefined()
+  expect(launch?.claudeFastMode).toBeUndefined()
+  expect(launch?.ultracode).toBeUndefined()
+})
+
+test('/clear fails closed on ambiguous or truncated oversized records without replacing the file', async () => {
+  await withSessionArchiveLock(directory, async () => writeSessionArchive(directory, sessionId, false))
+  for (const suffix of ['"ty\\u0070e":"user"}\n', '"unfinished":', '"broken":notJSON}\n']) {
+    await writeFile(file, '{"type":"session-meta","padding":"' + body + '",' + suffix)
+    const original = await readFile(file)
+    await expect(new SessionService().clearSessionTranscript(sessionId, directory))
+      .rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' })
+    expect((await readFile(file)).equals(original)).toBe(true)
+    expect((await readdir(dirname(file))).filter(name => name.includes('.clear-'))).toEqual([])
+  }
+})
+
+test('/clear keeps the original when merging patches would exceed the cold reader budget', async () => {
+  const extra = join(directory, 'extra')
+  await mkdir(extra)
+  await seed([
+    { type: 'session-meta', workDir: directory, additionalDirectories: Array(4096).fill(extra) },
+    { type: 'session-meta', futureExtension: { body } },
+  ])
+  const original = await readFile(file)
+  const service = new SessionService()
+  expect((await service.getSessionLaunchInfo(sessionId))?.additionalDirectories).toEqual([extra])
+  await expect(service.clearSessionTranscript(sessionId, directory)).rejects.toMatchObject({ statusCode: 409 })
+  expect((await readFile(file)).equals(original)).toBe(true)
+  expect((await readdir(dirname(file))).filter(name => name.includes('.clear-'))).toEqual([])
+})
 
 test('a pending notification append cannot land in a replaced transcript after rewind', async () => {
   const uuid = crypto.randomUUID()

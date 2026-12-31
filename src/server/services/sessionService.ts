@@ -44,7 +44,11 @@ import {
   type ExecutionMetadata,
   type SessionExecutionBinding,
 } from './sessionExecutionBinding.js'
-import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
+import {
+  HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview,
+  readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget,
+  type HistoryPageBudget, type HistoryPageInfo, type MetadataFieldRange,
+} from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
 import { constants, createReadStream, createWriteStream, lstatSync, readdirSync, renameSync, unlinkSync, type BigIntStats, type Stats } from 'node:fs'
 import { createHash, type Hash } from 'node:crypto'
@@ -894,6 +898,52 @@ async function statFileIdentity(filePath: string): Promise<FileIdentity | null> 
 
 function isSameFileIdentity(left: FileIdentity, right: FileIdentity | null): boolean {
   return right !== null && left.dev === right.dev && left.ino === right.ino
+}
+
+// Copy only the surviving members of oversized metadata. Their original bytes
+// preserve escaped strings, nested extensions and numbers beyond JS precision.
+async function appendMetadataFields(
+  file: TranscriptSource,
+  target: fs.FileHandle,
+  fields: Map<string, MetadataFieldRange>,
+  overrides: object,
+): Promise<void> {
+  const source = await fs.open(file.filePath, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    if (!isSameFileIdentity(file.version, await source.stat({ bigint: true }))) {
+      throw ApiError.conflict('Session changed during clear')
+    }
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    for (const [key, { byteStart, byteEnd }] of fields) {
+      if (Object.hasOwn(overrides, key)) continue
+      await target.writeFile(',')
+      for (let position = byteStart; position < byteEnd;) {
+        const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, byteEnd - position), position)
+        if (!bytesRead) throw ApiError.conflict('Session changed while preserving metadata')
+        await target.writeFile(buffer.subarray(0, bytesRead))
+        position += bytesRead
+      }
+    }
+  } finally {
+    await source.close()
+  }
+}
+
+// Individually readable patches can exceed the cold reader's projection
+// budget once combined into one oversized record. Check before publication.
+async function verifyClearedMetadata(filePath: string): Promise<void> {
+  let records = 0
+  const scan = await streamSessionMetadata(filePath, entry => {
+    if (entry.type === 'session-meta') records++
+  }).catch(error => {
+    if (error instanceof ApiError && error.code === 'SESSION_METADATA_TOO_LARGE') {
+      throw ApiError.conflict('Merged session metadata exceeds the cold reader budget')
+    }
+    throw error
+  })
+  if (records !== 1 || scan.omittedRecords || scan.nextOffset !== scan.scannedBytes) {
+    throw ApiError.conflict('Cannot verify preserved session metadata')
+  }
 }
 
 function assertCreationProject(workDir: string, expected: FileIdentity): void {
@@ -6344,17 +6394,36 @@ export class SessionService {
         const preserved = { workDir: undefined as string | undefined, cwd: undefined as string | undefined,
           repository: undefined as PreparedSessionWorkspace['repository'] | undefined,
           agentProfile: 'standard' as 'standard' | 'lean',
-          extra: {} as Record<string, unknown>,
+          extra: Object.create(null) as Record<string, unknown>,
           permissionMode: undefined as string | undefined,
           runtime: {} as { cliRuntimeId?: ClaudeCodeRuntimeId, runtimeProviderId?: string | null, runtimeModelId?: string, effortLevel?: string } & RuntimeModes }
-        await streamBoundedHistory(found.filePath, entry => {
+        const rawFields = new Map<string, MetadataFieldRange>()
+        let indexBytes = 0
+        const runtimeFields = new Set([
+          'cliRuntimeId', 'executionBinding', 'runtimeProviderId', 'runtimeModelId', 'effortLevel',
+          'openAIFastMode', 'claudeFastMode', 'ultracode',
+        ])
+        const preserve = (entry: Record<string, unknown>, fields?: Map<string, MetadataFieldRange>) => {
           const record = entry as RawEntry
           if (record.type === 'session-meta') {
             // Unknown extension fields merge as patches. The runtime selection does
             // not: a complete selection without effortLevel means auto, so it is
             // reduced exactly like the launch metadata projection instead.
-            const { cliRuntimeId, executionBinding: _binding, runtimeProviderId, runtimeModelId, effortLevel: _effortLevel, openAIFastMode: _oauthFast, claudeFastMode: _fast, ultracode: _ultra, ...extension } = entry
-            Object.assign(preserved.extra, extension)
+            for (const key of fields?.keys() ?? Object.keys(entry)) {
+              if (runtimeFields.has(key)) continue
+              const range = fields?.get(key)
+              const cost = 64 + Buffer.byteLength(key)
+              if (range) {
+                if (!rawFields.has(key)) indexBytes += cost
+                if (indexBytes > HISTORY_PAGE_BYTES) throw ApiError.conflict('Oversized session metadata index exceeds its budget')
+                rawFields.set(key, range)
+                delete preserved.extra[key]
+              } else {
+                if (rawFields.delete(key)) indexBytes -= cost
+                preserved.extra[key] = entry[key]
+              }
+            }
+            const { cliRuntimeId, runtimeProviderId, runtimeModelId } = entry
             if (cliRuntimeId === 'bundled' || cliRuntimeId === 'installed') preserved.runtime.cliRuntimeId = cliRuntimeId
             if (runtimeProviderId === null) preserved.runtime.runtimeProviderId = null
             else if (typeof runtimeProviderId === 'string') preserved.runtime.runtimeProviderId = runtimeProviderId
@@ -6368,7 +6437,27 @@ export class SessionService {
           if (typeof record.cwd === 'string' && record.cwd.trim()) preserved.cwd = record.cwd
           const repository = (record as Record<string, unknown>).repository
           if (repository && typeof repository === 'object') preserved.repository = repository as PreparedSessionWorkspace['repository']
-        }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
+        }
+        const validated = stored?.source?.scan
+        const history = await streamBoundedHistory(found.filePath, entry => preserve(entry), undefined, {
+          maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES,
+          onOversizedObject: async ({ byteStart, byteEnd, type, fields }) => {
+            // Launch already validated every byte. Only re-project metadata or
+            // check individual records if the launch scan reported a parse gap.
+            if (type !== 'session-meta' && validated?.omittedRecords === 0) return
+            let projected: Record<string, unknown> | undefined
+            const scan = await streamSessionMetadata(found.filePath, entry => { projected = entry }, undefined, {
+              startOffset: byteStart, endOffset: byteEnd,
+            })
+            if (scan.sourceVersion !== validated?.sourceVersion || scan.omittedRecords || projected?.type !== type) {
+              throw ApiError.conflict('Cannot classify oversized session record during clear')
+            }
+            if (type === 'session-meta') preserve(projected, fields)
+          },
+        })
+        if (history.oversizedRecords && history.sourceVersion !== validated?.sourceVersion) {
+          throw ApiError.conflict('Session changed during clear')
+        }
         const workDir = (preserved.workDir && normalizeDriveRootPathForPlatform(preserved.workDir))
           || (preserved.cwd && normalizeDriveRootPathForPlatform(preserved.cwd))
           || this.desanitizePath(found.projectDir) || fallbackWorkDir || process.cwd()
@@ -6397,7 +6486,7 @@ export class SessionService {
           ...preserved.extra,
           // The CLI stamps the worker entrypoint on turns removed by clear.
           ...(storedInfo?.isTeamWorker && { entrypoint: TEAM_WORKER_ENTRYPOINT }),
-          ...(stored?.source?.rawExpertise !== undefined && { expertise: stored.source.rawExpertise }),
+          ...(!rawFields.has('expertise') && stored?.source?.rawExpertise !== undefined && { expertise: stored.source.rawExpertise }),
           ...(legacyArchived !== undefined ? { archived: legacyArchived } : {}),
           agentProfile: preserved.agentProfile,
           type: 'session-meta',
@@ -6430,11 +6519,17 @@ export class SessionService {
         const temp = await fs.open(tempPath, 'wx', Number(found.version.mode))
         try {
           try {
-            const lines = [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
-            await fs.writeFile(temp, lines.map(entry => JSON.stringify(entry)).join('\n') + '\n', 'utf-8')
+            const header = JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry)
+            const tail = customTitleEntry ? '\n' + JSON.stringify(customTitleEntry) + '\n' : '\n'
+            if (rawFields.size) {
+              await fs.writeFile(temp, header.slice(0, -1))
+              await appendMetadataFields(found, temp, rawFields, metaEntry)
+              await temp.writeFile('}' + tail)
+            } else await fs.writeFile(temp, header + tail, 'utf-8')
           } finally {
             await temp.close()
           }
+          if (rawFields.size) await verifyClearedMetadata(tempPath)
           const current = await this.mutationSource(sessionId, scope)
           if (current?.filePath !== found.filePath) throw ApiError.conflict('Session changed during clear')
           if (!this.shouldPersistSession()) return

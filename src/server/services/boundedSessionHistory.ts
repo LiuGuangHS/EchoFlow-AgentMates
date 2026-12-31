@@ -496,6 +496,89 @@ async function lastLineEnd(handle: Awaited<ReturnType<typeof open>>, size: numbe
   return newline >= 0 ? start + newline + 1 : start === 0 ? 0 : undefined
 }
 
+export type MetadataFieldRange = { byteStart: number; byteEnd: number }
+type OversizedObject = MetadataFieldRange & { type: string; fields: Map<string, MetadataFieldRange> }
+
+/**
+ * Locate top-level members of a record already validated by the metadata
+ * reader. Decode only keys and the discriminator, never the payload. Latin-1
+ * keeps offsets byte-exact even when a read splits a UTF-8 character.
+ */
+function oversizedObjectIndex(byteStart: number) {
+  const fields = new Map<string, MetadataFieldRange>()
+  let offset = byteStart
+  let depth = 0
+  let quoted = false
+  let escaped = -1
+  let memberStart = offset
+  let valueStart = offset
+  let key: string | undefined
+  let type: string | undefined
+  let prefix = ''
+  let indexBytes = 0
+  const invalid = () => ApiError.conflict('Cannot safely classify oversized session record during clear')
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+
+  function decodeString(raw: string): string {
+    if (raw.length > HISTORY_PAGE_BYTES) throw invalid()
+    let value: unknown
+    try { value = JSON.parse(decoder.decode(Buffer.from(raw, 'latin1'))) }
+    catch { throw invalid() }
+    if (typeof value !== 'string') throw invalid()
+    return value
+  }
+
+  function push(bytes: Buffer) {
+    const text = bytes.toString('latin1')
+    for (let i = 0; i < text.length; i++) {
+      const pos = offset + i
+      if (pos === escaped) continue
+      const char = text[i]
+      if (quoted) {
+        if (char === '\\') escaped = pos + 1
+        if (char === '"') quoted = false
+      } else if (char === '"') {
+        quoted = true
+      } else if (char === '{' || char === '[') {
+        depth++
+        if (depth === 1) memberStart = pos + 1
+      } else if (depth === 1 && char === ':') {
+        const raw = prefix + text.slice(Math.max(0, memberStart - offset), i)
+        // Charge a fixed cost per range as well as the key, so many tiny
+        // properties cannot grow the index without bound.
+        indexBytes += raw.length + 64
+        if (indexBytes > HISTORY_PAGE_BYTES) throw invalid()
+        key = decodeString(raw)
+        if (fields.has(key)) throw invalid()
+        valueStart = pos + 1
+        prefix = ''
+      } else {
+        if (depth === 1 && (char === ',' || char === '}')) {
+          if (key === undefined) throw invalid()
+          if (key === 'type') type = decodeString(prefix + text.slice(Math.max(0, valueStart - offset), i))
+          fields.set(key, { byteStart: memberStart, byteEnd: pos })
+          key = undefined
+          memberStart = pos + 1
+          prefix = ''
+        }
+        if (char === '}' || char === ']') depth--
+      }
+    }
+    if (depth === 1 && (key === undefined || key === 'type')) {
+      const start = key === 'type' ? valueStart : memberStart
+      prefix += text.slice(Math.max(0, start - offset))
+      if (prefix.length > HISTORY_PAGE_BYTES) throw invalid()
+    }
+    offset += bytes.length
+  }
+
+  function finish(): OversizedObject {
+    if (depth || quoted || !type?.trim()) throw invalid()
+    return { byteStart, byteEnd: offset, type, fields }
+  }
+  return { push, finish }
+}
+
 /** Forward reducer source: never retain an unbounded JSONL line or source file. */
 export async function streamBoundedHistory(
   filePath: string,
@@ -505,6 +588,8 @@ export async function streamBoundedHistory(
     startOffset?: number
     endOffset?: number
     onSkipped?: () => void
+    /** Opt in only for clear, after a validated metadata read of the same transcript. */
+    onOversizedObject?: (row: OversizedObject) => Promise<void>
     maxRecordBytes?: number
     projectFileResults?: boolean
   } = {},
@@ -520,13 +605,19 @@ export async function streamBoundedHistory(
     let parts: Buffer[] = []
     let length = 0
     let skipping = false
+    let index: ReturnType<typeof oversizedObjectIndex> | undefined
     let omittedRecords = 0
     let oversizedRecords = 0
     const recordBytes = options.maxRecordBytes ?? HISTORY_RECORD_BYTES
     const recordScanBytes = options.projectFileResults ? FILE_RESULT_SCAN_BYTES : recordBytes
     const flush = async (completeLine = true) => {
-      if (skipping) { omittedRecords++; oversizedRecords++; options.onSkipped?.() }
-      else if (length) {
+      if (skipping) {
+        omittedRecords++
+        oversizedRecords++
+        if (index) await options.onOversizedObject?.(index.finish())
+        index = undefined
+        options.onSkipped?.()
+      } else if (length) {
         let entry: unknown
         if (length > recordBytes) {
           entry = await projectLargeFileResult(parts, signal)
@@ -558,9 +649,16 @@ export async function streamBoundedHistory(
         const end = found >= 0 && found < bytesRead ? found : bytesRead
         if (!skipping) {
           length += end - start
-          if (length > recordScanBytes) { skipping = true; parts = [] }
-          else parts.push(Buffer.from(chunk.subarray(start, end)))
+          if (length > recordScanBytes) {
+            skipping = true
+            if (options.onOversizedObject) {
+              index = oversizedObjectIndex(lineStart)
+              for (const part of parts) index.push(part)
+            }
+            parts = []
+          } else parts.push(Buffer.from(chunk.subarray(start, end)))
         }
+        index?.push(chunk.subarray(start, end))
         start = end + 1
         if (end < bytesRead) {
           await flush()
