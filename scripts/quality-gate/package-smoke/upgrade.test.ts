@@ -418,8 +418,11 @@ function originalIndex() {
   const { Database } = require("bun:sqlite")
   polls++
   if (polls === 1) {
+    // The first 0.7.7 list request can wait on a cold SQLite commit.
+    if (delayed) Bun.sleepSync(2100)
     fs.mkdirSync(db, { recursive: true })
     const index = new Database(db + "index-v1.sqlite")
+    index.exec("BEGIN")
     index.exec("CREATE TABLE sessions(transcript_path, session_id)")
     index.exec("CREATE TABLE source_files(path, kind, size_bytes, indexed_bytes, prefix_hash, state)")
     index.exec("CREATE TABLE session_entries(transcript_path, message_id, role)")
@@ -428,6 +431,7 @@ function originalIndex() {
     index.run("INSERT INTO sessions VALUES (?, ?)", source.file, source.sessionId)
     index.run("INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?)", source.file, "transcript", size, size, "fixture", "ready")
     index.run("INSERT INTO session_entries VALUES (?, ?, ?)", source.file, source.uuid, "user")
+    index.exec("COMMIT")
     index.close()
   }
   // The list is visible through fallback throughout. First search is missing,

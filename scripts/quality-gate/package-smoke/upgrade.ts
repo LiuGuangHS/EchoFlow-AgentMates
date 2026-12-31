@@ -81,9 +81,9 @@ function install(file: string, directory: string, env: NodeJS.ProcessEnv, versio
     execFileSync(tool, args, { cwd: directory, env, encoding: 'utf8', timeout: 120_000 }).trim())
 }
 
-async function request(port: number, path: string) {
+async function request(port: number, path: string, signal = AbortSignal.timeout(2000)) {
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
-    redirect: 'error', signal: AbortSignal.timeout(2000),
+    redirect: 'error', signal,
   })
   assert.equal(response.status, 200, `${path} returned HTTP ${response.status}`)
   return response.text()
@@ -155,7 +155,11 @@ async function verifyLaunch(
   const deadline = Date.now() + (legacy ? 45_000 : 10_000)
   while (true) {
     signal.throwIfAborted()
-    const list = JSON.parse(await request(port, '/api/sessions'))
+    // A cold 0.7.7 list can wait for the index writer. Bound each read by
+    // the remaining index budget, including cancellation during the request.
+    const remaining = Math.max(1, deadline - Date.now())
+    const timeout = AbortSignal.timeout(Math.min(legacy ? 10_000 : 2000, remaining))
+    const list = JSON.parse(await request(port, '/api/sessions', AbortSignal.any([signal, timeout])))
     const listed = expected.every(session => {
       const matches = list.sessions.filter((item: { id: string }) => item.id === session.sessionId)
       assert(matches.length <= 1, `${stage} duplicate session ${session.sessionId}`)
