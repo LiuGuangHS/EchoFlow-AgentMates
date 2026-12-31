@@ -25,7 +25,7 @@ export const GRAPH_SOURCE_ROOTS = [
   'src', 'desktop/src', 'desktop/electron', 'desktop/sidecars', 'desktop/package.json',
   'desktop/scripts/verify-desktop-upgrade.ts', 'adapters', 'mobile/src', 'mobile/modules',
   'mobile/plugins', 'mobile/scripts', 'mobile/app.config.ts', 'site/src/lib', 'harness',
-  'scripts', 'preload.ts',
+  'scripts', 'tests/fixtures', 'preload.ts',
 ] as const
 
 /**

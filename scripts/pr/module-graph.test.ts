@@ -226,6 +226,9 @@ describe('this repository', () => {
   })
 
   test('links the cross-package couplings that prefix routing cannot see', () => {
+    const toolFixtures = dependentsOf(['tests/fixtures/toolUseContext.ts'], graph)
+    expect(toolFixtures).toContain('src/tools/WebBrowserTool/capability.fixture.tsx')
+    expect(toolFixtures).toContain('src/screens/REPL.terminal.test.tsx')
     expect(dependentsOf(['desktop/scripts/verify-desktop-upgrade.ts'], graph))
       .toContain('scripts/quality-gate/package-smoke/previous.ts')
     expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
