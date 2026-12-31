@@ -2822,6 +2822,8 @@ export function MessageList({
   const branchingMessageId = pendingBranch?.isCurrentVisit() ? pendingBranch.messageId : null
   const [rewindingTurnId, setRewindingTurnId] = useState<string | null>(null)
   const [turnUndo, setTurnUndo] = useState<TurnUndo | null>(null)
+  const undoPreviewErrorId = useId()
+  const rewindHistoryErrorId = useId()
   const pendingUndo = useRef<TurnUndo | null>(null)
   const activeUndoRef = useRef<RewindState | null>(null)
   const isUndoPending = useCallback(() => Boolean(pendingUndo.current || activeUndoRef.current), [])
@@ -3736,7 +3738,7 @@ export function MessageList({
   } else if (turnUndo?.previewError !== undefined) {
     confirmBody = (
       <div className="space-y-2 text-sm leading-6">
-        <p role="alert" className="text-[var(--color-error)]">{turnUndo.previewError}</p>
+        <p id={undoPreviewErrorId} role="alert" className="text-[var(--color-error)]">{turnUndo.previewError}</p>
         <p>{t('chat.conversationRewindConfirmBody')}</p>
       </div>
     )
@@ -4019,6 +4021,7 @@ export function MessageList({
     },
     {
       label: t('chat.turnChangesUndoConversationOnly'),
+      describedBy: turnUndo?.previewError !== undefined ? undoPreviewErrorId : undefined,
       onClick: () => { void handleUndoCurrentTurn('conversation') },
       disabled: previewPending,
       variant: confirmCanRestoreCode ? 'secondary' : 'danger',
@@ -4784,10 +4787,11 @@ export function MessageList({
 
           {rewindRetry && resolvedSessionId && isRewindHostCurrent(rewindRetry.host) && (
             <div className="flex flex-wrap items-center justify-center gap-2 py-2 text-sm text-[var(--color-text-secondary)]">
-              <span role="alert">{t('chat.history.loadFailed')}</span>
+              <span id={rewindHistoryErrorId} role="alert">{t('chat.history.loadFailed')}</span>
               <Button
                 variant="secondary"
                 size="sm"
+                aria-describedby={rewindHistoryErrorId}
                 loading={sessionState?.historyStatus === 'loading'}
                 disabled={chatState !== 'idle' || !turnUndoReady(sessionState, phoneWorkspace, teamBusy || hasRunningBackgroundTasks)}
                 onClick={() => retryRewoundHistory(resolvedSessionId, rewindRetry)}

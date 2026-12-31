@@ -380,13 +380,20 @@ describe('Agent dispatch status', () => {
 describe('Memory tool summaries', () => {
   const originalLocale = useSettingsStore.getState().locale
   const originalSessions = useChatStore.getState().sessions
-  const memory: Call = { ...agent('read-memory'), toolName: 'Read', input: { file_path: '/repo/memory/project.md' } }
-  const pending: Call = { ...agent('next-memory'), toolName: 'Read', input: { file_path: '/repo/memory/tasks.md' } }
-  beforeEach(() => useSettingsStore.setState({ locale: 'en' }))
+  const originalProjects = useMemoryStore.getState().projects
+  const originalProjectCwd = useMemoryStore.getState().projectCwd
+  const memoryDir = '/data/projects/app/memory'
+  const memory: Call = { ...agent('read-memory'), toolName: 'Read', input: { file_path: `${memoryDir}/project.md` } }
+  const pending: Call = { ...agent('next-memory'), toolName: 'Read', input: { file_path: `${memoryDir}/tasks.md` } }
+  beforeEach(() => {
+    useSettingsStore.setState({ locale: 'en' })
+    useMemoryStore.setState({ projects: [{ id: 'app', label: 'App', memoryDir, exists: true, isCurrent: true, fileCount: 2 }] })
+  })
   afterEach(() => {
     act(() => {
       useSettingsStore.setState({ locale: originalLocale })
       useChatStore.setState({ sessions: originalSessions })
+      useMemoryStore.setState({ projects: originalProjects, projectCwd: originalProjectCwd })
     })
   })
 
@@ -400,7 +407,8 @@ describe('Memory tool summaries', () => {
     const failed = result(memory.id, 'File unavailable', true)
     const props = { sessionId: 'local', isStreaming: true, activityPresentation: 'sheet' as const }
     const { rerender } = render(group(calls, [failed], props))
-    const summary = screen.getByRole('button', { name: /2 memory reference/ })
+    const summary = screen.getByRole('button', { name: /Memory files.*Awaiting approval.*1 failed/ })
+    expect(summary).toHaveAttribute('title', 'Memory files')
     expect(summary).toHaveClass('w-fit', 'max-w-full', 'min-h-11')
     expect(summary).toHaveAccessibleName(/Awaiting approval.*1 failed/)
     expect(summary).not.toHaveTextContent('Running')
@@ -417,9 +425,12 @@ describe('Memory tool summaries', () => {
     expect(timeline?.querySelector('[data-tool-status="error"]')).toBeVisible()
 
     rerender(group(calls, [failed, result(pending.id, 'Tasks')], { ...props, isStreaming: false }))
+    expect(summary).toHaveAttribute('title', '1 memory reference(s)')
     expect(summary).not.toHaveTextContent(/Awaiting approval|Running/)
     expect(summary).toHaveTextContent('1 failed')
     expect(summary).toHaveTextContent('1ms')
+    rerender(group(calls, [result(memory.id, 'Preferences'), result(pending.id, 'Tasks')], { ...props, isStreaming: false }))
+    expect(screen.getByRole('button', { name: /2 memory reference/ })).toBe(summary)
   })
 
   it('restores memory details independently when an older page extends a mixed run', () => {
@@ -451,7 +462,7 @@ describe('Memory tool summaries', () => {
   })
 
   it('keeps a thought separate from the memory summary across sessions and remounts', () => {
-    const run = (sessionId: string) => group([memory], [], {
+    const run = (sessionId: string) => group([memory], [result(memory.id, 'Preferences')], {
       sessionId,
       steps: [
         { kind: 'thinking', message: { id: 'thought', type: 'thinking', content: 'Review preferences.', timestamp: 0 } },
@@ -519,7 +530,11 @@ describe('Memory tool summaries', () => {
   })
 
   it('keeps the confirmed preview through a read and failed retry, then replaces it on success', () => {
-    const file_path = 'C:\\Work\\.claude\\projects\\project\\memory\\team\\topic.md'
+    const directory = 'C:\\Work\\.claude\\projects\\project\\memory'
+    useMemoryStore.setState({ projects: [{
+      id: 'project', label: 'Project', memoryDir: directory, exists: true, isCurrent: true, fileCount: 1,
+    }] })
+    const file_path = `${directory}\\team\\topic.md`
     const write = { ...agent('save'), toolName: 'Write', input: { file_path } }
     const read = { ...agent('read'), toolName: 'Read', input: { file_path } }
     const retry = { ...agent('edit'), toolName: 'MultiEdit', input: { path: file_path.replaceAll('\\', '/').toLowerCase() } }
@@ -551,9 +566,89 @@ describe('Memory tool summaries', () => {
     expect(summary).toHaveAccessibleName(/Saved 1 memory item.*Done/)
   })
 
+  it('keeps failed reads in tool details without claiming a memory reference', () => {
+    render(group([memory], [result(memory.id, 'File unavailable', true)]))
+    const summary = screen.getByRole('button', { name: /1 failed/ })
+    expect(summary).toHaveAttribute('title', 'Memory files')
+    fireEvent.click(summary)
+    expect(screen.queryByText('File unavailable')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Tool details' }))
+    const row = document.querySelector('[data-tool-use-id="read-memory"]')!
+    expect(row).toHaveAttribute('data-tool-status', 'error')
+    fireEvent.click(row.querySelector('button[data-chat-disclosure]')!)
+    expect(row.querySelector('[data-tool-output-error]')).toHaveTextContent('File unavailable')
+  })
+
+  it('requires a matching nonempty call ID and a successful receipt to count a memory read', () => {
+    const { rerender } = render(group([{ ...memory, toolUseId: '' }], [result('', 'Unidentified')]))
+    const summary = screen.getByRole('button', { name: /memory/i })
+    expect(summary).toHaveAttribute('title', 'Memory files')
+    fireEvent.click(summary)
+    expect(screen.queryByText('Unidentified')).toBeNull()
+    rerender(group([memory]))
+    expect(summary).toHaveAttribute('title', 'Memory files')
+    rerender(group([memory], [[memory.toolUseId, result('other', 'Unrelated')[1]]]))
+    expect(summary).toHaveAttribute('title', 'Memory files')
+    expect(screen.queryByText('Unrelated')).toBeNull()
+    rerender(group([memory], [result(memory.id, 'Preferences')]))
+    expect(summary).toHaveAttribute('title', '1 memory reference(s)')
+    expect(screen.getByText('Preferences')).toBeVisible()
+  })
+
+  it('counts a confirmed read once through a failed retry and another failed file', () => {
+    const retry = { ...memory, id: 'retry', toolUseId: 'retry' }
+    render(group([memory, retry, pending], [
+      result(memory.id, 'Confirmed notes'), result(retry.id, 'Retry failed', true), result(pending.id, 'Not found', true),
+    ]))
+    const summary = screen.getByRole('button', { name: /2 failed/ })
+    expect(summary).toHaveAttribute('title', '1 memory reference(s)')
+    fireEvent.click(summary)
+    expect(screen.getByText('Confirmed notes')).toBeVisible()
+    expect(screen.getAllByText('project.md')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Tool details' }))
+    expect(document.querySelectorAll('[data-tool-status="error"]')).toHaveLength(2)
+    expect(document.querySelector('[data-tool-use-id="retry"]')).toHaveAttribute('data-tool-status', 'error')
+  })
+
+  it.each(['/work/memory/design.md', 'C:\\work\\memory\\design.md'])('keeps ordinary writes to %s out of memory summaries', file_path => {
+    const call = { ...agent('ordinary'), toolName: 'Write', input: { file_path } }
+    const view = render(group([call], [result(call.id, 'Saved document')]))
+    expect(view.queryByTestId('memory-tool-activity-card')).toBeNull()
+    expect(view.container.querySelector('[data-tool-status="done"]')).toBeVisible()
+    act(() => useMemoryStore.setState({ projects: [] }))
+    expect(view.queryByTestId('memory-tool-activity-card')).toBeNull()
+  })
+
+  it.each(['.claude', '.codex'])('checks %s project memory against the directories listed by the host', root => {
+    const projects = useMemoryStore.getState().projects
+    const directory = `/other/${root}/projects/demo/memory`
+    const call = { ...agent('other'), toolName: 'Write', input: { file_path: `${directory}/design.md` } }
+    useMemoryStore.setState({ projects: [], projectCwd: undefined })
+    const view = render(group([call], [result(call.id, 'Saved document')]))
+    expect(screen.getByRole('button', { name: /Saved 1 memory item/ })).toBeVisible()
+
+    act(() => useMemoryStore.setState({ projects, projectCwd: '/app' }))
+    expect(view.queryByTestId('memory-tool-activity-card')).toBeNull()
+    expect(view.container.querySelector('[data-tool-use-id="other"]')).toHaveAttribute('data-tool-status', 'done')
+
+    act(() => useMemoryStore.setState({ projects: [{
+      id: 'demo', label: 'Demo', memoryDir: directory, exists: true, isCurrent: true, fileCount: 1,
+    }] }))
+    expect(screen.getByRole('button', { name: /Saved 1 memory item/ })).toBeVisible()
+  })
+
+  it('distinguishes an empty directory list for the default workspace from an unknown list', () => {
+    useMemoryStore.setState({ projects: [], projectCwd: undefined })
+    render(group([memory], [result(memory.id, 'Preferences')]))
+    expect(screen.getByRole('button', { name: /1 memory reference/ })).toBeVisible()
+    act(() => useMemoryStore.setState({ projectCwd: null }))
+    expect(screen.queryByTestId('memory-tool-activity-card')).toBeNull()
+  })
+
   it('keeps ordinary documents and paths leaving a memory directory in the file timeline', () => {
     for (const file_path of [
       '/repo/docs/memory/design.md', 'docs/memory/architecture.md', 'C:\\src\\wiki\\memory\\allocation.md',
+      '/work/projects/app/memory/design.md', 'C:\\work\\projects\\app\\memory\\design.md',
       '/data/projects/app/memory/../unrelated.md', '/data/projects/app/docs/memory/topic.md',
       'repo/projects/app/memory/untrusted.md', '/data/projects/app/memory/topic.txt',
     ]) {
@@ -588,10 +683,15 @@ describe('Memory tool summaries', () => {
   })
 
   it('recognizes legacy filePath inputs and keeps distinct files sharing a basename', () => {
+    const projects = useMemoryStore.getState().projects
+    useMemoryStore.setState({ projects: [] })
     const paths = ['/repo/.codex/memory/topic.md', '/repo/.claude/memory/topic.md', '/data/projects/app/memory/team/topic.md']
     const calls = paths.map((filePath, i) => ({ ...agent(String(i)), toolName: 'Edit', input: { filePath } }))
     render(group(calls, calls.map(call => result(call.id, 'Updated'))))
     fireEvent.click(screen.getByRole('button', { name: /Saved 3 memory item/ }))
+    for (const path of paths) expect(screen.getByTitle(path)).toHaveTextContent('topic.md')
+    act(() => useMemoryStore.setState({ projects }))
+    expect(screen.getByRole('button', { name: /Saved 3 memory item/ })).toBeVisible()
     for (const path of paths) expect(screen.getByTitle(path)).toHaveTextContent('topic.md')
   })
 })

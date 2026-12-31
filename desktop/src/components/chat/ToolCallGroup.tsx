@@ -52,14 +52,14 @@ type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 type MemoryToolFile = {
   path: string
   label: string
-  saved: boolean
+  action?: 'saved' | 'referenced'
   lineHint?: string
   preview?: string
 }
 
 type MemoryToolActivity = {
-  hasWrite: boolean
-  files: MemoryToolFile[]
+  confirmed: MemoryToolFile[]
+  unconfirmed: MemoryToolFile[]
 }
 
 export { toolCallDurationMs } from './activityGroupModel'
@@ -176,7 +176,10 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   activityPresentation = 'inline',
 }: Props) {
   const resolvedSteps = useMemo(() => steps ?? toActivitySteps(toolCalls), [steps, toolCalls])
-  const projects = useMemoryStore(state => state.projects)
+  // An empty host response is authoritative. Only the initial state has no lookup context.
+  const projects = useMemoryStore(state =>
+    state.projects.length === 0 && state.projectCwd === undefined ? undefined : state.projects,
+  )
   const memory = groupMemorySteps(resolvedSteps, resultMap, projects)
   if (memory) {
     const { activity, calls, regularSteps } = memory
@@ -439,17 +442,18 @@ function MemoryToolActivityGroup({
   const awaitingToolUseIds = useAwaitingToolUseIds(sessionId, false)
   const settled = !hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
   const showsProgress = !settled && Boolean(isLive || isStreaming)
-  const count = activity.files.length
-  const saved = activity.files.filter(file => file.saved).length
+  const { confirmed, unconfirmed } = activity
+  const saved = confirmed.filter(file => file.action === 'saved').length
   const label = saved > 0
     ? t('chat.memorySavedFromToolsTitle', { count: saved })
-    : activity.hasWrite
-      ? `${t('settings.memory.files')} (${count})`
-      : t('chat.memoryReferencedTitle', { count })
-  const visibleFiles = activity.files.slice(0, 4)
+    : confirmed.length > 0
+      ? t('chat.memoryReferencedTitle', { count: confirmed.length })
+      : t('settings.memory.files')
+  // Keep attempted paths visible without displacing or counting confirmed files.
+  const visibleFiles = [...confirmed, ...unconfirmed].slice(0, 4)
   const openMemorySettings = memorySettingsLink()
   const FileRow = openMemorySettings ? 'button' : 'div'
-  const hiddenCount = Math.max(0, activity.files.length - visibleFiles.length)
+  const hiddenCount = Math.max(0, confirmed.length - visibleFiles.length)
 
   return (
     <div className="min-w-0">
@@ -494,7 +498,7 @@ function MemoryToolActivityGroup({
                       <span className="truncate text-[13px] font-medium text-[var(--color-text-primary)]">
                         {file.label}
                       </span>
-                      {file.saved && saved < count && (
+                      {file.action === 'saved' && saved < confirmed.length + unconfirmed.length && (
                         <span className="text-[12px] text-[var(--color-memory-accent)]">
                           {t('settings.memory.saved')}
                         </span>
@@ -1027,11 +1031,10 @@ function ToolCallTree({
 function groupMemorySteps(
   steps: ActivityStep[],
   resultMap: ToolResultMap,
-  projects: MemoryProject[],
+  projects: MemoryProject[] | undefined,
 ) {
   const filesByPath = new Map<string, MemoryToolFile>()
   const calls = new Set<ToolCall>()
-  let hasWrite = false
 
   for (const step of steps) {
     if (step.kind !== 'tool') continue
@@ -1044,11 +1047,10 @@ function groupMemorySteps(
     const key = normalizedMemoryPath(path)
     if (!isMemoryMarkdownPath(key, projects)) continue
     calls.add(toolCall)
-    hasWrite ||= write
 
     let file = filesByPath.get(key)
     if (!file) {
-      file = { path, label: memoryFileLabel(path), saved: false }
+      file = { path, label: memoryFileLabel(path) }
       filesByPath.set(key, file)
     }
 
@@ -1056,16 +1058,20 @@ function groupMemorySteps(
     // the preview, and a later read cannot replace a confirmed write.
     const result = toolResultForCall(toolCall, resultMap)
     if (!toolCall.toolUseId?.trim() || result?.isError !== false || result.toolUseId !== toolCall.toolUseId) continue
-    if (file.saved && !write) continue
+    if (file.action === 'saved' && !write) continue
     const preview = extractMemoryPreview(result.content)
-    file.saved = write
+    file.action = write ? 'saved' : 'referenced'
     file.lineHint = preview.lineHint
     file.preview = preview.text
   }
 
   if (filesByPath.size === 0) return null
+  const files = [...filesByPath.values()]
   return {
-    activity: { hasWrite, files: [...filesByPath.values()] },
+    activity: {
+      confirmed: files.filter(file => file.action),
+      unconfirmed: files.filter(file => !file.action),
+    },
     calls: [...calls],
     regularSteps: steps.filter(step => step.kind === 'thinking' || !calls.has(step.toolCall)),
   }
@@ -1087,11 +1093,12 @@ function normalizedMemoryPath(path: string): string {
   return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized
 }
 
-function isMemoryMarkdownPath(path: string, projects: MemoryProject[]): boolean {
+function isMemoryMarkdownPath(path: string, projects: MemoryProject[] | undefined): boolean {
   if (!path.endsWith('.md') || !isRootedLocalPath(path) || /(?:^|\/)\.\.?(?:\/|$)/.test(path)) return false
-  // History can load before Settings lists the managed and legacy directories.
-  if (/\/(?:projects\/[^/]+|\.codex|\.claude)\/memory\//.test(path)) return true
-  if (/^(?:[a-z]:)?\/[^/]+\/memory\//.test(path)) return true
+  // Legacy roots remain recognizable in history. Once the connection lists
+  // its managed directories, another project's matching suffix is insufficient.
+  if (/\/(?:\.codex|\.claude)\/memory\//.test(path)) return true
+  if (projects === undefined) return /\/projects\/[^/]+\/memory\//.test(path)
   return projects.some(project => {
     const root = normalizedMemoryPath(project.memoryDir).replace(/\/+$/, '')
     return root.length > 0 && path.startsWith(root + '/')

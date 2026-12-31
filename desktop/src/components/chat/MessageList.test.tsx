@@ -50,6 +50,7 @@ import {
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionCliRuntimeStore } from '../../stores/sessionCliRuntimeStore'
 import { useExpertiseStore } from '../../stores/expertiseStore'
+import { useMemoryStore } from '../../stores/memoryStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
@@ -1629,11 +1630,20 @@ describe('MessageList nested tool calls', () => {
     expect(screen.queryByText('unscoped report')).toBeNull()
   })
 
+  function setupMemoryProject() {
+    const { projects } = useMemoryStore.getState()
+    onTestFinished(() => useMemoryStore.setState({ projects }))
+    const memoryDir = '/data/projects/app/memory'
+    useMemoryStore.setState({ projects: [{ id: 'app', label: 'App', memoryDir, exists: true, isCurrent: true, fileCount: 2 }] })
+    return memoryDir
+  }
+
   it('reveals the memory row when a folded run splits two reads with the same id into different cards', async () => {
+    const memoryDir = setupMemoryProject()
     const toolUseId = 'Read:0'
     const messages: UIMessage[] = [
       { id: 'regular-block-0', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: '/repo/help.md' }, timestamp: 1 },
-      { id: 'memory-block-0', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: '/repo/memory/note.md' }, timestamp: 2 },
+      { id: 'memory-block-0', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: `${memoryDir}/note.md` }, timestamp: 2 },
       { id: 'note', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'memory', content: 'note preview', isError: false, timestamp: 3 },
       { id: 'help', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'regular', content: 'help preview', isError: false, timestamp: 4 },
     ]
@@ -3280,6 +3290,7 @@ describe('MessageList nested tool calls', () => {
   })
 
   it('promotes memory file reads into collapsible memory references', () => {
+    const memoryDir = setupMemoryProject()
     useChatStore.setState({
       sessions: {
         [ACTIVE_TAB]: makeSessionState({
@@ -3289,7 +3300,7 @@ describe('MessageList nested tool calls', () => {
               type: 'tool_use',
               toolName: 'Read',
               toolUseId: 'read-memory-1',
-              input: { file_path: '/Users/test/.claude/projects/example/memory/MEMORY.md' },
+              input: { file_path: `${memoryDir}/MEMORY.md` },
               timestamp: 1,
             },
             {
@@ -3305,8 +3316,16 @@ describe('MessageList nested tool calls', () => {
               type: 'tool_use',
               toolName: 'Read',
               toolUseId: 'read-memory-2',
-              input: { file_path: '/Users/test/.claude/projects/example/memory/workflow.md' },
+              input: { file_path: `${memoryDir}/workflow.md` },
               timestamp: 3,
+            },
+            {
+              id: 'result-read-memory-2',
+              type: 'tool_result',
+              toolUseId: 'read-memory-2',
+              content: 'Workflow notes',
+              isError: false,
+              timestamp: 4,
             },
           ],
         }),
@@ -3319,9 +3338,31 @@ describe('MessageList nested tool calls', () => {
     fireEvent.click(screen.getByText('2 memory reference(s)'))
     expect(screen.getByText('MEMORY.md')).toBeTruthy()
     expect(screen.getByText('workflow.md')).toBeTruthy()
+    expect(screen.getByText('Workflow notes')).toBeVisible()
+  })
+
+  it('keeps an ordinary document separate from a failed managed memory read', () => {
+    const memoryDir = setupMemoryProject()
+    const messages: UIMessage[] = [
+      { id: 'doc', type: 'tool_use', toolUseId: 'doc', toolName: 'Read', input: { file_path: '/repo/memory/note.md' }, timestamp: 1 },
+      { id: 'managed', type: 'tool_use', toolUseId: 'managed', toolName: 'Read', input: { file_path: `${memoryDir}/workflow.md` }, timestamp: 2 },
+      { id: 'doc-result', type: 'tool_result', toolUseId: 'doc', content: 'Project document', isError: false, timestamp: 3 },
+      { id: 'failed-result', type: 'tool_result', toolUseId: 'managed', content: 'File unavailable', isError: true, timestamp: 4 },
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    const { container } = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const card = screen.getByTestId('memory-tool-activity-card')
+    expect(card).not.toHaveTextContent(/memory reference/i)
+    fireEvent.click(within(card).getByRole('button', { name: /Memory files.*1 failed/ }))
+    expect(card).not.toHaveTextContent('note.md')
+    expect(container.querySelector('[data-tool-use-id="doc"]')).toHaveAttribute('data-tool-status', 'done')
+    fireEvent.click(within(card).getByRole('button', { name: 'Tool details' }))
+    expect(card.querySelector('[data-tool-use-id="managed"]')).toHaveAttribute('data-tool-status', 'error')
+    expect(card.querySelector('[data-tool-use-id="doc"]')).toBeNull()
   })
 
   it('keeps non-memory tools visible when a tool group also touches memory files', () => {
+    const memoryDir = setupMemoryProject()
     useChatStore.setState({
       sessions: {
         [ACTIVE_TAB]: makeSessionState({
@@ -3331,8 +3372,16 @@ describe('MessageList nested tool calls', () => {
               type: 'tool_use',
               toolName: 'Read',
               toolUseId: 'read-memory',
-              input: { file_path: '/Users/test/.claude/projects/example/memory/MEMORY.md' },
+              input: { file_path: `${memoryDir}/MEMORY.md` },
               timestamp: 1,
+            },
+            {
+              id: 'result-read-memory',
+              type: 'tool_result',
+              toolUseId: 'read-memory',
+              content: 'Project notes',
+              isError: false,
+              timestamp: 2,
             },
             {
               id: 'tool-bash',
@@ -3340,7 +3389,7 @@ describe('MessageList nested tool calls', () => {
               toolName: 'Bash',
               toolUseId: 'bash-1',
               input: { command: 'bun test' },
-              timestamp: 2,
+              timestamp: 3,
             },
             {
               id: 'result-bash',
@@ -3348,7 +3397,7 @@ describe('MessageList nested tool calls', () => {
               toolUseId: 'bash-1',
               content: 'ok',
               isError: false,
-              timestamp: 3,
+              timestamp: 4,
             },
           ],
         }),
@@ -12672,6 +12721,29 @@ describe('MessageList edit and resend', () => {
       expect.objectContaining({ mode: 'both', expectedRestoreRevision: 'new-preview' }))
   })
 
+  it('describes a failed rewind history refresh on its retry button until the reload succeeds', async () => {
+    const { sendMessage } = setup(oneTurn, [])
+    useChatStore.setState({ reloadHistory: useChatStore.getInitialState().reloadHistory })
+    const history = vi.spyOn(sessionsApi, 'getFullHistory')
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValue({ messages: [] })
+    await expect(useChatStore.getState().reloadHistory(ACTIVE_TAB, {
+      messages: oneTurn, rewoundMessageId: 'user-1', rewindConfirmed: true,
+    }, { requireApplied: true })).rejects.toThrow('Offline')
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const retry = screen.getByRole('button', { name: 'Try again' })
+    retry.focus()
+    expect(retry).toHaveFocus()
+    expect(retry).toHaveAccessibleDescription('Could not load messages.')
+    expect(retry).toHaveAttribute('aria-describedby', screen.getByRole('alert').id)
+    fireEvent.click(retry)
+    await waitFor(() => expect(retry).not.toBeInTheDocument())
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(history).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]?.rewindHistoryRetry).toBeUndefined()
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
   it.each(['failed', 'unrestorable', 'no revision', 'wrong target'])(
     'never offers file restoration after a %s undo preview',
     async scenario => {
@@ -12688,7 +12760,17 @@ describe('MessageList edit and resend', () => {
       fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
       const dialog = within(screen.getByRole('dialog'))
       await waitFor(() => expect(dialog.queryByRole('status')).toBeNull())
-      if (scenario === 'failed') expect(dialog.getByRole('alert')).toHaveTextContent('Check the backup and try again')
+      const conversation = dialog.getByRole('button', { name: 'Roll back conversation only' })
+      if (scenario === 'failed') {
+        expect(dialog.getByRole('alert')).toHaveTextContent('Check the backup and try again')
+        conversation.focus()
+        expect(conversation).toHaveFocus()
+        expect(conversation).toHaveAccessibleDescription('Check the backup and try again')
+        expect(conversation).toHaveAttribute('aria-describedby', dialog.getByRole('alert').id)
+        expect(dialog.getByRole('button', { name: 'Cancel' })).not.toHaveAccessibleDescription()
+      } else if (scenario === 'unrestorable' || scenario === 'no revision') {
+        expect(conversation).not.toHaveAttribute('aria-describedby')
+      }
       expect(dialog.queryByRole('button', { name: 'Undo current turn' })).toBeNull()
       expect(dialog.getByRole('button', { name: 'Roll back conversation only' })).toBeEnabled()
       expect(rewind).toHaveBeenCalledOnce()
@@ -12707,6 +12789,7 @@ describe('MessageList edit and resend', () => {
         expect(rewind).toHaveBeenCalledTimes(2)
         expect(reloadHistory).not.toHaveBeenCalled()
       } else {
+        expect(screen.queryByRole('alert')).toBeNull()
         expect(rewind).toHaveBeenCalledTimes(3)
         expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, {
           ...firstSelector, mode: 'conversation', previewToken: 'rechecked',
