@@ -1,4 +1,5 @@
-import { ApiError, type ApiClient } from '../core/client'
+import { ApiClient, ApiError } from '../core/client'
+import { phoneId } from '../core/localRuntime'
 import type { Storage } from './storage'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 
@@ -33,6 +34,16 @@ export type PushRegistrationResult = {
   id?: string
 }
 export type PushRegistrationProofs = { version: 1; tokens: string[] }
+export type RetirePreviousChannel = (signal: AbortSignal) => Promise<void>
+type LanNotification = Pick<PushRegistrationInput, 'platform' | 'provider' | 'token'> & {
+  client: PushClient
+  id: string
+}
+
+function sameConnection(left: PushClient, right: PushClient) {
+  return left === right ||
+    (left instanceof ApiClient && right instanceof ApiClient && left.sameConnection(right))
+}
 
 /**
  * 登记时附带的投递方式。Android 只声明渠道已拆分（调用方必须先创建好渠道才传
@@ -84,6 +95,8 @@ const REMOVE_REVOKE_BUDGET_MS = 3000
  * before PUT, so a restart, timeout or lost response cannot lose the revoke proof. */
 export class PushRegistrationCoordinator {
   private queues = new Map<string, Promise<unknown>>()
+  // A stored token alone may belong to a Live Activity or a PUT with a lost reply.
+  private lanNotifications = new Map<string, LanNotification[]>()
   private blocked = new Set<string>()
   private removals = new Map<string, Promise<unknown>>()
   private localCleanup = new Map<string, Set<() => Promise<void>>>()
@@ -100,7 +113,8 @@ export class PushRegistrationCoordinator {
   register(
     client: PushClient,
     input: PushRegistrationInput,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    deferRetirement?: (retire: RetirePreviousChannel) => void
   ): Promise<PushRegistrationResult> {
     const hostId = client.host.id
     if (hostId !== input.hostId)
@@ -155,18 +169,58 @@ export class PushRegistrationCoordinator {
         // 旧版电脑严格校验登记字段，遇到 delivery 会整体回 400：去掉后重试一次。
         if (!(input.delivery && error instanceof ApiError && error.status === 400))
           throw error
+        check()
         const { delivery: _delivery, ...legacy } = input
         result = await put(legacy)
       }
-      if (result.registered && !result.id)
+      if (result.registered && (typeof result.id !== 'string' || !result.id.trim()))
         throw new ApiError('服务器未返回通知登记编号', 0, 'INVALID_RESPONSE')
       if (signal?.aborted || this.blocked.has(hostId)) {
         if (result.registered && result.id)
           await this.deleteOne(client, result.id, input.token)
         throw cancelled()
       }
+      if (result.registered === true && result.status === 'registered' && result.id && input.kind !== 'liveActivity') {
+        const retire = this.confirmChannel(client, input, result.id, previous.tokens, check)
+        // A phone that still needs to start or stop duty confirms the local handoff first.
+        if (retire && deferRetirement) {
+          deferRetirement(attempt => this.serial(hostId, () => retire(attempt)))
+        } else if (retire) await retire()
+      }
       return result
     })
+  }
+
+  private confirmChannel(
+    client: PushClient,
+    input: PushRegistrationInput,
+    id: string,
+    proofs: string[],
+    check: () => void
+  ) {
+    const { hostId, platform, provider, token } = input
+    if (client.host.auth !== 'lan' || client.host.page || hostId === phoneId) {
+      this.lanNotifications.delete(hostId)
+      return
+    }
+    const prior = (this.lanNotifications.get(hostId) ?? []).filter(item =>
+      sameConnection(item.client, client) && proofs.includes(item.token) &&
+      item.id !== id && item.token !== token)
+    const current = { client, id, platform, provider, token }
+    const records = [...prior, current]
+    this.lanNotifications.set(hostId, records)
+    const previous = prior.filter(item => item.platform === platform && item.provider !== provider)
+    if (!previous.length) return
+
+    return async (signal?: AbortSignal) => {
+      for (const item of previous) {
+        check()
+        // Each confirmed PUT replaces the array, even if a switch back reuses the same ID.
+        if (signal?.aborted || this.lanNotifications.get(hostId) !== records || !records.includes(current))
+          throw cancelled()
+        if (records.includes(item)) await this.deleteOne(client, item.id, item.token)
+      }
+    }
   }
 
   unregister(client: PushClient, id: string, token: string) {
@@ -177,6 +231,7 @@ export class PushRegistrationCoordinator {
   clearRegistrations(client: PushClient) {
     return this.serial(client.host.id, async () => {
       await this.revokeAll(client)
+      this.lanNotifications.delete(client.host.id)
       await this.secrets.removeItem(pushProofKey(client.host.id))
       await this.secrets.removeItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(client.host.id))
     })
@@ -227,7 +282,9 @@ export class PushRegistrationCoordinator {
         if (stopDuty?.() === false) throw new Error('无法停止这台电脑的后台连接，请重试。')
         try {
           await this.secrets.removeItem(proofKey)
-          return await removeLocal()
+          const removed = await removeLocal()
+          this.lanNotifications.delete(hostId)
+          return removed
         } catch (error) {
           // HostRepository retains the pairing on failure. Keep its exact proof for the next attempt.
           if (savedProof !== null) await this.secrets.setItem(proofKey, savedProof)
@@ -299,6 +356,11 @@ export class PushRegistrationCoordinator {
     } catch (error) {
       if (!(error instanceof ApiError && error.status === 404)) throw error
     }
+    const records = this.lanNotifications.get(client.host.id)
+    if (!records) return
+    const index = records.findIndex(item =>
+      item.id === id && item.token === token && sameConnection(item.client, client))
+    if (index >= 0) records.splice(index, 1)
   }
   private serial<T>(hostId: string, task: () => Promise<T>): Promise<T> {
     const result = (this.queues.get(hostId) ?? Promise.resolve()).then(task)

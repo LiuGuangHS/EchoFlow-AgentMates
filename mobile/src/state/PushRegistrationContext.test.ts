@@ -448,6 +448,68 @@ test('Android duty failure retries only the local binding after an accepted regi
   `)
 })
 
+test('a contradictory registration receipt cannot stop the current duty channel', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: true }, providers: { desktop: true } })
+    await render()
+    assert.equal(status().provider, 'desktop')
+    hostImpl = async () => ({ platforms: { android: true } })
+    registerImpl = async () => ({ registered: true, status: 'notConfigured', id: 'conflict' })
+    retry()
+    await flush()
+    assert.equal(status().status, 'error')
+    assert.equal(duty.length, 1)
+    assert.equal(revoked, 0)
+  `)
+})
+
+test('a LAN switch waits for Android duty, then retries only the old channel revoke', () => {
+  runCase(`
+    const { PushRegistrationCoordinator } = await import(${JSON.stringify(import.meta.resolve('./pushRegistrations'))})
+    const { pushRegistrations } = await import(${JSON.stringify(import.meta.resolve('./AppContext'))})
+    const values = new Map()
+    const coordinator = new PushRegistrationCoordinator({
+      getItem: async key => values.get(key) ?? null,
+      setItem: async (key, value) => { values.set(key, value) },
+      removeItem: async key => { values.delete(key) },
+    })
+    pushRegistrations.register = coordinator.register.bind(coordinator)
+    const requests = []
+    const pullToken = 'p'.repeat(43)
+    client.request = async (path, { method, body }) => {
+      if (method === 'PUT') {
+        const id = body.provider ?? 'direct'
+        requests.push('put-' + id)
+        return { registered: true, status: 'registered', id }
+      }
+      assert.equal(path, '/api/sessions/mobile-push/direct')
+      assert.deepEqual(body, { token: 'fixture-token' })
+      requests.push('delete-direct')
+      if (requests.length === 3) throw new ApiError('lost response', 0, 'TIMEOUT')
+      throw new ApiError('already removed', 404)
+    }
+    await render()
+    hostImpl = async () => ({ platforms: { android: true }, providers: { desktop: true } })
+    tokenImpl = async () => pullToken
+    startRefused = true
+    retry()
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-desktop'])
+    assert.equal(status().issue, 'deviceUnavailable')
+    startRefused = false
+    await advance(2000)
+    assert.equal(duty.at(-1)[1].token, pullToken)
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct'])
+    assert.equal(status().issue, 'network')
+    const installed = duty.length
+    await advance(5000)
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct', 'delete-direct'])
+    assert.equal(duty.length, installed)
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.equal(timers.size, 0)
+  `)
+})
+
 test('Android retries a refused duty start without repeating an accepted PUT', () => {
   runCase(`
     hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })

@@ -16,7 +16,7 @@ import type { DutyHost } from './backgroundDuty'
 import { usePreferences } from './PreferencesContext'
 import { subscribePermissionDecided } from './notifyPromptGate'
 import { ensureNotificationChannel } from './notificationChannel'
-import { buildDelivery } from './pushRegistrations'
+import { buildDelivery, type RetirePreviousChannel } from './pushRegistrations'
 import { choosePushProvider, relayFailure, type HostPushStatus } from './pushProvider'
 import { ApiError } from '../core/client'
 import { connectionHeaders } from '../core/connection'
@@ -30,6 +30,12 @@ import {
 export type { PushStatus, PushIssue, PushInfo } from './pushRegistrationRecovery'
 
 type RetryRegistry = Map<string, () => void>
+type LocalHandoff = {
+  info: PushInfo
+  host?: DutyHost
+  retire?: RetirePreviousChannel
+  installed?: boolean
+}
 const Context = createContext<Record<string, PushInfo>>({})
 const RetryContext = createContext<RetryRegistry>(new Map())
 function RegisterHost({
@@ -58,27 +64,40 @@ function RegisterHost({
       return
     }
     let observedToken: string | undefined
-    // The computer already accepted this registration. Retry just the local
-    // handoff within this connection and preferences lifetime.
-    let pendingDuty: { info: PushInfo; host?: DutyHost } | undefined
-    const syncDuty = (info: PushInfo, host?: DutyHost): { info: PushInfo; retry?: boolean } => {
-      const issue = backgroundDuty.update(id, host)
-      pendingDuty = issue ? { info, host } : undefined
-      if (!issue) return { info }
-      const status = info.status === 'permissionRequired' ? 'permissionRequired' : 'error'
-      return { info: { status, provider: info.provider, issue }, retry: true }
-    }
+    // Retry only the unfinished handoff for this connection and preferences lifetime.
+    let pendingDuty: LocalHandoff | undefined
     const recovery = new PushRegistrationRecovery(async (signal, nativeToken) => {
       let stage: PushStage = 'permission'
       const check = () => {
         if (signal.aborted || pushRegistrations.isBlocked(id)) throw new ApiError('通知登记已取消', 0, 'ABORTED')
       }
+      const syncDuty = async (next: LocalHandoff): Promise<{ info: PushInfo; retry?: boolean }> => {
+        const { info, host, retire } = next
+        const issue = next.installed ? undefined : backgroundDuty.update(id, host)
+        pendingDuty = issue ? next : undefined
+        if (issue) {
+          const status = info.status === 'permissionRequired' ? 'permissionRequired' : 'error'
+          return { info: { status, provider: info.provider, issue }, retry: true }
+        }
+        if (retire) {
+          try {
+            await retire(signal)
+          } catch (error) {
+            // The new channel is live. Retry only the outstanding single-registration DELETE.
+            const failure = pushRegistrationFailure(error, 'registration')
+            if (failure.retry) pendingDuty = { ...next, installed: true }
+            return { info: { ...info, issue: failure.info.issue, error: failure.info.error }, retry: failure.retry }
+          }
+        }
+        return { info }
+      }
       try {
         const permission = await Notifications.getPermissionsAsync()
         check()
         if (!permission.granted) {
-          if (pendingDuty?.info.status === 'permissionRequired') return syncDuty(pendingDuty.info)
-          const stopped = syncDuty({ status: 'permissionRequired' })
+          if (pendingDuty?.info.status === 'permissionRequired') return syncDuty(pendingDuty)
+          const stopped = await syncDuty({ info: { status: 'permissionRequired' } })
+          check()
           // Revocation proofs remain durable if the computer is offline. A cleanup
           // failure must not hide the already-known system permission state.
           try {
@@ -92,7 +111,7 @@ function RegisterHost({
         // A direct token rotation supersedes the previous accepted registration.
         if (pendingDuty?.info.status === 'permissionRequired' || (nativeToken && pendingDuty?.info.provider === 'direct'))
           pendingDuty = undefined
-        if (pendingDuty) return syncDuty(pendingDuty.info, pendingDuty.host)
+        if (pendingDuty) return syncDuty(pendingDuty)
         // The computer decides which channel can reach this phone, and so which token to fetch.
         stage = 'host'
         const configured = await client.get<HostPushStatus>('/api/sessions/mobile-push', { signal })
@@ -101,7 +120,7 @@ function RegisterHost({
         if (typeof configured?.platforms?.[platform] !== 'boolean')
           throw new ApiError('电脑返回的推送状态无效', 0, 'INVALID_RESPONSE')
         const provider = choosePushProvider(platform, configured)
-        if (!provider) return syncDuty({ status: 'notConfigured' })
+        if (!provider) return syncDuty({ info: { status: 'notConfigured' } })
         stage = 'device'
         // A rotated native token only replaces a direct registration; relays derive their own.
         const token = provider === 'direct' && nativeToken ? nativeToken : await pushTokens.token(provider, id)
@@ -115,6 +134,7 @@ function RegisterHost({
           channelsReady = await ensureNotificationChannel().then(() => true, () => false)
         check()
         stage = 'registration'
+        let retire: RetirePreviousChannel | undefined
         const result = await pushRegistrations.register(
           client,
           {
@@ -132,28 +152,27 @@ function RegisterHost({
               liveActivityShowCommand: preferences.liveActivityShowCommand,
             }),
           },
-          signal
+          signal,
+          cleanup => { retire = cleanup }
         )
         check()
-        if (result.registered && result.id) {
+        if (result.registered === true && result.status === 'registered' && result.id) {
           // Nothing to wait for when every reminder is off; don't hold a connection for it.
-          if (provider === 'desktop' && (decisions || completed || errors)) {
-            return syncDuty({ status: 'registered', provider }, {
-              hostId: id,
-              hostName: client.host.name || '电脑',
-              origin: client.host.url,
-              headers: connectionHeaders(client.host, credential ?? ''),
-              token,
-            })
-          }
-          // Registered is not reachable: say so when the computer's sends through Expo fail.
+          const host = provider === 'desktop' && (decisions || completed || errors) ? {
+            hostId: id,
+            hostName: client.host.name || '电脑',
+            origin: client.host.url,
+            headers: connectionHeaders(client.host, credential ?? ''),
+            token,
+          } : undefined
           const failure = relayFailure(provider, configured)
-          return syncDuty(failure
+          const info: PushInfo = failure
             ? { status: 'registered', provider, issue: 'relayFailing', error: failure }
-            : { status: 'registered', provider })
+            : { status: 'registered', provider }
+          return syncDuty({ info, host, retire })
         }
-        if (!result.registered && result.status === 'notConfigured') {
-          return syncDuty({ status: 'notConfigured' })
+        if (result.registered === false && result.status === 'notConfigured') {
+          return syncDuty({ info: { status: 'notConfigured' } })
         }
         throw new ApiError('电脑返回的通知登记结果无效', 0, 'INVALID_RESPONSE')
       } catch (error) {

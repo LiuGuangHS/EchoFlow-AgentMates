@@ -7,6 +7,7 @@ import {
   PushRegistrationCoordinator,
   pushProofKey,
   type PushRegistrationInput,
+  type RetirePreviousChannel,
 } from './pushRegistrations'
 
 function memory(): Storage & { values: Map<string, string> } {
@@ -103,11 +104,136 @@ function server() {
     records,
     log,
     client,
+    fetch,
     before: (value?: typeof before) => {
       before = value
     },
   }
 }
+
+const expo = input('a', { provider: 'expo', token: 'ExpoPushToken[fixture-phone]' })
+const directAndroid = input('a', { platform: 'android', token: 'f'.repeat(60) })
+const desktop = input('a', { platform: 'android', provider: 'desktop', token: 'p'.repeat(43) })
+
+test('a LAN channel switch retires only this phone’s previous notification after the new PUT', async () => {
+  const api = server()
+  const client = api.client('a')
+  const phone = new PushRegistrationCoordinator(memory())
+  const other = new PushRegistrationCoordinator(memory())
+  const sibling = await other.register(client, input('a', { token: 'c'.repeat(64) }))
+  const first = await phone.register(client, expo)
+  const activity = await phone.register(client, input('a', {
+    kind: 'liveActivity', token: 'b'.repeat(64), deviceToken: token,
+    sessionId: 's', activityId: 'activity', name: 'AgentMatesTaskActivity',
+  }))
+  expect(api.records.has(first.id!)).toBe(true)
+  const direct = await phone.register(client, input('a'))
+  expect([...api.records.keys()]).toEqual([sibling.id!, activity.id!, direct.id!])
+  expect(api.log.at(-1)).toBe('DELETE:single:/api/sessions/mobile-push/' + encodeURIComponent(first.id!))
+
+  await phone.register(client, expo)
+  expect([...api.records.keys()]).toEqual([sibling.id!, activity.id!, first.id!])
+  expect(api.log.at(-1)).toBe('DELETE:single:/api/sessions/mobile-push/' + direct.id)
+})
+
+test('a rebuilt LAN client retires confirmed FCM registrations once, including an expired one', async () => {
+  const api = server()
+  const host = api.client('a').host
+  const reconnect = () => new ApiClient(host, 'fake-a', { fetch: api.fetch })
+  const phone = new PushRegistrationCoordinator(memory())
+  const expired = await phone.register(reconnect(), directAndroid)
+  const rotated = await phone.register(reconnect(), { ...directAndroid, token: 'r'.repeat(60) })
+  expect(api.log).toHaveLength(2)
+  api.records.delete(expired.id!)
+  const pull = await phone.register(reconnect(), desktop)
+  await phone.register(reconnect(), desktop)
+  expect([...api.records.keys()]).toEqual([pull.id!])
+  expect(api.log.filter(line => line.startsWith('DELETE'))).toEqual([
+    'DELETE:single:/api/sessions/mobile-push/' + expired.id,
+    'DELETE:single:/api/sessions/mobile-push/' + rotated.id,
+  ])
+})
+
+test('explicitly revoked notification receipts cannot be reused on a later channel switch', async () => {
+  const api = server()
+  const client = api.client('a')
+  const phone = new PushRegistrationCoordinator(memory())
+  const first = await phone.register(client, expo)
+  await phone.unregister(client, first.id!, expo.token)
+  await phone.register(client, input('a'))
+  expect(api.log.map(line => line.split(':')[0])).toEqual(['PUT', 'DELETE', 'PUT'])
+})
+
+test('a deferred revoke cannot outlive cancellation, reversal, permission loss or a replacement connection', async () => {
+  for (const change of ['cancel', 'reverse', 'clear', 'rebind', 'remote', 'remove']) {
+    const api = server()
+    const client = api.client('a')
+    const phone = new PushRegistrationCoordinator(memory())
+    const owner = new AbortController()
+    let retire!: RetirePreviousChannel
+    await phone.register(client, directAndroid)
+    await phone.register(client, desktop, owner.signal, cleanup => { retire = cleanup })
+    if (change === 'cancel') owner.abort()
+    if (change === 'reverse') await phone.register(client, directAndroid)
+    if (change === 'clear') await phone.clearRegistrations(client)
+    if (change === 'rebind') await phone.register(api.client('a'), directAndroid)
+    if (change === 'remote') {
+      const host = { ...client.host, auth: 'remote' as const, url: 'https://example.test' }
+      await phone.register(new ApiClient(host, 'fake-remote', { fetch: api.fetch }), directAndroid)
+    }
+    if (change === 'remove') await phone.removeHost('a', client, async () => {})
+    const before = [...api.log]
+    await expect(retire(new AbortController().signal)).rejects.toMatchObject({ code: 'ABORTED' })
+    expect(api.log).toEqual(before)
+  }
+})
+
+test('a LAN switch requires both a matching connection and this phone’s confirmed registration', async () => {
+  for (const change of ['record', 'credential', 'proof', 'restart', 'host', 'platform']) {
+    const api = server()
+    const store = memory()
+    const phone = new PushRegistrationCoordinator(store)
+    const host = api.client('a').host
+    const client = new ApiClient(host, 'fake-a', { fetch: api.fetch })
+    const old = await phone.register(client, expo)
+    if (change === 'proof') store.values.delete(pushProofKey('a'))
+    const nextHost = change === 'host' ? api.client('b').host : change === 'record' ? { ...host } : host
+    const next = new ApiClient(nextHost, change === 'credential' ? 'new-secret' : 'fake-a', { fetch: api.fetch })
+    const active = change === 'restart' ? new PushRegistrationCoordinator(store) : phone
+    await active.register(next, change === 'platform' ? directAndroid : input(nextHost.id))
+    expect(api.records.has(old.id!)).toBe(true)
+    expect(api.log).toHaveLength(2)
+  }
+})
+
+test('a cancelled or unconfirmed switch preserves the old channel until a successful retry', async () => {
+  const api = server()
+  const phone = new PushRegistrationCoordinator(memory())
+  const client = api.client('a')
+  const first = await phone.register(client, directAndroid)
+  const owner = new AbortController()
+  let puts = 0
+  api.before(async method => {
+    if (method === 'PUT' && ++puts === 1) {
+      owner.abort()
+      throw new ApiError('old host', 400)
+    }
+  })
+  const next = { ...desktop, delivery: { channels: 'split' as const } }
+  await expect(phone.register(client, next, owner.signal)).rejects.toMatchObject({ code: 'ABORTED' })
+  expect(puts).toBe(1)
+  api.before(async method => {
+    if (method === 'PUT') throw new ApiError('unknown outcome', 0, 'TIMEOUT')
+  })
+  await expect(phone.register(client, desktop)).rejects.toMatchObject({ code: 'TIMEOUT' })
+  expect([...api.records.keys()]).toEqual([first.id!])
+  api.before(async (method, value) => {
+    if (method === 'PUT' && value.delivery) throw new ApiError('old host', 400)
+  })
+  const confirmed = await phone.register(client, next)
+  expect([...api.records.keys()]).toEqual([confirmed.id!])
+  expect(api.log.map(line => line.split(':')[0])).toEqual(['PUT', 'PUT', 'DELETE'])
+})
 
 test('unversioned and v0 proofs migrate, strip unknown fields, and deduplicate only within a host', () => {
   for (const version of [undefined, 0])
