@@ -49,7 +49,7 @@ afterAll(async () => {
 })
 
 async function receiveResponse(
-  deltas: Record<string, unknown>[],
+  deltas: (Record<string, unknown> | undefined)[],
   tool = false,
   receipt?: { url: string; header?: string },
 ) {
@@ -91,7 +91,7 @@ async function receiveResponse(
       getToolPermissionContext: async () => getEmptyToolPermissionContext() },
   })) {
     if (message.type === 'stream_event' && message.event.type === 'message_delta'
-      && message.event.delta.stop_reason != null) seenStopReason = true
+      && message.event.delta?.stop_reason != null) seenStopReason = true
     if (message.type === 'assistant') {
       if (message.message.content.some(block => block.type === 'tool_use')) expect(seenStopReason).toBe(true)
       assistants.push(message)
@@ -115,10 +115,11 @@ test('an unqualified reported cost follows the response endpoint or local proxy 
 })
 
 for (const reason of ['end_turn', 'tool_use', 'max_tokens', 'model_context_window_exceeded', 'refusal'] as const) {
-  for (const tail of [{ stop_reason: null, stop_sequence: null }, {}]) {
+  for (const tail of [{ stop_reason: null, stop_sequence: null }, {}, undefined]) {
     test(`preserves ${reason} through usage-only tail ${JSON.stringify(tail)}`, async () => {
       const messages = await receiveResponse([{ stop_reason: reason, stop_sequence: null }, tail], reason === 'tool_use')
-      const response = messages.find(message => !message.isApiErrorMessage)!
+      const response = messages.find(message => !message.isApiErrorMessage)
+      if (!response) throw new Error('Expected an assistant response before the usage tail')
       expect(response.message.stop_reason).toBe(reason)
       expect(response.message.usage).toMatchObject({ input_tokens: 7, output_tokens: 9 })
       if (reason === 'max_tokens' || reason === 'model_context_window_exceeded') {
@@ -155,12 +156,12 @@ for (const reason of ['end_turn', 'tool_use'] as const) {
     const messages = await receiveResponse([{ stop_reason: reason, stop_sequence: null }], reason === 'tool_use')
     expect(messages).toHaveLength(1)
     expect(messages[0]?.message.stop_reason).toBe(reason)
-    expect(messages[0]?.message.usage.output_tokens).toBe(2)
+    expect(messages[0]?.message.usage?.output_tokens).toBe(2)
   })
 }
 test('usage-only delta before the terminal reason remains supported', async () => {
   const messages = await receiveResponse([{}, { stop_reason: 'end_turn', stop_sequence: null }])
   expect(messages).toHaveLength(1)
   expect(messages[0]?.message.stop_reason).toBe('end_turn')
-  expect(messages[0]?.message.usage.output_tokens).toBe(9)
+  expect(messages[0]?.message.usage?.output_tokens).toBe(9)
 })

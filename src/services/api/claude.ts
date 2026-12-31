@@ -2958,6 +2958,10 @@ async function* queryModel(
             break;
           }
           case "message_delta": {
+            // Some relays omit the entire delta on a usage-only frame.
+            if (part.delta == null && (!part.usage || typeof part.usage !== "object" || Array.isArray(part.usage))) {
+              throw new TypeError("message_delta missing delta and usage");
+            }
             part.usage = withUsageCurrency(part.usage, costCurrency)
             usage = updateUsage(usage, part.usage);
             hasStreamingUsage = true;
@@ -2990,19 +2994,19 @@ async function* queryModel(
             // captures the final values.
             // Some providers append usage-only deltas with null/omitted stop
             // fields. They must not erase the terminal state already received.
-            const hasStopReason = part.delta.stop_reason != null;
-            const isNewStopReason = hasStopReason && !handledStopReasons.has(part.delta.stop_reason);
-            if (hasStopReason) {
-              stopReason = part.delta.stop_reason;
+            const deltaReason = part.delta?.stop_reason;
+            const isNewStopReason = deltaReason != null && !handledStopReasons.has(deltaReason);
+            if (deltaReason != null) {
+              stopReason = deltaReason;
               stopReasonIsTerminal = true;
-              handledStopReasons.add(stopReason);
+              handledStopReasons.add(deltaReason);
             }
 
             const lastMsg = newMessages.at(-1);
             if (lastMsg) {
               lastMsg.message.usage = usage;
               lastMsg.message.stop_reason = stopReason;
-              if (hasStopReason) {
+              if (deltaReason != null) {
                 lastMsg.message.stop_sequence = part.delta.stop_sequence ?? null;
               }
             }
@@ -3012,7 +3016,7 @@ async function* queryModel(
             // terminal message and can continue from the partial response.
             const outputLimitCommit = commitOutputLimitResponse(
               assistantCommitBuffer,
-              isNewStopReason ? stopReason : null,
+              isNewStopReason ? deltaReason : null,
             );
             if (outputLimitCommit) {
               for (const committedMessage of outputLimitCommit.messages) {
@@ -3021,7 +3025,7 @@ async function* queryModel(
             }
 
             const refusalMessage = getErrorMessageIfRefusal(
-              isNewStopReason ? part.delta.stop_reason : null,
+              isNewStopReason ? deltaReason : null,
               options.model,
             );
             if (refusalMessage) {
@@ -3062,7 +3066,7 @@ async function* queryModel(
         yield {
           type: "stream_event",
           event: part,
-          ...(receivedFirstContentDelta ? { ttftMs } : undefined),
+          ...(receivedFirstContentDelta && ttftMs !== null ? { ttftMs } : undefined),
           // message_stop is the last event of the stream, so `now` closes the decode span.
           // Absent when the span never opened (see StreamDecodeSpan).
           ...(part.type === "message_stop"
@@ -3757,7 +3761,7 @@ async function* queryModel(
       const fallbackUsage = normalizeUsage(fallbackMessage.message.usage);
       fallbackMessage.message.usage = fallbackUsage;
       usage = fallbackUsage;
-      stopReason = fallbackMessage.message.stop_reason;
+      stopReason = fallbackMessage.message.stop_reason ?? null;
       const fallbackCost = calculateUSDCost(resolvedModel, fallbackUsage);
       costUSD += addToTotalSessionCost(
         fallbackCost,

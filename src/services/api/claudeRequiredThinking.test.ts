@@ -15,7 +15,7 @@ import { queryModelWithStreaming, queryWithModel } from './claude.js'
 import { createUserMessage } from '../../utils/messages.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
-import type { Message } from '../../types/message.js'
+import type { AssistantMessage, Message } from '../../types/message.js'
 
 const CUSTOM_ANTHROPIC_OFFLINE_FIXTURE = {
   id: 'custom', name: 'Custom namespaced Anthropic fixture',
@@ -438,7 +438,7 @@ async function captureQueryRequest({
       const history: Message[] = []
       for (const [index, systemPrompt] of [[], ...(continuationSystemPrompts ?? [])].entries()) {
         history.push(createUserMessage({ content: index === 0 ? 'Reply exactly OK' : 'Continue' }))
-        const assistants = []
+        const assistants: AssistantMessage[] = []
         for await (const message of queryModelWithStreaming({
           messages: history,
           systemPrompt: asSystemPrompt(systemPrompt),

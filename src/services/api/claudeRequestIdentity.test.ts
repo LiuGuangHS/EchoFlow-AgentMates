@@ -145,6 +145,11 @@ afterAll(async () => {
 
 type RequestOptions = Parameters<typeof queryModelWithStreaming>[0]['options']
 
+function expectSessionHeader(request: (typeof requests)[number]) {
+  if (!request.session) throw new Error('Missing session ID in request metadata')
+  expect(request.header).toBe(request.session)
+}
+
 async function conversation(
   requestModel: string,
   agentId?: string,
@@ -243,7 +248,7 @@ test('client identity is fixed before fallback and preserves user content, autho
   for (const entry of requests) {
     expect(entry.fixtureAuth).toBe(true)
     expect(entry.protection).toBe('true')
-    expect(entry.header).toBe(entry.session)
+    expectSessionHeader(entry)
     expect(entry.system.some(text => text.startsWith('x-anthropic-billing-header'))).toBe(true)
   }
   expect(requests[2]?.system).toContain('Explain')
@@ -538,7 +543,7 @@ test('one local session keeps stable model threads and isolates concurrent agent
   expect(requests[0]?.session).toBe(requests[2]?.session)
   expect(requests.slice(3, 5).map(request => request.session)).toContain(requests[5]?.session)
   for (const request of requests) {
-    expect(request.header).toBe(request.session)
+    expectSessionHeader(request)
     expect(request.device).toBe(local.device_id)
     expect(request.account).toBe('')
   }
@@ -556,7 +561,7 @@ test('auxiliary retries reuse their own identity and counters stay separate', as
   expect(requests).toHaveLength(6)
   expect(requests[0]?.header).toBe(requests[1]?.header)
   expect(new Set(requests.map(request => request.header)).size).toBe(5)
-  for (const request of requests.slice(0, 5)) expect(request.session).toBe(request.header)
+  for (const request of requests.slice(0, 5)) expectSessionHeader(request)
   expect(requests[5]?.session).toBeUndefined()
   expect(requests.map(request => request.header)).not.toContain(getSessionId())
 })
@@ -573,7 +578,7 @@ test('stream restart and non-streaming fallback each retain the original request
     expect(requests[0]?.header).toBe(requests[1]?.header)
     expect(requests[2]?.header).toBe(requests[3]?.header)
     expect(requests[0]?.header).not.toBe(requests[2]?.header)
-    for (const request of requests) expect(request.session).toBe(request.header)
+    for (const request of requests) expectSessionHeader(request)
   } finally {
     if (originalFallback === undefined) delete process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK
     else process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = originalFallback

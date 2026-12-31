@@ -135,11 +135,12 @@ test('real CLI honors environment and SDK 1M opt-ins without a model suffix', as
 }, 80_000)
 
 test('real CLI does not force 1M onto models without opt-in or with context disabled', async () => {
-  for (const options of [
+  const cases: Parameters<typeof runRelay>[0][] = [
     { model: 'claude-opus-5' },
     { env: { CLAUDE_CODE_DISABLE_1M_CONTEXT: '1' } },
     { env: { CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1' } },
-  ]) {
+  ]
+  for (const options of cases) {
     const result = await runRelay(options)
     expect(result.exitCode, JSON.stringify(result)).toBe(1)
     expect(result.stdout).toContain('请启用 1m 上下文后重试')

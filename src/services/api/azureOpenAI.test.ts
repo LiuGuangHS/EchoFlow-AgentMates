@@ -649,8 +649,8 @@ test("buildAzureOpenAIInput ignores malformed and empty media blocks", () => {
   expect(input).toEqual([])
 })
 
-test("parseAzureOpenAIResponse maps text variants and empty responses", () => {
-  expect(parseAzureOpenAIResponse({
+test("parseAzureOpenAIResponse maps text variants and empty responses", async () => {
+  const response = Response.json({
     id: "resp_text",
     status: "incomplete",
     output: [
@@ -658,12 +658,20 @@ test("parseAzureOpenAIResponse maps text variants and empty responses", () => {
       null,
     ],
     usage: { prompt_tokens: 3, completion_tokens: 4 },
-  })).toEqual({
-    content: [{ type: "text", text: "first", citations: null }, { type: "text", text: "second", citations: null }],
-    usage: { ...EMPTY_USAGE, input_tokens: 3, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-    responseId: "resp_text",
-    stopReason: "max_tokens",
   })
+  const { request, restore } = mockAzureEndpoint()
+  try {
+    request.mockResolvedValueOnce(response)
+    expect(await requestAzureOpenAI({ ...azureOptions(), tools: [] })).toEqual({
+      content: [{ type: "text", text: "first", citations: null }, { type: "text", text: "second", citations: null }],
+      usage: { ...EMPTY_USAGE, input_tokens: 3, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      responseId: "resp_text",
+      stopReason: "max_tokens",
+    })
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally {
+    restore()
+  }
 
   expect(parseAzureOpenAIResponse({ output_text: "fallback" }).content).toEqual([
     { type: "text", text: "fallback", citations: null },
