@@ -33,7 +33,7 @@ function fixture(
     async () => Response.json({ ok: true, env: { API_KEY: 'fake-provider-secret' }, language: 'en' }),
   origin = 'https://fixture.trycloudflare.com',
   connectivity: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'resolveProxy' | 'verifyGateway' | 'mobilePush' | 'browserSessions'> = {},
-  sockets: Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'websocket' | 'terminateDeviceStreams'> = {} as never,
+  sockets: Partial<Pick<ConstructorParameters<typeof PublicAccessServer>[0], 'websocket' | 'terminateDeviceStreams'>> = {},
 ) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'remote-access-test-'))
   const oldToken = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
@@ -46,8 +46,8 @@ function fixture(
     storePath, now: () => clock, serverPort: () => 3456,
     handleApiRequest,
     handleStatic: async () => new Response('<html>fixture</html>'),
-    websocket: { message: (_ws, payload) => { messages.push(payload) } },
-    ...sockets,
+    websocket: sockets.websocket ?? { message: (_ws, payload) => { messages.push(payload) } },
+    terminateDeviceStreams: sockets.terminateDeviceStreams,
   })
   service.enable(origin)
   const base = `http://127.0.0.1:${service.status().port}`
@@ -347,7 +347,7 @@ test('failed revocation closes access immediately and keeps the device available
   const host = fixture(async (_request, _url, context) => {
     signals.set(context!.remoteDeviceId!, context!.remoteHostAccess!.signal)
     return Response.json({ ok: true })
-  }, undefined, {}, { websocket: { message() {} }, terminateDeviceStreams: id => ended.push(id) })
+  }, undefined, {}, { terminateDeviceStreams: id => ended.push(id) })
   const { claim } = await host.pairNative()
   const other = (await host.pairNative()).claim
   const connect = (token: string) => host.native('/api/remote-host', token)

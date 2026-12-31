@@ -1014,18 +1014,17 @@ describe('proxy anthropic-compatible path', () => {
     // The second chunk stays pending behind a gate until the client cancels:
     // the test must prove the trace wrapper stops reading mid-member, not
     // that both chunks happened to arrive before the cancel.
-    let releasePart2: (() => void) | null = null
+    const part2Gate = Promise.withResolvers<void>()
     let part2Released = false
     let upstreamCancelled = false
-    let upstreamBody: ReadableStream<Uint8Array> | null = null
+    const upstream: { body?: ReadableStream<Uint8Array> } = {}
     globalThis.fetch = offlineFetch(mock(async () => {
       // Chunked body so the client can stop reading mid-member.
-      upstreamBody = new ReadableStream<Uint8Array>({
+      upstream.body = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(gzipBody.subarray(0, 32 * 1024))
-          void new Promise<void>(resolve => {
-            releasePart2 = resolve
-          }).then(() => {
+          void part2Gate.promise.then(() => {
+            if (upstreamCancelled) return
             part2Released = true
             controller.enqueue(gzipBody.subarray(32 * 1024))
             controller.close()
@@ -1035,7 +1034,7 @@ describe('proxy anthropic-compatible path', () => {
           upstreamCancelled = true
         },
       })
-      return new Response(upstreamBody, {
+      return new Response(upstream.body, {
         status: 200,
         headers: {
           'Content-Type': 'text/event-stream',
@@ -1069,7 +1068,8 @@ describe('proxy anthropic-compatible path', () => {
       // The client stops reading after the first chunk of the gzip member:
       // the trace copy must still hold the decoded SSE prefix already
       // received, not an unterminated gzip member decoded as garbage.
-      const reader = res.body!.getReader()
+      if (!res.body) throw new Error('Missing compressed response stream')
+      const reader = res.body.getReader()
       await reader.read()
       await reader.cancel('client stopped generation').catch(() => undefined)
 
@@ -1080,10 +1080,10 @@ describe('proxy anthropic-compatible path', () => {
       // The read loop must finish and release the upstream reader even when
       // the cancel lands while the decompressor is backpressured (write()
       // returned false and the waiter is parked on drain/finish/close).
-      for (let attempt = 0; attempt < 100 && upstreamBody?.locked; attempt++) {
+      for (let attempt = 0; attempt < 100 && upstream.body?.locked; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 5))
       }
-      expect(upstreamBody?.locked).toBe(false)
+      expect(upstream.body?.locked).toBe(false)
 
       const tracePath = path.join(getEchoFlowInternalDir(tmpDir), 'traces', `${sessionId}.jsonl`)
       let traceRaw = ''
@@ -1103,6 +1103,7 @@ describe('proxy anthropic-compatible path', () => {
       expect(traceRaw).not.toContain('content_block_delta')
       expect(traceRaw).not.toContain('\uFFFD')
     } finally {
+      part2Gate.resolve()
       globalThis.fetch = originalFetch
     }
   })

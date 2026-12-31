@@ -33,6 +33,12 @@ let tmpDir: string
 let originalConfigDir: string | undefined
 let originalLocalIndexMode: string | undefined
 
+function createTraceFetch(agentId: string, traceSessionId: string) {
+  const traceFetch = createDumpPromptsFetch(agentId, { traceSessionId, querySource: 'test_query' })
+  if (!traceFetch) throw new Error('Missing trace fetch implementation')
+  return traceFetch
+}
+
 async function waitForTrace(
   sessionId: string,
   predicate: (trace: Awaited<ReturnType<typeof traceCaptureService.getSessionTrace>>) => boolean,
@@ -375,7 +381,7 @@ describe('trace capture service', () => {
     expect(trace.calls[0].request.body.preview.length).toBe(240_000)
     expect(trace.calls[0].request.body.bytes).toBeGreaterThan(240_000)
     expect(trace.calls[0].request.body.truncated).toBe(true)
-    expect(trace.calls[0].response.body.preview).toContain('chatcmpl-742')
+    expect(trace.calls[0].response?.body.preview).toContain('chatcmpl-742')
     expect(trace.calls[0].usage).toEqual({ inputTokens: 31, outputTokens: 7 })
   })
 
@@ -795,10 +801,7 @@ describe('trace capture service', () => {
         },
       ))
 
-      const traceFetch = createDumpPromptsFetch('agent-direct', {
-        traceSessionId: 'session-direct-provider',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-direct', 'session-direct-provider')
       await traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'trace me' }] }),
@@ -820,7 +823,7 @@ describe('trace capture service', () => {
         },
       })
       expect(trace.calls[0].request.body.preview).toContain('trace me')
-      expect(trace.calls[0].response.body.preview).toContain('msg-direct-trace')
+      expect(trace.calls[0].response?.body.preview).toContain('msg-direct-trace')
       expect(trace.events.map((event) => event.phase)).toEqual(['api_call_started', 'api_call_completed'])
     } finally {
       globalThis.fetch = originalFetch
@@ -894,10 +897,7 @@ describe('trace capture service', () => {
         },
       ))
 
-      const traceFetch = createDumpPromptsFetch('agent-direct-request-input', {
-        traceSessionId: 'session-direct-request-input',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-direct-request-input', 'session-direct-request-input')
       const requestInput = new Request('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         headers: {
@@ -919,7 +919,7 @@ describe('trace capture service', () => {
       expect(trace.calls[0].request.headers.authorization).toBe('[redacted]')
       expect(trace.calls[0].request.headers['content-type']).toBe('application/json')
       expect(trace.calls[0].request.body.preview).toContain('request input')
-      expect(trace.calls[0].response.body.preview).toContain('msg-request-input')
+      expect(trace.calls[0].response?.body.preview).toContain('msg-request-input')
     } finally {
       globalThis.fetch = originalFetch
       if (originalTraceEnv === undefined) deleteEnvWithLegacy(process.env, 'TRACE_API_CALLS')
@@ -936,10 +936,7 @@ describe('trace capture service', () => {
         throw new Error('network down for trace')
       })
 
-      const traceFetch = createDumpPromptsFetch('agent-direct-fail', {
-        traceSessionId: 'session-direct-provider-fail',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-direct-fail', 'session-direct-provider-fail')
       await expect(traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'trace failure' }] }),
@@ -972,27 +969,24 @@ describe('trace capture service', () => {
   test('passes session id to local provider proxy without duplicating client-side trace', async () => {
     const originalFetch = globalThis.fetch
     const originalTraceEnv = readLegacyProductEnv('TRACE_API_CALLS')
-    let seenHeader: string | null = null
+    const seen: { sessionId?: string | null } = {}
     process.env.ECHOFLOW_TRACE_API_CALLS = '1'
     try {
       globalThis.fetch = offlineFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        seenHeader = new Headers(init?.headers).get('x-claude-code-session-id')
+        seen.sessionId = new Headers(init?.headers).get('x-claude-code-session-id')
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
       })
 
-      const traceFetch = createDumpPromptsFetch('agent-proxy', {
-        traceSessionId: 'session-local-proxy',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-proxy', 'session-local-proxy')
       await traceFetch('http://127.0.0.1:3456/proxy/providers/provider-1/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'deepseek-v4-pro', messages: [{ role: 'user', content: 'proxy trace' }] }),
       })
 
-      expect(seenHeader).toBe('session-local-proxy')
+      expect(seen.sessionId).toBe('session-local-proxy')
       const trace = await traceCaptureService.getSessionTrace('session-local-proxy')
       expect(trace.summary.apiCalls).toBe(0)
     } finally {
@@ -1023,10 +1017,7 @@ describe('trace capture service', () => {
       })
 
       const abortController = new AbortController()
-      const traceFetch = createDumpPromptsFetch('agent-direct-abort', {
-        traceSessionId: 'session-direct-abort',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-direct-abort', 'session-direct-abort')
       await traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'abort me' }] }),
@@ -1083,10 +1074,7 @@ describe('trace capture service', () => {
       })
 
       const abortController = new AbortController()
-      const traceFetch = createDumpPromptsFetch('agent-direct-abort-bare', {
-        traceSessionId: 'session-direct-abort-bare',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-direct-abort-bare', 'session-direct-abort-bare')
       await traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'abort bare' }] }),
@@ -1127,10 +1115,7 @@ describe('trace capture service', () => {
       ))
 
       const abortController = new AbortController()
-      const traceFetch = createDumpPromptsFetch('agent-late-abort', {
-        traceSessionId: 'session-late-abort',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-late-abort', 'session-late-abort')
       await traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'late abort' }] }),
@@ -1175,10 +1160,7 @@ describe('trace capture service', () => {
         throw error
       })
 
-      const traceFetch = createDumpPromptsFetch('agent-fetch-abort', {
-        traceSessionId: 'session-fetch-abort',
-        querySource: 'test_query',
-      })
+      const traceFetch = createTraceFetch('agent-fetch-abort', 'session-fetch-abort')
       await expect(traceFetch('https://sub2api.example.test/v1/messages', {
         method: 'POST',
         body: JSON.stringify({ model: 'gpt-5.5', messages: [{ role: 'user', content: 'pre-headers abort' }] }),
