@@ -48,9 +48,10 @@ function skill(name: string, text: string): Command {
   }
 }
 
-spyOn(commands, 'getSkillToolCommands').mockResolvedValue([
+const listSkills = spyOn(commands, 'getSkillToolCommands').mockResolvedValue([
   skill('other:review', 'Wrong plugin'),
   skill('plugin:review', 'Frozen skill reference loaded'),
+  skill('plugin:plan', 'Plan first'),
 ])
 const initializeMcp = spyOn(runAgent, 'initializeAgentMcpServers')
 const server = { name: 'fixture', type: 'sdk', scope: 'dynamic' } satisfies ScopedMcpServerConfig
@@ -79,11 +80,11 @@ spyOn(queryModule, 'query').mockImplementation(async function* (options) {
 const { QueryEngine } = await import('./QueryEngine.js')
 const { getDefaultAppState } = await import('./state/AppStateStore.js')
 
-function engine() {
+function engine(skills: string[] = [skillName]) {
   let state: AppState = { ...getDefaultAppState(), agent: 'worker' }
   const agent = parseAgentFromJson('worker', {
     description: 'Approved team member', prompt: 'preset',
-    skills: [skillName], mcpServers: ['fixture'],
+    skills, mcpServers: ['fixture'],
     hooks: { Stop: [{ hooks: [{ type: 'command', command: 'never execute fixture hook' }] }] },
   })
   if (!agent) throw new Error('Invalid worker fixture')
@@ -104,6 +105,7 @@ beforeEach(() => {
   queryOptions = undefined
   initializeMcp.mockClear()
   connect.mockClear()
+  listSkills.mockClear()
   skillCalls = 0
   missingMcp = false
   skillName = 'review'
@@ -124,19 +126,21 @@ afterAll(async () => {
 })
 async function submit(instance: InstanceType<typeof QueryEngine>) {
   await expect(Array.fromAsync(instance.submitMessage('released task'))).rejects.toThrow('fixture boundary')
+  if (!inputOptions || !queryOptions) throw new Error('Missing input or query for released task')
+  return { inputOptions, queryOptions }
 }
 test('approved worker initializes preset only on first released headless task and preserves human model', async () => {
   const worker = engine()
   expect(initializeMcp).not.toHaveBeenCalled()
   expect(skillCalls).toBe(0)
   expect(worker.state().sessionHooks.size).toBe(0)
-  await submit(worker.instance)
+  const { inputOptions, queryOptions } = await submit(worker.instance)
   expect(initializeMcp).toHaveBeenCalledTimes(1)
   expect(initializeMcp.mock.calls[0]?.[0]).toMatchObject({ source: 'plugin', agentType: 'plugin:reviewer' })
   expect(connect).toHaveBeenCalledTimes(1)
   expect(connect).toHaveBeenCalledWith('fixture', server)
   expect(skillCalls).toBe(1)
-  const preload = inputOptions?.messages?.[0]
+  const preload = inputOptions.messages?.[0]
   if (preload?.type !== 'user') throw new Error('Missing worker skill preload')
   expect(preload.isMeta).toBe(true)
   expect(preload.message.content).toEqual([{ type: 'text', text: 'Frozen skill reference loaded' }])
@@ -150,10 +154,34 @@ test('approved worker initializes preset only on first released headless task an
   expect(connect).toHaveBeenCalledTimes(1)
   expect(skillCalls).toBe(1)
 })
+test('an empty worker skill list skips discovery and keeps the released task first', async () => {
+  const { queryOptions } = await submit(engine([]).instance)
+  expect(listSkills).not.toHaveBeenCalled()
+  expect(skillCalls).toBe(0)
+  expect(queryOptions.messages).toHaveLength(1)
+  expect(queryOptions.messages).toMatchObject([
+    { type: 'user', message: { role: 'user', content: 'released task' } },
+  ])
+})
+
+test('worker skill messages precede the human task in preset order with separate identities', async () => {
+  const { queryOptions } = await submit(engine(['plan', 'review']).instance)
+  expect(listSkills).toHaveBeenCalledTimes(1)
+  expect(skillCalls).toBe(2)
+  const { messages } = queryOptions
+  expect(messages).toHaveLength(3)
+  expect(messages).toMatchObject([
+    { type: 'user', isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Plan first' }] } },
+    { type: 'user', isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Frozen skill reference loaded' }] } },
+    { type: 'user', message: { role: 'user', content: 'released task' } },
+  ])
+  expect(new Set(messages.map(message => message.uuid)).size).toBe(3)
+})
+
 test('ordinary headless agents retain project context and do not activate worker presets', async () => {
   deleteEnvWithLegacy(process.env, 'TEAM_WORKER')
   const normal = engine()
-  await submit(normal.instance)
+  const { queryOptions } = await submit(normal.instance)
   expect(initializeMcp).not.toHaveBeenCalled()
   expect(skillCalls).toBe(0)
   expect(queryOptions.userContext.claudeMd).toBe('private project instructions')
@@ -214,6 +242,6 @@ test('missing MCP or skill fails the released task before reaching the model', a
 })
 test('workers retain project instructions unless their approved preset opts out', async () => {
   process.env.ECHOFLOW_TEAM_WORKER_OMIT_CLAUDE_MD = '0'
-  await submit(engine().instance)
+  const { queryOptions } = await submit(engine().instance)
   expect(queryOptions.userContext.claudeMd).toBe('private project instructions')
 })

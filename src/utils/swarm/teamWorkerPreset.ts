@@ -1,6 +1,7 @@
 import type { ToolUseContext, Tools } from '../../Tool.js'
 import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import type { MCPServerConnection } from '../../services/mcp/types.js'
+import type { UserMessage } from '../../types/message.js'
 import { getSessionId, getProjectRoot } from '../../bootstrap/state.js'
 import { getCommand, getSkillToolCommands } from '../../commands.js'
 import { registerCleanup } from '../cleanupRegistry.js'
@@ -44,7 +45,7 @@ export async function activateTeamWorkerPreset(
 ) {
   const { resolveSkillName } = await import('../../tools/AgentTool/runAgent.js')
   const allSkills = agent.skills?.length ? await getSkillToolCommands(getProjectRoot()) : []
-  const messages = []
+  const messages: UserMessage[] = []
   for (const name of agent.skills ?? []) {
     const resolved = resolveSkillName(name, allSkills, agent)
     if (!resolved) throw new Error(`Team worker skill unavailable: ${name}`)

@@ -91,6 +91,7 @@ async function replaceCell(
     expect(await NotebookEditTool.validateInput(edit, context)).toEqual({ result: true })
     const { data } = await editNotebook(edit, context)
     expect(data.error).toBe('')
+    expect(data.language).toBe('julia')
     expect(data.original_file).toBe(content)
     expect(data.updated_file).toBe(await readFile(path, 'utf8'))
     expect(JSON.parse(data.updated_file)).toEqual({ ...notebook, cells: [expected, neighbor] })
@@ -110,6 +111,66 @@ async function replaceCell(
 
 const legacy = { metadata: { tags: ['keep'] }, extension: { value: 42 } }
 const identified = { ...legacy, id: 'stable-id' }
+
+test.each([
+  { missing: 'metadata', header: {} },
+  { missing: 'language name', header: { metadata: { language_info: { vendor: 'keep' } } } },
+])('editing with no $missing defaults to Python and preserves CRLF and extension fields', async ({ header }) => {
+  await withNotebook(async (path, context) => {
+    const cell: NotebookCell = {
+      ...identified, cell_type: 'code', source: 'old', execution_count: 7,
+      outputs: [{ output_type: 'stream', text: 'old output' }],
+    }
+    const neighbor: NotebookCell = { id: 'next', cell_type: 'raw', source: ['keep'], metadata: { custom: true } }
+    const notebook = {
+      nbformat: 4, nbformat_minor: 5, ...header, extension: { custom: true }, cells: [cell, neighbor],
+    }
+    const content = JSON.stringify(notebook, null, 1)
+    await writeFile(path, content.replaceAll('\n', '\r\n'))
+    const edit = NotebookEditTool.inputSchema.parse({
+      notebook_path: path, cell_id: cell.id, edit_mode: 'replace', new_source: 'x = 1',
+    })
+    expect(await NotebookEditTool.validateInput(edit, context)).toMatchObject({ result: false, errorCode: 9 })
+    await FileReadTool.call({ file_path: path }, context)
+    expect(await NotebookEditTool.validateInput(edit, context)).toEqual({ result: true })
+    const { data } = await editNotebook(edit, context)
+    expect(data.error).toBe('')
+    expect(data.language).toBe('python')
+    expect(data.original_file).toBe(content)
+    expect(JSON.parse(data.updated_file)).toEqual({
+      ...notebook,
+      cells: [{ ...cell, source: 'x = 1', execution_count: null, outputs: [] }, neighbor],
+    })
+    expect(await readFile(path, 'utf8')).toBe(data.updated_file.replaceAll('\n', '\r\n'))
+    const reread = await FileReadTool.call({ file_path: path }, context)
+    expect(reread.data).toMatchObject({
+      type: 'notebook',
+      file: { cells: [{ cell_id: cell.id, source: 'x = 1', language: 'python' }, { cell_id: 'next' }] },
+    })
+  })
+})
+
+test('reading a notebook without metadata keeps an explicit Edit denial in force', async () => {
+  await withNotebook(async (path, context) => {
+    const source = JSON.stringify({ nbformat: 4, nbformat_minor: 4, cells: [] })
+    await writeFile(path, source)
+    await FileReadTool.call({ file_path: path }, context)
+    context.setAppState(state => ({
+      ...state,
+      toolPermissionContext: {
+        ...state.toolPermissionContext,
+        alwaysDenyRules: { session: ['Edit(//**/sample.ipynb)'] },
+      },
+    }))
+    const edit = NotebookEditTool.inputSchema.parse({
+      notebook_path: path, cell_type: 'code', edit_mode: 'insert', new_source: 'x = 1',
+    })
+    expect(await NotebookEditTool.checkPermissions(edit, context)).toMatchObject({
+      behavior: 'deny', decisionReason: { type: 'rule' },
+    })
+    expect(await readFile(path, 'utf8')).toBe(source)
+  })
+})
 
 test('conversion fails without rewriting a notebook if the target ID disappeared after validation', async () => {
   await withNotebook(async (path, context) => {

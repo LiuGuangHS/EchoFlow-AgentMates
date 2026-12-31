@@ -382,7 +382,7 @@ export const NotebookEditTool = buildTool({
         }
       }
 
-      const language = notebook.metadata.language_info?.name ?? 'python'
+      const language = notebook.metadata?.language_info?.name ?? 'python'
       let resultCellType: NotebookCellType = cell_type ?? 'code'
       let new_cell_id: string | undefined
       if (
