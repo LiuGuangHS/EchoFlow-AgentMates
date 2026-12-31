@@ -3180,8 +3180,13 @@ printf tampered > "$2"
   test.skipIf(process.platform !== 'win32')('Windows v0.7.7 shared profile survives indexed startup and Local relaunch', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agentmates-upgrade-'))
     try {
+      const { sanitizePath } = await import('../../src/utils/sessionStoragePortable')
+      const { original } = await import('../quality-gate/package-smoke/windowsSplit')
+      const projectName = '项目 A+B'
+      const projectKey = sanitizePath(join(root, 'home', projectName))
       await runWindowsSmokeFixture(root, [
-        'New-UpgradeSession', 'Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke', 'Assert-UpgradeTranscripts',
+        'New-UpgradeSession', 'Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke',
+        'Assert-UpgradeTranscripts', 'Get-UpgradeSessionEvidence',
       ], String.raw`
 $testRoot = $evidenceDir = $PSScriptRoot
 $launchNumber = 0
@@ -3190,16 +3195,22 @@ $productIdentity = @{ name = 'EchoFlow AgentMates'; configDir = 'echoflow-code' 
 $userProfile = $env:USERPROFILE
 $profileDir = Join-Path $env:LOCALAPPDATA '${PRODUCT_IDENTITY.storageName}'
 $sharedDir = Join-Path $userProfile '.claude'
-$local = New-UpgradeSession -Directory $profileDir -Version '0.7.7'
-$shared = New-UpgradeSession -Directory $sharedDir -Version '0.7.7'
+$project = Join-Path $userProfile '${projectName}'
+$projectKey = '${projectKey}'
+$local = New-UpgradeSession -Directory $profileDir -Version '0.7.7' -Project $project
+$shared = New-UpgradeSession -Directory $sharedDir -Version '0.7.7' -Project $project
 $shared['sharedProfileName'] = "Upgrade $($shared.id)"
-if ($shared.id -eq $local.id -or $shared.file -ne (Join-Path $sharedDir "projects\example\$($shared.id).jsonl") -or
-    $local.file -ne (Join-Path $profileDir "projects\example\$($local.id).jsonl")) { throw 'Wrong transcript roots' }
+if ($shared.id -eq $local.id -or $shared.file -cne (Join-Path $sharedDir "projects\$projectKey\$($shared.id).jsonl") -or
+    $local.file -cne (Join-Path $profileDir "projects\$projectKey\$($local.id).jsonl")) { throw 'Wrong transcript roots' }
 $entries = @{}
 foreach ($item in @($shared, $local)) {
   $entry = [IO.File]::ReadAllText($item.file) | ConvertFrom-Json
+  if ($entry.cwd -cne $project -or !(Test-Path -LiteralPath $entry.cwd -PathType Container)) { throw 'Wrong project directory' }
   $entries[$entry.sessionId] = @{ type = $entry.type; id = $entry.uuid; content = $entry.message.content }
 }
+$splitEntry = '${original.trim()}' | ConvertFrom-Json
+$split = @{ id = $splitEntry.sessionId; messageId = $null; content = $splitEntry.message.content }
+$projectReads = [Collections.Generic.List[string]]::new()
 $stats = @{ polls = 0; writes = 0; reads = 0; cleaned = 0; disposed = 0; stopped = 0; groupStops = 0; groupReads = 0 }
 $profileData = @{ displayName = '' }
 $scenario = 'normal'
@@ -3254,11 +3265,33 @@ function Invoke-RestMethod([switch]$UseBasicParsing, $Uri, $TimeoutSec, $Maximum
       return @{ platform = 'win32'; arch = 'x64'; configDir = $dir }
     }
     "$base/api/sessions" {
+      if ($scenario -eq 'splitWrongSession') { return @{ sessions = @(@{ id = $shared.id }) } }
+      if ($scenario -like 'split*') { return @{ sessions = @(@{ id = $split.id }) } }
       $stats.polls++
       $count = if ($scenario -eq 'badIndex') { 'pending' } elseif ($stats.polls -eq 1) { 0 } else { 1 }
       $sessions = @(@{ id = $shared.id })
       if (!$old) { $sessions += @{ id = $local.id } }
       return @{ sessions = $sessions; index = @{ indexed = $count } }
+    }
+    "$base/api/sessions?project=$([Uri]::EscapeDataString($project))" {
+      $projectReads.Add($ExpectedVersion)
+      $sessions = @(
+        foreach ($item in @($shared, $local)) {
+          if ($item.id -eq $local.id -and ($old -or $scenario -eq 'missingLocal')) { continue }
+          $row = @{ id = $item.id; projectPath = $projectKey; workDir = $project; workDirExists = $true }
+          if ($scenario -eq 'wrongProject') { $row.projectPath = 'example' }
+          if ($scenario -eq 'wrongCwd') { $row.workDir = $userProfile }
+          if ($scenario -eq 'missingDirectory') { $row.workDirExists = $false }
+          $row
+        }
+      )
+      return @{ sessions = $sessions }
+    }
+    "$base/api/sessions/$($split.id)/messages?mode=full" {
+      $message = @{ type = 'user'; id = [guid]::NewGuid().ToString(); content = 'offline' }
+      if ($scenario -eq 'splitWrongContent') { $message.content = 'different' }
+      if ($scenario -eq 'splitBadId') { $message.id = 'bad' }
+      return @{ page = @{ historyComplete = $scenario -ne 'splitIncomplete' }; messages = @($message) }
     }
     "$base/api/session-collaboration/$($shared.id)/stop" {
       if (!$old -or $Method -ne 'Post' -or $ContentType -ne 'application/json' -or $Body -ne '{}') {
@@ -3308,15 +3341,47 @@ $previous = Invoke-InstalledApplicationSmoke @launch -FilePath 'old.exe' -Previo
 if ($stats.polls -lt 4) { throw "Stopped v0.7.7 before search-index-v1.sqlite was populated (poll $($stats.polls))" }
 if ($previous -isnot [string] -or $previous -cne '999.0.0-local' -or $stats.polls -lt 2 -or $stats.writes -ne 1 -or
     $stats.groupStops -ne 1 -or $stats.groupReads -ne 1 -or
-    $profileData.displayName -cne $shared.sharedProfileName) { throw 'Invalid indexed legacy receipt' }
+    $profileData.displayName -cne $shared.sharedProfileName -or $shared.ContainsKey('relaunchVersion') -or
+    $projectReads -notcontains '0.7.7') { throw 'Invalid indexed legacy receipt' }
 $start = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session $shared
+if ($projectReads -notcontains '0.9.1') { throw 'Missing startup project lookup' }
+$projectReads.Clear()
+foreach ($key in @('relaunchVersion', 'sessionReopened', 'contentVerified')) { $shared.Remove($key) }
 $again = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session @($shared, $local)
 if ($start -isnot [string] -or $start -cne '0.9.1' -or $again -isnot [string] -or $again -cne $start -or
+    $projectReads -notcontains '0.9.1' -or
     $stats.groupStops -ne 1 -or $stats.groupReads -ne 3 -or
     $stats.reads -ne 2 -or $local.relaunchVersion -cne $start -or !$local.sessionReopened -or !$local.contentVerified) {
   throw 'Missing upgraded profile or Local history evidence'
 }
-$original = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7' -Session $shared }
+$evidence = Get-UpgradeSessionEvidence -LocalSession $local -SharedSession $shared
+if ($evidence.sessionId -cne $shared.id -or $evidence.messageId -cne $shared.messageId -or
+    $evidence.transcriptSha256 -cne $shared.sha256 -or $evidence.relaunchVersion -cne $again -or
+    !$evidence.sessionReopened -or !$evidence.contentVerified) { throw 'Receipt lost the original shared session' }
+$localEvidence = Get-UpgradeSessionEvidence -LocalSession $local
+if ($localEvidence.sessionId -cne $local.id -or $localEvidence.messageId -cne $local.messageId -or
+    $localEvidence.transcriptSha256 -cne $local.sha256) { throw 'Lost the Local-only receipt' }
+$original = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7' -Session $shared -ExpectedConfigDir $sharedDir }
+$relaunch = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session @($shared, $local) -ExpectedConfigDir $profileDir }
+foreach ($scenario in @('wrongProject', 'wrongCwd', 'missingDirectory')) {
+  Assert-Rejected $original '*project*'
+  Assert-Rejected $relaunch '*project*'
+}
+$scenario = 'missingLocal'
+Assert-Rejected $relaunch '*project*'
+$scenario = 'wrongId'
+$entries[$shared.id].id = $local.messageId
+Assert-Rejected $relaunch '*message identity*'
+$entries[$shared.id].id = $shared.messageId
+$scenario = 'split'
+$splitRead = { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $split -ExpectedConfigDir $profileDir }
+if ((& $splitRead) -cne '0.9.1') { throw 'Missing split history' }
+Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $split -ExpectedConfigDir $sharedDir } '*config directory*'
+$scenario = 'splitWrongSession'
+Assert-Rejected $splitRead '*session list*'
+foreach ($scenario in @('splitWrongContent', 'splitBadId', 'splitIncomplete')) {
+  Assert-Rejected $splitRead '*message identity*'
+}
 $scenario = 'badIndex'
 Assert-Rejected $original '*indexed*'
 $scenario = 'missingPrimary'
@@ -3402,6 +3467,9 @@ foreach ($file in $hashes.Keys) {
     expect(upgrade).toMatch(/-FilePath \$previousExe .*?-ExpectedVersion \$previousVersion -Session \$sharedSession/)
     expect(upgrade).toMatch(/'startup', 'relaunch'[\s\S]*?\$sharedSession[\s\S]*?\$launch -eq 'relaunch'[\s\S]*?\$session[\s\S]*?-Session \$reopen/)
     expect(upgrade).toContain('Join-Path $profileDir $sharedSession.relativePath')
+    expect(upgrade).toContain('Get-UpgradeSessionEvidence -LocalSession $session -SharedSession $sharedSession')
+    const split = installerSmoke.match(/function Invoke-SplitProfileSmoke \{[\s\S]*?^\}/m)?.[0] ?? ''
+    expect(split).toMatch(/'startup', 'relaunch'[\s\S]*?Invoke-InstalledApplicationSmoke .*?-ConfigDir \$profileDir .*?-Session \$splitSession/)
 
     const compiledSidecarSmoke = readFileSync(
       'desktop/scripts/build-sidecars.test.ts',

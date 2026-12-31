@@ -543,19 +543,29 @@ function Assert-UpgradeLaunch {
         @($list.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id }).Count -ne 1) {
       throw 'Relaunch session list missing the original session'
     }
+    if ($ExpectedConfigDir -and $fixture.ContainsKey('workDir')) {
+      $encoded = [Uri]::EscapeDataString($fixture.workDir)
+      $scoped = Invoke-RestMethod @options -Uri "$base/api/sessions?project=$encoded"
+      $rows = @($scoped.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id })
+      if ($scoped.sessions -isnot [array] -or $rows.Count -ne 1 -or
+          $rows[0].projectPath -isnot [string] -or $rows[0].projectPath -cne $fixture.projectPath -or
+          $rows[0].workDir -isnot [string] -or $rows[0].workDir -cne $fixture.workDir -or
+          $rows[0].workDirExists -isnot [bool] -or -not $rows[0].workDirExists) {
+        throw "Unexpected project for upgrade session $($fixture.id)"
+      }
+    }
     $history = Invoke-RestMethod @options -Uri "$base/api/sessions/$($fixture.id)/messages?mode=full"
+    $messageId = [Guid]::Empty
     if ($history.page.historyComplete -isnot [bool] -or -not $history.page.historyComplete -or
         $history.messages -isnot [array] -or $history.messages.Count -ne 1 -or
         $history.messages[0].type -isnot [string] -or $history.messages[0].type -cne 'user' -or
-        $history.messages[0].id -isnot [string] -or $history.messages[0].id -cne $fixture.messageId -or
+        $history.messages[0].id -isnot [string] -or -not [Guid]::TryParseExact($history.messages[0].id, 'D', [ref]$messageId) -or
+        ($null -ne $fixture.messageId -and $history.messages[0].id -cne $fixture.messageId) -or
         $history.messages[0].content -isnot [string] -or $history.messages[0].content -cne $fixture.content) {
       throw 'Relaunch message identity or content mismatch'
     }
     if (-not $fixture.ContainsKey('sharedProfileName')) {
-      $fixture['relaunchVersion'] = $status.version
-      $fixture['sessionReopened'] = $true
-      $fixture['contentVerified'] = $true
-      Write-SmokeDiagnostic "Reopened session $($fixture.id) and verified original message $($fixture.messageId)"
+      Write-SmokeDiagnostic "Reopened session $($fixture.id) and verified message $messageId"
       continue
     }
     if ($ExpectedVersion -ceq '0.7.7') {
@@ -584,6 +594,13 @@ function Assert-UpgradeLaunch {
       throw 'Expected stopped collaboration for the original shared session'
     }
     Write-SmokeDiagnostic "Verified shared v0.7.7 history $($fixture.id), stopped collaboration and UI preference on v$ExpectedVersion"
+  }
+  if ($ExpectedVersion -cne '0.7.7') {
+    foreach ($fixture in $Session) {
+      $fixture['relaunchVersion'] = $status.version
+      $fixture['sessionReopened'] = $true
+      $fixture['contentVerified'] = $true
+    }
   }
   return $status.version
 }
@@ -1006,26 +1023,38 @@ function Assert-PreviousVersionProfile {
 }
 
 function New-UpgradeSession {
-  param([string]$Directory, [string]$Version)
+  param([string]$Directory, [string]$Version, [string]$Project = (Join-Path $env:USERPROFILE 'project'))
 
-  $project = Join-Path $userProfile 'project'
+  # Both generations use sanitizePath(cwd) as the project directory for short paths.
   $session = @{
+    workDir = $Project
+    projectPath = $Project -creplace '[^a-zA-Z0-9]', '-'
     id = [Guid]::NewGuid().ToString()
     messageId = [Guid]::NewGuid().ToString()
     content = "Upgrade fixture $([Guid]::NewGuid())"
   }
   $entry = @{
     type = 'user'; sessionId = $session.id; uuid = $session.messageId; parentUuid = $null
-    timestamp = '2026-01-01T00:00:01Z'; cwd = $project; version = $Version
+    timestamp = '2026-01-01T00:00:01Z'; cwd = $Project; version = $Version
     isSidechain = $false; userType = 'external'; message = @{ role = 'user'; content = $session.content }
   }
-  # Use the same short project key for the source and its copy under Local.
-  $session['relativePath'] = "projects\example\$($session.id).jsonl"
+  $session['relativePath'] = "projects\$($session.projectPath)\$($session.id).jsonl"
   $session['file'] = Join-Path $Directory $session.relativePath
-  New-Item -ItemType Directory -Path $project, ([IO.Path]::GetDirectoryName($session.file)) -Force | Out-Null
+  New-Item -ItemType Directory -Path $Project, ([IO.Path]::GetDirectoryName($session.file)) -Force | Out-Null
   [IO.File]::WriteAllText($session.file, ($entry | ConvertTo-Json -Compress) + [Environment]::NewLine)
   $session['sha256'] = (Get-FileHash -LiteralPath $session.file -Algorithm SHA256).Hash
   return $session
+}
+
+function Get-UpgradeSessionEvidence {
+  param([hashtable]$LocalSession, [hashtable]$SharedSession)
+
+  # Only the shared session was visible to v0.7.7. Other sources have just the Local fixture.
+  $session = if ($SharedSession) { $SharedSession } else { $LocalSession }
+  return [ordered]@{
+    sessionReopened = $session.sessionReopened; contentVerified = $session.contentVerified
+    relaunchVersion = $session.relaunchVersion; sessionId = $session.id; messageId = $session.messageId; transcriptSha256 = $session.sha256
+  }
 }
 
 function Assert-UpgradeTranscripts {
@@ -1066,23 +1095,31 @@ function Invoke-SplitProfileSmoke {
     $browserHash = (Get-FileHash -LiteralPath $browserFile -Algorithm SHA256).Hash
     & bun --no-env-file (Join-Path $PSScriptRoot '..\..\scripts\quality-gate\package-smoke\windowsSplit.ts') $previousRoot
     if ($LASTEXITCODE -ne 0) { throw 'Could not seed the two historical Windows databases' }
-    $sessionFile = 'projects\example\0ba36d9b-19a8-423c-b659-3b83e9ed92c1.jsonl'
+    # The historical split record has no uuid. The history API generates one on each read.
+    $splitSession = @{ id = '0ba36d9b-19a8-423c-b659-3b83e9ed92c1'; messageId = $null; content = 'offline' }
     $sharedHome = Join-Path $userProfile '.claude'
-    $sessionHash = (Get-FileHash -LiteralPath (Join-Path $sharedHome $sessionFile) -Algorithm SHA256).Hash
+    $sessionFile = "projects\example\$($splitSession.id).jsonl"
+    $childFile = "projects\example\$($splitSession.id)\subagents\agent-1.jsonl"
+    $hashes = @{}
+    foreach ($relativePath in @($sessionFile, $childFile)) {
+      $source = Join-Path $sharedHome $relativePath
+      $hashes[$source] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+      $hashes[(Join-Path $profileDir $relativePath)] = $hashes[$source]
+      Write-SmokeDiagnostic "Split transcript $relativePath SHA-256 $($hashes[$source])"
+    }
     $wal = Join-Path $sharedHome 'echoflow-code\db\index-v1.sqlite-wal'
     $walHash = (Get-FileHash -LiteralPath $wal -Algorithm SHA256).Hash
     foreach ($launch in @('startup', 'relaunch')) {
-      $null = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version
+      $null = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $splitSession
       Assert-PreviousVersionProfile -Stage $launch -RetainedBrowserHash $browserHash
+      Assert-UpgradeTranscripts -Stage $launch -Hashes $hashes
       $saved = Get-Content -LiteralPath (Join-Path $internalDir 'providers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
       if ($saved.activeId -cne 'active' -or $saved.providers.id -cnotcontains 'older' -or
-          (Get-FileHash -LiteralPath (Join-Path $profileDir $sessionFile) -Algorithm SHA256).Hash -ne $sessionHash -or
-          (Get-FileHash -LiteralPath (Join-Path $sharedHome $sessionFile) -Algorithm SHA256).Hash -ne $sessionHash -or
           (Get-FileHash -LiteralPath $wal -Algorithm SHA256).Hash -ne $walHash -or
           (Test-Path -LiteralPath (Join-Path $profileDir 'projects\example\unrelated.jsonl'))) {
-        throw 'Windows split storage failed provider, session or original WAL verification'
+        throw 'Windows split storage failed provider, project isolation or original WAL verification'
       }
-      Write-SmokeDiagnostic "Verified split profile on $launch with active and imported providers, transcript SHA-256 $sessionHash, retained WAL SHA-256 $walHash"
+      Write-SmokeDiagnostic "Verified split profile on $launch with active and imported providers, parent and subagent transcript hashes, retained WAL SHA-256 $walHash"
     }
   } finally {
     $env:LOCALAPPDATA = $originalEnvironment[0]
@@ -1121,6 +1158,7 @@ function Invoke-PreviousVersionUpgrade {
   $env:LOCALAPPDATA = $localAppData
   $env:USERPROFILE = $userProfile
   $env:HOME = $userProfile
+  $projectDir = $null
   $upgradeFailed = $false
   try {
     Write-SmokeDiagnostic "Selected v$previousVersion $Arch SHA-256 $PreviousInstallerSha256"
@@ -1154,12 +1192,14 @@ function Invoke-PreviousVersionUpgrade {
         New-PreviousVersionProfile -Kind Roaming -Directory $roamingDir -Version $previousVersion
       }
     )
-    $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion
+    # The project path is repeated in the transcript name. Keep it short enough for Windows PowerShell.
+    $projectDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName()))
+    $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion -Project $projectDir.FullName
     $transcriptHashes = @{ $session.file = $session.sha256 }
     $sharedSession = $null
     if ($previousPackage.legacy) {
       # v0.7.7 stored sessions in the shared home even with Electron bound to Local.
-      $sharedSession = New-UpgradeSession -Directory (Join-Path $userProfile '.claude') -Version $previousVersion
+      $sharedSession = New-UpgradeSession -Directory (Join-Path $userProfile '.claude') -Version $previousVersion -Project $projectDir.FullName
       $sharedSession['sharedProfileName'] = "Upgrade $($sharedSession.id)"
       $transcriptHashes[$sharedSession.file] = $sharedSession.sha256
       $transcriptHashes[(Join-Path $profileDir $sharedSession.relativePath)] = $sharedSession.sha256
@@ -1230,6 +1270,8 @@ function Invoke-PreviousVersionUpgrade {
       $script:cleanupFailure = [string]$_.Exception.Message
       $results['cleanup'] = [ordered]@{ status = 'failed'; reason = $script:cleanupFailure; evidence = 'Direct upgrade fixture uninstall failed.' }
       if (-not $upgradeFailed) { throw }
+    } finally {
+      if ($projectDir) { $projectDir.Delete() }
     }
   }
   if (Test-Path -LiteralPath $appExe) { throw 'Uninstall left the upgraded executable in place' }
@@ -1244,10 +1286,8 @@ function Invoke-PreviousVersionUpgrade {
     previousVersion = $previousPackage.version; previousSha256 = $previousPackage.sha256
     previousReportedVersion = $previousReportedVersion
     installerSha256 = $installerHash; upgradedVersion = $upgradedVersion
-    sessionReopened = $session.sessionReopened; contentVerified = $session.contentVerified
-    relaunchVersion = $session.relaunchVersion; sessionId = $session.id; messageId = $session.messageId; transcriptSha256 = $session.sha256
     evidence = "Source SHA-256 $PreviousInstallerSha256. Verified final old uninstaller and setup exited 0, retained profile markers and sentinels, reopened the original session and checked its message. See launch logs and diagnostics.log."
-  }
+  } + (Get-UpgradeSessionEvidence -LocalSession $session -SharedSession $sharedSession)
 }
 
 function Invoke-LegacyStartupRefusal {
