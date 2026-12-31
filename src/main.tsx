@@ -1184,6 +1184,18 @@ async function run(
     profileCheckpoint('action_handler_start');
     await initializeSessionAgentProfile(options)
 
+    // Check before tool discovery and setup. The built-in loader honors the
+    // noninteractive SDK opt-out, including control-only sessions.
+    if (feature('COORDINATOR_MODE') && coordinatorModeModule?.isCoordinatorMode()) {
+      const { getBuiltInAgentsWithoutOverrides } = await import('./tools/AgentTool/builtInAgents.js')
+      try {
+        getBuiltInAgentsWithoutOverrides()
+      } catch (error) {
+        if (!(error instanceof coordinatorModeModule.CoordinatorUnavailableError)) throw error
+        return gracefulShutdown(1, 'other', { finalMessage: `Error: ${error.message}` })
+      }
+    }
+
     // --bare = one-switch minimal mode. Sets SIMPLE so all the existing
     // gates fire (CLAUDE.md, skills, hooks inside executeHooks, agent
     // dir-walk). Must be set before setup() / any of the gated work runs.
@@ -3306,12 +3318,8 @@ async function run(
       try {
         const resumeStart = performance.now();
 
-        // Clear stale caches before resuming to ensure fresh file/skill discovery
-        const {
-          clearSessionCaches
-        } = await import('./commands/clear/caches.js');
-        clearSessionCaches();
-        const result = await loadConversationForResume(undefined /* sessionId */, undefined /* sourceFile */);
+        const { clearSessionCaches } = await import('./commands/clear/caches.js')
+        const result = await loadConversationForResume(undefined, undefined, { beforeRestore: clearSessionCaches })
         if (!result) {
           logEvent('tengu_continue', {
             success: false
@@ -3353,6 +3361,9 @@ async function run(
           });
         }
         logError(error);
+        if (coordinatorModeModule && error instanceof coordinatorModeModule.CoordinatorUnavailableError) {
+          return exitWithError(root, error.message)
+        }
         process.exit(1);
       }
     } else if (feature('DIRECT_CONNECT') && pendingConnect) {
@@ -3534,11 +3545,6 @@ async function run(
     } else if (options.resume || options.fromPr || teleport || remote !== null) {
       // Handle resume flow - from file (ant-only), session ID, or interactive selector
 
-      // Clear stale caches before resuming to ensure fresh file/skill discovery
-      const {
-        clearSessionCaches
-      } = await import('./commands/clear/caches.js');
-      clearSessionCaches();
       let messages: MessageType[] | null = null;
       let processedResume: ProcessedResume | undefined = undefined;
       let maybeSessionId = validateUuid(options.resume);
@@ -3576,6 +3582,12 @@ async function run(
           }
         }
       }
+
+      // A direct local resume can validate the selected history before clearing
+      // pending permissions. Picker and remote flows initialize their own sessions.
+      const { clearSessionCaches } = await import('./commands/clear/caches.js')
+      const beforeRestore = maybeSessionId && remote === null && !teleport ? clearSessionCaches : undefined
+      if (!beforeRestore) clearSessionCaches()
 
       // --remote and --teleport both create/resume remote AgentMates sessions.
       // Remote Control (--rc) is a separate feature gated in initReplBridge.ts.
@@ -3764,7 +3776,7 @@ async function run(
           const resumeStart = performance.now();
           // Use matchedLog if available (for cross-worktree resume by custom title)
           // Otherwise fall back to sessionId string (for direct UUID resume)
-          const result = await loadConversationForResume(matchedLog ?? sessionId, undefined);
+          const result = await loadConversationForResume(matchedLog ?? sessionId, undefined, { beforeRestore })
           if (!result) {
             logEvent('tengu_session_resumed', {
               entrypoint: 'cli_flag' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -3792,7 +3804,10 @@ async function run(
             success: false
           });
           logError(error);
-          await exitWithError(root, `Failed to resume session ${sessionId}`);
+          const message = coordinatorModeModule && error instanceof coordinatorModeModule.CoordinatorUnavailableError
+            ? error.message
+            : `Failed to resume session ${sessionId}`
+          return exitWithError(root, message)
         }
       }
 

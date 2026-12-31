@@ -678,12 +678,14 @@ async function assertCliExecutionBinding(path: string, sessionId: UUID | undefin
  * @param options.resumeSessionAt - Keep the conversation only up to and
  *   including this message uuid (before resume filtering). Throws
  *   ResumeMessageNotFoundError when the uuid is not in the transcript.
+ * @param options.beforeRestore - Clear the previous session's caches only
+ *   after validating the selected history and before restoring its state.
  * @returns Object containing the deserialized messages and the original log, or null if not found
  */
 export async function loadConversationForResume(
   source: string | LogOption | undefined,
   sourceJsonlFile: string | undefined,
-  options: { resumeSessionAt?: string } = {},
+  options: { resumeSessionAt?: string; beforeRestore?: () => void } = {},
 ): Promise<{
   messages: Message[]
   turnInterruptionState: TurnInterruptionState
@@ -766,21 +768,8 @@ export async function loadConversationForResume(
       const profileError = validateAgentProfileOptions({ print: true, agent: log.agentSetting })
       if (profileError) throw new Error(profileError)
 
-      // Determine sessionId first so we can pass it to copy functions
-      if (!sessionId) {
-        sessionId = getSessionIdFromLog(log) as UUID
-      }
-      // Pass the original session ID to ensure the plan slug is associated with
-      // the session we're resuming, not the temporary session ID before resume
-      if (sessionId) {
-        await copyPlanForResume(log, asSessionId(sessionId))
-      }
-
-      // Copy file history for resume
-      void copyFileHistoryForResume(log)
-
+      sessionId ??= getSessionIdFromLog(log)
       messages = log.messages
-      checkResumeConsistency(messages)
     }
 
     // Cut at the requested message on the persisted chain, before resume
@@ -795,8 +784,22 @@ export async function loadConversationForResume(
       messages = messages!.slice(0, index + 1)
     }
 
-    // Filter unsafe persisted payloads before any resume-side effects.
+    // Validate the worker without switching modes. Only the caller commits a
+    // mode change, after the conversation has loaded successfully.
+    if (feature('COORDINATOR_MODE') && mode === 'coordinator') {
+      const { requireCoordinatorAgents } = await import('../coordinator/coordinatorMode.js')
+      requireCoordinatorAgents()
+    }
+
     messages = dropMalformedAttachments(messages!)
+
+    options.beforeRestore?.()
+    if (log) {
+      checkResumeConsistency(log.messages)
+      // Associate the plan with the resumed session's original ID.
+      if (sessionId) await copyPlanForResume(log, asSessionId(sessionId))
+      void copyFileHistoryForResume(log)
+    }
 
     // Restore skill state from invoked_skills attachments before deserialization.
     // This ensures skills survive multiple compaction cycles after resume.

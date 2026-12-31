@@ -6,6 +6,7 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import { AGENT_TOOL_NAME } from '../tools/AgentTool/constants.js'
+import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { BASH_TOOL_NAME } from '../tools/BashTool/toolName.js'
 import { FILE_EDIT_TOOL_NAME } from '../tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from '../tools/FileReadTool/prompt.js'
@@ -42,6 +43,47 @@ export function isCoordinatorMode(): boolean {
   return false
 }
 
+export class CoordinatorUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Coordinator mode is unavailable in this build because the worker agent is missing.', options)
+    this.name = 'CoordinatorUnavailableError'
+  }
+}
+
+function loadWorkerAgents(
+  source: { getCoordinatorAgents(): AgentDefinition[] } | { __stubMissing: true },
+): AgentDefinition[] | undefined {
+  // A generated stub can expose callable proxies. Check its marker first.
+  if (!source || '__stubMissing' in source || typeof source.getCoordinatorAgents !== 'function') {
+    return undefined
+  }
+  return source.getCoordinatorAgents()
+}
+
+export function requireCoordinatorAgents(): AgentDefinition[] {
+  if (!feature('COORDINATOR_MODE')) throw new CoordinatorUnavailableError()
+
+  // Keep worker tool dependencies out of normal startup and module initialization.
+  let agents: AgentDefinition[] | undefined
+  try {
+    const source: typeof import('./workerAgent.js') = require('./workerAgent.js')
+    agents = loadWorkerAgents(source)
+  } catch (cause) {
+    throw new CoordinatorUnavailableError({ cause })
+  }
+  if (
+    !Array.isArray(agents) ||
+    !agents.some(agent =>
+      agent?.agentType === 'worker' &&
+      agent.source === 'built-in' &&
+      typeof agent.getSystemPrompt === 'function',
+    )
+  ) {
+    throw new CoordinatorUnavailableError()
+  }
+  return agents
+}
+
 /**
  * Checks if the current coordinator mode matches the session's stored mode.
  * If mismatched, flips the environment variable so isCoordinatorMode() returns
@@ -52,12 +94,15 @@ export function matchSessionMode(
   sessionMode: 'coordinator' | 'normal' | undefined,
 ): string | undefined {
   // No stored mode (old session before mode tracking) — do nothing
-  if (!sessionMode) {
+  if (!feature('COORDINATOR_MODE') || !sessionMode) {
     return undefined
   }
 
   const currentIsCoordinator = isCoordinatorMode()
   const sessionIsCoordinator = sessionMode === 'coordinator'
+
+  // Validate before changing session state, even when the environment already matches.
+  if (sessionIsCoordinator) requireCoordinatorAgents()
 
   if (currentIsCoordinator === sessionIsCoordinator) {
     return undefined
@@ -86,6 +131,7 @@ export function getCoordinatorUserContext(
   if (!isCoordinatorMode()) {
     return {}
   }
+  requireCoordinatorAgents()
 
   const workerTools = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
     ? [BASH_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_EDIT_TOOL_NAME]
@@ -111,6 +157,7 @@ export function getCoordinatorUserContext(
 }
 
 export function getCoordinatorSystemPrompt(): string {
+  if (isCoordinatorMode()) requireCoordinatorAgents()
   const workerCapabilities = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
     ? 'Workers have access to Bash, Read, and Edit tools, plus MCP tools from configured MCP servers.'
     : 'Workers have access to standard tools, MCP tools from configured MCP servers, and project skills via the Skill tool. Delegate skill invocations (e.g. /commit, /verify) to workers.'
