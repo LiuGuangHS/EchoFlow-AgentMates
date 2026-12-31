@@ -101,7 +101,6 @@ export class OAuthService {
   cleanup(): void {
     const listener = this.authCodeListener
     this.authCodeListener = null
-    // If listen() is still starting, checkActive will close it once it binds.
-    if (listener?.getPort()) listener.close(new Error('OAuth sign-in was cancelled'))
+    listener?.close(new Error('OAuth sign-in was cancelled'))
   }
 }

@@ -9,8 +9,10 @@
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'fs/promises'
+import { Server } from 'http'
 import * as os from 'os'
 import * as path from 'path'
+import { setImmediate as nextTurn } from 'timers/promises'
 import { CLAUDE_CODE_COMPAT_VERSION } from '../../constants/claudeCodeCompatibility.js'
 // Imported statically on purpose: these tests switch USER_TYPE to `ant` to reach
 // the local OAuth config, and modules first loaded under that value would keep
@@ -120,8 +122,8 @@ beforeAll(async () => {
   process.env.CLAUDE_LOCAL_OAUTH_API_BASE = `http://127.0.0.1:${server.port}`
   process.env.CLAUDE_CONFIG_DIR = configDir
   delete process.env.CLAUDE_CODE_CUSTOM_OAUTH_URL
-  process.env.NO_PROXY = '127.0.0.1,localhost'
-  process.env.no_proxy = '127.0.0.1,localhost'
+  process.env.NO_PROXY = '127.0.0.1,localhost,::1,[::1]'
+  process.env.no_proxy = process.env.NO_PROXY
 })
 
 afterAll(async () => {
@@ -141,6 +143,25 @@ function lastRequest(pathname: string): Recorded {
   const match = [...recorded].reverse().find(r => r.path === pathname)
   if (!match) throw new Error(`no request recorded for ${pathname}`)
   return match
+}
+
+// Connect to the address the browser selected, retaining the original Host header.
+async function browserCallback(callback: URL, address: string) {
+  const target = new URL(callback)
+  target.hostname = address === '::1' ? '[::1]' : address
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 2000)
+  try {
+    const response = await fetch(target, {
+      headers: { Host: callback.host },
+      redirect: 'manual',
+      signal: controller.signal,
+    })
+    await response.text()
+    return response.status
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 describe('OAuth requests on the wire', () => {
@@ -169,6 +190,128 @@ describe('OAuth requests on the wire', () => {
         controller.abort()
         await first.catch(() => {})
       }
+    } finally {
+      listener.close()
+    }
+  })
+
+  const interfaces = Object.values(os.networkInterfaces()).flat()
+  const addresses = ['127.0.0.1', '::1'].filter(host => interfaces.some(info => info?.address === host))
+
+  test('localhost callbacks on either loopback share one pending redirect on the configured path', async () => {
+    expect(addresses.length).toBeGreaterThan(0)
+    for (const host of addresses) {
+      const listener = new AuthCodeListener('/auth/callback')
+      const port = await listener.start()
+      const callback = new URL(`http://localhost:${port}/auth/callback?state=fixture&code=first`)
+      const waiting = listener.waitForAuthorization('fixture', async () => {})
+      const first = browserCallback(callback, host)
+      try {
+        expect(await Promise.race([waiting, first])).toBe('first')
+        expect(await browserCallback(new URL('/callback', callback), host)).toBe(404)
+        callback.searchParams.set('code', 'second')
+        for (const other of addresses) {
+          expect(await browserCallback(callback, other)).toBe(409)
+        }
+        listener.handleSuccessRedirect(['user:inference'])
+        expect(await first).toBe(302)
+      } finally {
+        listener.close(new Error('test cleanup'))
+        await Promise.allSettled([waiting, first])
+      }
+    }
+  })
+
+  for (const host of addresses) {
+    test(`single-stack browser login over ${host} keeps localhost for the token exchange`, async () => {
+      // Only the missing address family is simulated. The working listener and token API are real.
+      const missing = host === '::1' ? '127.0.0.1' : '::1'
+      const servers: Server[] = []
+      const listen = Server.prototype.listen
+      using binding = spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...args: unknown[]) {
+        servers.push(this)
+        if (args[1] !== missing) return Reflect.apply(listen, this, args)
+        const code = missing === '::1' ? 'EAFNOSUPPORT' : 'EADDRNOTAVAIL'
+        queueMicrotask(() => this.emit('error', Object.assign(new Error(code), { code })))
+        return this
+      })
+      const service = new OAuthService()
+      let browser: Promise<number> | undefined
+      const before = recorded.length
+      let redirect = ''
+      try {
+        await service.startOAuthFlow(async (_manual, automatic) => {
+          if (!automatic) throw new Error('Missing automatic URL')
+          const params = new URL(automatic).searchParams
+          redirect = params.get('redirect_uri') ?? ''
+          expect(redirect).toMatch(/^http:\/\/localhost:\d+\/callback$/)
+          const callback = new URL(redirect)
+          callback.searchParams.set('state', params.get('state') ?? '')
+          callback.searchParams.set('code', 'single-stack')
+          browser = browserCallback(callback, host)
+          await browser
+        }, { skipBrowserOpen: true })
+        expect(await browser).toBe(302)
+        const exchanges = recorded.slice(before).filter(req => req.path === '/v1/oauth/token')
+        expect(exchanges).toHaveLength(1)
+        expect(JSON.parse(exchanges[0].body)).toMatchObject({ code: 'single-stack', redirect_uri: redirect })
+        expect(binding.mock.calls.map(args => args[1]).sort()).toEqual(['127.0.0.1', '::1'])
+        for (const server of servers) {
+          expect(server.listening).toBe(false)
+          expect(server.listenerCount('request')).toBe(0)
+          expect(server.listenerCount('error')).toBe(0)
+        }
+      } finally {
+        service.cleanup()
+      }
+    })
+
+    test(`an occupied callback port on ${host} prevents a partial localhost login`, async () => {
+      const owner = new AuthCodeListener()
+      const candidate = new AuthCodeListener()
+      try {
+        const port = await owner.start(0, host)
+        await expect(candidate.start(port)).rejects.toThrow(/Failed to start OAuth callback server/)
+        owner.close()
+        expect(await candidate.start(port)).toBe(port)
+      } finally {
+        owner.close()
+        candidate.close()
+      }
+    })
+  }
+
+  test('closing a callback listener settles its wait and isolates a late URL handler on reopen', async () => {
+    const listener = new AuthCodeListener()
+    const display = Promise.withResolvers<void>()
+    try {
+      const port = await listener.start()
+      const previous = listener.waitForAuthorization('previous', () => display.promise)
+      listener.close()
+      await expect(Promise.race([previous, nextTurn()])).rejects.toThrow(/cancel/i)
+      expect(await listener.start(port)).toBe(port)
+      const next = listener.waitForAuthorization('next', async () => {})
+      display.reject(new Error('old display failed'))
+      await Promise.resolve()
+      listener.submitManualCode('new-code', 'next')
+      expect(await next).toBe('new-code')
+    } finally {
+      listener.close()
+    }
+  })
+
+  test('cancelling a callback listener during startup allows immediate reuse of its fixed port', async () => {
+    const listener = new AuthCodeListener()
+    try {
+      const port = await listener.start()
+      listener.close()
+      const starting = listener.start(port)
+      listener.close(new Error('cancelled during startup'))
+      expect(listener.getPort()).toBe(0)
+      const reopened = listener.start(port)
+      const [cancelled, active] = await Promise.allSettled([Promise.race([starting, nextTurn()]), reopened])
+      expect(cancelled).toMatchObject({ status: 'rejected', reason: new Error('cancelled during startup') })
+      expect(active).toEqual({ status: 'fulfilled', value: port })
     } finally {
       listener.close()
     }

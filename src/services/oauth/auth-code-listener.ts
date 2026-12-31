@@ -6,6 +6,27 @@ import { getOauthConfig } from '../../constants/oauth.js'
 import { logError } from '../../utils/log.js'
 import { shouldUseClaudeAIAuth } from './client.js'
 
+type CallbackBinding = {
+  servers: Server[]
+  cancelled?: Error
+}
+
+async function listen(server: Server, port: number, host: string): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>()
+  const onClose = () => reject(new Error('OAuth callback server closed during startup'))
+  server.once('close', onClose)
+  server.once('error', reject)
+  server.once('listening', resolve)
+  try {
+    server.listen(port, host)
+    await promise
+  } finally {
+    server.off('close', onClose)
+    server.off('error', reject)
+    server.off('listening', resolve)
+  }
+}
+
 /**
  * Temporary localhost HTTP server that listens for OAuth authorization code redirects.
  *
@@ -16,7 +37,7 @@ import { shouldUseClaudeAIAuth } from './client.js'
  * Note: This is NOT an OAuth server - it's just a redirect capture mechanism.
  */
 export class AuthCodeListener {
-  private localServer: Server
+  private binding: CallbackBinding | null = null
   private port: number = 0
   private promiseResolver: ((authorizationCode: string) => void) | null = null
   private promiseRejecter: ((error: Error) => void) | null = null
@@ -25,7 +46,6 @@ export class AuthCodeListener {
   private callbackPath: string // Configurable callback path
 
   constructor(callbackPath: string = '/callback') {
-    this.localServer = createServer()
     this.callbackPath = callbackPath
   }
 
@@ -34,21 +54,38 @@ export class AuthCodeListener {
    * This avoids race conditions by keeping the server open until it's used.
    * @param port Optional specific port to use. If not provided, uses OS-assigned port.
    */
-  async start(port?: number, host = 'localhost'): Promise<number> {
-    return new Promise((resolve, reject) => {
-      this.localServer.once('error', err => {
-        reject(
-          new Error(`Failed to start OAuth callback server: ${err.message}`),
-        )
-      })
-
-      // Listen on specified port or 0 to let the OS assign an available port
-      this.localServer.listen(port ?? 0, host, () => {
-        const address = this.localServer.address() as AddressInfo
-        this.port = address.port
-        resolve(this.port)
-      })
-    })
+  async start(port = 0, host = 'localhost'): Promise<number> {
+    if (this.binding) throw new Error('OAuth callback server already started')
+    const binding: CallbackBinding = { servers: [] }
+    this.binding = binding
+    // The browser can resolve localhost differently from the runtime. Keep the
+    // first socket open while binding the other loopback to the same port.
+    const addresses = host === 'localhost' ? ['127.0.0.1', '::1'] : [host]
+    for (const address of addresses) {
+      // listen() can reserve the port before its callback runs.
+      const server = createServer()
+      binding.servers.push(server)
+      try {
+        await listen(server, port, address)
+      } catch (error) {
+        if (binding.cancelled) throw binding.cancelled
+        binding.servers.pop()
+        const { code, message } = error as NodeJS.ErrnoException
+        // Only skip a missing stack. A busy port could send the redirect to another process.
+        const unavailable =
+          code === 'EAFNOSUPPORT' || code === 'EADDRNOTAVAIL' || code === 'EPROTONOSUPPORT'
+        const hasAlternative = binding.servers.length > 0 || address !== addresses.at(-1)
+        if (unavailable && hasAlternative) continue
+        this.close()
+        throw new Error(`Failed to start OAuth callback server: ${message}`)
+      }
+      if (binding.cancelled) throw binding.cancelled
+      port = (server.address() as AddressInfo).port
+      server.on('request', this.handleRedirect.bind(this))
+      server.on('error', this.handleError)
+    }
+    this.port = port
+    return port
   }
 
   getPort(): number {
@@ -67,7 +104,9 @@ export class AuthCodeListener {
       this.promiseResolver = resolve
       this.promiseRejecter = reject
       this.expectedState = state
-      this.startLocalListener(onReady)
+      void onReady().catch(error => {
+        if (this.promiseResolver === resolve) this.reject(error)
+      })
     })
   }
 
@@ -134,15 +173,6 @@ export class AuthCodeListener {
     logEvent('tengu_oauth_automatic_redirect_error', {})
   }
 
-  private startLocalListener(onReady: () => Promise<void>): void {
-    // Server is already created and listening, just set up handlers
-    this.localServer.on('request', this.handleRedirect.bind(this))
-    this.localServer.on('error', this.handleError.bind(this))
-
-    // Server is already listening, so we can call onReady immediately
-    void onReady().catch(error => this.reject(error))
-  }
-
   private handleRedirect(req: IncomingMessage, res: ServerResponse): void {
     const parsedUrl = new URL(
       req.url || '',
@@ -193,10 +223,9 @@ export class AuthCodeListener {
     this.resolve(authCode)
   }
 
-  private handleError(err: Error): void {
+  private handleError = (err: Error): void => {
     logError(err)
-    this.close()
-    this.reject(err)
+    this.close(err)
   }
 
   private resolve(authorizationCode: string): void {
@@ -216,16 +245,24 @@ export class AuthCodeListener {
   }
 
   close(error?: Error): void {
-    if (error) this.reject(error)
+    const binding = this.binding
+    if (!binding) return
+    this.binding = null
+    this.port = 0
+    binding.cancelled = error ?? new Error('OAuth sign-in was cancelled')
+    this.reject(binding.cancelled)
+    this.expectedState = null
     // If we have a pending response, send a redirect before closing
     if (this.pendingResponse) {
       this.handleErrorRedirect()
     }
 
-    if (this.localServer) {
-      // Remove all listeners to prevent memory leaks
-      this.localServer.removeAllListeners()
-      this.localServer.close()
+    for (const server of binding.servers) {
+      server.removeAllListeners('request')
+      server.off('error', this.handleError)
+      server.close()
+      // A browser may have opened another connection with incomplete headers.
+      server.closeAllConnections()
     }
   }
 }
