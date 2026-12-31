@@ -17,6 +17,7 @@ const originalRangeGetBoundingClientRect = Object.getOwnPropertyDescriptor(Range
 const mocks = vi.hoisted(() => ({
   createSession: vi.fn(),
   discardPlaceholder: vi.fn(async (_id: string) => undefined),
+  promptHistory: vi.fn<typeof sessionsApi.promptHistory>(),
   appendPrompt: vi.fn(async () => ({ ok: true })),
   optimizeDraft: vi.fn(),
   listSessions: vi.fn(),
@@ -77,6 +78,7 @@ vi.mock('../api/sessions', () => ({
   sessionsApi: {
     create: mocks.createSession,
     discardPlaceholder: mocks.discardPlaceholder,
+    promptHistory: mocks.promptHistory,
     appendPrompt: mocks.appendPrompt,
     optimizeDraft: mocks.optimizeDraft,
     list: mocks.listSessions,
@@ -254,10 +256,11 @@ import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
+import { useWorkbenchPreferences } from '../stores/workbenchPreferences'
 import { useWorkspaceStore } from '../stores/workspaceStore'
 import { usePluginStore } from '../stores/pluginStore'
 import { useWorkflowStore } from '../stores/workflowStore'
-import type { RepositoryContextResult } from '../api/sessions'
+import type { PromptHistoryItem, RepositoryContextResult, sessionsApi } from '../api/sessions'
 import { browserHost } from '../lib/desktopHost/browserHost'
 import { AGENT_TEAMS_NOTICE_STORAGE_KEY } from '../lib/agentTeamsNotice'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from '../components/chat/composerTestUtils'
@@ -2391,6 +2394,64 @@ describe('EmptySession', () => {
     expect(useSessionRuntimeStore.getState().selections['draft-session']).toBeUndefined()
   })
 
+  it('prompt history arrows skip project reads when off and still record the first send', async () => {
+    const previous = useWorkbenchPreferences.getState()
+    onTestFinished(() => useWorkbenchPreferences.setState(previous, true))
+    useWorkbenchPreferences.setState({ promptHistoryArrows: false })
+    render(<EmptySession />)
+    await pickProject()
+    setComposerText('first question', 5)
+    const run = screen.getByRole('button', { name: 'Run' })
+    await waitFor(() => expect(run).toBeEnabled())
+
+    for (const key of ['ArrowUp', 'ArrowDown']) {
+      expect(fireEvent.keyDown(getComposerElement(), { key })).toBe(true)
+    }
+    expect(mocks.promptHistory).not.toHaveBeenCalled()
+    expect(getComposerText()).toBe('first question')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+
+    fireEvent.click(run)
+    await waitFor(() => expect(mocks.appendPrompt).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'draft-session', display: 'first question',
+    }))
+    expect(mocks.createSession).toHaveBeenCalledOnce()
+  })
+
+  it('prompt history arrows restore only the current project draft after moving a pending history read', async () => {
+    const previous = useWorkbenchPreferences.getState()
+    onTestFinished(() => {
+      useWorkbenchPreferences.setState(previous, true)
+      mocks.promptHistory.mockReset()
+    })
+    const first = '/workspace/first'
+    const second = '/workspace/project'
+    useUIStore.getState().startNewSessionDraft(first)
+    const revision = useUIStore.getState().newSessionDraft!.revision
+    mocks.getRepositoryContext.mockResolvedValueOnce({ ...notGitRepositoryContext(), workDir: first })
+    const pending = Promise.withResolvers<{ entries: PromptHistoryItem[] }>()
+    mocks.promptHistory.mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ entries: [{ display: 'second project history', timestamp: 2 }] })
+    const view = render(<EmptySession draftRevision={revision} initialWorkDir={first} />)
+    fireEvent.keyDown(getComposerElement(), { key: 'ArrowUp' })
+    const [scope, signal] = mocks.promptHistory.mock.calls[0]!
+    expect(scope.project).toBe(first)
+    expect(signal.aborted).toBe(false)
+
+    view.rerender(<EmptySession draftRevision={revision} initialWorkDir={second} />)
+    expect(signal.aborted).toBe(true)
+    setComposerText('second project draft')
+    fireEvent.keyDown(getComposerElement(), { key: 'ArrowUp' })
+    await waitFor(() => expect(getComposerText()).toBe('second project history'))
+    expect(mocks.promptHistory.mock.calls[1]![0].project).toBe(second)
+    act(() => useWorkbenchPreferences.setState({ promptHistoryArrows: false }))
+    expect(getComposerText()).toBe('second project draft')
+
+    await act(async () => pending.resolve({ entries: [{ display: 'first project history', timestamp: 1 }] }))
+    expect(getComposerText()).toBe('second project draft')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
   it('optimizes with this draft selection and discards a reply after changing model or hiding the draft', async () => {
     const chosen = { providerId: 'custom', modelId: 'model-1' }
     useSessionRuntimeStore.getState().setSelection('__draft__', chosen)
@@ -3764,10 +3825,10 @@ describe('EmptySession', () => {
   // location truncates, while the trailing group keeps its own. The row used to
   // wrap its trailing group onto a second line to make room for a lean control,
   // which left the first line's right half empty.
-  it.each([false, true])('keeps the desktop toolbar to one row, the location giving way (lean mode %s)', (leanModeEnabled) => {
+  it.each([false, true])('keeps the desktop toolbar to one row, the location giving way (lean mode %s)', async (leanModeEnabled) => {
     mocks.isMobile = false
     useSettingsStore.setState({ leanModeEnabled })
-    render(<EmptySession />)
+    await act(async () => { render(<EmptySession />) })
     const toolbar = screen.getByTestId('empty-session-toolbar')
     const leading = screen.getByTestId('empty-session-toolbar-leading')
     const trailing = screen.getByTestId('empty-session-toolbar-trailing')
@@ -4004,9 +4065,9 @@ describe('EmptySession', () => {
     })
   })
 
-  it('keeps the repository launch context on one row and truncates long branch names', async () => {
-    const longBranch = 'feature/super-long-branch-name-for-repository-launch-controls-e2e'
-    mocks.getRepositoryContext.mockResolvedValueOnce(okRepositoryContext({
+  const longBranch = 'feature/super-long-branch-name-for-repository-launch-controls-e2e'
+  function longBranchContext() {
+    return okRepositoryContext({
       currentBranch: longBranch,
       defaultBranch: 'main',
       branches: [{
@@ -4022,8 +4083,11 @@ describe('EmptySession', () => {
         branch: longBranch,
         current: true,
       }],
-    }))
+    })
+  }
 
+  it('keeps the repository launch context on one row and truncates long branch names', async () => {
+    mocks.getRepositoryContext.mockResolvedValueOnce(longBranchContext())
     render(<EmptySession />)
 
     setComposerText('draft question', 14)
@@ -4781,6 +4845,64 @@ describe('EmptySession', () => {
 
       expect(getComposerText()).toBe('a你好b')
       expect(mocks.createSession).not.toHaveBeenCalled()
+    })
+
+    it('keeps a long branch and attachment controls through recording cancellation and the first send', async () => {
+      mocks.getRepositoryContext.mockResolvedValue(longBranchContext())
+      mocks.getGitInfo.mockResolvedValue({
+        workDir: '/workspace/project', repoName: 'project', branch: longBranch, changedFiles: 0, worktree: null,
+      })
+      window.desktopHost = {
+        ...browserHost,
+        kind: 'electron',
+        isDesktop: true,
+        capabilities: { ...browserHost.capabilities, dialogs: true },
+        dialogs: { ...browserHost.dialogs, open: mocks.dialogOpen },
+      }
+      mocks.dialogOpen.mockResolvedValueOnce(['/workspace/project/brief.txt'])
+      const view = render(<EmptySession initialWorkDir="/workspace/project" />)
+      const toolbar = screen.getByTestId('empty-session-toolbar')
+      const location = await within(toolbar).findByRole('button', { name: `Location: project / ${longBranch}` })
+      setComposerText('review the brief')
+      fireEvent.click(screen.getByRole('button', { name: 'Permission mode: default' }))
+      await act(async () => {
+        fireEvent.click(within(toolbar).getByRole('button', { name: /^Dictate/ }))
+      })
+
+      const cancel = within(toolbar).getByRole('button', { name: 'Cancel recording (Esc)' })
+      expect(toolbar).not.toHaveAttribute('data-model-row')
+      expect(screen.getByTestId('empty-session-toolbar-leading')).not.toBeVisible()
+      expect(screen.getByTestId('empty-session-toolbar-trailing')).not.toBeVisible()
+      fireEvent.click(cancel)
+
+      expect(activeRecording.cancel).toHaveBeenCalledOnce()
+      expect(screen.queryByTestId('voice-recording-bar')).toBeNull()
+      expect(toolbar).toHaveAttribute('data-model-row')
+      expect(location).toBeVisible()
+      expect(within(toolbar).getByRole('button', { name: 'Permission mode: auto' })).toBeEnabled()
+      expect(getComposerText()).toBe('review the brief')
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      fireEvent.click(within(toolbar).getByRole('button', { name: 'Open composer tools' }))
+      fireEvent.click(await screen.findByRole('option', { name: /Add files or photos/ }))
+      expect(await screen.findByText('brief.txt')).toBeVisible()
+      fireEvent.click(within(toolbar).getByRole('button', { name: 'Run' }))
+
+      await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith('draft-session', {
+        type: 'user_message',
+        content: 'review the brief',
+        attachments: [expect.objectContaining({ path: '/workspace/project/brief.txt' })],
+      }))
+      expect(mocks.createSession).toHaveBeenCalledExactlyOnceWith({
+        workDir: '/workspace/project',
+        repository: { branch: longBranch, worktree: false },
+        permissionMode: 'auto',
+      })
+      expect(useTabStore.getState().activeTabId).toBe('draft-session')
+      await act(async () => { view.rerender(<ChatInput sessionId="draft-session" />) })
+      const live = within(screen.getByTestId('chat-input-toolbar'))
+      expect(live.getByTestId('run-location-readonly')).toHaveTextContent(longBranch)
+      expect(live.getByRole('button', { name: 'Open composer tools' })).toBeEnabled()
+      expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
     })
 
     it('starts the session with the dictated text when sent from the recording bar', async () => {
