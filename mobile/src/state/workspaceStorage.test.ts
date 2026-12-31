@@ -80,6 +80,43 @@ test('a pending or failed read cannot overwrite a draft or acknowledge an unsave
   expect(JSON.parse(records.get('desk')!).sessionDrafts.chat.composer).toBe('edited')
 })
 
+test('project names follow the bound device across reopen, replacement and removal', async () => {
+  const { storage, records, writes } = fixture()
+  const key = 'agentmates-sidebar-project-display-names'
+  const names = JSON.stringify({ version: 1, names: { '/work/app': 'First' } })
+  const pins = { 'agentmates-sidebar-pinned-projects': '["/work/app"]' }
+  const previous = {
+    version: 1, preferences: { ...pins, other: 'keep' }, drafts: {}, sessionDrafts: {}, sequence: 0, extension: true,
+  }
+  records.set('desk', JSON.stringify(previous))
+  const workspace = new WorkspaceStorage(storage)
+  const first = workspace.bind('desk')
+  await first.load()
+  expect(first.snapshot()).toEqual({ preferences: pins })
+  first.update({ type: 'preference', key, value: names })
+  first.update({ type: 'preference', key: key + '-other', value: 'ignored' })
+  expect(await first.flushDrafts?.()).toBe(true)
+  const second = workspace.bind('other')
+  await second.load()
+  first.update({ type: 'preference', key, value: null })
+  expect(first.snapshot()).toEqual({ preferences: { ...pins, [key]: names } })
+  expect(second.snapshot()).toEqual({})
+  expect(writes).toEqual(['desk'])
+  expect(JSON.parse(records.get('desk') ?? '{}')).toEqual({
+    ...previous, preferences: { ...previous.preferences, [key]: names },
+  })
+  const reopened = new WorkspaceStorage(storage)
+  const page = reopened.bind('desk')
+  await page.load()
+  expect(page.snapshot()).toEqual({ preferences: { ...pins, [key]: names } })
+  await reopened.removeHost('desk')
+  page.update({ type: 'preference', key, value: names })
+  const replacement = reopened.bind('desk')
+  await replacement.load()
+  expect(replacement.snapshot()).toEqual({})
+  expect(records.has('desk')).toBe(false)
+})
+
 test('memory-only editors can update immediately without advertising durable writes', () => {
   const page = new WorkspaceStorage().bind('desk')
   expect(page.load()).toBeUndefined()

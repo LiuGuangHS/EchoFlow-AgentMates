@@ -19,6 +19,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { pickerInputHandlers } from '@/lib/ime'
 import { SessionRunningMark } from '@/components/layout/SessionRunningMark'
 import { useDismissable } from '@/hooks/useDismissable'
@@ -34,7 +35,7 @@ import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagi
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
 import { SidebarMenu, SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isPhoneWorkspaceSession } from '../../../../src/shared/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { ApiError } from '@/api/client'
@@ -58,6 +59,7 @@ import { useOpenTargetStore } from '../../stores/openTargetStore'
 import {
   resetProjectDisplayName,
   resolveProjectDisplayName,
+  savePhoneProjectDisplayName,
   setProjectDisplayName,
   useProjectDisplayNameRevision,
 } from '../../stores/projectDisplayNameStore'
@@ -129,6 +131,7 @@ type SessionTarget = {
 
 type SessionAction = SessionTarget & ({ kind: 'menu'; x: number; y: number } | { kind: 'confirm' | 'deleting' })
 type SessionRename = SessionTarget & { value: string; status: 'editing' | 'saving' | 'failed' }
+type PhoneProjectRename = SessionTarget & { workspace: PhoneWorkspace; root: string }
 
 function currentSessionFor(target: SessionTarget, inboxRow?: SessionListItem) {
   if (target.owner.aborted) return
@@ -275,7 +278,10 @@ export function Sidebar({
   // Archived sessions replace the project list in place, for one project or all.
   const [locateProject, setLocateProject] = useState<string | null>(null)
   const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
-  const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
+  const [projectContextMenu, setProjectContextMenu] = useState<{
+    key: string; x: number; y: number; workspace: PhoneWorkspace | null; owner: AbortSignal
+  } | null>(null)
+  const [phoneRename, activePhoneRename, setPhoneRename] = useSessionAction<PhoneProjectRename>()
   const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: 'main'; x: number; y: number } | { type: 'create' } | null>(null)
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
@@ -286,7 +292,7 @@ export function Sidebar({
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [storedCollapsed, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
   const [storedOrder, setProjectOrder] = useState<string[]>(() => readStoredProjectOrder())
-  const { ids: pinnedIds, saving: savingPin, toggle: togglePin, forget: forgetPins, canPin } = useSessionPins(desktopUiPreferencesRequest)
+  const { ids: pinnedIds, saving: savingPin, toggle: togglePin, forget: forgetPins, canPin } = useSessionPins(workspace ? null : desktopUiPreferencesRequest)
   const pinned = useMemo(() => new Set(pinnedIds), [pinnedIds])
   const [storedPins, setPinnedProjectKeys] = useState<Set<string>>(() => readStoredProjectPins())
   const [storedHidden, setHiddenProjectKeys] = useState<Set<string>>(() => readStoredProjectHidden())
@@ -382,7 +388,7 @@ export function Sidebar({
 
   const projectGroups = useMemo(
     () => groupByProject(filteredSessions, projectSortBy, resolveProjectDisplayName, projectArchivedTotals),
-    [filteredSessions, projectDisplayNameRevision, projectSortBy, projectArchivedTotals],
+    [filteredSessions, projectDisplayNameRevision, projectSortBy, projectArchivedTotals, workspace, workspace?.connected],
   )
   // A paired host can change the spelling of a root between snapshots. Resolve
   // aliases to the current original path and retain keys for unloaded projects.
@@ -423,6 +429,16 @@ export function Sidebar({
    * 一份持久化偏好比再引入一个平行开关更省事，也不会有两处互相说不通的状态。
    */
   const isTaskView = projectOrganization === 'time'
+  useLayoutEffect(() => {
+    if (projectContextMenu && (projectContextMenu.workspace !== workspace || projectContextMenu.owner.aborted)) {
+      setProjectContextMenu(null)
+    }
+    if (phoneRename && (
+      workspace !== phoneRename.workspace || !workspace?.connected || !sidebarOpen || activeModal ||
+      isTaskView || isBatchMode || archiveView || hiddenProjectKeys.has(currentProjectKey(phoneRename.root))
+    )) setPhoneRename(null)
+  }, [projectContextMenu, workspace, workspace?.connected, phoneRename, sidebarOpen, activeModal,
+    isTaskView, isBatchMode, archiveView, hiddenProjectKeys, currentProjectKey, setPhoneRename])
   const showInitialLoading = isLoading && sessions.length === 0
   const showRefreshLoading = showInitialLoading
   // Every index state is an implementation detail of how the list is loaded,
@@ -521,7 +537,7 @@ export function Sidebar({
   const workspaceLabelFor = useCallback(
     (session: SessionListItem) => getSessionWorkspaceLabel(session, resolveProjectDisplayName),
     // 改过的项目名要跟着变；与 projectGroups 同一个 revision 依赖。
-    [projectDisplayNameRevision],
+    [projectDisplayNameRevision, workspace, workspace?.connected],
   )
   const pendingBatchDeleteSessions = useMemo(
     () => (pendingBatchDeleteSessionIds ?? [])
@@ -589,7 +605,7 @@ export function Sidebar({
   }, [persistSidebarProjectPreferences, pinnedProjectKeys, projectOrder, projectOrganization, projectSortBy, workspace])
 
   useEffect(() => {
-    if (!desktopUiPreferencesRequest) return
+    if (workspace || !desktopUiPreferencesRequest) return
 
     let cancelled = false
     const request = desktopUiPreferencesRequest
@@ -621,7 +637,7 @@ export function Sidebar({
     return () => {
       cancelled = true
     }
-  }, [applySidebarProjectPreferences, desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
+  }, [applySidebarProjectPreferences, desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed, workspace])
 
   const handleContextMenu = useCallback((e: React.MouseEvent, id: string) => {
     e.preventDefault()
@@ -1080,11 +1096,13 @@ export function Sidebar({
 
   useEffect(() => subscribeConnection(() => {
     setRename(null)
+    setPhoneRename(null)
+    setProjectContextMenu(null)
     updateSessionAction(null)
     setPendingBatchDeleteSessionIds(null)
     setIsDeleting(false)
     setIsBatchArchiving(false)
-  }), [setRename, updateSessionAction])
+  }), [setRename, setPhoneRename, updateSessionAction])
 
   const showArchiveUndo = useCallback((owner: AbortSignal, ids: string[], message: string) => {
     const undo = async () => {
@@ -1319,6 +1337,20 @@ export function Sidebar({
       return next
     })
   }, [])
+
+  function finishPhoneProjectRename(target: PhoneProjectRename, name: string | null) {
+    if (activePhoneRename.current !== target) return false
+    const ui = useUIStore.getState()
+    if (!currentSessionFor(target) || !ui.sidebarOpen || ui.activeModal || !target.workspace.connected ||
+        getPhoneWorkspace() !== target.workspace || useSessionStore.getState().isBatchMode ||
+        [...readStoredProjectHidden()].some(root => normalizePathKey(root) === target.projectKey)) {
+      setPhoneRename(null)
+      return false
+    }
+    if (!savePhoneProjectDisplayName(target.workspace, target.root, name)) return false
+    setPhoneRename(null)
+    return true
+  }
 
   async function finishRename() {
     if (!rename || rename.status === 'saving' || activeRename.current !== rename) return
@@ -1771,7 +1803,7 @@ export function Sidebar({
                               onClick={(event) => {
                                 event.stopPropagation()
                                 closeSessionMenu()
-                                setProjectContextMenu({ key: project.key, x: event.clientX, y: event.clientY })
+                                setProjectContextMenu({ key: project.key, x: event.clientX, y: event.clientY, workspace, owner: menuOwner })
                               }}
                               size={touch ? '2xl' : 'sm'}
                               tone="muted"
@@ -2016,8 +2048,10 @@ export function Sidebar({
       )}
 
       {projectContextMenu && (() => {
+        if (projectContextMenu.workspace !== workspace || projectContextMenu.owner.aborted) return null
         const project = orderedProjectGroups.find((group) => group.key === projectContextMenu.key)
         if (!project) return null
+        const anchor = project.sessions[0]
         const pinned = pinnedProjectKeys.has(project.key)
         const hidden = hiddenProjectKeys.has(project.key)
         const sameName = touch && visibleProjectGroups.some(group => group !== project && group.title === project.title)
@@ -2037,6 +2071,21 @@ export function Sidebar({
             className="min-w-[230px]"
             style={positionProjectMenu(projectContextMenu.x, projectContextMenu.y)}
           >
+            {workspace?.devicePreferences && anchor && !hidden && project.key !== 'unknown' && (
+              <SidebarMenuItem
+                icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+                onClick={() => {
+                  setProjectContextMenu(null)
+                  const target = {
+                    workspace, root: project.key, projectKey: getSessionProjectCompareKey(anchor),
+                    owner: projectContextMenu.owner, id: anchor.id, createdAt: anchor.createdAt, inboxOnly: false,
+                  }
+                  if (currentSessionFor(target) && workspace === getPhoneWorkspace()) setPhoneRename(target)
+                }}
+              >
+                {t('common.rename')}
+              </SidebarMenuItem>
+            )}
             {!workspace && project.key !== 'unknown' && project.workDir && (
               <SidebarMenuItem
                 icon={<SquarePen size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
@@ -2130,6 +2179,13 @@ export function Sidebar({
         />
       )}
 
+      {phoneRename && (
+        <PhoneProjectNameSheet
+          root={phoneRename.root}
+          onClose={() => setPhoneRename(null)}
+          onSave={name => finishPhoneProjectRename(phoneRename, name)}
+        />
+      )}
       {projectEditor?.mode === 'create' && (
         <ProjectEditorModal
           open
@@ -2237,6 +2293,70 @@ export function Sidebar({
       />
       <FindInPageModal open={activeModal === 'findInPage'} onClose={closeModal} />
     </aside>
+  )
+}
+
+function PhoneProjectNameSheet({ root, onClose, onSave }: {
+  root: string
+  onClose: () => void
+  onSave: (name: string | null) => boolean
+}) {
+  const t = useTranslation()
+  const alias = resolveProjectDisplayName(root)
+  const folder = projectTitle(root)
+  const [name, setName] = useState(alias ?? folder)
+  const [failed, setFailed] = useState(false)
+  const normalized = name.trim().replace(/\s+/g, ' ')
+  const invalid = !normalized ? t('sidebar.projectEditor.nameRequired')
+    : normalized.length > 80 ? t('sidebar.projectEditor.nameTooLong') : undefined
+  const save = () => {
+    if (invalid) return
+    const value = normalized === folder.trim().replace(/\s+/g, ' ') ? null : normalized
+    if (!onSave(value)) setFailed(true)
+  }
+
+  return (
+    <MobileBottomSheet
+      open
+      title={t('common.rename')}
+      closeLabel={t('common.close')}
+      onClose={onClose}
+      contentClassName="space-y-3 p-4"
+    >
+      <div className="max-h-[20dvh] overflow-y-auto font-mono text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]" dir="auto">
+        {root}
+      </div>
+      <Input
+        label={t('sidebar.projectEditor.name')}
+        size="xl"
+        value={name}
+        hint={t('sidebar.projectEditor.realPathHint')}
+        error={failed ? t('sidebar.projectEditor.actionFailed') : invalid}
+        onChange={event => {
+          setName(event.target.value)
+          setFailed(false)
+        }}
+        {...pickerInputHandlers({
+          onKeyDown: event => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            event.stopPropagation()
+            if (!event.repeat) save()
+          },
+        })}
+      />
+      {alias && (
+        <Button block variant="secondary" className="min-h-11" onClick={() => {
+          if (!onSave(null)) setFailed(true)
+        }}>
+          {t('sidebar.projectEditor.restoreFolderName')}
+        </Button>
+      )}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button variant="ghost" className="min-h-11" onClick={onClose}>{t('common.cancel')}</Button>
+        <Button className="min-h-11" disabled={!!invalid} onClick={save}>{t('common.save')}</Button>
+      </div>
+    </MobileBottomSheet>
   )
 }
 

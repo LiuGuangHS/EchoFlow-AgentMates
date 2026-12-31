@@ -100,6 +100,7 @@ vi.mock('../../i18n', () => ({
       'sidebar.projectMenu': 'Project menu',
       'sidebar.newProject': 'New project',
       'sidebar.archiveAllChats': 'Archive all chats',
+      'sidebar.archivedSessionsInProject': 'Archived in {project}',
       'sidebar.organizeSidebar': 'Organize sidebar',
       'sidebar.sortCondition': 'Sort condition',
       'sidebar.organizeByProject': 'By project',
@@ -110,6 +111,12 @@ vi.mock('../../i18n', () => ({
       'sidebar.newBlankProject': 'New blank project',
       'sidebar.newBlankSession': 'New blank session',
       'sidebar.projectEditor.editTitle': 'Edit project',
+      'sidebar.projectEditor.name': 'Project name',
+      'sidebar.projectEditor.realPathHint': 'This project path is fixed and cannot be changed here.',
+      'sidebar.projectEditor.restoreFolderName': 'Restore folder name',
+      'sidebar.projectEditor.actionFailed': 'Could not save the project changes.',
+      'sidebar.projectEditor.nameRequired': 'A project name is required.',
+      'sidebar.projectEditor.nameTooLong': 'Project names can be at most 80 characters.',
       'sidebar.useExistingFolder': 'Use existing folder',
       'sidebar.chooseProjectFolderUnavailable': 'Folder selection is only available in the desktop app.',
       'sidebar.projectActions': 'Project actions for {project}',
@@ -159,6 +166,7 @@ vi.mock('../../i18n', () => ({
       'common.cancel': 'Cancel',
       'common.delete': 'Delete',
       'common.rename': 'Rename',
+      'common.save': 'Save',
       'sidebar.timeGroup.today': 'Today',
       'sidebar.timeGroup.yesterday': 'Yesterday',
       'sidebar.timeGroup.last7days': 'Last 7 Days',
@@ -2954,6 +2962,265 @@ describe('Sidebar', () => {
       fireEvent.click(screen.getByRole('menuitem', { name: action }))
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     }
+
+    describe('device project names', () => {
+      const key = 'agentmates-sidebar-project-display-names'
+      const memory = window.localStorage
+      const schemaKey = 'agentmates.persistence.schemaVersion'
+
+      async function openDevice(preferences: Record<string, string> = {}, projectRoot?: string) {
+        const writes: WorkspaceRequest[] = []
+        const postMessage = vi.fn((raw: string) => {
+          const message: WorkspaceRequest = JSON.parse(raw)
+          if (message.type === 'preference') writes.push(message)
+        })
+        const workspace = new phone.PhoneWorkspace({ postMessage })
+        vi.mocked(phone.getPhoneWorkspace).mockReturnValue(workspace)
+        const ready = workspace.start()
+        window.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ type: 'welcome', name: 'Device', preferences, projectRoot }),
+        }))
+        await ready
+        vi.stubGlobal('localStorage', workspace.preferenceStorage(memory))
+        return { postMessage, writes }
+      }
+
+      function editName(title: string, group?: HTMLElement) {
+        const scope = group ? within(group) : screen
+        fireEvent.click(scope.getByRole('button', { name: 'Project actions for ' + title }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+        return screen.getByRole('textbox', { name: 'Project name' })
+      }
+
+      afterEach(() => {
+        window.dispatchEvent(new Event('pagehide'))
+        vi.unstubAllGlobals()
+        memory.removeItem(key)
+        memory.removeItem(schemaKey)
+      })
+
+      it('renames just the selected local project, restores it on reopen and resets to its folder name', async () => {
+        const other = makeSession('other', 'Second', '/workspace/alpha/alpha', '2026-01-02')
+        useSessionStore.setState({ sessions: [session, other] })
+        const old = { [PROJECT_PINNED_STORAGE_KEY]: JSON.stringify(['/workspace/alpha']) }
+        const { writes } = await openDevice(old, '/workspace/alpha')
+        const view = render(<Sidebar />)
+        const field = editName('alpha', screen.getByTestId('sidebar-project-group-workspace-alpha'))
+        expect(field).toHaveValue('alpha')
+        expect(field).toHaveClass('h-11')
+        expect(field).toHaveAccessibleDescription('This project path is fixed and cannot be changed here.')
+        expect(within(screen.getByRole('dialog')).getByText('/workspace/alpha')).toBeVisible()
+        fireEvent.change(field, { target: { value: '  Summer   项目  ' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(screen.getByRole('button', { name: 'Collapse Summer 项目' })).toHaveAttribute('title', '/workspace/alpha')
+        expect(screen.getByRole('button', { name: 'Collapse alpha' })).toHaveAttribute('title', '/workspace/alpha/alpha')
+        fireEvent.click(screen.getByRole('button', { name: 'New session in Summer 项目' }))
+        expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: '/workspace/alpha', workDir: '/workspace/alpha' })
+        expect(writes).toEqual([{ type: 'preference', key, value: expect.any(String) }])
+        const saved = memory.getItem(key)
+        if (!saved) throw new Error('Missing device project names')
+        expect(writes[0]).toMatchObject({ value: saved })
+        expect(memory.getItem(PROJECT_PINNED_STORAGE_KEY)).toBe(old[PROJECT_PINNED_STORAGE_KEY])
+        view.unmount()
+        window.dispatchEvent(new Event('pagehide'))
+        memory.removeItem(key)
+        const reopened = await openDevice({ ...old, [key]: saved }, '/workspace/alpha')
+        render(<Sidebar />)
+        expect(editName('Summer 项目')).toHaveValue('Summer 项目')
+        fireEvent.click(screen.getByRole('button', { name: 'Restore folder name' }))
+        expect(screen.getAllByRole('button', { name: 'Collapse alpha' })).toHaveLength(2)
+        expect(reopened.writes).toHaveLength(1)
+        expect(JSON.parse(memory.getItem(key) ?? '{}')).toEqual({ version: 1, names: {} })
+        expect(desktopUiPreferencesApiMock.getProjectDirectories).not.toHaveBeenCalled()
+        expect(desktopUiPreferencesApiMock.updateProjectDirectories).not.toHaveBeenCalled()
+        expect(desktopUiPreferencesApiMock.updateProjectDisplayName).not.toHaveBeenCalled()
+        expect(desktopUiPreferencesApiMock.updateSidebarPreferences).not.toHaveBeenCalled()
+        expect(createSession).not.toHaveBeenCalled()
+      })
+
+      it.each([
+        ['D:\\Work\\alpha', 'd:/work/ALPHA/'],
+        ['\\\\Server\\Share\\alpha', '//server/share/ALPHA/'],
+      ])('resolves a paired alias for %s across path spellings, hiding and archiving', async (root, alias) => {
+        const alpha = makeSession('alpha', 'Paired', root, '2026-01-01')
+        useSessionStore.setState({ sessions: [alpha] })
+        const { writes } = await openDevice()
+        render(<Sidebar />)
+        fireEvent.change(editName('alpha'), { target: { value: 'Review' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        const renamed = makeSession('alpha', 'Paired', alias, '2026-01-01')
+        act(() => useSessionStore.setState({ sessions: [renamed] }))
+        projectAction('Review', 'Hide from Sidebar')
+        expect(screen.queryByRole('button', { name: 'Collapse Review' })).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: 'Project menu' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Restore hidden projects (1)' }))
+        expect(screen.getByRole('button', { name: 'Collapse Review' })).toHaveAttribute('data-project-key', alias)
+        fireEvent.change(editName('Review'), { target: { value: 'Stale edit' } })
+        act(() => useSessionStore.setState({ sessions: [], projectArchivedTotals: { [root]: 1 } }))
+        expect(screen.queryByRole('dialog')).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: 'Project actions for Review' }))
+        expect(screen.queryByRole('menuitem', { name: 'Rename' })).toBeNull()
+        fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.archivedSessions' }))
+        await waitFor(() => expect(sessionsApiMock.listProjectHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ projectRoot: root, archived: true }), expect.anything(),
+        ))
+        expect(within(screen.getByTestId('sidebar-archive-view')).getByText('Archived in Review')).toBeVisible()
+        expect(writes.filter(message => message.type === 'preference' && message.key === key)).toHaveLength(1)
+      })
+
+      it('keeps POSIX case, unknown fields and unloaded names across edits and task view', async () => {
+        const upper = makeSession('upper', 'Second', '/workspace/Alpha', '2026-01-02')
+        useSessionStore.setState({ sessions: [session, upper] })
+        const original = { version: 1, names: { '/workspace/Alpha': 'Upper', '/other': 'Unloaded' }, extra: 17 }
+        await openDevice({ [key]: JSON.stringify(original) })
+        render(<Sidebar />)
+        const input = editName('alpha')
+        fireEvent.change(input, { target: { value: 'Lower' } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+        expect(JSON.parse(memory.getItem(key) ?? '{}')).toEqual({
+          ...original, names: { ...original.names, '/workspace/alpha': 'Lower' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+        expect(screen.getByText('Upper')).toBeVisible()
+        expect(screen.getByText('Lower')).toBeVisible()
+      })
+
+      it('keeps a failed bridge write editable and retries the same name exactly once', async () => {
+        const { postMessage, writes } = await openDevice()
+        render(<Sidebar />)
+        const field = editName('alpha')
+        fireEvent.change(field, { target: { value: 'Retry' } })
+        postMessage.mockImplementationOnce(() => { throw new Error('Port unavailable') })
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.getByText('Could not save the project changes.')).toBeVisible()
+        expect(field).toHaveValue('Retry')
+        expect(memory.getItem(key)).toBeNull()
+        expect(writes).toEqual([])
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.getByRole('button', { name: 'Collapse Retry' })).toBeVisible()
+        expect(writes).toHaveLength(1)
+      })
+
+      it.each([
+        '{',
+        JSON.stringify({ version: 2, names: { '/workspace/alpha': 'Future' } }),
+        JSON.stringify({ version: 1, names: { '/unloaded': 42 } }),
+      ])('preserves an unreadable or newer device preference %s', async raw => {
+        const { writes } = await openDevice({ [key]: raw })
+        render(<Sidebar />)
+        fireEvent.change(editName('alpha'), { target: { value: 'New name' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.getByText('Could not save the project changes.')).toBeVisible()
+        expect(memory.getItem(key)).toBe(raw)
+        expect(writes).toEqual([])
+      })
+
+      it('checks the persistence version again before restoring and keeps the original alias', async () => {
+        const raw = JSON.stringify({ version: 1, names: { '/workspace/alpha': 'Original' } })
+        const { writes } = await openDevice({ [key]: raw })
+        render(<Sidebar />)
+        editName('Original')
+        memory.setItem(schemaKey, '9999')
+        fireEvent.click(screen.getByRole('button', { name: 'Restore folder name' }))
+        expect(screen.getByText('Could not save the project changes.')).toBeVisible()
+        expect(memory.getItem(key)).toBe(raw)
+        expect(writes).toEqual([])
+      })
+
+      it('keeps the same path separate across the desktop and two devices with the same name', async () => {
+        hydrateProjectDisplayNames({ '/workspace/alpha': 'Desktop' }, captureProjectDisplayNameHydrationRevision())
+        const raw = JSON.stringify({ version: 1, names: { '/workspace/alpha': 'First phone' } })
+        const first = await openDevice({ [key]: raw })
+        const { rerender } = render(<Sidebar />)
+        expect(editName('First phone')).toHaveValue('First phone')
+        window.dispatchEvent(new Event('pagehide'))
+        memory.removeItem(key)
+        const second = await openDevice()
+        rerender(<Sidebar />)
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(editName('alpha')).toHaveValue('alpha')
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+        vi.mocked(phone.getPhoneWorkspace).mockReturnValue(null)
+        rerender(<Sidebar />)
+        expect(screen.getByRole('button', { name: 'Collapse Desktop' })).toBeVisible()
+        expect(first.writes).toEqual([])
+        expect(second.writes).toEqual([])
+      })
+
+      it('ignores a late desktop preference result while editing the device project', async () => {
+        const { writes } = await openDevice()
+        const request = createDeferred<DesktopUiPreferencesResponse>()
+        render(<Sidebar desktopUiPreferencesRequest={request.promise} />)
+        const input = editName('alpha')
+        const desktop = makeDesktopUiPreferencesResponse()
+        desktop.preferences.sidebar.hiddenProjects = ['/workspace/alpha']
+        desktop.preferences.sidebar.pinnedSessions = ['foreign-session']
+        await act(async () => request.resolve(desktop))
+        expect(input).toBeVisible()
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.getByRole('button', { name: 'Collapse alpha' })).toBeVisible()
+        expect(sessionsApiMock.getSummary).not.toHaveBeenCalled()
+        expect(writes).toEqual([])
+      })
+
+      it('checks hidden roots with the device path comparison before saving', async () => {
+        const { writes } = await openDevice()
+        useSessionStore.setState({ sessions: [makeSession('win', 'Windows', 'D:\\Work\\alpha', '2026-01-02')] })
+        render(<Sidebar />)
+        fireEvent.change(editName('alpha'), { target: { value: 'Stale edit' } })
+        memory.setItem(PROJECT_HIDDEN_STORAGE_KEY, '["d:/work/ALPHA/"]')
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(writes).toEqual([])
+      })
+
+      it('rejects invalid names and does not save on composition, Escape or cancel', async () => {
+        const { writes } = await openDevice()
+        render(<Sidebar />)
+        const input = editName('alpha')
+        const save = screen.getByRole('button', { name: 'Save' })
+        fireEvent.change(input, { target: { value: '   ' } })
+        expect(save).toBeDisabled()
+        expect(screen.getByText('A project name is required.')).toBeVisible()
+        fireEvent.change(input, { target: { value: 'x'.repeat(81) } })
+        expect(save).toBeDisabled()
+        expect(screen.getByText('Project names can be at most 80 characters.')).toBeVisible()
+        fireEvent.change(input, { target: { value: '项目' } })
+        fireEvent.compositionStart(input)
+        fireEvent.keyDown(input, { key: 'Enter' })
+        fireEvent.keyDown(input, { key: 'Escape' })
+        expect(input).toBeVisible()
+        fireEvent.compositionEnd(input)
+        fireEvent.keyDown(input, { key: 'Escape' })
+        expect(screen.queryByRole('dialog')).toBeNull()
+        fireEvent.change(editName('alpha'), { target: { value: 'Canceled' } })
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(writes).toEqual([])
+      })
+
+      it.each(['disconnect', 'replace', 'archive and restore', 'close drawer'])('retires editing on %s', async event => {
+        const { writes } = await openDevice()
+        const { rerender } = render(<Sidebar />)
+        fireEvent.change(editName('alpha'), { target: { value: 'Retired' } })
+        const save = screen.getByRole('button', { name: 'Save' })
+        act(() => {
+          if (event === 'disconnect') endConnection()
+          if (event === 'replace') vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+          if (event === 'archive and restore') {
+            useSessionStore.setState({ sessions: [{ ...session, archived: true }] })
+            useSessionStore.setState({ sessions: [session] })
+          }
+          if (event === 'close drawer') useUIStore.setState({ sidebarOpen: false })
+          fireEvent.click(save)
+        })
+        rerender(<Sidebar />)
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(writes).toEqual([])
+        expect(memory.getItem(key)).toBeNull()
+      })
+    })
 
     it('persists touch project actions through the six device preferences and restores them on reopen', async () => {
       const preferences: Record<string, string> = {}

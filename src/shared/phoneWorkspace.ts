@@ -16,6 +16,7 @@ export type PhoneDraft = { composer: string; attachments?: string }
 export type PhoneImage = { name: string; data: string }
 export type PhoneImageSource = 'camera' | 'photos'
 export type PhonePreferences = Record<string, string>
+export const PHONE_PROJECT_DISPLAY_NAMES_KEY = 'agentmates-sidebar-project-display-names'
 
 // The WebView has a single origin. Mirror only desktop UI preferences and keep
 // project/session references bound to the selected device. Credentials stay in Expo.
@@ -29,6 +30,7 @@ const deviceKeys = new Set([
   'agentmates-open-tabs', 'agentmates-active-settings-tab', 'agentmates-session-runtime', 'agentmates.workspace',
   'agentmates-sidebar-project-order', 'agentmates-sidebar-pinned-projects', 'agentmates-sidebar-hidden-projects',
   'agentmates-sidebar-collapsed-projects', 'agentmates-sidebar-project-organization', 'agentmates-sidebar-project-sort',
+  PHONE_PROJECT_DISPLAY_NAMES_KEY,
 ])
 
 export function phonePreferenceScope(key: string) {

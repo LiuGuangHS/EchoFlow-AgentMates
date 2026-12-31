@@ -201,6 +201,7 @@ export class PhoneWorkspace {
   private queues = new Map<string, QueuedUserMessage[]>()
   private readonly preparingFirstDrafts = new Set<string>()
   private preferences: PhonePreferences = {}
+  private boundPreferences?: Storage
   private readonly pending = new Map<number, (event: HostResponse) => void>()
   private readonly sockets = new Map<number, PhoneSocket>()
 
@@ -423,19 +424,34 @@ export class PhoneWorkspace {
     return () => { this.invalidationListeners.delete(listener) }
   }
 
+  /** A retired view must never resolve project names from a replacement host's storage. */
+  get devicePreferences() {
+    return this.connected ? this.boundPreferences : undefined
+  }
+
   /** Preserve desktop codecs and migrations on the document's private, in-memory Storage. */
   preferenceStorage(memory: Storage): Storage {
+    this.boundPreferences = undefined
     for (const [key, value] of Object.entries(this.preferences)) {
       if (phonePreferenceScope(key) && typeof value === 'string') memory.setItem(key, value)
     }
     if (!isSupportedDesktopSchema(readDesktopPersistenceVersion(memory))) return memory
     const update = (key: string, value: string | null) => {
-      if (memory.getItem(key) === value) return
+      const previous = memory.getItem(key)
+      if (previous === value) return
       if (value === null) memory.removeItem(key)
       else memory.setItem(key, value)
-      if (phonePreferenceScope(key)) this.post({ type: 'preference', key, value })
+      if (!phonePreferenceScope(key)) return
+      try {
+        this.post({ type: 'preference', key, value })
+      } catch (error) {
+        // A failed post must not turn the next identical save into a no-op.
+        if (previous === null) memory.removeItem(key)
+        else memory.setItem(key, previous)
+        throw error
+      }
     }
-    return {
+    this.boundPreferences = {
       get length() { return memory.length },
       key: index => memory.key(index),
       getItem: key => memory.getItem(key),
@@ -446,6 +462,7 @@ export class PhoneWorkspace {
         for (const key of keys) if (key !== null) update(key, null)
       },
     }
+    return this.boundPreferences
   }
 
   // The project owns the bytes until dispatch. Hold the new session during the handshake.
