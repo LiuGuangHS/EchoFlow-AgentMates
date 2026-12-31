@@ -6,7 +6,10 @@ import type { ToolUseConfirm } from '../components/permissions/PermissionRequest
 import { type SSHSessionHandle, useSSHSession } from '../hooks/useSSHSession.js'
 import * as shutdown from '../utils/gracefulShutdown.js'
 import { withTimeout } from '../utils/sleep.js'
+import type { RemoteMessageContent } from '../utils/teleport/api.js'
 import type { SSHOptions } from './runtime.js'
+
+type SSHFactories = NonNullable<typeof import('./runtime.js').sshRuntime>
 
 const originalFactories = { ...await import('./createSSHSession.js') }
 const originalManagers = { ...await import('./SSHSessionManager.js') }
@@ -66,7 +69,7 @@ function sessionFixture(exitCode: number | null = null) {
   const ready = Promise.withResolvers<Callbacks>()
   const stop = mock()
   const disconnect = mock()
-  const send = mock(async () => true)
+  const send = mock(async (_content: RemoteMessageContent) => true)
   const interrupt = mock()
   const respond = mock()
   const handle: SSHSessionHandle = {
@@ -111,7 +114,7 @@ function mount(session: SSHSessionHandle) {
 
 test('the remote handle owns sends, interrupts and approvals until the REPL releases it', async () => {
   const fixture = sessionFixture()
-  const createSSHSession = mock(async () => fixture.handle)
+  const createSSHSession = mock<SSHFactories['createSSHSession']>(async () => fixture.handle)
   const runtime = await loadSSH({ createSSHSession })
   if (!runtime) throw new Error('Expected a remote SSH factory')
   const bypass = getSessionBypassPermissionsMode()
@@ -153,7 +156,7 @@ test('the remote handle owns sends, interrupts and approvals until the REPL rele
 test('a local proxy failure before connection reports stderr and releases the owned handle once', async () => {
   using exit = spyOn(shutdown, 'gracefulShutdown').mockResolvedValue(undefined)
   const fixture = sessionFixture(255)
-  const createLocalSSHSession = mock(() => fixture.handle)
+  const createLocalSSHSession = mock<SSHFactories['createLocalSSHSession']>(() => fixture.handle)
   const runtime = await loadSSH({ createLocalSSHSession })
   if (!runtime) throw new Error('Expected a local SSH factory')
   const session = runtime.createLocalSSHSession(local)

@@ -9,6 +9,7 @@ import { createStore } from '../state/store.js'
 import type { Message } from '../types/message.js'
 import * as shutdown from '../utils/gracefulShutdown.js'
 import { withTimeout } from '../utils/sleep.js'
+import type { RemoteMessageContent } from '../utils/teleport/api.js'
 import { type SSHSessionHandle, useSSHSession } from './useSSHSession.js'
 
 type Callbacks = Parameters<SSHSessionHandle['createManager']>[0]
@@ -28,7 +29,7 @@ function manager() {
     connect: mock(() => {}),
     disconnect: mock(() => {}),
     respondToPermissionRequest: mock(),
-    sendMessage: mock(async () => true),
+    sendMessage: mock(async (_content: RemoteMessageContent) => true),
     sendInterrupt: mock(),
   }
 }

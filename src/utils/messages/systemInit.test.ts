@@ -73,7 +73,8 @@ test('system/init only advertises the current process binding in a UDS build', a
     })
     expect(ordinary).not.toHaveProperty('messaging_socket_path')
     expect(read).not.toHaveBeenCalled()
-    expect(first).toEqual({ ...ordinary, uuid: expect.any(String), messaging_socket_path: resolve('automatic.sock') })
+    const announced = { ...ordinary, uuid: expect.any(String), messaging_socket_path: resolve('automatic.sock') }
+    expect(first).toEqual(announced)
     const replacement = startPeerInbox('chosen.sock')
     expect(withInbox(inputs)).not.toHaveProperty('messaging_socket_path')
     await replacement
