@@ -611,10 +611,12 @@ test('0.8.0 cross-root claims keep a deleted ID retired without losing unrelated
   expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
 }, 60_000)
 
-test('0.8.0 cross-root missing backup stops before handoff and can be restored', async () => {
+test.each(['primary', 'both'])('0.8.0 cross-root missing backup stops before handoff and can be restored: %s', async kind => {
   const f = await published080('completed')
   const original = await fs.readFile(f.journal)
   const backup = await fs.readFile(f.backup)
+  const search = join(dirname(f.backup), 'search-index-v1.sqlite')
+  if (kind === 'both') await fs.rename(search, join(home, 'search-backup'))
   await fs.unlink(f.backup)
   const selected = join(home, 'selected')
   await expect(f.start(undefined, hooks, selected)).rejects.toThrow(/restore.*backup.*retry/i)
@@ -623,8 +625,31 @@ test('0.8.0 cross-root missing backup stops before handoff and can be restored',
   expect(await fs.exists(f.target)).toBe(false)
   expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
   await fs.writeFile(f.backup, backup)
+  if (kind === 'both') await fs.rename(join(home, 'search-backup'), search)
   await f.start(undefined, hooks, selected)
   expect(await fs.readFile(join(selected, transcript), 'utf8')).toBe(f.message)
+}, 60_000)
+
+test('0.8.0 cross-root recovery defers a busy shared directory after accepting the moved profile', async () => {
+  const f = await published080('completed')
+  const root = join(home, 'selected')
+  const binding = resolveStorageBinding({ env: {}, roots: [root] })
+  const directory = f.binding.root
+  const move = await executeStorageMigration({ binding, hooks, sources: [{ directory, markerRoot: directory }] })
+  expect(move.state).toBe('validation-required')
+  expect((await completeStorageMigration(binding, move.id!, hooks)).state).toBe('ready')
+  let busy = 0
+  await f.start(undefined, { ...hooks, assertQuiescent: async roots => {
+    if (roots.includes(f.shared)) {
+      busy++
+      throw new Error('shared directory in use')
+    }
+  } }, root)
+  expect(busy).toBe(1)
+  expect(await readStorageMigrationStatus(binding)).toMatchObject({ state: 'ready', sessionIndexPending: true })
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  await f.start(undefined, hooks, root)
+  expect(await fs.readFile(join(root, transcript), 'utf8')).toBe(f.message)
 }, 60_000)
 
 test('0.8.0 cross-root foreign migration-history cannot supply a parent', async () => {

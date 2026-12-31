@@ -2023,6 +2023,7 @@ async function armImportSource(source: StorageMigrationSource, target: StorageBi
     await assertUnlinkedDirectoryPath(coordination)
     const { release } = await migrationLock(sourceBinding, false)
     try {
+      if (!source.archive) await preflightMovingSessionIndex(sourceBinding)
       await persistStorageHandoff({ version: 1, id: randomUUID(), source: root, target: target.root, sourceIdentity, targetIdentity, state: 'pending', import: true })
     } finally { await release() }
   })
@@ -2507,7 +2508,7 @@ async function* collectMigrationSources(binding: StorageBinding, sources: readon
   for (const source of sources) {
     if (arm) await armImportSource(source, binding)
     const collected = await collectSource(source, binding, sources)
-    if (!source.archive && isCompleteSource(source) && collected.files.some(mayCarrySessionIndex)) {
+    if (!arm && !source.archive && isCompleteSource(source) && collected.files.some(mayCarrySessionIndex)) {
       await preflightMovingSessionIndex(resolveStorageBinding({ env: {}, roots: [source.directory] }))
     }
     yield collected
@@ -3441,9 +3442,10 @@ function sameReceiptDirectory(actual: MigrationDirectoryIdentity, expected: Migr
 // A path is only a discovery hint. Ordinary profiles keep opaque history even
 // if some unrelated archived journal is missing or unreadable.
 function mayCarrySessionIndex({ relative }: { relative: string }) {
-  return relative.startsWith(path.join(INTERNAL_DIR, 'migrations') + path.sep) &&
-    relative.includes(path.sep + 'sources' + path.sep) &&
-    (relative.endsWith(path.join('db', 'index-v1.sqlite')) || relative.endsWith(path.join('db', 'search-index-v1.sqlite')))
+  // Discover by the transaction itself, even when both index backups are missing.
+  return path.basename(relative) === journalName &&
+    path.dirname(path.dirname(relative)) === path.join(INTERNAL_DIR, 'migrations') &&
+    uuidPattern.test(path.basename(path.dirname(relative)))
 }
 
 // Follow only former active transactions carried by completed, owned profile moves.
@@ -3659,7 +3661,9 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
     // The old transaction already completed. Unavailable or changed shared
     // data cannot authorize a new import, or revoke an existing profile.
     hooks.signal?.throwIfAborted()
-    if (evidence.moved) throw error
+    // A moved index must have an intact receipt. Once its selection has been
+    // verified, a busy shared source can defer the copy on either root.
+    if (evidence.moved && !retained) throw error
     return { ...resultOf(journal), issues: [issue(error)] }
   }
   await lock.assertHeld()
