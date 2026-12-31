@@ -60,15 +60,7 @@ const HTML_ERROR = `<!doctype html>
 </html>`
 
 export class OpenAIOAuthService {
-  private codeVerifier: string
   private authCodeListener: AuthCodeListener | null = null
-  private port: number | null = null
-  private manualAuthCodeResolver: ((authorizationCode: string) => void) | null =
-    null
-
-  constructor() {
-    this.codeVerifier = generateOpenAICodeVerifier()
-  }
 
   async startOAuthFlow(
     authURLHandler: (url: string, automaticUrl?: string) => Promise<void>,
@@ -76,35 +68,33 @@ export class OpenAIOAuthService {
       skipBrowserOpen?: boolean
     },
   ): Promise<OpenAIOAuthTokens> {
-    this.authCodeListener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
-    this.port = await this.authCodeListener.start(OPENAI_CODEX_OAUTH_PORT)
+    this.cleanup()
+    const listener = new AuthCodeListener(OPENAI_CODEX_REDIRECT_PATH)
+    this.authCodeListener = listener
+    const checkActive = () => {
+      if (this.authCodeListener !== listener) throw new Error('OAuth sign-in was cancelled')
+    }
 
-    const state = generateOpenAIState()
-    const redirectUri = `http://localhost:${this.port}${OPENAI_CODEX_REDIRECT_PATH}`
-    const authorizeUrl = buildOpenAIAuthorizeUrl({
-      redirectUri,
-      codeVerifier: this.codeVerifier,
-      state,
-    })
-
-    const authorizationCode = await this.waitForAuthorizationCode(
-      state,
-      async () => {
+    try {
+      const port = await listener.start(OPENAI_CODEX_OAUTH_PORT)
+      checkActive()
+      const codeVerifier = generateOpenAICodeVerifier()
+      const state = generateOpenAIState()
+      const redirectUri = `http://localhost:${port}${OPENAI_CODEX_REDIRECT_PATH}`
+      const authorizeUrl = buildOpenAIAuthorizeUrl({ redirectUri, codeVerifier, state })
+      const code = await listener.waitForAuthorization(state, async () => {
         if (options?.skipBrowserOpen) {
           await authURLHandler(authorizeUrl, authorizeUrl)
         } else {
           await authURLHandler(authorizeUrl)
-          await openBrowser(authorizeUrl)
+          checkActive()
+          if (listener.getPort() && !listener.hasPendingResponse()) await openBrowser(authorizeUrl)
         }
-      },
-    )
-
-    try {
-      const response = await exchangeOpenAICodeForTokens({
-        code: authorizationCode,
-        redirectUri,
-        codeVerifier: this.codeVerifier,
       })
+      checkActive()
+
+      const response = await exchangeOpenAICodeForTokens({ code, redirectUri, codeVerifier })
+      checkActive()
 
       const tokens = normalizeOpenAITokens(response)
       const storage = saveOpenAIOAuthTokens(tokens)
@@ -112,41 +102,22 @@ export class OpenAIOAuthService {
         throw new Error(storage.warning ?? 'Failed to persist OpenAI OAuth tokens')
       }
 
-      this.authCodeListener?.handleSuccessRedirect([], (res) => {
+      listener.handleSuccessRedirect([], res => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         res.end(HTML_SUCCESS)
       })
 
       return tokens
     } catch (error) {
-      this.authCodeListener?.handleSuccessRedirect([], (res) => {
+      listener.handleSuccessRedirect([], res => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         res.end(HTML_ERROR)
       })
       throw error
     } finally {
-      this.cleanup()
+      listener.close()
+      if (this.authCodeListener === listener) this.authCodeListener = null
     }
-  }
-
-  private async waitForAuthorizationCode(
-    state: string,
-    onReady: () => Promise<void>,
-  ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      this.manualAuthCodeResolver = resolve
-
-      this.authCodeListener
-        ?.waitForAuthorization(state, onReady)
-        .then((authorizationCode) => {
-          this.manualAuthCodeResolver = null
-          resolve(authorizationCode)
-        })
-        .catch((error) => {
-          this.manualAuthCodeResolver = null
-          reject(error)
-        })
-    })
   }
 
   /**
@@ -157,11 +128,7 @@ export class OpenAIOAuthService {
     authorizationCode: string
     state: string
   }): void {
-    if (this.manualAuthCodeResolver) {
-      this.manualAuthCodeResolver(params.authorizationCode)
-      this.manualAuthCodeResolver = null
-      this.authCodeListener?.close()
-    }
+    this.authCodeListener?.submitManualCode(params.authorizationCode, params.state)
   }
 
   async ensureFreshTokens(): Promise<OpenAIOAuthTokens | null> {
@@ -174,15 +141,15 @@ export class OpenAIOAuthService {
   }
 
   logout(): boolean {
+    this.cleanup()
     clearOpenAIOAuthTokenCache()
     return deleteOpenAIOAuthTokens()
   }
 
   cleanup(): void {
-    this.authCodeListener?.close()
+    const listener = this.authCodeListener
     this.authCodeListener = null
-    this.port = null
-    this.manualAuthCodeResolver = null
+    listener?.close(new Error('OAuth sign-in was cancelled'))
   }
 }
 

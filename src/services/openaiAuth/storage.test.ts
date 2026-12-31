@@ -3,6 +3,8 @@ import * as fs from 'fs'
 import * as fsp from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
+import * as browser from '../../utils/browser.js'
+import { AuthCodeListener } from '../oauth/auth-code-listener.js'
 import * as client from './client.js'
 import { buildOpenAICodexFetch } from './fetch.js'
 import { ensureFreshOpenAITokens, OpenAIOAuthService } from './index.js'
@@ -118,6 +120,140 @@ describe('OpenAI OAuth desktop token file storage', () => {
       },
     })
   }
+
+  describe('OpenAI OAuth sign-in', () => {
+    const start = AuthCodeListener.prototype.start
+    const result = { access_token: 'signed-in', refresh_token: 'fixture-refresh' }
+    const service = new OpenAIOAuthService()
+    const listeners: AuthCodeListener[] = []
+    const skipBrowser = { skipBrowserOpen: true }
+    let startSpy: ReturnType<typeof spyOn>
+
+    beforeEach(() => {
+      // Independently running CLI and server tests must not compete for port 1455.
+      startSpy = spyOn(AuthCodeListener.prototype, 'start').mockImplementation(function (
+        this: AuthCodeListener, port, host,
+      ) {
+        expect(port).toBe(client.OPENAI_CODEX_OAUTH_PORT)
+        listeners.push(this)
+        return start.call(this, 0, host)
+      })
+    })
+
+    afterEach(() => {
+      service.cleanup()
+      for (const listener of listeners.splice(0)) listener.close()
+      startSpy.mockRestore()
+    })
+
+    function manual(url: string, code: string) {
+      const state = new URL(url).searchParams.get('state')
+      if (!state) throw new Error('Sign-in URL has no state')
+      service.handleManualAuthCodeInput({ authorizationCode: code, state })
+    }
+
+    test('manual input uses the pending browser state and cannot exchange an unrelated code', async () => {
+      using exchange = spyOn(client, 'exchangeOpenAICodeForTokens').mockResolvedValue(result)
+      await expect(service.startOAuthFlow(async () => {
+        service.handleManualAuthCodeInput({ authorizationCode: 'fixture', state: 'unrelated' })
+      }, skipBrowser)).rejects.toThrow('Invalid state parameter')
+      expect(exchange).not.toHaveBeenCalled()
+      expect(fs.existsSync(tokenPath)).toBe(false)
+      expect(listeners[0]?.getPort()).toBe(0)
+      await expect(service.startOAuthFlow(async url => manual(url, 'retry'), skipBrowser))
+        .resolves.toMatchObject({ accessToken: 'signed-in' })
+      expect(exchange).toHaveBeenCalledTimes(1)
+      expect(exchange.mock.calls[0]?.[0].code).toBe('retry')
+      expect(getOpenAIOAuthTokens()?.accessToken).toBe('signed-in')
+    })
+
+    test('a failed URL handler releases the callback listener before retry', async () => {
+      await expect(service.startOAuthFlow(async () => {
+        throw new Error('URL display unavailable')
+      }, skipBrowser)).rejects.toThrow('URL display unavailable')
+      expect(listeners[0]?.getPort()).toBe(0)
+    })
+
+    test.each([true, false])('the waiting browser receives the exchange result, success=%s', async success => {
+      using exchange = spyOn(client, 'exchangeOpenAICodeForTokens')
+      if (success) exchange.mockResolvedValue(result)
+      else exchange.mockRejectedValue(new Error('fixture denied'))
+      const shown = Promise.withResolvers<URL>()
+      const login = service.startOAuthFlow(async url => shown.resolve(new URL(url)), skipBrowser)
+      const { searchParams } = await shown.promise
+      const callback = new URL(searchParams.get('redirect_uri')!)
+      expect(callback.hostname).toBe('localhost')
+      expect(callback.pathname).toBe(client.OPENAI_CODEX_REDIRECT_PATH)
+      callback.searchParams.set('code', 'fixture')
+      callback.searchParams.set('state', searchParams.get('state')!)
+      const response = fetch(callback, { signal: AbortSignal.timeout(2_000), redirect: 'manual' })
+      if (success) await expect(login).resolves.toMatchObject({ accessToken: 'signed-in' })
+      else await expect(login).rejects.toThrow('fixture denied')
+      const page = await response
+      expect(page.status).toBe(200)
+      expect(await page.text()).toContain(success ? 'Authorization Successful' : 'Authorization Failed')
+      expect(fs.existsSync(tokenPath)).toBe(success)
+      expect(exchange).toHaveBeenCalledTimes(1)
+      expect(listeners[0]?.getPort()).toBe(0)
+    })
+
+    test('logging out during a manual exchange keeps the user signed out', async () => {
+      const entered = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<typeof result>()
+      using exchange = spyOn(client, 'exchangeOpenAICodeForTokens').mockImplementation(() => {
+        entered.resolve()
+        return finish.promise
+      })
+      const login = service.startOAuthFlow(async url => manual(url, 'logout'), skipBrowser)
+      await entered.promise
+      expect(service.logout()).toBe(true)
+      finish.resolve(result)
+      await expect(login).rejects.toThrow('cancelled')
+      expect(fs.existsSync(tokenPath)).toBe(false)
+      expect(exchange).toHaveBeenCalledTimes(1)
+    })
+
+    test('closing the prompt during URL presentation cancels the deferred browser launch', async () => {
+      using open = spyOn(browser, 'openBrowser').mockResolvedValue(true)
+      const shown = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const login = service.startOAuthFlow(async () => {
+        shown.resolve()
+        await resume.promise
+      })
+      await shown.promise
+      service.cleanup()
+      resume.resolve()
+      await expect(login).rejects.toThrow('cancelled')
+      expect(open).not.toHaveBeenCalled()
+      expect(listeners[0]?.getPort()).toBe(0)
+    })
+
+    test('a superseded exchange cannot publish or close the next sign-in', async () => {
+      const entered = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<typeof result>()
+      using exchange = spyOn(client, 'exchangeOpenAICodeForTokens')
+        .mockImplementationOnce(() => {
+          entered.resolve()
+          return finish.promise
+        })
+        .mockResolvedValue(result)
+      const first = service.startOAuthFlow(async url => manual(url, 'first'), skipBrowser)
+      await entered.promise
+      const ready = Promise.withResolvers<string>()
+      const second = service.startOAuthFlow(async url => ready.resolve(url), skipBrowser)
+      const next = await ready.promise
+      finish.resolve({ ...result, access_token: 'old-result' })
+      await expect(first).rejects.toThrow('cancelled')
+      expect(fs.existsSync(tokenPath)).toBe(false)
+      expect(listeners[1]!.getPort()).toBeGreaterThan(0)
+      manual(next, 'second')
+      await expect(second).resolves.toMatchObject({ accessToken: 'signed-in' })
+      expect(exchange).toHaveBeenCalledTimes(2)
+      expect(exchange.mock.calls[0]?.[0].codeVerifier).not.toBe(exchange.mock.calls[1]?.[0].codeVerifier)
+      expect(getOpenAIOAuthTokens()?.accessToken).toBe('signed-in')
+    })
+  })
 
   describe('OpenAI OAuth refresh', () => {
     const expired = { accessToken: 'old-a', refreshToken: 'refresh-a', expiresAt: 1 }
