@@ -81,6 +81,7 @@ function SearchDialog({
   const dialogRef = useModalFocus(open, onClose)
   const inputRef = useRef<HTMLInputElement>(null)
   const listId = useId()
+  const errorId = useId()
   const listRef = useRef<HTMLDivElement>(null)
   const requestRef = useRef<{ controller: AbortController; row?: Row } | null>(null)
   const [isComposing, setIsComposing] = useState(false)
@@ -285,6 +286,7 @@ function SearchDialog({
           <SearchField
             ref={inputRef}
             aria-controls={listId}
+            aria-describedby={error ? errorId : undefined}
             activeDescendantId={activeId}
             size={touch ? 'xl' : 'lg'}
             containerClassName="min-w-0 flex-1"
@@ -350,11 +352,6 @@ function SearchDialog({
                   />
                 </Fragment>
               ))}
-              {error && (
-                <div role="alert" className="p-3 text-sm text-[var(--color-error)]">
-                  {t(isSearching ? 'search.global.error' : 'session.historyLoadFailed')}
-                </div>
-              )}
               {truncated && (
                 <div className="px-4 py-2 text-center text-[12px] text-[var(--color-text-tertiary)]">
                   {t('search.global.truncated', { count: SEARCH_LIMIT })}
@@ -363,6 +360,11 @@ function SearchDialog({
             </>
           )}
         </div>
+        {error && (
+          <div id={errorId} role="alert" className="p-3 text-sm text-[var(--color-error)]">
+            {t(isSearching ? 'search.global.error' : 'session.historyLoadFailed')}
+          </div>
+        )}
 
         {/* Footer hints */}
         <div className="flex shrink-0 items-center gap-1 border-t border-[var(--color-border)] px-3.5 py-2.5 text-[11px] text-[var(--color-text-tertiary)]">

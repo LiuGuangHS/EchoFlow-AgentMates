@@ -289,6 +289,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const slashMenuId = useId()
   const referenceMenuId = useId()
   const queuedListId = useId()
+  const failedQuestionErrorId = useId()
   const previousActiveTabIdRef = useRef<string | null>(null)
   // The chat on screen right now, for work that outlasts the click that began it.
   const currentChatRef = useRef<string | null>(null)
@@ -2204,13 +2205,14 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
           {failedQuestion && (
             <div className="flex min-w-0 items-center gap-2 px-2 py-1 text-sm text-[var(--color-text-secondary)]">
-              <span role="alert" className="shrink-0 text-xs">{t('chat.antigravity.rejected')}</span>
+              <span id={failedQuestionErrorId} role="alert" className="shrink-0 text-xs">{t('chat.antigravity.rejected')}</span>
               <span className="min-w-0 flex-1 truncate" title={failedQuestion.input}>
                 {failedQuestion.input}
               </span>
               <Button
                 variant="ghost"
                 size="sm"
+                aria-describedby={failedQuestionErrorId}
                 disabled={composerDisabled || !!input}
                 onClick={() => {
                   if (textRef.current.input || composingRef.current) return
@@ -2224,6 +2226,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
               <IconButton
                 icon={<Trash2 size={14} aria-hidden="true" />}
                 label={t('common.delete')}
+                aria-describedby={failedQuestionErrorId}
                 size="sm"
                 tone="muted"
                 hoverTone="danger"

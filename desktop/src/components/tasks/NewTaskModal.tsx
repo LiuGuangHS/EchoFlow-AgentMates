@@ -263,7 +263,11 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [pendingAction, setPendingAction] = useState<SubmitAction | null>(null)
   const isSubmitting = pendingAction !== null
   const toggleHintId = useId()
-  const [submitError, setSubmitError] = useState<string | null>(null)
+  const workspaceErrorId = useId()
+  const modelErrorId = useId()
+  const conflictErrorId = useId()
+  const submitErrorId = useId()
+  const [submitError, setSubmitError] = useState<{ action: SubmitAction; message: string } | null>(null)
   const errorRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
     if (touch && submitError) errorRef.current?.focus()
@@ -287,6 +291,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [startAfter, setStartAfter] = useState(editTask?.review?.startAfter ?? '')
   const [resetReview, setResetReview] = useState(false)
   const reviewHintId = useId()
+  const reviewBlockedId = useId()
   const blocked = editTask?.reviewState?.blocked
   const canReview = !projectRoot && executionMode !== 'legacy'
   const review = canReview && reviewEnabled ? {
@@ -363,6 +368,11 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     ? phoneTaskBinding(execution, folderPath, configured ? runtime : undefined)
     : undefined
   const needsWorkspace = executionMode === 'new-session' && !editTask?.sourceSessionId && !folderPath.trim()
+  const needsPhoneModel = phoneBinding === null && hasLoadedProviders
+  const bindingErrorIds = [
+    needsWorkspace && workspaceErrorId,
+    needsPhoneModel && modelErrorId,
+  ].filter(Boolean).join(' ') || undefined
   const canSubmit =
     name.trim() &&
     prompt.trim() &&
@@ -416,7 +426,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         setRejected(true)
         await fetchTasks()
       } else {
-        setSubmitError(error instanceof Error ? error.message : String(error))
+        const message = error instanceof Error ? error.message : String(error)
+        setSubmitError(message ? { action, message } : null)
       }
     } finally {
       if (mounted.current) setPendingAction(null)
@@ -505,27 +516,34 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           onChange={event => setPrompt(event.target.value)}
           aria-required="true"
         />
-      : <PromptEditor
-        touch={touch}
-        label={t('scheduledChat.prompt')}
-        value={prompt}
-        onChange={setPrompt}
-        placeholder={t('newTask.promptPlaceholder')}
-        modelId={model}
-        onModelChange={setModel}
-        providerId={providerId}
-        onProviderIdChange={setProviderId}
-        folderPath={folderPath}
-        onFolderPathChange={setFolderPath}
-        phoneProjects={phoneProjects}
-        permissionMode={permissionMode}
-        inheritsPermissions={executionMode === 'new-session' && !!editTask?.sourceSessionId}
-        useWorktree={useWorktree}
-        onUseWorktreeChange={setUseWorktree}
-      />}
+      : <div
+        role="group"
+        aria-label={t(executionMode === 'legacy' ? 'scheduledChat.legacy' : 'scheduledChat.newChat')}
+        aria-describedby={bindingErrorIds}
+        className="min-w-0"
+      >
+        <PromptEditor
+          touch={touch}
+          label={t('scheduledChat.prompt')}
+          value={prompt}
+          onChange={setPrompt}
+          placeholder={t('newTask.promptPlaceholder')}
+          modelId={model}
+          onModelChange={setModel}
+          providerId={providerId}
+          onProviderIdChange={setProviderId}
+          folderPath={folderPath}
+          onFolderPathChange={setFolderPath}
+          phoneProjects={phoneProjects}
+          permissionMode={permissionMode}
+          inheritsPermissions={executionMode === 'new-session' && !!editTask?.sourceSessionId}
+          useWorktree={useWorktree}
+          onUseWorktreeChange={setUseWorktree}
+        />
+      </div>}
 
-      {needsWorkspace ? <p role="alert" className="text-[13px] text-[var(--color-error)]">{t('scheduledChat.workspaceRequired')}</p> : null}
-      {phoneBinding === null && hasLoadedProviders && <p role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
+      {needsWorkspace ? <p id={workspaceErrorId} role="alert" className="text-[13px] text-[var(--color-error)]">{t('scheduledChat.workspaceRequired')}</p> : null}
+      {needsPhoneModel && <p id={modelErrorId} role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
     </>
   )
   const zoneField = (
@@ -585,8 +603,15 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       footer={
         <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2 sm:pt-3">
           {conflict ? <div className="flex w-full flex-wrap items-center justify-between gap-2">
-            <span role="alert" className="text-[13px] text-[var(--color-text-primary)]">{t('scheduledChat.changed')}</span>
-            <Button variant="secondary" size="sm" className={actionClass} disabled={isSubmitting} onClick={changed ? onReload : () => void fetchTasks()}>
+            <span id={conflictErrorId} role="alert" className="text-[13px] text-[var(--color-text-primary)]">{t('scheduledChat.changed')}</span>
+            <Button
+              variant="secondary"
+              size="sm"
+              className={actionClass}
+              aria-describedby={conflictErrorId}
+              disabled={isSubmitting}
+              onClick={changed ? onReload : () => void fetchTasks()}
+            >
               {changed ? t('scheduledChat.reload') : t('common.retry')}
             </Button>
           </div> : (
@@ -604,14 +629,21 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               size="base"
               className={actionClass}
               disabled={isSubmitting || conflict || dirty}
-              aria-describedby={showToggleHint ? toggleHintId : undefined}
+              aria-describedby={[showToggleHint && toggleHintId, submitError?.action === 'toggle' && submitErrorId].filter(Boolean).join(' ') || undefined}
               loading={pendingAction === 'toggle'}
               onClick={() => submit('toggle', () => updateTask(editTask.id, { enabled: !active, revision }))}
             >
               {active ? t('scheduledChat.pause') : t('scheduledChat.resume')}
             </Button>}
             <Button variant="secondary" size="base" className={actionClass} onClick={onClose}>{t('common.cancel')}</Button>
-            <Button size="base" className={actionClass} onClick={() => handleSubmit()} disabled={!canSubmit || conflict || isSubmitting} loading={pendingAction === 'save'}>
+            <Button
+              size="base"
+              className={actionClass}
+              aria-describedby={[bindingErrorIds, submitError?.action === 'save' && submitErrorId].filter(Boolean).join(' ') || undefined}
+              onClick={() => handleSubmit()}
+              disabled={!canSubmit || conflict || isSubmitting}
+              loading={pendingAction === 'save'}
+            >
               {isEdit ? t('tasks.saveChanges') : t('newTask.create')}
             </Button>
           </div>
@@ -633,7 +665,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         className={cx('flex min-w-0 flex-col', touch ? 'gap-4' : 'gap-3')}
         onChangeCapture={() => { if (pendingConversion) setPendingConversion(undefined) }}
       >
-        {submitError ? <p ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
+        {submitError ? <p id={submitErrorId} ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError.message}</p> : null}
         <div className={formColumns}>
           <Input
             size={fieldSize}
@@ -653,6 +685,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           <SelectField
             size={fieldSize}
             label={t('scheduledChat.execution')}
+            aria-describedby={bindingErrorIds}
             value={executionMode}
             disabled={phoneEdit}
             onChange={setExecutionMode}
@@ -736,11 +769,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             )}
             {blocked && (
               <>
-                <p role="alert" className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)]">
+                <p id={reviewBlockedId} role="alert" className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)]">
                   {t(blocked.reason === 'diverged' ? 'tasks.reviewDiverged' : 'tasks.reviewUncertain')}
                 </p>
                 <Checkbox
                   label={t('newTask.reviewReset')}
+                  aria-describedby={reviewBlockedId}
                   checked={resetReview}
                   onChange={event => setResetReview(event.target.checked)}
                   containerClassName={touch ? 'min-h-11 py-2' : undefined}

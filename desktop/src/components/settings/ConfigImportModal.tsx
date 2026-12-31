@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { createStore, useStore } from 'zustand'
 import { ApiError } from '@/api/client'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
@@ -62,6 +62,7 @@ export function ConfigImportModal({
   const t = useTranslation()
   const addToast = useUIStore(state => state.addToast)
   const { providers, hasLoadedProviders, isLoading, error, fetchProviders } = useProviderStore()
+  const refreshErrorId = useId()
   const [progress] = useState(() => results ?? createResults())
   const outcomes = useStore(progress)
   const [excluded, setExcluded] = useState(new Set<number>())
@@ -201,9 +202,9 @@ export function ConfigImportModal({
           <h3 className="mb-2 font-semibold">{t('configImport.providers', { count: rows.length })}</h3>
           {isLoading && !importing && <p role="status">{t('common.loading')}</p>}
           {!isLoading && !importing && (error || unconfirmed) && (
-            <div role="alert" className="mb-2 flex items-center gap-2">
-              <span>{t(unconfirmed ? 'remoteHost.syncUnknown' : 'configImport.failed')}</span>
-              <Button variant="secondary" size="sm" onClick={() => void refresh()}>
+            <div className="mb-2 flex items-center gap-2">
+              <span id={refreshErrorId} role="alert">{t(unconfirmed ? 'remoteHost.syncUnknown' : 'configImport.failed')}</span>
+              <Button variant="secondary" size="sm" aria-describedby={refreshErrorId} onClick={() => void refresh()}>
                 {t(unconfirmed ? 'settings.adapters.channel.refresh' : 'common.retry')}
               </Button>
             </div>

@@ -401,8 +401,10 @@ describe('GlobalSearchModal', () => {
         expect(vi.mocked(sessionsApi.getSummary).mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
       }
       await act(async () => finish())
-      if (reason === 'offline') expect(screen.getByRole('alert')).toBeVisible()
-      else {
+      if (reason === 'offline') {
+        expect(screen.getByRole('alert')).toBeVisible()
+        expect(screen.getByRole('searchbox')).toHaveAccessibleDescription('Failed to load session history.')
+      } else {
         expect(screen.queryByText('Second')).toBeNull()
         key('Enter')
       }
@@ -1188,10 +1190,24 @@ describe('GlobalSearchModal', () => {
   })
 
   it('shows an error message when the search fails', async () => {
-    mockSearch.mockRejectedValue(new Error('boom'))
+    mockSearch.mockRejectedValueOnce(new Error('boom'))
     render(<GlobalSearchModal open onClose={() => {}} />)
-    fireEvent.change(screen.getByPlaceholderText(/search all chats/i), { target: { value: 'zzz' } })
+    const input = screen.getByRole('searchbox')
+    fireEvent.change(input, { target: { value: 'zzz' } })
     await screen.findByText('Search failed')
+    act(() => {
+      input.blur()
+      input.focus()
+    })
+    expect(input).toHaveFocus()
+    expect(input).toHaveAccessibleDescription('Search failed')
+    expect(input).toHaveAttribute('aria-describedby', screen.getByRole('alert').id)
+    expect(screen.getByRole('listbox')).not.toContainElement(screen.getByRole('alert'))
+    fireEvent.change(input, { target: { value: 'retry' } })
+    expect(input).not.toHaveAttribute('aria-describedby')
+    await screen.findByText('No matches found')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(input).not.toHaveAccessibleDescription()
   })
 
   it('shows a truncation note when results are capped', async () => {
