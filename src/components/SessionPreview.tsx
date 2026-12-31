@@ -1,6 +1,6 @@
 import { c as _c } from "react/compiler-runtime";
 import type { UUID } from 'crypto';
-import React, { useCallback } from 'react';
+import React from 'react';
 import { Box, Text } from '../ink.js';
 import { useKeybinding } from '../keybindings/useKeybinding.js';
 import { getAllBaseTools } from '../tools.js';
@@ -17,22 +17,28 @@ type Props = {
   onExit: () => void;
   onSelect: (log: LogOption) => void;
 };
-export function SessionPreview(t0) {
+export function SessionPreview(t0: Props) {
   const $ = _c(33);
   const {
     log,
     onExit,
     onSelect
   } = t0;
-  const [fullLog, setFullLog] = React.useState(null);
+  const [loaded, setLoaded] = React.useState<{ source: LogOption; value: LogOption } | null>(null)
+  // Forks and refreshed rows can share an ID. Only display or resume the
+  // result for this specific row, including the render before effect cleanup.
+  const fullLog = loaded?.source === log ? loaded.value : null
   let t1;
   let t2;
   if ($[0] !== log) {
     t1 = () => {
-      setFullLog(null);
-      if (isLiteLog(log)) {
-        loadFullLog(log).then(setFullLog);
-      }
+      setLoaded(null)
+      if (!isLiteLog(log)) return
+      let active = true
+      loadFullLog(log).catch(() => log).then(value => {
+        if (active) setLoaded({ source: log, value })
+      })
+      return () => { active = false }
     };
     t2 = [log];
     $[0] = log;

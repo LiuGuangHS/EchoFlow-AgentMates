@@ -42,6 +42,10 @@ type AgenticSearchState = {
   status: 'error';
   message: string;
 };
+type DeepSearchResults = {
+  query: string
+  results: { log: LogOption; score?: number; searchableText: string }[]
+}
 export type LogSelectorProps = {
   logs: LogOption[];
   maxHeight?: number;
@@ -136,7 +140,7 @@ function buildLogMetadata(log: LogOption, options?: {
   const projectSuffix = showProjectPath && log.projectPath ? ` · ${log.projectPath}` : '';
   return childPadding + baseMetadata + projectSuffix;
 }
-export function LogSelector(t0) {
+export function LogSelector(t0: LogSelectorProps) {
   const $ = _c(247);
   const {
     logs,
@@ -186,7 +190,7 @@ export function LogSelector(t0) {
   }
   const highlightColor = t5;
   const isAgenticSearchEnabled = false;
-  const [currentBranch, setCurrentBranch] = React.useState(null);
+  const [currentBranch, setCurrentBranch] = React.useState<string | null>(null);
   const [branchFilterEnabled, setBranchFilterEnabled] = React.useState(false);
   const [showAllWorktrees, setShowAllWorktrees] = React.useState(false);
   const [hasMultipleWorktrees, setHasMultipleWorktrees] = React.useState(false);
@@ -200,32 +204,15 @@ export function LogSelector(t0) {
   const currentCwd = t6;
   const [renameValue, setRenameValue] = React.useState("");
   const [renameCursorOffset, setRenameCursorOffset] = React.useState(0);
-  let t7;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t7 = new Set();
-    $[6] = t7;
-  } else {
-    t7 = $[6];
-  }
-  const [expandedGroupSessionIds, setExpandedGroupSessionIds] = React.useState(t7);
-  const [focusedNode, setFocusedNode] = React.useState(null);
+  const [expandedGroupSessionIds, setExpandedGroupSessionIds] = React.useState(() => new Set<string>())
+  const [focusedNodeId, setFocusedNodeId] = React.useState<LogTreeNode['id']>();
   const [focusedIndex, setFocusedIndex] = React.useState(1);
-  const [viewMode, setViewMode] = React.useState("list");
-  const [previewLog, setPreviewLog] = React.useState(null);
-  const prevFocusedIdRef = React.useRef(null);
+  const [viewMode, setViewMode] = React.useState<'list' | 'search' | 'preview' | 'rename'>('list');
   const [selectedTagIndex, setSelectedTagIndex] = React.useState(0);
-  let t8;
-  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
-    t8 = {
-      status: "idle"
-    };
-    $[7] = t8;
-  } else {
-    t8 = $[7];
-  }
-  const [agenticSearchState, setAgenticSearchState] = React.useState(t8);
+  const [agenticSearchState, setAgenticSearchState] = React.useState<AgenticSearchState>({ status: 'idle' })
+  const agenticResults = agenticSearchState.status === 'results' ? agenticSearchState : undefined
   const [isAgenticSearchOptionFocused, setIsAgenticSearchOptionFocused] = React.useState(false);
-  const agenticSearchAbortRef = React.useRef(null);
+  const agenticSearchAbortRef = React.useRef<AbortController | null>(null);
   const t9 = viewMode === "search" && agenticSearchState.status !== "searching";
   let t10;
   let t11;
@@ -295,7 +282,7 @@ export function LogSelector(t0) {
     t16 = $[16];
   }
   React.useEffect(t15, t16);
-  const [deepSearchResults, setDeepSearchResults] = React.useState(null);
+  const [deepSearchResults, setDeepSearchResults] = React.useState<DeepSearchResults | null>(null);
   const [isSearching, setIsSearching] = React.useState(false);
   let t17;
   let t18;
@@ -478,7 +465,7 @@ export function LogSelector(t0) {
   let filtered_0;
   let snippetMap;
   if ($[49] !== debouncedDeepSearchQuery || $[50] !== deepSearchResults || $[51] !== titleFilteredLogs) {
-    snippetMap = new Map();
+    snippetMap = new Map<LogOption, Snippet>();
     filtered_0 = titleFilteredLogs;
     if (deepSearchResults && debouncedDeepSearchQuery && deepSearchResults.query === debouncedDeepSearchQuery) {
       for (const result of deepSearchResults.results) {
@@ -552,7 +539,7 @@ export function LogSelector(t0) {
     }
     t28 = filteredLogs;
   }
-  const displayedLogs = t28;
+  const displayedLogs: LogOption[] = t28;
   const maxLabelWidth = Math.max(30, columns - 4);
   let t29;
   bb2: {
@@ -696,7 +683,25 @@ export function LogSelector(t0) {
     t30 = t31;
   }
   const flatOptions = t30;
-  const focusedLog = focusedNode?.value.log ?? null;
+  // Select reports focus changes by ID. A refresh can replace the row without
+  // changing its ID, and a filter can remove the last focused row entirely.
+  const focusedLog = React.useMemo(() => {
+    // The first row is already highlighted before Select reports initial focus.
+    if (!isResumeWithRenameEnabled) return displayedLogs[Number(focusedNodeId ?? 0)] ?? null
+    if (focusedNodeId === undefined) return treeNodes[0]?.value.log ?? null
+    for (const node of treeNodes) {
+      if (node.id === focusedNodeId) return node.value.log
+      const child = node.children?.find(item => item.id === focusedNodeId)
+      if (child) return child.value.log
+    }
+    return null
+  }, [focusedNodeId, isResumeWithRenameEnabled, displayedLogs, treeNodes])
+  React.useEffect(() => {
+    if (!focusedLog && (viewMode === 'preview' || viewMode === 'rename')) {
+      setViewMode('list')
+      setRenameValue('')
+    }
+  }, [focusedLog, viewMode])
   let t31;
   if ($[84] !== displayedLogs || $[85] !== expandedGroupSessionIds || $[86] !== focusedLog) {
     t31 = () => {
@@ -782,7 +787,7 @@ export function LogSelector(t0) {
   let t35;
   if ($[94] !== logs || $[95] !== onAgenticSearch || $[96] !== searchQuery) {
     t35 = async () => {
-      if (!searchQuery.trim() || !onAgenticSearch || true) {
+      if (!searchQuery.trim() || !onAgenticSearch || !isAgenticSearchEnabled) {
         return;
       }
       agenticSearchAbortRef.current?.abort();
@@ -832,7 +837,7 @@ export function LogSelector(t0) {
   }
   const handleAgenticSearch = t35;
   let t36;
-  if ($[98] !== agenticSearchState.query || $[99] !== agenticSearchState.status || $[100] !== searchQuery) {
+  if ($[98] !== agenticResults?.query || $[99] !== agenticSearchState.status || $[100] !== searchQuery) {
     t36 = () => {
       if (agenticSearchState.status !== "idle" && agenticSearchState.status !== "searching") {
         if (agenticSearchState.status === "results" && agenticSearchState.query !== searchQuery || agenticSearchState.status === "error") {
@@ -842,7 +847,7 @@ export function LogSelector(t0) {
         }
       }
     };
-    $[98] = agenticSearchState.query;
+    $[98] = agenticResults?.query;
     $[99] = agenticSearchState.status;
     $[100] = searchQuery;
     $[101] = t36;
@@ -880,21 +885,7 @@ export function LogSelector(t0) {
       const prevStatus = prevAgenticStatusRef.current;
       prevAgenticStatusRef.current = agenticSearchState.status;
       if (prevStatus === "searching" && agenticSearchState.status === "results") {
-        if (isResumeWithRenameEnabled && treeNodes.length > 0) {
-          setFocusedNode(treeNodes[0]);
-        } else {
-          if (!isResumeWithRenameEnabled && displayedLogs.length > 0) {
-            const firstLog = displayedLogs[0];
-            setFocusedNode({
-              id: "0",
-              value: {
-                log: firstLog,
-                indexInFiltered: 0
-              },
-              label: ""
-            });
-          }
-        }
+        setFocusedNodeId(isResumeWithRenameEnabled ? treeNodes[0]?.id : displayedLogs.length ? '0' : undefined)
       }
     };
     $[107] = agenticSearchState.status;
@@ -918,21 +909,10 @@ export function LogSelector(t0) {
   React.useEffect(t40, t41);
   let t42;
   if ($[116] !== displayedLogs) {
-    t42 = value => {
+    t42 = (value: string) => {
       const index_1 = parseInt(value, 10);
-      const log_11 = displayedLogs[index_1];
-      if (!log_11 || prevFocusedIdRef.current === index_1.toString()) {
-        return;
-      }
-      prevFocusedIdRef.current = index_1.toString();
-      setFocusedNode({
-        id: index_1.toString(),
-        value: {
-          log: log_11,
-          indexInFiltered: index_1
-        },
-        label: ""
-      });
+      if (!displayedLogs[index_1]) return
+      setFocusedNodeId(value)
       setFocusedIndex(index_1 + 1);
     };
     $[116] = displayedLogs;
@@ -943,8 +923,8 @@ export function LogSelector(t0) {
   const handleFlatOptionsSelectFocus = t42;
   let t43;
   if ($[118] !== displayedLogs) {
-    t43 = node => {
-      setFocusedNode(node);
+    t43 = (node: LogTreeNode) => {
+      setFocusedNodeId(node.id);
       const index_2 = displayedLogs.findIndex(log_12 => getSessionIdFromLog(log_12) === getSessionIdFromLog(node.value.log));
       if (index_2 >= 0) {
         setFocusedIndex(index_2 + 1);
@@ -1046,7 +1026,7 @@ export function LogSelector(t0) {
             exitSearchMode();
           } else {
             if (key.return || key.downArrow) {
-              if (searchQuery.trim() && onAgenticSearch && false && agenticSearchState.status !== "results") {
+              if (searchQuery.trim() && onAgenticSearch && isAgenticSearchEnabled && agenticSearchState.status !== "results") {
                 setIsAgenticSearchOptionFocused(true);
               }
             }
@@ -1117,8 +1097,7 @@ export function LogSelector(t0) {
                     setRenameValue("");
                     logEvent("tengu_session_rename_started", {});
                   } else {
-                    if (lowerInput === "v" && key.ctrl && focusedLog) {
-                      setPreviewLog(focusedLog);
+                    if (lowerInput === "v" && key.ctrl && focusedLog && isResumeWithRenameEnabled) {
                       setViewMode("preview");
                       logEvent("tengu_session_preview_opened", {
                         messageCount: focusedLog.messageCount
@@ -1214,25 +1193,21 @@ export function LogSelector(t0) {
     t56 = $[159];
   }
   React.useEffect(t55, t56);
-  if (logs.length === 0) {
-    return null;
-  }
-  if (viewMode === "preview" && previewLog && isResumeWithRenameEnabled) {
+  if (viewMode === "preview" && focusedLog && isResumeWithRenameEnabled) {
     let t57;
     if ($[160] === Symbol.for("react.memo_cache_sentinel")) {
       t57 = () => {
         setViewMode("list");
-        setPreviewLog(null);
       };
       $[160] = t57;
     } else {
       t57 = $[160];
     }
     let t58;
-    if ($[161] !== onSelect || $[162] !== previewLog) {
-      t58 = <SessionPreview log={previewLog} onExit={t57} onSelect={onSelect} />;
+    if ($[161] !== onSelect || $[162] !== focusedLog) {
+      t58 = <SessionPreview log={focusedLog} onExit={t57} onSelect={onSelect} />;
       $[161] = onSelect;
-      $[162] = previewLog;
+      $[162] = focusedLog;
       $[163] = t58;
     } else {
       t58 = $[163];
@@ -1307,18 +1282,18 @@ export function LogSelector(t0) {
     t65 = $[186];
   }
   let t66;
-  if ($[187] !== agenticSearchState.results || $[188] !== agenticSearchState.status) {
+  if ($[187] !== agenticResults?.results || $[188] !== agenticSearchState.status) {
     t66 = agenticSearchState.status === "results" && agenticSearchState.results.length > 0 && <Box paddingLeft={1} marginBottom={1} flexShrink={0}><Text dimColor={true} italic={true}>{PRODUCT_NAME} found these results:</Text></Box>;
-    $[187] = agenticSearchState.results;
+    $[187] = agenticResults?.results;
     $[188] = agenticSearchState.status;
     $[189] = t66;
   } else {
     t66 = $[189];
   }
   let t67;
-  if ($[190] !== agenticSearchState.results || $[191] !== agenticSearchState.status || $[192] !== filteredLogs) {
+  if ($[190] !== agenticResults?.results || $[191] !== agenticSearchState.status || $[192] !== filteredLogs) {
     t67 = agenticSearchState.status === "results" && agenticSearchState.results.length === 0 && filteredLogs.length === 0 && <Box paddingLeft={1} marginBottom={1} flexShrink={0}><Text dimColor={true} italic={true}>No matching sessions found.</Text></Box>;
-    $[190] = agenticSearchState.results;
+    $[190] = agenticResults?.results;
     $[191] = agenticSearchState.status;
     $[192] = filteredLogs;
     $[193] = t67;
@@ -1327,7 +1302,7 @@ export function LogSelector(t0) {
   }
   let t68;
   if ($[194] !== agenticSearchState.status || $[195] !== filteredLogs) {
-    t68 = agenticSearchState.status === "error" && filteredLogs.length === 0 && <Box paddingLeft={1} marginBottom={1} flexShrink={0}><Text dimColor={true} italic={true}>No matching sessions found.</Text></Box>;
+    t68 = (agenticSearchState.status === "idle" || agenticSearchState.status === "error") && filteredLogs.length === 0 && <Box paddingLeft={1} marginBottom={1} flexShrink={0}><Text dimColor={true} italic={true}>No matching sessions found.</Text></Box>;
     $[194] = agenticSearchState.status;
     $[195] = filteredLogs;
     $[196] = t68;
@@ -1336,7 +1311,7 @@ export function LogSelector(t0) {
   }
   let t69;
   if ($[197] !== agenticSearchState.status || $[198] !== isAgenticSearchOptionFocused || $[199] !== onAgenticSearch || $[200] !== searchQuery) {
-    t69 = Boolean(searchQuery.trim()) && onAgenticSearch && false && agenticSearchState.status !== "searching" && agenticSearchState.status !== "results" && agenticSearchState.status !== "error" && <Box flexShrink={0} flexDirection="column"><Box flexDirection="row" gap={1}><Text color={isAgenticSearchOptionFocused ? "suggestion" : undefined}>{isAgenticSearchOptionFocused ? figures.pointer : " "}</Text><Text color={isAgenticSearchOptionFocused ? "suggestion" : undefined} bold={isAgenticSearchOptionFocused}>Search deeply using {PRODUCT_NAME} →</Text></Box><Box height={1} /></Box>;
+    t69 = Boolean(searchQuery.trim()) && onAgenticSearch && isAgenticSearchEnabled && agenticSearchState.status !== "searching" && agenticSearchState.status !== "results" && agenticSearchState.status !== "error" && <Box flexShrink={0} flexDirection="column"><Box flexDirection="row" gap={1}><Text color={isAgenticSearchOptionFocused ? "suggestion" : undefined}>{isAgenticSearchOptionFocused ? figures.pointer : " "}</Text><Text color={isAgenticSearchOptionFocused ? "suggestion" : undefined} bold={isAgenticSearchOptionFocused}>Search deeply using {PRODUCT_NAME} →</Text></Box><Box height={1} /></Box>;
     $[197] = agenticSearchState.status;
     $[198] = isAgenticSearchOptionFocused;
     $[199] = onAgenticSearch;
@@ -1346,10 +1321,10 @@ export function LogSelector(t0) {
     t69 = $[201];
   }
   let t70;
-  if ($[202] !== agenticSearchState.status || $[203] !== branchFilterEnabled || $[204] !== columns || $[205] !== displayedLogs || $[206] !== expandedGroupSessionIds || $[207] !== flatOptions || $[208] !== focusedLog || $[209] !== focusedNode?.id || $[210] !== handleFlatOptionsSelectFocus || $[211] !== handleRenameSubmit || $[212] !== handleTreeSelectFocus || $[213] !== isAgenticSearchOptionFocused || $[214] !== onCancel || $[215] !== onSelect || $[216] !== renameCursorOffset || $[217] !== renameValue || $[218] !== treeNodes || $[219] !== viewMode || $[220] !== visibleCount) {
+  if ($[202] !== agenticSearchState.status || $[203] !== branchFilterEnabled || $[204] !== columns || $[205] !== displayedLogs || $[206] !== expandedGroupSessionIds || $[207] !== flatOptions || $[208] !== focusedLog || $[209] !== focusedNodeId || $[210] !== handleFlatOptionsSelectFocus || $[211] !== handleRenameSubmit || $[212] !== handleTreeSelectFocus || $[213] !== isAgenticSearchOptionFocused || $[214] !== onCancel || $[215] !== onSelect || $[216] !== renameCursorOffset || $[217] !== renameValue || $[218] !== treeNodes || $[219] !== viewMode || $[220] !== visibleCount) {
     t70 = agenticSearchState.status === "searching" ? null : viewMode === "rename" && focusedLog ? <Box paddingLeft={2} flexDirection="column"><Text bold={true}>Rename session:</Text><Box paddingTop={1}><TextInput value={renameValue} onChange={setRenameValue} onSubmit={handleRenameSubmit} placeholder={getLogDisplayTitle(focusedLog, "Enter new session name")} columns={columns} cursorOffset={renameCursorOffset} onChangeCursorOffset={setRenameCursorOffset} showCursor={true} /></Box></Box> : isResumeWithRenameEnabled ? <TreeSelect nodes={treeNodes} onSelect={node_0 => {
       onSelect(node_0.value.log);
-    }} onFocus={handleTreeSelectFocus} onCancel={onCancel} focusNodeId={focusedNode?.id} visibleOptionCount={visibleCount} layout="expanded" isDisabled={viewMode === "search" || isAgenticSearchOptionFocused} hideIndexes={false} isNodeExpanded={nodeId => {
+    }} onFocus={handleTreeSelectFocus} onCancel={onCancel} focusNodeId={focusedNodeId} visibleOptionCount={visibleCount} layout="expanded" isDisabled={viewMode === "search" || isAgenticSearchOptionFocused} hideIndexes={false} isNodeExpanded={nodeId => {
       if (viewMode === "search" || branchFilterEnabled) {
         return true;
       }
@@ -1376,7 +1351,7 @@ export function LogSelector(t0) {
       if (log_13) {
         onSelect(log_13);
       }
-    }} visibleOptionCount={visibleCount} onCancel={onCancel} onFocus={handleFlatOptionsSelectFocus} defaultFocusValue={focusedNode?.id.toString()} layout="expanded" isDisabled={viewMode === "search" || isAgenticSearchOptionFocused} onUpFromFirstItem={enterSearchMode} />;
+    }} visibleOptionCount={visibleCount} onCancel={onCancel} onFocus={handleFlatOptionsSelectFocus} defaultFocusValue={focusedNodeId?.toString()} layout="expanded" isDisabled={viewMode === "search" || isAgenticSearchOptionFocused} onUpFromFirstItem={enterSearchMode} />;
     $[202] = agenticSearchState.status;
     $[203] = branchFilterEnabled;
     $[204] = columns;
@@ -1384,7 +1359,7 @@ export function LogSelector(t0) {
     $[206] = expandedGroupSessionIds;
     $[207] = flatOptions;
     $[208] = focusedLog;
-    $[209] = focusedNode?.id;
+    $[209] = focusedNodeId;
     $[210] = handleFlatOptionsSelectFocus;
     $[211] = handleRenameSubmit;
     $[212] = handleTreeSelectFocus;
@@ -1475,24 +1450,17 @@ function _temp3(a, b) {
   }
   return (a.score ?? 1) - (b.score ?? 1);
 }
-function _temp2(log_1) {
+function _temp2(log_1: LogOption) {
   const currentSessionId = getSessionId();
   const logSessionId = getSessionIdFromLog(log_1);
   const isCurrentSession = currentSessionId && logSessionId === currentSessionId;
   if (isCurrentSession) {
     return true;
   }
-  if (log_1.customTitle) {
-    return true;
-  }
-  const fromMessages = getFirstMeaningfulUserMessageTextContent(log_1.messages);
-  if (fromMessages) {
-    return true;
-  }
   if (log_1.firstPrompt || log_1.customTitle) {
     return true;
   }
-  return false;
+  return Boolean(getFirstMeaningfulUserMessageTextContent(log_1.messages));
 }
 function groupLogsBySessionId(filteredLogs: LogOption[]): Map<string, LogOption[]> {
   const groups = new Map<string, LogOption[]>();
