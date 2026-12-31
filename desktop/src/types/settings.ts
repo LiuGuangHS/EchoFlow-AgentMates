@@ -1,4 +1,5 @@
 // Source: src/server/api/models.ts, src/server/api/settings.ts
+import type { NetworkProxySettings } from '../../../src/shared/networkSettings'
 
 export type PermissionMode = 'default' | 'acceptEdits' | 'auto' | 'plan' | 'bypassPermissions' | 'dontAsk'
 
@@ -91,17 +92,7 @@ export type UpdateProxySettings = {
   url: string
 }
 
-export type NetworkProxyMode = 'direct' | 'system' | 'manual'
-
-export type NetworkProxySettings = {
-  mode: NetworkProxyMode
-  url: string
-}
-
-export type NetworkSettings = {
-  aiRequestTimeoutMs: number
-  proxy: NetworkProxySettings
-}
+export type { NetworkProxyMode, NetworkProxySettings, NetworkSettings } from '../../../src/shared/networkSettings'
 
 export type H5AccessSettings = {
   enabled: boolean
