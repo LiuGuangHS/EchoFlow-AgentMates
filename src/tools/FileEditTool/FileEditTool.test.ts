@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ToolUseContext } from '../../Tool.js'
-import { getEmptyToolPermissionContext } from '../../Tool.js'
+import {
+  createToolUseContext,
+  loadToolCaller,
+} from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { hasPermissionsToUseTool } from '../../utils/permissions/permissions.js'
 import { FileReadTool } from '../FileReadTool/FileReadTool.js'
 import { FileEditTool } from './FileEditTool.js'
 
@@ -35,17 +39,6 @@ afterEach(async () => {
   )
 })
 
-function makeToolUseContext(): ToolUseContext {
-  return {
-    readFileState: new Map(),
-    abortController: new AbortController(),
-    updateFileHistoryState: () => {},
-    getAppState: () => ({
-      toolPermissionContext: getEmptyToolPermissionContext(),
-    }),
-  } as unknown as ToolUseContext
-}
-
 describe('FileEditTool indentation matching', () => {
   test('edits a unique tab-indented target from a space-indented input', async () => {
     const root = await mkdtemp(join(tmpdir(), 'agentmates-edit-'))
@@ -55,28 +48,34 @@ describe('FileEditTool indentation matching', () => {
     await mkdir(directory)
     await writeFile(filePath, '\t\t中文目标：旧值\n\t相邻内容\n', 'utf8')
 
-    const context = makeToolUseContext()
-    await FileReadTool.call({ file_path: filePath }, context)
-
+    const context = createToolUseContext(getDefaultAppState())
+    const callTool = await loadToolCaller()
     const input = {
       file_path: filePath,
       old_string: '    中文目标：旧值',
       new_string: '    中文目标：新值',
     }
+    await expect(FileEditTool.validateInput(input, context)).resolves.toMatchObject({
+      result: false, behavior: 'ask', errorCode: 6,
+    })
+    await callTool(FileReadTool, { file_path: filePath }, context)
     await expect(FileEditTool.validateInput(input, context)).resolves.toEqual({
       result: true,
       meta: { actualOldString: '\t\t中文目标：旧值' },
     })
 
-    await FileEditTool.call(
-      input,
-      context,
-      undefined,
-      { uuid: 'indentation-test' } as never,
-    )
+    using edit = spyOn(FileEditTool, 'call')
+    await callTool(FileEditTool, input, context)
 
     expect(await readFile(filePath, 'utf8')).toBe(
       '\t\t中文目标：新值\n\t相邻内容\n',
     )
+    expect(edit).toHaveBeenCalledTimes(1)
+    const [, invocation, canUseTool, parent] = edit.mock.calls[0]
+    expect(canUseTool).toBe(hasPermissionsToUseTool)
+    if (!invocation.toolUseId) throw new Error('Missing FileEdit tool use ID')
+    expect(parent.message.content).toEqual([
+      { type: 'tool_use', id: invocation.toolUseId, name: FileEditTool.name, caller: { type: 'direct' }, input },
+    ])
   })
 })

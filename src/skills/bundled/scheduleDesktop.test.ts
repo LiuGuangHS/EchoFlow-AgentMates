@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { registerScheduleDesktopSkill } from './scheduleDesktop.js'
 import { getBundledSkills } from '../bundledSkills.js'
 import { setAgentProfile, getAgentProfile } from '../../utils/agentProfile.js'
@@ -18,12 +20,14 @@ test('the local schedule skill resolves task and result requests through the des
   process.env.ECHOFLOW_SESSION_ID = 'fixture-session'
   setAgentProfile('standard')
   registerScheduleDesktopSkill()
-  const skill = getBundledSkills().find(command => command.name === 'schedule')!
+  const skill = getBundledSkills().find(command => command.name === 'schedule')
+  if (!skill?.isEnabled) throw new Error('Expected a schedule skill with an availability check')
   expect(skill.isEnabled()).toBe(true)
   expect(skill.type).toBe('prompt')
   if (skill.type !== 'prompt') throw new Error('expected prompt skill')
   expect(skill.allowedTools).toEqual(['ScheduledTask'])
-  const prompt = await skill.getPromptForCommand('Show the last run result', {} as never)
+  const context = createToolUseContext(getDefaultAppState())
+  const prompt = await skill.getPromptForCommand('Show the last run result', context)
   expect(prompt[0]).toMatchObject({ type: 'text' })
   expect(JSON.stringify(prompt)).toContain('Show the last run result')
   setAgentProfile('lean')

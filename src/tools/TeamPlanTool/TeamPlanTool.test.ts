@@ -251,6 +251,7 @@ describe('whole-team planning tools', () => {
     const [input, invocation, canUseTool, parent] = create.mock.calls[0]
     expect(canUseTool).toBe(hasPermissionsToUseTool)
     expect(invocation.toolUseId).toBeTruthy()
+    if (!invocation.toolUseId) throw new Error('Missing TeamCreate tool use ID')
     expect(parent.message.content).toEqual([
       { type: 'tool_use', id: invocation.toolUseId, name: TeamCreateTool.name, input },
     ])

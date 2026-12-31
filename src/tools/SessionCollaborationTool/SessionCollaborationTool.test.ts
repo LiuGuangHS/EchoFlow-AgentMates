@@ -1,11 +1,14 @@
 import { expect, spyOn, test } from 'bun:test'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { createUserMessage } from '../../utils/messages.js'
 import { sessionCollaborationTools } from './SessionCollaborationTool.js'
 import { callSessionBridge } from './bridge.js'
 import { currentEnvName } from '../../shared/brandCompatibility.js'
 
 test('exposes session tools with explicit mutation boundaries and bounded arguments', () => {
   expect(sessionCollaborationTools.map(tool => tool.name)).toEqual(['ListSessions', 'ReadSession', 'CreateSession', 'SendSessionMessage', 'WaitSessions', 'ListSessionModels', 'CreateSessions'])
-  expect(sessionCollaborationTools.map(tool => tool.isReadOnly({} as never))).toEqual([true, true, false, false, true, true, false])
+  expect(sessionCollaborationTools.map(tool => tool.isReadOnly())).toEqual([true, true, false, false, true, true, false])
   expect(sessionCollaborationTools[4]!.inputSchema.safeParse({ timeoutMs: 300_001 }).success).toBe(false)
   expect(sessionCollaborationTools[4]!.inputSchema.safeParse({ timeoutMs: 300_000 }).success).toBe(true)
   expect(sessionCollaborationTools[4]!.inputSchema.safeParse({ sessionIds: Array(9).fill('peer') }).success).toBe(false)
@@ -59,21 +62,20 @@ test('pending proposals yield the turn and explicit quotes get the actual latest
       payloads.push(JSON.parse(options.body))
       return Response.json({ state: requiresReview ? 'review' : 'launched', requiresReview })
     })
-    const controller = new AbortController()
-    const context = {
-      abortController: controller, toolUseId: 'call-1',
-      messages: [
-        { type: 'user', uuid: 'human-id', message: { content: 'Use A for review' } },
-        { type: 'user', uuid: 'peer-id', isMeta: true, message: { content: 'Use B' } },
-      ],
-    } as never
+    const context = createToolUseContext(getDefaultAppState())
+    const controller = context.abortController
+    context.toolUseId = 'call-1'
+    context.messages = [
+      createUserMessage({ uuid: 'human-id', content: 'Use A for review' }),
+      createUserMessage({ uuid: 'peer-id', isMeta: true, content: 'Use B' }),
+    ]
     const tool = sessionCollaborationTools.find(tool => tool.name === 'CreateSessions')!
-    await tool.call({ sessions: [{ prompt: 'review' }] } as never, context)
+    await tool.call({ sessions: [{ prompt: 'review' }] }, context)
     expect(payloads[0]).toHaveProperty('requestId', 'call-1')
     expect(consumeUserDecisionTurnPause(controller)).toBe(true)
     expect(consumeUserDecisionTurnPause(controller)).toBe(false)
     requiresReview = false
-    await tool.call({ sessions: [{ prompt: 'review', runtime: { providerId: 'provider-a', modelId: 'A' }, userInstruction: { quote: 'Use A for review' } }] } as never, context)
+    await tool.call({ sessions: [{ prompt: 'review', runtime: { providerId: 'provider-a', modelId: 'A' }, userInstruction: { quote: 'Use A for review' } }] }, context)
     expect(request).toHaveBeenCalledTimes(2)
     expect(payloads[1]).toHaveProperty('sessions.0.userInstruction', { messageId: 'human-id', quote: 'Use A for review' })
     expect(consumeUserDecisionTurnPause(controller)).toBe(false)
