@@ -298,7 +298,7 @@ describe('cu-helper build signing identity', () => {
     expect(result.stdout).toBe('Developer ID Application: Example Corp (TEAM123456)')
   })
 
-  test.each([
+  const localSigningCases: Record<string, string>[] = [
     {},
     { ECHOFLOW_SIGN_IDENTITY: '-' },
     { CU_HELPER_IDENTITY: '-' },
@@ -306,7 +306,8 @@ describe('cu-helper build signing identity', () => {
     { ECHOFLOW_SIGN_IDENTITY: '-', ECHOFLOW_LOCAL_UNSIGNED_BUILD: '1', GITHUB_ACTIONS: 'true' },
     { ECHOFLOW_SIGN_IDENTITY: '-', ECHOFLOW_LOCAL_UNSIGNED_BUILD: '1', CI: 'true' },
     { ECHOFLOW_SIGN_IDENTITY: '-', ECHOFLOW_LOCAL_UNSIGNED_BUILD: '1', CI: '1' },
-  ])('refuses ad-hoc signing outside explicitly selected local packaging: %j', environment => {
+  ]
+  test.each(localSigningCases)('refuses ad-hoc signing outside explicitly selected local packaging: %j', environment => {
     const result = localSigningFixture(environment)
     expect(result.exitCode).not.toBe(0)
     expect(result.signingCalls).toEqual([])
@@ -321,7 +322,8 @@ describe('cu-helper build signing identity', () => {
     expect(result.stderr).toContain('Computer Use is unavailable')
   })
 
-  test.each([{ CI: 'true' }, { GITHUB_ACTIONS: 'true' }])('accepts explicitly selected unsigned releases in CI: %j', ci => {
+  const ciSigningCases: Record<string, string>[] = [{ CI: 'true' }, { GITHUB_ACTIONS: 'true' }]
+  test.each(ciSigningCases)('accepts explicitly selected unsigned releases in CI: %j', ci => {
     const result = localSigningFixture({
       ...ci, ECHOFLOW_SIGN_IDENTITY: '-', ECHOFLOW_MACOS_SIGNING_MODE: 'unsigned',
     })

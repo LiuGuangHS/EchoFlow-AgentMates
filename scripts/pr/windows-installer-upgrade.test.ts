@@ -84,7 +84,7 @@ function fixture(macos: 'signed' | 'unsigned' = 'signed', previous = '0.7.7', pu
     writeFileSync(join(payloads, prefix + suffix), releaseAssetBytes(prefix + suffix))
   }
   expect(readdirSync(payloads)).toHaveLength(18)
-  const oldAssets = []
+  const oldAssets: ReturnType<typeof asset>[] = []
   for (const [target, installer, channel, update] of targets) {
     const directory = join(evidence, target)
     mkdirSync(directory, { recursive: true })

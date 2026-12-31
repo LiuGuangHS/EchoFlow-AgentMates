@@ -93,6 +93,10 @@ function promotionFixture(directory: string) {
   const legacy = { run_id: 123, run_attempt: 2, workflow_sha: head, release_id: 42, tag, release_sha: sha, metadata, assets }
   const comparison = { candidate_sha: sha, previous_release_sha: '6'.repeat(40), coverage_base_sha: '7'.repeat(40) }
   const receipt = { ...legacy, schema_version: 1, comparison }
+  type ReceiptInput = Omit<typeof legacy, 'metadata'> & { metadata: typeof metadata | undefined } & (
+    | { schema_version?: never, comparison?: never }
+    | Pick<typeof receipt, 'schema_version' | 'comparison'>
+  )
   const previous = {
     id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false, run_id: 123, candidate_version: '1.2.3',
     candidate_sha: sha, previous_release_sha: comparison.previous_release_sha, candidate_draft_id: 42,
@@ -155,7 +159,7 @@ case "$*" in
 esac
 `)
   chmodSync(join(directory, 'gh'), 0o755)
-  const run = (overrides: Record<string, string> = {}, contents: unknown = receipt, evidence: Record<string, unknown> = reports) => {
+  const run = (overrides: NodeJS.ProcessEnv = {}, contents: ReceiptInput = receipt, evidence: Record<string, unknown> = reports) => {
     for (const file of [output, log]) writeFileSync(file, '')
     // The GitHub Actions digest covers the ZIP bytes, not the JSON member.
     const bytes = Buffer.from(zipSync({
@@ -301,6 +305,10 @@ test('receipts predating draft binding retain their original promotion and recov
       expect(read.code, read.stderr).toBe(0)
       expect(read.log).not.toContain('--method')
       expect(read.output).toBe('release_tag=' + tag + '\n')
+      const missingMetadata = run({}, { ...legacy, metadata: undefined }, evidence)
+      expect(missingMetadata.code).not.toBe(0)
+      expect(missingMetadata.log).not.toContain('--method')
+      expect(missingMetadata.output).toBe('')
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })
@@ -397,6 +405,7 @@ test('promotion verifies receipt provenance and all remote bytes before changing
         const result = run(current, { ...receipt, ...changed })
         expect(result.code).not.toBe(0)
         expect(result.log).not.toContain('--method PATCH')
+        expect(result.output).toBe('')
       }
     }
     for (const fields of [{ id: 43 }, { draft: 'false' }, { body: 'Edited' }, { prerelease: true }]) {
@@ -643,7 +652,7 @@ esac
 `)
     chmodSync(join(directory, 'gh'), 0o755)
     const release = { id: 42, tag_name: 'v1.2.3', draft: true }
-    const run = (overrides: Record<string, string> = {}) => {
+    const run = (overrides: NodeJS.ProcessEnv = {}) => {
       writeFileSync(mutations, '')
       writeFileSync(output, '')
       const result = Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', script], {

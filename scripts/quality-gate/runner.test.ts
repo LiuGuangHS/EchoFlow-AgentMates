@@ -756,7 +756,7 @@ describe('candidate provenance', () => {
         QUALITY_GATE_ENVIRONMENT_SHA256: sha256('locked tools'),
         QUALITY_GATE_INPUTS_SHA256: sha256('base and inputs'),
       })
-      const run = (overrides: Record<string, string> = {}) => execFileSync(process.execPath, [
+      const run = (overrides: NodeJS.ProcessEnv = {}) => execFileSync(process.execPath, [
         '--no-env-file', join(import.meta.dir, 'index.ts'), '--mode', 'pr', '--artifacts-dir', f.options.artifactsDir,
       ], { cwd: f.root, env: { ...env, ...overrides }, encoding: 'utf8' })
       const initial = run()
