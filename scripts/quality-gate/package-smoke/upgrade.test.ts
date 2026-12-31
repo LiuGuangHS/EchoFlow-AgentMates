@@ -100,6 +100,9 @@ test('freezes only the latest eligible release and refuses an incomplete set ins
     .toThrow('Candidate draft cannot be the previous release')
   const legacy = historicalRelease()
   expect(freeze(legacy, '0.8.0').assets).toEqual(legacy.assets)
+  const direct = selectUpgradePackages([legacy, { ...stable('0.8.0'), draft: true }], '0.9.1', 'linux', 'x64')
+  expect(direct.previousVersion).toBe('0.7.7')
+  expect(direct.candidate).toBe('EchoFlow-AgentMates-0.9.1-linux-x86_64.AppImage')
   legacy.assets[0].digest = prior.assets[0].digest
   expect(() => freeze(legacy, '0.8.0')).toThrow('Original installer digest')
 })
@@ -324,7 +327,7 @@ function upgradeCli(dir: string) {
   const previous = join(dir, 'previous.AppImage')
   const candidate = join(dir, 'candidate.AppImage')
   const report = join(dir, 'upgrade.json')
-  const run = (from = '0.7.7', to = '0.8.0') => {
+  const run = (from = '0.7.7', to = '0.9.1') => {
     rmSync(report, { force: true })
     const result = Bun.spawnSync([process.execPath, '--no-env-file', script, previous, candidate, process.arch, from, to], {
       env: { CI: 'true', HOME: dir, TMPDIR: temp, DISPLAY: ':fixture', PATH: process.env.PATH, CLAUDE_CONFIG_DIR: dir,
@@ -335,7 +338,8 @@ function upgradeCli(dir: string) {
     return result
   }
   type Damage = 'settings' | 'provider' | 'memory' | 'history' | 'version' | 'platform' | 'arch' | 'session' | 'content' | 'message' | 'partial'
-  function fixture(file: string, damage?: Damage, from = '0.7.7', to = '0.8.0', damageAt = 2) {
+    | 'root' | 'source' | 'copy' | 'fallback' | 'profile-message' | 'duplicate' | 'delayed-index'
+  function fixture(file: string, damage?: Damage, from = '0.7.7', to = '0.9.1', damageAt = 2) {
     const old = file === previous
     const legacy = old && from === '0.7.7'
     const prefix = legacy ? LEGACY_ENV_PREFIXES[0] : 'ECHOFLOW_'
@@ -361,9 +365,31 @@ const count = fs.existsSync(marker) ? Number(fs.readFileSync(marker)) : 0
 if ((count === 0) !== ${old}) process.exit(4)
 fs.writeFileSync(marker, String(count + 1))
 console.log("fixture-pid=" + process.pid)
+const historyDamage = count === ${damageAt} ? "${damage ?? ''}" : ""
+function transcripts(dir) {
+  const projects = dir + "/projects/"
+  if (!fs.existsSync(projects)) return []
+  const folder = projects + fs.readdirSync(projects)[0] + "/"
+  return fs.readdirSync(folder).filter(name => name.endsWith(".jsonl")).map(name => {
+    const file = folder + name
+    const entry = JSON.parse(fs.readFileSync(file))
+    if (entry.version !== "${from}" || name !== entry.sessionId + ".jsonl") process.exit(5)
+    return { ...entry, file }
+  })
+}
+const [source] = transcripts(shared)
+const db = shared + "/${LEGACY_INTERNAL_DIRNAMES[0]}/db/"
+if (${legacy}) {
+  const [local] = transcripts(profile)
+  if (!source || source.sessionId === local.sessionId || source.uuid === local.uuid ||
+      source.message.content === local.message.content || fs.existsSync(db)) process.exit(7)
+}
 if (count === 1) {
   const internal = profile + "/${PRODUCT_IDENTITY.configDir}"
-  if (${from === '0.7.7'}) fs.renameSync(profile + "/${LEGACY_INTERNAL_DIRNAMES[0]}", internal)
+  if (${from === '0.7.7'}) {
+    fs.renameSync(profile + "/${LEGACY_INTERNAL_DIRNAMES[0]}", internal)
+    if (historyDamage !== "fallback") fs.copyFileSync(source.file, source.file.replace(shared, profile), fs.constants.COPYFILE_EXCL)
+  }
   if (${damage === 'provider'}) {
     const file = internal + "/providers.json"
     const index = JSON.parse(fs.readFileSync(file, "utf8"))
@@ -379,13 +405,46 @@ if (count === 2 && ${damage === 'memory'}) {
 if (count === 2 && ${damage === 'history'}) {
   fs.writeFileSync(profile + "/scheduled_tasks_log.json", JSON.stringify({ runs: [] }))
 }
-const projects = profile + "/projects/"
-const folder = projects + fs.readdirSync(projects)[0] + "/"
-const entry = JSON.parse(fs.readFileSync(folder + fs.readdirSync(folder).find(name => name.endsWith(".jsonl"))))
-if (entry.version !== "${from}") process.exit(5)
+const entries = transcripts(root)
+if (historyDamage === "fallback") entries.push(source)
+if (historyDamage === "source") fs.appendFileSync(source.file, " ")
+if (historyDamage === "copy") fs.appendFileSync(source.file.replace(shared, profile), " ")
 const version = "${legacy ? '999.0.0-local' : old ? from : to}"
-const historyDamage = count === ${damageAt} ? "${damage ?? ''}" : ""
 let building = ${from === '0.8.0'}
+let polls = 0
+const delayed = ${damage === 'delayed-index'}
+let reconciling = delayed && count === 1
+function originalIndex() {
+  const { Database } = require("bun:sqlite")
+  polls++
+  if (polls === 1) {
+    fs.mkdirSync(db, { recursive: true })
+    const index = new Database(db + "index-v1.sqlite")
+    index.exec("CREATE TABLE sessions(transcript_path, session_id)")
+    index.exec("CREATE TABLE source_files(path, kind, size_bytes, indexed_bytes, prefix_hash, state)")
+    index.exec("CREATE TABLE session_entries(transcript_path, message_id, role)")
+    index.exec("PRAGMA user_version = 8")
+    const size = fs.statSync(source.file).size
+    index.run("INSERT INTO sessions VALUES (?, ?)", source.file, source.sessionId)
+    index.run("INSERT INTO source_files VALUES (?, ?, ?, ?, ?, ?)", source.file, "transcript", size, size, "fixture", "ready")
+    index.run("INSERT INTO session_entries VALUES (?, ?, ?)", source.file, source.uuid, "user")
+    index.close()
+  }
+  // The list is visible through fallback throughout. First search is missing,
+  // then empty, then the locator and finally the public count lag behind.
+  if (delayed && polls === 2) fs.writeFileSync(db + "search-index-v1.sqlite", "")
+  if (polls === (delayed ? 3 : 1)) {
+    const search = new Database(db + "search-index-v1.sqlite")
+    search.exec("PRAGMA user_version = 1")
+    search.close()
+  }
+  if (delayed && (polls === 3 || polls === 4)) {
+    const index = new Database(db + "index-v1.sqlite")
+    index.run("UPDATE session_entries SET message_id = ?", polls === 3 ? "other" : source.uuid)
+    index.close()
+  }
+  return { indexed: delayed && polls === 4 ? 0 : 1 }
+}
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
   if (req.method !== "GET") return new Response("read only", { status: 405 })
   const path = new URL(req.url).pathname
@@ -393,6 +452,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
   if (path === "/") return new Response("<html>")
   if (path === "/api/status") return Response.json({ status: "ok", version: count === 2 && ${damage === 'version'} ? "${from}" : version })
   if (path === "/api/status/diagnostics") return Response.json({
+    configDir: historyDamage === "root" ? home : root,
     platform: count === 2 && ${damage === 'platform'} ? "darwin" : process.platform,
     arch: count === 2 && ${damage === 'arch'} ? "ia32" : process.arch,
   })
@@ -402,12 +462,24 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
       building = false
       return Response.json({ sessions: [], index: { state: "building" } })
     }
-    return Response.json({ sessions: [{ id: historyDamage === "session" ? "wrong" : entry.sessionId }] })
+    if (reconciling) {
+      reconciling = false
+      return Response.json({ sessions: [{ id: source.sessionId }], index: { state: "ready" } })
+    }
+    const sessions = entries.map(entry => ({ id: entry.sessionId }))
+    if (historyDamage === "session") sessions.find(item => !source || item.id === source.sessionId).id = "wrong"
+    if (historyDamage === "duplicate") sessions.push({ id: source.sessionId })
+    return Response.json({ sessions, index: ${legacy} ? originalIndex() : undefined })
   }
-  if (path === "/api/sessions/" + entry.sessionId + "/messages" && new URL(req.url).search === "?mode=full") {
-    console.log("opened-session-on-launch=" + count)
-    return Response.json({ messages: [{ type: "user", id: historyDamage === "message" ? "wrong" : entry.uuid,
-      content: historyDamage === "content" ? "different" : entry.message.content }], page: { historyComplete: historyDamage !== "partial" } })
+  const entry = entries.find(item => path === "/api/sessions/" + item.sessionId + "/messages")
+  if (entry && new URL(req.url).search === "?mode=full") {
+    if (${legacy} && delayed && polls < 5) return new Response("Index not committed", { status: 409 })
+    const kind = entry.sessionId === source?.sessionId ? "shared" : "profile"
+    console.log("opened-session-on-launch=" + count, kind, entry.sessionId, entry.uuid)
+    let damage = historyDamage
+    if (kind === "profile" && source) damage = historyDamage === "profile-message" ? "message" : ""
+    return Response.json({ messages: [{ type: "user", id: damage === "message" ? "wrong" : entry.uuid,
+      content: damage === "content" ? "different" : entry.message.content }], page: { historyComplete: damage !== "partial" } })
   }
   return new Response("unknown route", { status: 404 })
 } })
@@ -419,23 +491,56 @@ fs.writeFileSync(log, JSON.stringify({ reason: "after-final-show", visible: true
   return { temp, previous, candidate, report, fixture, run }
 }
 
+test.skipIf(process.platform !== 'linux')('CLI binds the 0.9.1 receipt to the shared history read by 0.7.7 and both candidate launches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-cli-'))
+  try {
+    const { previous, candidate, report, fixture, run } = upgradeCli(dir)
+    fixture(previous, 'delayed-index')
+    fixture(candidate, 'delayed-index')
+    const result = run()
+    const output = result.stdout.toString()
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    const proof = JSON.parse(readFileSync(report, 'utf8'))
+    expect(proof).toMatchObject({
+      previousVersion: '0.7.7', previousReportedVersion: '999.0.0-local',
+      upgradedVersion: '0.9.1', relaunchVersion: '0.9.1', sessionReopened: true, contentVerified: true,
+    })
+    for (const count of [0, 1, 2]) {
+      expect(output).toContain(`opened-session-on-launch=${count} shared ${proof.sessionId} ${proof.messageId}`)
+    }
+    expect(output).toContain('opened-session-on-launch=1 profile')
+    expect(output).toContain('opened-session-on-launch=2 profile')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 20_000)
+
 test.skipIf(process.platform !== 'linux').each([
-  [0, 'message', 'message identity or content mismatch'],
-  [1, 'session', 'session list missing original session'],
-  [1, 'message', 'message identity or content mismatch'],
-  [1, 'content', 'message identity or content mismatch'],
-  [1, 'partial', 'message identity or content mismatch'],
-] as const)('CLI rejects history damage on launch %i only: %s', (launch, damage, reason) => {
+  [0, 'message', '1.9.0', 'message identity or content mismatch'],
+  [0, 'message', '0.7.7', 'message identity or content mismatch'],
+  [0, 'root', '0.7.7', 'unexpected session root'],
+  [1, 'session', '0.7.7', 'session list missing original session'],
+  [1, 'message', '0.7.7', 'message identity or content mismatch'],
+  [1, 'content', '0.7.7', 'message identity or content mismatch'],
+  [1, 'partial', '0.7.7', 'message identity or content mismatch'],
+  [1, 'profile-message', '0.7.7', 'message identity or content mismatch'],
+  [1, 'fallback', '0.7.7', 'missing or changed migrated transcript'],
+  [1, 'source', '0.7.7', 'changed shared transcript'],
+  [2, 'duplicate', '0.7.7', 'duplicate session'],
+  [2, 'content', '0.7.7', 'message identity or content mismatch'],
+  [2, 'copy', '0.7.7', 'missing or changed migrated transcript'],
+  [2, 'profile-message', '0.7.7', 'message identity or content mismatch'],
+] as const)('CLI rejects history damage on launch %i only: %s from %s', (launch, damage, from, reason) => {
   const dir = mkdtempSync(join(tmpdir(), 'upgrade-cli-'))
   try {
     const { previous, candidate, fixture, run } = upgradeCli(dir)
-    const from = launch === 0 ? '1.9.0' : '0.7.7'
-    const to = launch === 0 ? '1.10.0' : '0.8.0'
+    const to = from === '1.9.0' ? '1.10.0' : '0.9.1'
     fixture(previous, damage, from, to, launch)
     fixture(candidate, damage, from, to, launch)
     const failed = run(from, to)
     expect(failed.exitCode, failed.stdout.toString()).not.toBe(0)
-    expect(failed.stderr.toString()).toContain(`${launch === 0 ? from : to} ${reason}`)
+    const stage = [from, to, to + '-relaunch'][launch]
+    expect(failed.stderr.toString()).toContain(`${stage} ${reason}`)
     expect(failed.stdout.toString().match(/fixture-pid=/g)).toHaveLength(launch + 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -450,7 +555,7 @@ test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isol
     fixture(candidate)
     const result = run()
     expect(result.exitCode, result.stderr.toString()).toBe(0)
-    expect(result.stdout.toString()).toContain('0.8.0-relaunch')
+    expect(result.stdout.toString()).toContain('0.9.1-relaunch')
     expect(result.stdout.toString()).toContain('opened-session-on-launch=1')
     expect(result.stdout.toString()).toContain('opened-session-on-launch=2')
     const pids = [...result.stdout.toString().matchAll(/fixture-pid=(\d+)/g)]
@@ -464,7 +569,7 @@ test.skipIf(process.platform !== 'linux')('CLI runs both generations in one isol
     ] as const) {
       fixture(candidate, damage)
       const failed = run()
-      const stage = damage === 'provider' ? '0.8.0' : '0.8.0-relaunch'
+      const stage = damage === 'provider' ? '0.9.1' : '0.9.1-relaunch'
       expect(failed.exitCode).not.toBe(0)
       expect(failed.stdout.toString()).toContain(stage)
       expect(failed.stderr.toString()).toContain(`${stage} changed ${field}`)

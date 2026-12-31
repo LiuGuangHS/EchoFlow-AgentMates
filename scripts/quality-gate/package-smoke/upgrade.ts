@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 
+import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { classifyLocalIndexFailure } from '../../../src/server/services/localIndex/recovery'
 import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 import { buildEchoFlowOwnershipMarker, getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
@@ -98,9 +100,41 @@ export async function checkReady(log: string, state: string) {
   return lastPort
 }
 
-type SessionFixture = { sessionId: string; messageId: string; content: string }
+type SessionFixture = { sessionId: string; messageId: string; content: string; relative: string; data: string }
+type UpgradeSessions = { profile: SessionFixture; shared?: SessionFixture }
 
-async function verifyLaunch(port: number, stage: string, version: string, signal: AbortSignal, session: SessionFixture) {
+// The original can serve JSONL before committing its index. Search starts later,
+// and migration needs both databases. Only the installed application writes them.
+function legacyIndexReady(root: string, session: SessionFixture) {
+  const directory = join(root, LEGACY_INTERNAL_DIRNAMES[0], 'db')
+  for (const name of ['index-v1.sqlite', 'search-index-v1.sqlite']) {
+    const file = join(directory, name)
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (!stat?.isFile() || !stat.size) return false
+    try {
+      using db = new Database(file, { readonly: true })
+      if (!db.query('SELECT 1 FROM pragma_user_version WHERE user_version > 0').get()) return false
+      if (name !== 'index-v1.sqlite') continue
+      const entry = db.query(`
+        SELECT 1 FROM sessions s
+        JOIN source_files f ON f.path = s.transcript_path
+        JOIN session_entries e ON e.transcript_path = s.transcript_path
+        WHERE s.transcript_path = ? AND s.session_id = ? AND e.message_id = ? AND e.role = 'user'
+          AND f.kind = 'transcript' AND f.state = 'ready' AND f.prefix_hash <> ''
+          AND f.size_bytes = ? AND f.indexed_bytes = f.size_bytes
+      `).get(join(root, session.relative), session.sessionId, session.messageId, Buffer.byteLength(session.data))
+      if (!entry) return false
+    } catch (error) {
+      if (classifyLocalIndexFailure(error) === 'SQLITE_BUSY') return false
+      throw error
+    }
+  }
+  return true
+}
+
+async function verifyLaunch(
+  port: number, stage: string, version: string, signal: AbortSignal, root: string, { profile, shared }: UpgradeSessions,
+) {
   const status = JSON.parse(await request(port, '/api/status'))
   const diagnostics = JSON.parse(await request(port, '/api/status/diagnostics'))
   assert.equal(status.status, 'ok')
@@ -111,27 +145,43 @@ async function verifyLaunch(port: number, stage: string, version: string, signal
   assert.equal(diagnostics.arch, process.arch, `${stage} architecture mismatch`)
   const target = `${process.platform === 'darwin' ? 'macos' : 'linux'}-${process.arch}`
   console.log(`[upgrade] ${stage} ${target} installed ${version}, reported ${status.version}, window and server ready on port ${port}`)
-  // 0.7.7 discovers sessions under ~/.claude/projects, outside the seeded product profile.
-  if (version === legacyVersion) return { version: status.version }
+  if (shared) assert.equal(diagnostics.configDir, root, `${stage} unexpected session root`)
+  const legacy = version === legacyVersion
+  const original = shared ?? profile
+  const checkBoth = shared && !legacy
+  const expected = checkBoth ? [original, profile] : [original]
 
-  const deadline = Date.now() + 10_000
+  // 0.7.7 gives the primary index up to 30 seconds before starting search.
+  const deadline = Date.now() + (legacy ? 45_000 : 10_000)
   while (true) {
     signal.throwIfAborted()
     const list = JSON.parse(await request(port, '/api/sessions'))
-    if (list.sessions.some((item: { id: string }) => item.id === session.sessionId)) break
-    assert(list.index?.state === 'building' && Date.now() < deadline, `${stage} session list missing original session`)
+    const listed = expected.every(session => {
+      const matches = list.sessions.filter((item: { id: string }) => item.id === session.sessionId)
+      assert(matches.length <= 1, `${stage} duplicate session ${session.sessionId}`)
+      return matches.length === 1
+    })
+    const indexed = !legacy || (Number.isSafeInteger(list.index?.indexed) && list.index.indexed > 0 && legacyIndexReady(root, original))
+    if (listed && indexed) break
+    // An imported index can still report ready while reconciling its old paths.
+    const reconciling = list.index?.state === 'building' || (checkBoth && list.index?.state === 'ready')
+    assert(Date.now() < deadline && (!indexed || reconciling),
+      indexed ? `${stage} session list missing original session` : `${stage} original session or search index not ready`)
     await Bun.sleep(250)
   }
-  const history = JSON.parse(await request(port, `/api/sessions/${session.sessionId}/messages?mode=full`))
-  const message = history.messages?.[0]
-  assert(history.page?.historyComplete === true && Array.isArray(history.messages) && history.messages.length === 1 &&
-    message?.type === 'user' && message.id === session.messageId && message.content === session.content,
-    `${stage} message identity or content mismatch`)
-  console.log(`[upgrade] ${stage} ${target} reopened session ${session.sessionId} and verified original message ${session.messageId}`)
-  return {
-    version: status.version,
-    history: { sessionId: session.sessionId, messageId: message.id, sessionReopened: true, contentVerified: true },
+  async function reopen(session: SessionFixture) {
+    signal.throwIfAborted()
+    const history = JSON.parse(await request(port, `/api/sessions/${session.sessionId}/messages?mode=full`))
+    const message = history.messages?.[0]
+    assert(history.page?.historyComplete === true && Array.isArray(history.messages) && history.messages.length === 1 &&
+      message?.type === 'user' && message.id === session.messageId && message.content === session.content,
+      `${stage} message identity or content mismatch for ${session.sessionId}`)
+    console.log(`[upgrade] ${stage} ${target} reopened session ${session.sessionId} and verified original message ${message.id}`)
+    return { sessionId: session.sessionId, messageId: message.id, sessionReopened: true, contentVerified: true }
   }
+  const history = await reopen(original)
+  if (checkBoth) await reopen(profile)
+  return { version: status.version, history }
 }
 
 // Storage validation starts a separate group. Match only its leader and the private request path.
@@ -215,7 +265,7 @@ function diagnostics(stage: string, root: string, log: string, home: string) {
 
 async function launch(
   command: string[], version: string, env: Record<string, string>, signal: AbortSignal,
-  session: SessionFixture, stage = version,
+  sessions: UpgradeSessions, stage = version,
 ) {
   signal.throwIfAborted()
   const legacy = version === legacyVersion
@@ -248,7 +298,7 @@ async function launch(
         await Bun.sleep(250)
         continue
       }
-      const result = await verifyLaunch(port, stage, version, signal, session)
+      const result = await verifyLaunch(port, stage, version, signal, root, sessions)
       if (child.exitCode === null && child.signalCode === null) return result
     }
   } catch (error) {
@@ -269,7 +319,6 @@ async function launch(
 }
 
 function seedProfile(env: Record<string, string>, id: string, previousVersion: string) {
-  // The old server state lives in shared .claude, but user data belongs to the product profile.
   const currentRoot = () => getDefaultEchoFlowConfigDir({ homeDir: env.HOME, env })
   const legacy = previousVersion === legacyVersion
   const previousRoot = legacy && process.platform === 'darwin'
@@ -278,8 +327,26 @@ function seedProfile(env: Record<string, string>, id: string, previousVersion: s
   const project = join(env.HOME, 'project')
   mkdirSync(project)
   const projectData = join('projects', sanitizePath(project))
-  const sessionId = crypto.randomUUID()
-  const messageId = crypto.randomUUID()
+  const startedAt = '2026-01-01T00:00:01Z'
+  function sessionFixture(content: string): SessionFixture {
+    const sessionId = crypto.randomUUID()
+    const messageId = crypto.randomUUID()
+    const relative = join(projectData, sessionId + '.jsonl')
+    const data = JSON.stringify({
+      type: 'user', sessionId, uuid: messageId, parentUuid: null, timestamp: startedAt,
+      cwd: project, version: previousVersion, isSidechain: false, userType: 'external', message: { role: 'user', content },
+    }) + '\n'
+    return { sessionId, messageId, content, relative, data }
+  }
+  const profile = sessionFixture(id)
+  // 0.7.7's REST chat endpoint only queues a turn. Seed the on-disk user
+  // message before startup so the original sidecar discovers and indexes it.
+  const shared = legacy ? sessionFixture(crypto.randomUUID()) : undefined
+  const sharedRoot = join(env.HOME, '.claude')
+  if (shared) {
+    mkdirSync(join(sharedRoot, projectData), { recursive: true })
+    writeFileSync(join(sharedRoot, shared.relative), shared.data, { mode: 0o600, flag: 'wx' })
+  }
   const provider = {
     id, name: 'Upgrade fixture', presetId: 'custom', apiKey: 'fixture-only', baseUrl: 'http://127.0.0.1:1',
     models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
@@ -289,14 +356,11 @@ function seedProfile(env: Record<string, string>, id: string, previousVersion: s
     revision: 1, scheduleState: 'completed', completedAt: '2026-01-01T00:00:02Z',
   }
   const history = {
-    id: crypto.randomUUID(), taskId: id, sessionId, taskName: task.name, prompt: task.prompt,
-    startedAt: '2026-01-01T00:00:01Z', completedAt: task.completedAt, status: 'completed', output: id, exitCode: 0,
+    id: crypto.randomUUID(), taskId: id, sessionId: profile.sessionId, taskName: task.name, prompt: task.prompt,
+    startedAt, completedAt: task.completedAt, status: 'completed', output: id, exitCode: 0,
   }
   const preserved = {
-    [join(projectData, sessionId + '.jsonl')]: JSON.stringify({
-      type: 'user', sessionId, uuid: messageId, parentUuid: null, timestamp: history.startedAt,
-      cwd: project, version: previousVersion, isSidechain: false, userType: 'external', message: { role: 'user', content: id },
-    }) + '\n',
+    [profile.relative]: profile.data,
     [join(projectData, 'memory', 'MEMORY.md')]: '# Fixture\n' + id,
     'agents/fixture.md': '---\nname: fixture\ndescription: Offline agent\n---\n' + id,
     'skills/fixture/SKILL.md': '---\nname: fixture\ndescription: Offline skill\n---\n' + id,
@@ -336,8 +400,19 @@ function seedProfile(env: Record<string, string>, id: string, previousVersion: s
     for (const [name, data] of Object.entries(preserved)) {
       assert(readFileSync(join(root, name)).equals(Buffer.from(data)), `${stage} changed ${basename(name)}`)
     }
+    if (shared) {
+      const source = join(sharedRoot, shared.relative)
+      const copy = join(root, shared.relative)
+      const intact = (file: string) => {
+        const stat = lstatSync(file, { throwIfNoEntry: false })
+        return stat?.isFile() && stat.nlink === 1 && realpathSync(file) === file && readFileSync(file).equals(Buffer.from(shared.data))
+      }
+      assert(intact(source), `${stage} changed shared transcript`)
+      if (previous) assert(!lstatSync(copy, { throwIfNoEntry: false }), 'Shared transcript already present before upgrade')
+      else assert(intact(copy), `${stage} missing or changed migrated transcript`)
+    }
   }
-  return { checkProfile, session: { sessionId, messageId, content: id } }
+  return { checkProfile, sessions: { profile, shared } }
 }
 
 async function main(args: string[]) {
@@ -392,18 +467,20 @@ async function main(args: string[]) {
     writeFileSync(settings, JSON.stringify({ upgradeUnknown: sentinel }), { flag: 'wx', mode: 0o600 })
     const checkSettings = (stage: string) => assert.deepEqual(
       JSON.parse(readFileSync(settings, 'utf8')).upgradeUnknown, sentinel, `${stage} changed shared settings`)
-    const { checkProfile, session } = seedProfile(env, sentinel.id, previousVersion)
+    const { checkProfile, sessions } = seedProfile(env, sentinel.id, previousVersion)
     const old = install(resolve(previous), join(home, 'previous'), env, previousVersion)
-    const original = await launch(old, previousVersion, env, controller.signal, session)
+    const original = await launch(old, previousVersion, env, controller.signal, sessions)
     checkSettings(previousVersion)
     checkProfile(previousVersion)
     controller.signal.throwIfAborted()
     const next = install(resolve(candidate), join(home, 'candidate'), env, candidateVersion)
-    const installed = await launch(next, candidateVersion, env, controller.signal, session)
+    const installed = await launch(next, candidateVersion, env, controller.signal, sessions)
+    assert.deepEqual(installed.history, original.history, 'Upgrade reopened different history')
     checkSettings(candidateVersion)
     checkProfile(candidateVersion)
     const relaunchStage = candidateVersion + '-relaunch'
-    const restarted = await launch(next, candidateVersion, env, controller.signal, session, relaunchStage)
+    const restarted = await launch(next, candidateVersion, env, controller.signal, sessions, relaunchStage)
+    assert.deepEqual(restarted.history, original.history, 'Relaunch reopened different history')
     checkSettings(relaunchStage)
     checkProfile(relaunchStage)
     controller.signal.throwIfAborted()
