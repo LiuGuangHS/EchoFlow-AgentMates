@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
-import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
+import { LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../../../src/shared/brandCompatibility'
 import { acquireStorageWriter, armStorageHandoff, completeStorageMigration, executeStorageMigration, legacyStorageArchive, migrationManifest, prepareStorageHandoff, prepareStorageMigration, readStorageLocation, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from '../../../src/services/storageMigration'
 import { desktopStorageIdentity, desktopStorageRelaunchArgs, discoverDesktopStorage, initializeDesktopStorage, type DesktopStorageLaunch } from './desktopStorageStartup'
 import { desktopMoveRelaunchArgs } from './desktopStorageMove'
@@ -349,6 +349,116 @@ describe('desktop cold storage discovery', () => {
     f.switches['disk-cache-dir'] = path.join(root, 'Cache')
     const args = ['main.cjs', `--disk-cache-dir=${f.switches['disk-cache-dir']}`, `--user-data-dir=${root}`, '--unrelated']
     expect(desktopStorageRelaunchArgs(args, f.discover())).toEqual(args)
+  })
+
+  describe.skipIf(process.platform !== 'linux')('Linux --user-data-dir', () => {
+    afterEach(() => { vi.unstubAllEnvs() })
+
+    function addPartitions(directory: string) {
+      const browser = LEGACY_SESSION_PARTITIONS.workspaceBrowser.slice('persist:'.length)
+      for (const name of [browser, 'echoflow-site-login', 'echoflow-dedicated-login']) {
+        mkdirSync(path.join(directory, 'Partitions', name), { recursive: true })
+      }
+    }
+
+    function splitProfile(custom = false) {
+      const f = fixture()
+      vi.stubEnv('XDG_CONFIG_HOME', f.env.XDG_CONFIG_HOME)
+      vi.stubEnv('XDG_DATA_HOME', f.env.XDG_DATA_HOME)
+      const root = path.join(f.env.XDG_DATA_HOME!, PRODUCT_IDENTITY.configDir)
+      const owner = PRODUCT_IDENTITY.legacyDesktopNames[0]
+      const profile = custom ? path.join(f.home, 'My Projects 工作区') : path.join(f.env.XDG_CONFIG_HOME!, owner)
+      const marker = JSON.stringify({ owner, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: 77 })
+      f.put(root, 'app.json', marker)
+      f.put(root, 'saved.txt', 'product data')
+      f.put(profile, 'Preferences', '{"setting":77}')
+      addPartitions(profile)
+      const getPath = f.app.getPath
+      f.app.getPath = name => name === 'userData' && f.switches['user-data-dir'] ? f.switches['user-data-dir'] : getPath(name)
+      f.switches['user-data-dir'] = profile
+      return { ...f, root, profile, marker }
+    }
+
+    it.each(['0.7.7', '0.8.0'])('imports the paired XDG profile with a %s marker and reopens with the original argument', async version => {
+      const f = splitProfile()
+      const marker = version === '0.7.7' ? f.marker : JSON.stringify({ ...buildEchoFlowOwnershipMarker(), extra: 77 })
+      f.put(f.root, 'app.json', marker)
+      const launch = f.discover()
+      expect(launch.binding.root).toBe(f.root)
+      expect(launch.controls?.roots).toEqual([f.root])
+      expect(launch.sources).toEqual([{ directory: f.profile, markerRoot: f.profile }])
+      expect(readFileSync(path.join(f.root, 'app.json'), 'utf8')).toBe(marker)
+      const validate = vi.fn(async () => {
+        expect(readFileSync(path.join(f.profile, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+        expect(readFileSync(path.join(f.root, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+      })
+      const first = await initializeDesktopStorage(structuredClone(launch), f.hooks, validate)
+      await first.release()
+      expect(existsSync(f.profile)).toBe(false)
+      expect(JSON.parse(readFileSync(path.join(f.root, 'app.json'), 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), extra: 77 })
+      const second = await initializeDesktopStorage(f.discover(), f.hooks, validate)
+      try {
+        expect(second.binding.root).toBe(f.root)
+        expect(readFileSync(path.join(f.root, 'saved.txt'), 'utf8')).toBe('product data')
+        expect(validate).toHaveBeenCalledOnce()
+      } finally { await second.release() }
+    })
+
+    it.each(['missing partition', 'newer marker', 'marked profile', 'second profile', 'environment', 'cache'])('preserves the explicit root with %s', kind => {
+      const f = splitProfile()
+      if (kind === 'missing partition') rmSync(path.join(f.profile, 'Partitions', 'echoflow-site-login'), { recursive: true })
+      if (kind === 'newer marker') f.put(f.root, 'app.json', JSON.stringify({ ...buildEchoFlowOwnershipMarker(), schemaVersion: 2 }))
+      if (kind === 'marked profile') f.owned(f.profile, {})
+      if (kind === 'second profile') f.owned(path.join(f.env.XDG_CONFIG_HOME!, 'echoflow-code'), {})
+      if (kind === 'environment') f.env.CLAUDE_CONFIG_DIR = f.profile
+      if (kind === 'cache') f.switches['disk-cache-dir'] = path.join(f.profile, 'Cache')
+      expect(f.discover().binding.root).toBe(f.profile)
+      expect(readFileSync(path.join(f.profile, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+      expect(existsSync(path.join(f.root, 'Preferences'))).toBe(false)
+    })
+
+    it('retains both copies when the paired profiles have conflicting Preferences', async () => {
+      const f = splitProfile()
+      f.put(f.root, 'Preferences', '{"setting":80}')
+      const validate = vi.fn(async () => {})
+      await expect(initializeDesktopStorage(f.discover(), f.hooks, validate)).rejects.toThrow('Conflicting storage entity (originals retained): Preferences')
+      expect(validate).not.toHaveBeenCalled()
+      expect(readFileSync(path.join(f.profile, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+      expect(readFileSync(path.join(f.root, 'Preferences'), 'utf8')).toBe('{"setting":80}')
+    })
+
+    it.each(['missing target partitions', 'recreated profile'])('ignores relocation metadata with %s', kind => {
+      const f = splitProfile()
+      rmSync(f.profile, { recursive: true })
+      if (kind === 'recreated profile') {
+        addPartitions(f.root)
+        f.put(f.profile, 'Preferences', 'new profile')
+      }
+      f.put(f.root, 'echoflow-code/storage-relocations.json', JSON.stringify({
+        version: 2, previousRoots: [f.profile], mappings: [{ from: f.profile, to: '.' }],
+      }))
+      expect(f.discover().binding.root).toBe(f.profile)
+      if (kind === 'recreated profile') expect(readFileSync(path.join(f.profile, 'Preferences'), 'utf8')).toBe('new profile')
+      else expect(existsSync(f.profile)).toBe(false)
+    })
+
+    it('keeps an arbitrary unmarked profile intact even with all three product partitions', async () => {
+      const f = splitProfile(true)
+      f.put(f.profile, 'unrelated.txt', 'private')
+      const launch = f.discover()
+      expect(launch.binding.root).toBe(f.profile)
+      await expect(initializeDesktopStorage(launch, f.hooks, async () => {})).rejects.toThrow(`Unproven or future storage ownership: ${f.profile}`)
+      expect(readFileSync(path.join(f.root, 'app.json'), 'utf8')).toBe(f.marker)
+      delete f.switches['user-data-dir']
+      const lease = await initializeDesktopStorage(f.discover(), f.hooks, async () => {})
+      try {
+        expect(lease.binding.root).toBe(f.root)
+        expect(existsSync(path.join(f.profile, 'app.json'))).toBe(false)
+        expect(readFileSync(path.join(f.profile, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+        expect(readFileSync(path.join(f.profile, 'unrelated.txt'), 'utf8')).toBe('private')
+        expect(existsSync(path.join(f.root, 'Preferences'))).toBe(false)
+      } finally { await lease.release() }
+    })
   })
 
   it('collects both historical profiles even when the target already has data', () => {

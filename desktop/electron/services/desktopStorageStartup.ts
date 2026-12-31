@@ -3,14 +3,17 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import os from 'node:os'
 import path from 'node:path'
 import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
-import { desktopStorageProfileNames, retainedWindowsProfile, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { desktopStorageProfileNames, isEchoFlowOwnershipMarker, retainedWindowsProfile, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { decodeJsonText, parseStoredJson } from '../../../src/utils/jsonRead'
+import { parseStorageRelocations } from '../../../src/utils/storageRelocations'
 import { assertMigrationDirectory, isWithin, legacyControlNames, legacyDesktopStateNames, readConsumedStorageControls, readPendingDesktopStorageHandoff, readStorageLocation, selectStartupStorage, storageLocationFile, type StorageMigrationHooks, type StorageMigrationInput, type StorageMigrationSource } from '../../../src/services/storageMigration'
 import { determineStartupPortableDir, normalizedCustomDir, parseLegacyPortableSelection, type AppModeAppLike } from './appMode'
 import { cleanupLegacyDataMigrationRecovery, inspectLegacyDataMigrationRecovery, readLegacyDataMigrationReceipt, type LegacyDataMigrationRecoveryPlan } from './dataMigrationLegacyRecovery'
 import type { MigrationCredentialStore } from './migrationCredentials'
 import { assertNoPendingDesktopMove, desktopMoveLaunch, inspectDesktopMove, lockDesktopMoveSource, type DesktopMoveLaunch } from './desktopStorageMove'
 import { desktopStorageAdoptionLaunch, desktopStorageAdoptionSwitches, executeDesktopStorageAdoption, type DesktopStorageAdoptionLaunch } from './desktopStorageAdoption'
-import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
+import { LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../../../src/shared/brandCompatibility'
+import { readPreferenceFile } from './localePreference'
 
 const flatIndexFile = /^(?:index-v1|trace-index-v1|search-index-v1|scheduled-runs-v1)\.sqlite(?:-(?:wal|shm|journal))?$/
 const digest = (bytes: string | Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
@@ -84,6 +87,37 @@ function sharedStorageDirectory(homeDir: string): string {
   return desktopStorageIdentity(directory)
 }
 
+// In 0.7.7 Electron's --user-data-dir and the server data root were independent.
+// The importer can prove an unmarked Linux profile only at the old XDG location.
+function pairedLinuxProfile(profile: string, root: string, candidates: Set<string>): boolean {
+  if (isWithin(profile, root) || isWithin(root, profile)) return false
+  if (lstatSync(path.join(profile, 'app.json'), { throwIfNoEntry: false })) return false
+  for (const directory of candidates) {
+    if (directory !== profile && directory !== root && existsSync(directory) && readdirSync(directory).length) return false
+  }
+  const marker = readPreferenceFile(path.join(root, 'app.json'))
+  if (!marker || !isEchoFlowOwnershipMarker(parseStoredJson(decodeJsonText(marker.bytes)), root)) return false
+
+  const browser = LEGACY_SESSION_PARTITIONS.workspaceBrowser.slice('persist:'.length)
+  const hasPartitions = (directory: string) => {
+    const partitions = path.join(directory, 'Partitions')
+    return lstatSync(partitions, { throwIfNoEntry: false })?.isDirectory() === true &&
+      [browser, 'echoflow-site-login', 'echoflow-dedicated-login'].every(name =>
+        lstatSync(path.join(partitions, name), { throwIfNoEntry: false })?.isDirectory())
+  }
+  if (existsSync(profile)) return hasPartitions(profile)
+  // Cleanup retires the profile. A subsequent launch with the same switch
+  // must not try to migrate the data root back into the retired directory.
+  const internal = path.join(root, PRODUCT_IDENTITY.configDir)
+  if (!hasPartitions(root) || !lstatSync(internal, { throwIfNoEntry: false })?.isDirectory()) return false
+  const history = readPreferenceFile(path.join(internal, 'storage-relocations.json'))
+  if (!history) return false
+  const record = parseStorageRelocations(parseStoredJson(decodeJsonText(history.bytes)))
+  if (record.version !== 2 || !record.previousRoots.includes(profile)) return false
+  const mappings = record.mappings!.filter(mapping => mapping.from === profile)
+  return mappings.length === 1 && mappings[0]!.to === '.'
+}
+
 /** Discovery only. Receipt-associated pointers are not authoritative until cold inspection. */
 export function discoverDesktopStorage(
   app: DesktopStorageApp,
@@ -124,7 +158,8 @@ export function discoverDesktopStorage(
     : platform === 'darwin' ? [path.join(homeDir, 'Library', 'Application Support')] : [env.XDG_CONFIG_HOME || path.join(homeDir, '.config')]
   const names = desktopStorageProfileNames(platform)
   const profiles = profileParents.flatMap(parent => names.map(name => path.join(parent, name)))
-  const candidates = new Set([app.getPath('userData'), defaultRoot, ...profiles, ...roots].map(desktopStorageIdentity))
+  const userData = app.getPath('userData')
+  const candidates = new Set([userData, defaultRoot, ...profiles, ...roots].map(desktopStorageIdentity))
   const shared = sharedStorageDirectory(homeDir)
   if (legacyControlNames.some(name => existsSync(path.join(shared, name)))) candidates.add(shared)
   const portable = activeRoot ? [] : [...candidates].flatMap(directory => {
@@ -134,7 +169,14 @@ export function discoverDesktopStorage(
   })
   for (const directory of portable) candidates.add(directory)
   const hasReceipt = [...candidates].some(directory => existsSync(path.join(directory, 'data-migration-v1.json')))
-  const selections = [...(activeRoot ? [activeRoot] : []), ...roots, ...portable]
+  if (platform === 'linux' && !activeRoot && !hasReceipt && !portable.length && roots[0] === userData &&
+      userData === path.join(profileParents[0]!, PRODUCT_IDENTITY.storageName) &&
+      [controls.environmentRoot, controls.runtimeConfig, controls.webView, controls.diskCache, controls.mediaCache].every(value => value === undefined) &&
+      pairedLinuxProfile(userData, defaultRoot, candidates)) {
+    normalizedCustomDir(app, userData)
+    controls.roots = [defaultRoot]
+  }
+  const selections = [...(activeRoot ? [activeRoot] : []), ...controls.roots, ...portable]
   const root = selections[0] ?? defaultRoot
   if (!hasReceipt && selections.some(selected => selected !== root)) throw new Error(`Conflicting storage root selections: ${selections.join(', ')}`)
   if (!hasReceipt) {
