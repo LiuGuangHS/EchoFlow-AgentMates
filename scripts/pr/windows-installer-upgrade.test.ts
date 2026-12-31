@@ -9,10 +9,12 @@ import {
 } from '../../desktop/scripts/verify-desktop-upgrade'
 import { DIRECT_GITHUB_RELEASE_FEED_URL } from '../../desktop/electron/services/updateFeed'
 import { PRODUCT_IDENTITY } from '../../desktop/src/lib/productIdentity.generated'
+import { LEGACY_INTERNAL_DIRNAMES, legacyEnvName } from '../../src/shared/brandCompatibility'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
 import { upgradePackages } from '../quality-gate/package-smoke/previous'
 import { releaseAssetBytes } from './release-asset-fixture'
 import { createSandboxedTestEnvironment } from './test-environment'
+import { runWindowsSmokeFixture } from './windows-installer-fixture'
 
 const version = '1.10.0'
 const sha = 'a'.repeat(40)
@@ -209,6 +211,87 @@ test('Windows upgrade smoke binds both generations, preserves the limited legacy
   expect(smoke).toContain('upgrade-windows-$Arch.json')
 })
 
+test.skipIf(process.platform !== 'win32')('Windows upgrade retries reads without replaying legacy writes or misrouting projects', async () => {
+  await runWindowsSmokeFixture(bundle, ['New-UpgradeSession', 'Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke'], String.raw`
+$testRoot = $evidenceDir = $PSScriptRoot
+$launchNumber = 0
+$Arch = 'x64'
+$productIdentity = @{ configDir = 'echoflow-code' }
+$config = Join-Path $env:USERPROFILE '.claude'
+$project = Join-Path $env:TEMP 'A+B'
+$session = New-UpgradeSession -Directory $config -Version '0.7.7' -Project $project
+$session['sharedProfileName'] = 'Legacy'
+$row = [pscustomobject]@{ id = $session.id; workDir = $project; projectPath = $session.projectPath; workDirExists = $true; projectRoot = $env:TEMP }
+$message = @{ id = $session.messageId; type = 'user'; content = $session.content }
+$db = Join-Path $config '${LEGACY_INTERNAL_DIRNAMES[0]}\db'
+New-Item -ItemType Directory -Path $db -Force | Out-Null
+foreach ($name in @('index-v1.sqlite', 'search-index-v1.sqlite')) { [IO.File]::WriteAllText((Join-Path $db $name), 'fixture') }
+function Write-SmokeDiagnostic {}
+function Write-InstalledApplicationDiagnostics {}
+function Invoke-ProcessHelperCleanup {}
+function Start-Process {
+  [IO.File]::WriteAllText((Join-Path $config 'desktop-server-state.json'), '{"lastPort":34567}')
+  [IO.File]::WriteAllText($env:${legacyEnvName('ELECTRON_WINDOW_SMOKE_LOG')}, '{"reason":"after-final-show","visible":true,"destroyed":false}')
+  $app = [pscustomobject]@{ HasExited = $false }
+  $app | Add-Member ScriptMethod WaitForExit { return $true }
+  $app | Add-Member ScriptMethod Dispose {}
+  return $app
+}
+function Invoke-WebRequest($Uri) {
+  if ($Uri -like '*/health') { return @{ StatusCode = 200; Content = '{"status":"ok"}' } }
+  return @{ StatusCode = 200; Content = '<html>' }
+}
+function Invoke-RestMethod($Uri) {
+  switch ($Uri) {
+    "$base/api/status" { return @{ status = 'ok'; version = '999.0.0-local' } }
+    "$base/api/status/diagnostics" { return @{ platform = 'win32'; arch = $Arch; configDir = $config } }
+    "$base/api/sessions" { return @{ sessions = $listed; index = @{ indexed = 1 } } }
+    "$base/api/sessions?project=$([Uri]::EscapeDataString($project))" { return @{ sessions = $scopedRows } }
+    "$base/api/sessions/$($row.id)/messages?mode=full" { return @{ page = @{ historyComplete = $true }; messages = @($message) } }
+    "$base/api/desktop-ui/preferences/profile" {
+      $calls.put++
+      if ($failure -eq 'put') { throw 'lost put response' }
+      return @{ ok = $true; preferences = @{ profile = @{ displayName = 'Legacy' } } }
+    }
+    "$base/api/session-collaboration/$($row.id)/stop" {
+      $calls.stop++
+      if ($failure -eq 'stop') { throw 'lost stop response' }
+      return @{ ok = $true }
+    }
+    "$base/api/session-collaboration/$($row.id)/status" {
+      $calls.read++
+      if ($failure -eq 'read' -and $calls.read -eq 1) { throw 'transient read failure' }
+      return @{ members = @(@{ sessionId = $row.id; rootSessionId = $row.id; state = 'stopped'; stopped = $true }); messages = @() }
+    }
+    default { throw "Unexpected request $Uri" }
+  }
+}
+$listed = $scopedRows = @($row)
+foreach ($failure in @('read', 'put', 'stop')) {
+  $calls = @{ put = 0; stop = 0; read = 0 }
+  try {
+    $version = Invoke-InstalledApplicationSmoke -FilePath old.exe -InstallDirectory $testRoot -IsolatedUserProfile $env:USERPROFILE -ConfigDir $config -PreviousVersion -ExpectedVersion '0.7.7' -Session $session -TimeoutSeconds 3
+    if ($failure -ne 'read' -or $version -cne '999.0.0-local' -or $calls.read -ne 2) { throw 'Missing readback' }
+  } catch {
+    if ($failure -eq 'read' -or $_.Exception.Message -cne "lost $failure response") { throw }
+  }
+  $expectedStops = if ($failure -eq 'put') { 0 } else { 1 }
+  if ($calls.put -ne 1 -or $calls.stop -ne $expectedStops) { throw "Replayed legacy write after $failure failure" }
+}
+$other = @{ id = [guid]::NewGuid().ToString(); workDir = $env:TEMP; projectPath = 'other'; workDirExists = $true }
+foreach ($failure in @('session list', 'project')) {
+  if ($failure -eq 'session list') { $listed = @($row, $other) }
+  else { $listed = @($row); $scopedRows = @($row, $other) }
+  try {
+    Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.7.7' -Session $session -ExpectedConfigDir $config -ReadinessOnly
+    throw 'Accepted unrelated session'
+  } catch {
+    if ($_.Exception.Message -notlike "*$failure*") { throw }
+  }
+}
+`)
+}, 15_000)
+
 test.skipIf(process.platform !== 'win32')('checks both installer identities and retained profiles in PowerShell without running installers', () => {
   const source = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
   const validate = source.match(/function Resolve-PreviousPackage \{[\s\S]*?^\}/m)?.[0]
@@ -237,6 +320,9 @@ function Assert-Rejected([scriptblock]$Action, [string]$Reason) {
   throw "Expected rejection: $Reason for $Action"
 }
 $productIdentity = '${brand}' | ConvertFrom-Json
+$longProject = (Join-Path $env:TEMP 'p').PadRight(201, 'x')
+Assert-Rejected { New-UpgradeSession -Directory $env:TEMP -Version '0.7.7' -Project $longProject } '*project*200*'
+if (Test-Path -LiteralPath $longProject) { throw 'Created an unsupported project' }
 function Invoke-RestMethod {
   param($Uri, [switch]$UseBasicParsing, $TimeoutSec, $MaximumRedirection)
   if ($MaximumRedirection -ne 0) { throw 'Unexpected redirect policy' }
@@ -292,7 +378,7 @@ foreach ($architecture in @('arm64', 'x64')) {
         Assert-InstallerRegistration -PreviousVersion -SameProduct:(-not $result.legacy)
       }
     }
-    $userProfile = Join-Path $env:TEMP "$source-$architecture"
+    $userProfile = Join-Path $env:TEMP "$previousVersion-$architecture"
     $localAppData = Join-Path $userProfile 'Local'
     $appData = $env:APPDATA = Join-Path $userProfile 'Roaming'
     $profileDir = Join-Path $localAppData $previousIdentity.name
@@ -305,7 +391,7 @@ foreach ($architecture in @('arm64', 'x64')) {
     $sentinel = $profiles[0].sentinel
     $initialMarker = [IO.File]::ReadAllBytes($marker)
     $saved = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
-    $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion
+    $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion -Project (Join-Path $userProfile 'p')
     $entry = Get-Content -LiteralPath $session.file -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($entry.version -cne $previousVersion) { throw 'Wrong transcript version' }
     $Arch = $architecture
@@ -335,6 +421,12 @@ foreach ($architecture in @('arm64', 'x64')) {
     $message.content = 'wrong'
     Assert-Rejected $probe '*message identity or content*'
     $message.content = $entry.message.content
+    $split = @{ id = $entry.sessionId; messageId = $null; content = $message.content }
+    foreach ($messageId in @([guid]::Empty.ToString(), " $($entry.uuid) ")) {
+      $message.id = $messageId
+      Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '1.10.0' -Session $split } '*message identity*'
+    }
+    $message.id = $entry.uuid
     $fixtureList.sessions = @()
     Assert-Rejected $probe '*session list*'
     $fixtureRuntime.platform = 'linux'

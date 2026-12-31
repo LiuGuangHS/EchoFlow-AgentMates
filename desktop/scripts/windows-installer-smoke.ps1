@@ -501,7 +501,10 @@ function Write-InstalledApplicationDiagnostics {
 }
 
 function Assert-UpgradeLaunch {
-  param([int]$Port, [string]$ExpectedVersion, $Session, [string]$ExpectedConfigDir)
+  param(
+    [int]$Port, [string]$ExpectedVersion, $Session, [string]$ExpectedConfigDir,
+    [switch]$ReadinessOnly, [datetime]$ReadbackDeadline = [datetime]::MinValue
+  )
 
   $base = "http://127.0.0.1:$Port"
   $options = @{ UseBasicParsing = $true; TimeoutSec = 5; MaximumRedirection = 0 }
@@ -539,19 +542,30 @@ function Assert-UpgradeLaunch {
     }
   }
   foreach ($fixture in $Session) {
-    if ($list.sessions -isnot [array] -or
-        @($list.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id }).Count -ne 1) {
-      throw 'Relaunch session list missing the original session'
+    $matchesById = @($list.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id })
+    if ($list.sessions -isnot [array] -or $matchesById.Count -ne 1 -or
+        ($ExpectedVersion -ceq '0.7.7' -and $list.sessions.Count -ne 1)) {
+      throw 'Unexpected upgrade session list for the original session'
     }
     if ($ExpectedConfigDir -and $fixture.ContainsKey('workDir')) {
       $encoded = [Uri]::EscapeDataString($fixture.workDir)
       $scoped = Invoke-RestMethod @options -Uri "$base/api/sessions?project=$encoded"
       $rows = @($scoped.sessions | Where-Object { $_.id -is [string] -and $_.id -ceq $fixture.id })
       if ($scoped.sessions -isnot [array] -or $rows.Count -ne 1 -or
-          $rows[0].projectPath -isnot [string] -or $rows[0].projectPath -cne $fixture.projectPath -or
-          $rows[0].workDir -isnot [string] -or $rows[0].workDir -cne $fixture.workDir -or
-          $rows[0].workDirExists -isnot [bool] -or -not $rows[0].workDirExists) {
+          ($ExpectedVersion -ceq '0.7.7' -and $scoped.sessions.Count -ne 1)) {
         throw "Unexpected project for upgrade session $($fixture.id)"
+      }
+      # A parent Git repository can make projectRoot differ from the recorded cwd.
+      $listedDir = $matchesById[0].PSObject.Properties['workDir']
+      if ($listedDir -and ($listedDir.Value -isnot [string] -or $listedDir.Value -cne $fixture.workDir)) {
+        throw "Unexpected project in the global list for $($fixture.id)"
+      }
+      foreach ($row in $scoped.sessions) {
+        if ($row.projectPath -isnot [string] -or $row.projectPath -cne $fixture.projectPath -or
+            $row.workDir -isnot [string] -or $row.workDir -cne $fixture.workDir -or
+            $row.workDirExists -isnot [bool] -or -not $row.workDirExists) {
+          throw "Unexpected project for upgrade session $($fixture.id)"
+        }
       }
     }
     $history = Invoke-RestMethod @options -Uri "$base/api/sessions/$($fixture.id)/messages?mode=full"
@@ -561,6 +575,7 @@ function Assert-UpgradeLaunch {
         $history.messages[0].type -isnot [string] -or $history.messages[0].type -cne 'user' -or
         $history.messages[0].id -isnot [string] -or -not [Guid]::TryParseExact($history.messages[0].id, 'D', [ref]$messageId) -or
         ($null -ne $fixture.messageId -and $history.messages[0].id -cne $fixture.messageId) -or
+        ($null -eq $fixture.messageId -and $history.messages[0].id -cnotmatch '\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z') -or
         $history.messages[0].content -isnot [string] -or $history.messages[0].content -cne $fixture.content) {
       throw 'Relaunch message identity or content mismatch'
     }
@@ -569,6 +584,7 @@ function Assert-UpgradeLaunch {
       continue
     }
     if ($ExpectedVersion -ceq '0.7.7') {
+      if ($ReadinessOnly) { continue }
       $body = @{ displayName = $fixture.sharedProfileName } | ConvertTo-Json -Compress
       $updated = Invoke-RestMethod @options -Method Put -Uri "$base/api/desktop-ui/preferences/profile" -ContentType 'application/json' -Body $body
       if ($updated.ok -isnot [bool] -or -not $updated.ok -or $updated.preferences.profile.displayName -isnot [string] -or
@@ -586,12 +602,21 @@ function Assert-UpgradeLaunch {
         throw 'Upgraded application did not load the original shared UI preference'
       }
     }
-    $group = Invoke-RestMethod @options -Uri "$base/api/session-collaboration/$($fixture.id)/status"
-    if ($group.members -isnot [array] -or $group.members.Count -ne 1 -or
-        $group.members[0].sessionId -cne $fixture.id -or $group.members[0].rootSessionId -cne $fixture.id -or
-        $group.members[0].state -cne 'stopped' -or $group.members[0].stopped -isnot [bool] -or -not $group.members[0].stopped -or
-        $group.messages -isnot [array] -or $group.messages.Count -ne 0) {
-      throw 'Expected stopped collaboration for the original shared session'
+    # A lost status response must never replay the non-idempotent stop.
+    while ($true) {
+      try {
+        $group = Invoke-RestMethod @options -Uri "$base/api/session-collaboration/$($fixture.id)/status"
+        if ($group.members -isnot [array] -or $group.members.Count -ne 1 -or
+            $group.members[0].sessionId -cne $fixture.id -or $group.members[0].rootSessionId -cne $fixture.id -or
+            $group.members[0].state -cne 'stopped' -or $group.members[0].stopped -isnot [bool] -or -not $group.members[0].stopped -or
+            $group.messages -isnot [array] -or $group.messages.Count -ne 0) {
+          throw 'Expected stopped collaboration for the original shared session'
+        }
+        break
+      } catch {
+        if ((Get-Date) -ge $ReadbackDeadline) { throw }
+        Start-Sleep -Milliseconds 250
+      }
     }
     Write-SmokeDiagnostic "Verified shared v0.7.7 history $($fixture.id), stopped collaboration and UI preference on v$ExpectedVersion"
   }
@@ -724,7 +749,8 @@ function Invoke-InstalledApplicationSmoke {
           throw "application root returned HTTP $($root.StatusCode) without HTML"
         }
         $reportedVersion = if ($ExpectedVersion) {
-          Assert-UpgradeLaunch -Port $port -ExpectedVersion $ExpectedVersion -Session $Session -ExpectedConfigDir $ConfigDir
+          $probe = @{ Port = $port; ExpectedVersion = $ExpectedVersion; Session = $Session; ExpectedConfigDir = $ConfigDir }
+          Assert-UpgradeLaunch @probe -ReadinessOnly
         }
       } catch {
         $lastFailure = ([string]$_.Exception.Message) -replace '[\r\n]+', ' '
@@ -732,6 +758,10 @@ function Invoke-InstalledApplicationSmoke {
         continue
       }
 
+      # Only reads belong in the readiness retry. A failed PUT or POST may already have committed.
+      if ($Session -and $ExpectedVersion -ceq '0.7.7') {
+        $reportedVersion = Assert-UpgradeLaunch @probe -ReadbackDeadline $deadline
+      }
       if ($application.HasExited) {
         throw "Installed application exited during readiness with process exit code $($application.ExitCode)."
       }
@@ -1025,7 +1055,8 @@ function Assert-PreviousVersionProfile {
 function New-UpgradeSession {
   param([string]$Directory, [string]$Version, [string]$Project = (Join-Path $env:USERPROFILE 'project'))
 
-  # Both generations use sanitizePath(cwd) as the project directory for short paths.
+  # Beyond MAX_SANITIZED_LENGTH both versions truncate and append a Bun hash.
+  if ($Project.Length -gt 200) { throw 'Upgrade fixture project exceeds the 200-character short-path limit' }
   $session = @{
     workDir = $Project
     projectPath = $Project -creplace '[^a-zA-Z0-9]', '-'
@@ -1193,7 +1224,12 @@ function Invoke-PreviousVersionUpgrade {
       }
     )
     # The project path is repeated in the transcript name. Keep it short enough for Windows PowerShell.
-    $projectDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName()))
+    $projectParent = [IO.Path]::GetTempPath()
+    if ($env:RUNNER_TEMP -and $env:RUNNER_TEMP.Length -lt $projectParent.Length -and
+        $env:RUNNER_TEMP -match '^[A-Za-z]:[\\/]' -and (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+      $projectParent = $env:RUNNER_TEMP
+    }
+    $projectDir = New-Item -ItemType Directory -Path (Join-Path $projectParent ([IO.Path]::GetRandomFileName()))
     $session = New-UpgradeSession -Directory $profileDir -Version $previousVersion -Project $projectDir.FullName
     $transcriptHashes = @{ $session.file = $session.sha256 }
     $sharedSession = $null
