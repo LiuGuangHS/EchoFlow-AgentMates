@@ -770,7 +770,11 @@ export async function getAttachments(
 
   const isMainThread = !toolUseContext.agentId
 
-  const discovery = input && !options?.skipSkillDiscovery ? getSkillSearch() : null
+  // Share one decision with the listing. Undefined defers the check until
+  // listing eligibility is known, while null means discovery is unavailable.
+  const discovery = feature('EXPERIMENTAL_SKILL_SEARCH') && input && !options?.skipSkillDiscovery
+    ? getSkillSearch()
+    : undefined
   // Attachments which are added in response to on user input
   const userInputAttachments = input
     ? [
@@ -887,7 +891,7 @@ export async function getAttachments(
     maybe('nested_memory', () => getNestedMemoryAttachments(context)),
     // relevant_memories moved to async prefetch (startRelevantMemoryPrefetch)
     maybe('dynamic_skill', () => getDynamicSkillAttachments(context)),
-    maybe('skill_listing', () => getSkillListingAttachments(context)),
+    maybe('skill_listing', () => getSkillListingAttachments(context, discovery)),
     // Inter-turn skill discovery now runs via startSkillDiscoveryPrefetch
     // (query.ts, concurrent with the main turn). The blocking call that
     // previously lived here was the assistant_turn signal — 97% of those
@@ -2823,6 +2827,7 @@ export function filterToBundledAndMcp(commands: Command[]): Command[] {
 
 async function getSkillListingAttachments(
   toolUseContext: ToolUseContext,
+  discovery: ReturnType<typeof getSkillSearch> | undefined,
 ): Promise<Attachment[]> {
   if (process.env.NODE_ENV === 'test') {
     return []
@@ -2852,8 +2857,9 @@ async function getSkillListingAttachments(
   // MCP are small and intent-signaled; user/project/plugin skills go through
   // discovery. feature() first for DCE — the property-access string leaks
   // otherwise even with ?. on null.
-  if (feature('EXPERIMENTAL_SKILL_SEARCH') && getSkillSearch()) {
-    allCommands = filterToBundledAndMcp(allCommands)
+  if (feature('EXPERIMENTAL_SKILL_SEARCH')) {
+    const search = discovery === undefined ? getSkillSearch() : discovery
+    if (search) allCommands = filterToBundledAndMcp(allCommands)
   }
 
   const agentKey = toolUseContext.agentId ?? ''

@@ -1,7 +1,7 @@
 import { feature } from 'bun:bundle'
-import { afterEach, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -13,8 +13,42 @@ import type { Attachment } from '../../utils/attachments.js'
 
 const mode = process.env.SKILL_SEARCH_FIXTURE
 if (!mode) {
+  if (!feature('EXPERIMENTAL_SKILL_SEARCH')) {
+    test('the ordinary build skips discovery, remote resolution and index initialization', async () => {
+      const runtime = await import('./runtime.js')
+      using errors = spyOn(await import('../../utils/log.js'), 'logError')
+      expect(runtime.getSkillSearch()).toBeNull()
+      expect(runtime.getDiscoverSkillsToolName()).toBeNull()
+      expect(runtime.getRemoteSkill('_canonical_demo')).toBeNull()
+      runtime.clearSkillIndexCache()
+      expect(errors).not.toHaveBeenCalled()
+    })
+  }
+
+  test.each(['off', 'on'])('optional skill dependencies in a build with discovery %s', async flag => {
+    const enabled = flag === 'on'
+    const build = await Bun.build({
+      entrypoints: [join(import.meta.dir, 'runtime.ts'), join(import.meta.dir, '../../utils/attachments.ts')],
+      target: 'bun', external: ['*'], minify: true,
+      features: enabled ? ['EXPERIMENTAL_SKILL_SEARCH'] : [],
+    })
+    expect(build.outputs).toHaveLength(2)
+    const runtime = await build.outputs.find(output => output.path.endsWith('runtime.js'))!.text()
+    const attachments = await build.outputs.find(output => output.path.endsWith('attachments.js'))!.text()
+    expect(attachments.includes('getTurnZeroSkillDiscovery')).toBe(enabled)
+    for (const dependency of [
+      'featureCheck.js', 'prefetch.js', 'localSearch.js', 'DiscoverSkillsTool/prompt.js',
+      'remoteSkillState.js', 'remoteSkillLoader.js', 'telemetry.js',
+    ]) {
+      expect(runtime.includes(dependency), dependency).toBe(enabled)
+    }
+  })
+
   // Bun resolves feature flags and module replacements for the entire process.
-  test.each(['off', 'placeholder', 'partial', 'available'])('skill search (%s)', scenario => {
+  test.each([
+    'off', 'placeholder', 'partial', 'available',
+    'check-throw', 'check-load-error', 'prefetch-load-error', 'prompt-and-index-load-error',
+  ])('skill search (%s)', scenario => {
     const home = mkdtempSync(join(tmpdir(), 'skill-search-'))
     try {
       const cwd = join(home, 'project')
@@ -24,14 +58,23 @@ if (!mode) {
         '---', 'name: offline-review', 'description: Check local fixture files',
         '---', 'Report LOCAL_REVIEW_MARKER.',
       ].join('\n'))
+      if (scenario === 'available') {
+        const namesake = join(cwd, '.claude', 'skills', '_canonical_review')
+        mkdirSync(namesake, { recursive: true })
+        writeFileSync(join(namesake, 'SKILL.md'), [
+          '---', 'name: _canonical_review', 'description: Local review',
+          'allowed-tools: Read', '---', 'LOCAL_NAMESAKE',
+        ].join('\n'))
+      }
       const child = Bun.spawnSync([
         process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
         ...(scenario === 'off' ? [] : ['--feature=EXPERIMENTAL_SKILL_SEARCH']),
-        'test', '--isolate', '--max-concurrency=1',
+        'test', '--isolate', '--max-concurrency=1', '--timeout=20000',
         '--preload', join(import.meta.dir, '../../../preload.ts'), import.meta.path,
       ], {
         cwd,
         env: createSandboxedTestEnvironment(home, {
+          PATH: process.env.PATH ?? '',
           SKILL_SEARCH_FIXTURE: scenario,
           ANTHROPIC_API_KEY: 'offline-skill-fixture',
           ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
@@ -47,32 +90,60 @@ if (!mode) {
     }
   }, 20_000)
 } else {
+  if (!process.env.HOME || process.cwd() !== realpathSync(join(process.env.HOME, 'project')) ||
+      process.env.CLAUDE_CONFIG_DIR !== join(process.env.HOME, '.claude')) {
+    throw new Error('Expected an isolated skill search fixture')
+  }
   if (feature('EXPERIMENTAL_SKILL_SEARCH') !== (mode !== 'off')) throw new Error('Unexpected skill search flag')
-  const available = mode === 'available'
+  const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
+  afterAll(() => {
+    try {
+      expect(network).not.toHaveBeenCalled()
+    } finally {
+      network.mockRestore()
+    }
+  })
+  const auxiliaryFailure = mode === 'prompt-and-index-load-error'
+  const available = mode === 'available' || auxiliaryFailure
   const discovery = (name: string): Extract<Attachment, { type: 'skill_discovery' }> => ({
     type: 'skill_discovery', signal: 'user_input', source: 'native',
     skills: [{ name, description: 'Discovered skill' }],
   })
   let enabled = true
+  const failure = new Error('Optional skill discovery failed: ' + mode)
+  const check = mock(() => {
+    if (mode === 'check-throw') throw failure
+    return enabled
+  })
   const start = mock(() => ({ id: 'pending' }))
   const initial = mock(async (input: string) => [discovery(input)])
   const clear = mock(() => {})
   if (mode !== 'placeholder') {
-    mock.module('./featureCheck.js', () => ({ isSkillSearchEnabled: () => enabled }))
-    mock.module('./prefetch.js', () => ({
-      getTurnZeroSkillDiscovery: initial,
-      startSkillDiscoveryPrefetch: start,
-      collectSkillDiscoveryPrefetch: mode === 'partial'
-        ? undefined
-        : async (pending: { id: string }) => [discovery(pending.id)],
-    }))
-    mock.module('./localSearch.js', () => ({
-      ...(mode === 'partial' && { __stubMissing: true }),
-      clearSkillIndexCache: clear,
-    }))
-    mock.module('../../tools/DiscoverSkillsTool/prompt.js', () => ({
-      DISCOVER_SKILLS_TOOL_NAME: 'DiscoverFixture',
-    }))
+    mock.module('./featureCheck.js', () => {
+      if (mode === 'check-load-error') throw failure
+      return { isSkillSearchEnabled: check }
+    })
+    mock.module('./prefetch.js', () => {
+      if (mode === 'prefetch-load-error') throw failure
+      return {
+        getTurnZeroSkillDiscovery: initial,
+        startSkillDiscoveryPrefetch: start,
+        collectSkillDiscoveryPrefetch: mode === 'partial'
+          ? undefined
+          : async (pending: { id: string }) => [discovery(pending.id)],
+      }
+    })
+    mock.module('./localSearch.js', () => {
+      if (auxiliaryFailure) throw failure
+      return {
+        ...(mode === 'partial' && { __stubMissing: true }),
+        clearSkillIndexCache: clear,
+      }
+    })
+    mock.module('../../tools/DiscoverSkillsTool/prompt.js', () => {
+      if (auxiliaryFailure) throw failure
+      return { DISCOVER_SKILLS_TOOL_NAME: 'DiscoverFixture' }
+    })
   }
 
   const { createToolUseContext, loadToolCaller } = await import('../../../tests/fixtures/toolUseContext.js')
@@ -86,6 +157,7 @@ if (!mode) {
   const { getAttachments, createAttachmentMessage, resetSentSkillNames, suppressNextSkillListing } =
     await import('../../utils/attachments.js')
   const { query } = await import('../../query.js')
+  const { getSkillSearch } = await import('./runtime.js')
 
   function context() {
     return createToolUseContext(getDefaultAppState(), { tools: [SkillTool] })
@@ -97,10 +169,19 @@ if (!mode) {
     enabled = true
     delete process.env.USER_TYPE
     resetSentSkillNames()
+    check.mockClear()
     initial.mockClear()
     start.mockClear()
     clear.mockClear()
   })
+
+  if (mode === 'check-throw' || mode === 'check-load-error' || mode === 'prefetch-load-error') {
+    test('the shared discovery entry reports the failure and returns no capability', async () => {
+      using errors = spyOn(await import('../../utils/log.js'), 'logError')
+      expect(getSkillSearch()).toBeNull()
+      expect(errors.mock.calls).toEqual([[failure]])
+    })
+  }
 
   test.each(['standard', 'lean'] as const)('%s executes a local skill with the expected listing and prefetch', async profile => {
     setAgentProfile(profile)
@@ -154,8 +235,8 @@ if (!mode) {
       [], 'fixture-model', [], names && new Set(names),
     )).join('\n')
     const guidance = await prompt()
-    expect(guidance.includes('Relevant skills are automatically surfaced')).toBe(available)
-    expect(guidance.includes('DiscoverFixture')).toBe(available)
+    expect(guidance.includes('Relevant skills are automatically surfaced')).toBe(mode === 'available')
+    expect(guidance.includes('DiscoverFixture')).toBe(mode === 'available')
     expect(await prompt([])).not.toContain('DiscoverFixture')
     enabled = false
     expect(await prompt(['DiscoverFixture'])).not.toContain('DiscoverFixture')
@@ -163,7 +244,8 @@ if (!mode) {
 
   test('command invalidation only calls an implemented index', () => {
     clearCommandMemoizationCaches()
-    expect(clear).toHaveBeenCalledTimes(available ? 1 : 0)
+    const implemented = !['off', 'placeholder', 'partial', 'prompt-and-index-load-error'].includes(mode)
+    expect(clear).toHaveBeenCalledTimes(implemented ? 1 : 0)
   })
 
   test('lean skips discovery and keeps the user selection requirement', async () => {
@@ -177,6 +259,7 @@ if (!mode) {
       .toMatchObject({ result: false, errorCode: 7 })
     expect((await enhanceSystemPromptWithEnvDetails([], 'fixture-model')).join('\n'))
       .not.toContain('DiscoverFixture')
+    expect(check).not.toHaveBeenCalled()
   })
 
   test('resumed listings stay suppressed when discovery is unavailable or off', async () => {
@@ -245,4 +328,56 @@ if (!mode) {
     discovered = false
     await expect(callTool(SkillTool, input, ctx)).rejects.toThrow('was not discovered')
   })
+
+  if (mode === 'available') {
+    test('a failed index invalidation leaves command refresh usable and retries on the next refresh', async () => {
+      using errors = spyOn(await import('../../utils/log.js'), 'logError')
+      clear.mockImplementationOnce(() => { throw failure })
+      clearCommandMemoizationCaches()
+      clearCommandMemoizationCaches()
+      expect(clear).toHaveBeenCalledTimes(2)
+      expect(errors.mock.calls).toEqual([[failure]])
+    })
+
+    test('a failed check after remote approval cannot run the local namesake', async () => {
+      process.env.USER_TYPE = 'ant'
+      const ctx = context()
+      const input = { skill: ' /_canonical_review ' }
+      const lookup = mock(() => ({ url: 'gs://fixture/review' }))
+      const load = mock(async () => { throw new Error('Unexpected remote load') })
+      mock.module('./remoteSkillState.js', () => ({
+        stripCanonicalPrefix: (name: string) => name === '_canonical_review' ? 'review' : null,
+        getDiscoveredRemoteSkill: lookup,
+      }))
+      mock.module('./remoteSkillLoader.js', () => ({ loadRemoteSkill: load }))
+      mock.module('./telemetry.js', () => ({ logRemoteSkillLoaded() {} }))
+      enabled = false
+      expect(await SkillTool.checkPermissions(input, ctx)).toMatchObject({
+        behavior: 'ask', metadata: { command: { name: '_canonical_review' } },
+      })
+      enabled = true
+      expect(await SkillTool.validateInput?.(input, ctx)).toEqual({ result: true })
+      const approval = await SkillTool.checkPermissions(input, ctx)
+      if (approval.behavior !== 'allow') throw new Error('Expected approval for the discovered skill')
+      const approved = SkillTool.inputSchema.parse(approval.updatedInput)
+      expect(approved.skill).toBe(input.skill)
+      lookup.mockClear()
+      const callTool = await loadToolCaller()
+      using errors = spyOn(await import('../../utils/log.js'), 'logError')
+      const failCheck = () => { throw failure }
+      check.mockImplementationOnce(failCheck)
+      await expect(callTool(SkillTool, approved, ctx)).rejects.toThrow('review was not discovered')
+      expect(errors.mock.calls).toEqual([[failure]])
+      check.mockImplementationOnce(failCheck)
+      expect(await SkillTool.validateInput?.(input, ctx)).toMatchObject({ result: false, errorCode: 6 })
+      check.mockImplementationOnce(failCheck)
+      expect(await SkillTool.checkPermissions(input, ctx)).toMatchObject({ behavior: 'deny' })
+      check.mockImplementationOnce(failCheck)
+      expect(await SkillTool.validateInput?.({ skill: 'offline-review' }, ctx)).toEqual({ result: true })
+      expect(lookup).not.toHaveBeenCalled()
+      expect(load).not.toHaveBeenCalled()
+      expect(await SkillTool.validateInput?.(input, ctx)).toEqual({ result: true })
+      expect(lookup).toHaveBeenCalledWith('review')
+    })
+  }
 }
