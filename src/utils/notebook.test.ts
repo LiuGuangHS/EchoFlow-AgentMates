@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, expect, expectTypeOf, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { createToolUseContext } from '../../tests/fixtures/toolUseContext.js'
+import { getDefaultAppState } from '../state/AppStateStore.js'
+import { FileReadTool } from '../tools/FileReadTool/FileReadTool.js'
 import type {
   NotebookCell,
   NotebookCellOutput,
@@ -73,6 +77,57 @@ test('notebook reads normalize multiline sources and keep output order across im
     { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } },
     { type: 'text', text: '\nError: failed\none\ntwo' },
   ])
+})
+
+test('a notebook without metadata uses Python for both full and targeted reads', async () => {
+  const path = join(directory, 'legacy.ipynb')
+  const source = JSON.stringify({
+    nbformat: 4,
+    nbformat_minor: 5,
+    cells: [{ id: 'run', cell_type: 'code', metadata: { custom: true }, source: 'x = 1' }],
+  })
+  await writeFile(path, source)
+  const original = { ...process.env }
+  try {
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, createSandboxedTestEnvironment(directory, {
+      PATH: original.PATH ?? '',
+      CLAUDE_CODE_SIMPLE: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      DISABLE_TELEMETRY: '1',
+    }, original))
+    const context = createToolUseContext(getDefaultAppState())
+    const { data } = await FileReadTool.call({ file_path: path }, context)
+    const cells = await readNotebook(path, 'run')
+    expect(cells).toMatchObject([{ cell_id: 'run', language: 'python' }])
+    expect(data).toMatchObject({ type: 'notebook', file: { cells } })
+    expect(FileReadTool.mapToolResultToToolResultBlockParam(data, 'read').content).toEqual([
+      { type: 'text', text: '<cell id="run">x = 1</cell id="run">' },
+    ])
+    expect(await readFile(path, 'utf8')).toBe(source)
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key]
+    Object.assign(process.env, original)
+  }
+})
+
+test('a missing notebook still reports the filesystem error', async () => {
+  await expect(readNotebook(join(directory, 'missing.ipynb'))).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('rendering cells without a language omits the optional tag and keeps cell order', () => {
+  expect(mapNotebookCellsToToolResult([], 'empty').content).toEqual([])
+  const result = mapNotebookCellsToToolResult([
+    { cell_id: 'intro', cellType: 'markdown', source: 'Notes' },
+    { cell_id: 'run', cellType: 'code', source: 'x = 1' },
+    { cell_id: 'plot', cellType: 'code', language: 'julia', source: 'plot(x)' },
+  ], 'read')
+  expect(result.content).toEqual([{
+    type: 'text',
+    text: '<cell id="intro"><cell_type>markdown</cell_type>Notes</cell id="intro">\n' +
+      '<cell id="run">x = 1</cell id="run">\n' +
+      '<cell id="plot"><language>julia</language>plot(x)</cell id="plot">',
+  }])
 })
 
 test('reads code cells saved without execution state after conversion from markdown', async () => {

@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises'
 import * as execa from 'execa'
 import React from 'react'
 import { LegacyRoot } from 'react-reconciler/constants.js'
+import { CODE_REVIEW_PLUGIN_WORKFLOW_CONTENT, WORKFLOW_CONTENT } from '../../constants/github-app.js'
 import StdinContext from '../../ink/components/StdinContext.js'
 import { TerminalSizeContext } from '../../ink/components/TerminalSizeContext.js'
 import { createNode, type DOMNode } from '../../ink/dom.js'
@@ -63,6 +64,36 @@ function mockGitHubCLI(
   mock.module('execa', () => ({ ...originalExeca, execa: probes }))
   return probes
 }
+
+test('installation writes each selected workflow once in template order', async () => {
+  spyOn(analytics, 'logEvent').mockImplementation(noop)
+  spyOn(config, 'saveGlobalConfig').mockImplementation(noop)
+  const open = spyOn(browser, 'openBrowser').mockResolvedValue(true)
+  const gh = spyOn(exec, 'execFileNoThrow').mockImplementation(async (file, args) => {
+    expect(file).toBe('gh')
+    expect(args[0]).toBe('api')
+    switch (args.at(-1)) {
+      case '.id': return { code: 0, stdout: '42', stderr: '' }
+      case '.default_branch': return { code: 0, stdout: 'main', stderr: '' }
+      case '.object.sha': return { code: 0, stdout: 'a'.repeat(40), stderr: '' }
+      case '.sha': return { code: 1, stdout: '', stderr: 'not found' }
+    }
+    if (args[2] === 'POST' || args[2] === 'PUT') return { code: 0, stdout: '', stderr: '' }
+    throw new Error('Unexpected gh command')
+  })
+  await setupGitHubActions('fixture/repo', null, 'ANTHROPIC_API_KEY', noop, false,
+    ['claude-review', 'claude', 'claude-review'], 'api_key')
+  const writes = gh.mock.calls.filter(([, args]) => args[2] === 'PUT')
+  expect(writes.map(([, args]) => args[3])).toEqual([
+    'repos/fixture/repo/contents/.github/workflows/claude.yml',
+    'repos/fixture/repo/contents/.github/workflows/claude-code-review.yml',
+  ])
+  expect(writes.map(([, args]) => args.find(arg => arg.startsWith('content=')))).toEqual([
+    'content=' + Buffer.from(WORKFLOW_CONTENT).toString('base64'),
+    'content=' + Buffer.from(CODE_REVIEW_PLUGIN_WORKFLOW_CONTENT).toString('base64'),
+  ])
+  expect(open).toHaveBeenCalledTimes(1)
+})
 
 test('repository selection waits for a valid repository before checking it with gh', async () => {
   mockGitHubCLI({ exitCode: 0, stdout: '' })

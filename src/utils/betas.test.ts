@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { getSdkBetas, setSdkBetas } from '../bootstrap/state.js'
-import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
+import {
+  CLAUDE_CODE_20250219_BETA_HEADER,
+  CONTEXT_1M_BETA_HEADER,
+  INTERLEAVED_THINKING_BETA_HEADER,
+  WEB_SEARCH_BETA_HEADER,
+} from '../constants/betas.js'
 import { clearBetasCaches, getBedrockExtraBodyParamsBetas, getMergedBetas } from './betas.js'
 import { enableConfigs } from './config.js'
 
@@ -57,6 +62,30 @@ test('explicit environment and SDK opt-ins are trimmed and deduplicated', () => 
 test('SDK opt-ins work independently of the model suffix and environment', () => {
   setSdkBetas([CONTEXT_1M_BETA_HEADER])
   expect(getMergedBetas('claude-opus-5')).toEqual([CONTEXT_1M_BETA_HEADER])
+})
+
+test('Vertex keeps model headers before environment and SDK opt-ins in request order', () => {
+  process.env.CLAUDE_CODE_USE_VERTEX = '1'
+  expect(getMergedBetas('claude-3-haiku-20240307')).toEqual([])
+
+  process.env.ANTHROPIC_BETAS = ' beta-b, ,beta-a '
+  setSdkBetas([CONTEXT_1M_BETA_HEADER])
+  expect(getMergedBetas('claude-sonnet-4-6')).toEqual([
+    CLAUDE_CODE_20250219_BETA_HEADER,
+    INTERLEAVED_THINKING_BETA_HEADER,
+    WEB_SEARCH_BETA_HEADER,
+    'beta-b',
+    'beta-a',
+    CONTEXT_1M_BETA_HEADER,
+  ])
+  expect(getMergedBetas('claude-sonnet-4-6[1m]')).toEqual([
+    CLAUDE_CODE_20250219_BETA_HEADER,
+    CONTEXT_1M_BETA_HEADER,
+    INTERLEAVED_THINKING_BETA_HEADER,
+    WEB_SEARCH_BETA_HEADER,
+    'beta-b',
+    'beta-a',
+  ])
 })
 
 test('disabling 1M context suppresses automatic context markers', () => {

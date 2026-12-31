@@ -205,7 +205,7 @@ function getSimpleSandboxSection(): string {
   // cross-user global prompt cache. The sandbox already sets $TMPDIR at runtime.
   const claudeTempDir = getClaudeTempDir()
   const normalizeAllowOnly = (paths: string[]): string[] =>
-    [...new Set(paths)].map(p => (p === claudeTempDir ? '$TMPDIR' : p))
+    [...new Set(paths.map(p => (p === claudeTempDir ? '$TMPDIR' : p)))]
 
   const filesystemConfig = {
     read: {
@@ -230,7 +230,7 @@ function getSimpleSandboxSection(): string {
     ...(allowUnixSockets && { allowUnixSockets: dedup(allowUnixSockets) }),
   }
 
-  const restrictionsLines = []
+  const restrictionsLines: string[] = []
   if (Object.keys(filesystemConfig).length > 0) {
     restrictionsLines.push(`Filesystem: ${jsonStringify(filesystemConfig)}`)
   }

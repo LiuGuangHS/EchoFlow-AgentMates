@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from 'bun:test'
+import { afterAll, afterEach, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -96,4 +96,31 @@ test('lean Bash drops its git rules when git instructions are disabled', () => {
   expect(standard).not.toContain(GIT_HEADING)
   expect(lean).not.toContain(GIT_HEADING)
   expect(lean).toContain('For git commands:')
+})
+
+test('sandbox restrictions list each displayed path and host once in first-seen order', async () => {
+  const { SandboxManager } = await import('../../utils/sandbox/sandbox-adapter.js')
+  const { getClaudeTempDir } = await import('../../utils/permissions/filesystem.js')
+  const temp = getClaudeTempDir()
+  const allowOnly = ['/workspace', temp, '/cache', '$TMPDIR', temp]
+  using enabled = spyOn(SandboxManager, 'isSandboxingEnabled').mockReturnValue(true)
+  using read = spyOn(SandboxManager, 'getFsReadConfig').mockReturnValue({ denyOnly: [] })
+  using write = spyOn(SandboxManager, 'getFsWriteConfig').mockReturnValue({
+    allowOnly, denyWithinAllow: ['/cache/private', '/cache/private'],
+  })
+  using network = spyOn(SandboxManager, 'getNetworkRestrictionConfig').mockReturnValue({
+    allowedHosts: ['b.invalid', 'a.invalid', 'b.invalid'],
+  })
+  using sockets = spyOn(SandboxManager, 'getAllowUnixSockets').mockReturnValue(undefined)
+  using ignored = spyOn(SandboxManager, 'getIgnoreViolations').mockReturnValue({ '*': ['/ignored'] })
+  using bypass = spyOn(SandboxManager, 'areUnsandboxedCommandsAllowed').mockReturnValue(false)
+
+  const prompt = getSimplePrompt()
+  expect(prompt.split('\n').filter(line => /^(Filesystem|Network|Ignored violations):/.test(line))).toEqual([
+    'Filesystem: {"read":{"denyOnly":[]},"write":{"allowOnly":["/workspace","$TMPDIR","/cache"],"denyWithinAllow":["/cache/private"]}}',
+    'Network: {"allowedHosts":["b.invalid","a.invalid"]}',
+    'Ignored violations: {"*":["/ignored"]}',
+  ])
+  expect(prompt).toContain('disabled by policy')
+  expect(allowOnly).toEqual(['/workspace', temp, '/cache', '$TMPDIR', temp])
 })
