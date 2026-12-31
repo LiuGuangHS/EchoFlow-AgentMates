@@ -1,5 +1,6 @@
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import {
+  CANCEL_MESSAGE,
   createUserMessage,
   REJECT_MESSAGE,
   withMemoryCorrectionHint,
@@ -10,11 +11,7 @@ import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
 import type { AssistantMessage, Message } from '../../types/message.js'
 import { createChildAbortController } from '../../utils/abortController.js'
 import { runToolUse } from './toolExecution.js'
-
-type MessageUpdate = {
-  message?: Message
-  newContext?: ToolUseContext
-}
+import { type MessageUpdate, ToolUseProgress } from './toolOrchestration.js'
 
 type ToolStatus = 'queued' | 'executing' | 'completed' | 'yielded'
 
@@ -24,6 +21,7 @@ type TrackedTool = {
   assistantMessage: AssistantMessage
   status: ToolStatus
   isConcurrencySafe: boolean
+  abortController?: AbortController
   promise?: Promise<void>
   results?: Message[]
   // Progress messages are stored separately and yielded immediately
@@ -39,6 +37,7 @@ type TrackedTool = {
  */
 export class StreamingToolExecutor {
   private tools: TrackedTool[] = []
+  private readonly progress: ToolUseProgress
   private toolUseContext: ToolUseContext
   private hasErrored = false
   private erroredToolDescription = ''
@@ -56,6 +55,7 @@ export class StreamingToolExecutor {
     toolUseContext: ToolUseContext,
   ) {
     this.toolUseContext = toolUseContext
+    this.progress = new ToolUseProgress(toolUseContext)
     this.siblingAbortController = createChildAbortController(
       toolUseContext.abortController,
     )
@@ -64,16 +64,27 @@ export class StreamingToolExecutor {
   /**
    * Discards all pending and in-progress tools. Called when streaming fallback
    * occurs and results from the failed attempt should be abandoned.
-   * Queued tools won't start, and in-progress tools will receive synthetic errors.
+   * Cancel only this attempt's running tools. A replacement can reuse their IDs.
    */
   discard(): void {
+    if (this.discarded) return
     this.discarded = true
+    const running = this.tools.filter(tool => tool.status === 'executing')
+    this.tools.length = 0
+    if (running.length > 0) {
+      this.toolUseContext.setHasInterruptibleToolInProgress?.(false)
+    }
+    this.progress[Symbol.dispose]()
+    for (const tool of running) tool.abortController?.abort('streaming_fallback')
+    this.progressAvailableResolve?.()
+    this.progressAvailableResolve = undefined
   }
 
   /**
    * Add a tool to the execution queue. Will start executing immediately if conditions allow.
    */
   addTool(block: ToolUseBlock, assistantMessage: AssistantMessage): void {
+    if (this.discarded || this.tools.some(tool => tool.block === block)) return
     const toolDefinition = findToolByName(this.toolDefinitions, block.name)
     if (!toolDefinition) {
       this.tools.push({
@@ -264,9 +275,7 @@ export class StreamingToolExecutor {
    */
   private async executeTool(tool: TrackedTool): Promise<void> {
     tool.status = 'executing'
-    this.toolUseContext.setInProgressToolUseIDs(prev =>
-      new Set(prev).add(tool.id),
-    )
+    this.progress.start(tool.block)
     this.updateInterruptibleState()
 
     const messages: Message[] = []
@@ -301,6 +310,7 @@ export class StreamingToolExecutor {
       const toolAbortController = createChildAbortController(
         this.siblingAbortController,
       )
+      tool.abortController = toolAbortController
       toolAbortController.signal.addEventListener(
         'abort',
         () => {
@@ -317,10 +327,19 @@ export class StreamingToolExecutor {
         { once: true },
       )
 
+      // An external permission callback can resolve after its attempt was cancelled.
+      const checkPermission: CanUseToolFn = async (...args) => {
+        const { signal } = toolAbortController
+        if (!signal.aborted) {
+          const decision = await this.canUseTool(...args)
+          if (!signal.aborted || decision.behavior !== 'allow') return decision
+        }
+        return { behavior: 'ask', message: CANCEL_MESSAGE }
+      }
       const generator = runToolUse(
         tool.block,
         tool.assistantMessage,
-        this.canUseTool,
+        checkPermission,
         { ...this.toolUseContext, abortController: toolAbortController },
       )
 
@@ -380,6 +399,7 @@ export class StreamingToolExecutor {
           contextModifiers.push(update.contextModifier.modifyContext)
         }
       }
+      if (this.discarded) return
       tool.results = messages
       tool.contextModifiers = contextModifiers
       tool.status = 'completed'
@@ -418,21 +438,21 @@ export class StreamingToolExecutor {
       // Always yield pending progress messages immediately, regardless of tool status
       while (tool.pendingProgress.length > 0) {
         const progressMessage = tool.pendingProgress.shift()!
-        yield { message: progressMessage, newContext: this.toolUseContext }
-      }
-
-      if (tool.status === 'yielded') {
-        continue
+        yield { message: progressMessage, newContext: this.toolUseContext, toolUse: tool.block }
+        if (this.discarded) return
       }
 
       if (tool.status === 'completed' && tool.results) {
         tool.status = 'yielded'
 
-        for (const message of tool.results) {
-          yield { message, newContext: this.toolUseContext }
+        try {
+          for (const message of tool.results) {
+            yield { message, newContext: this.toolUseContext, toolUse: tool.block }
+            if (this.discarded) return
+          }
+        } finally {
+          this.progress.finish(tool.block)
         }
-
-        markToolUseAsComplete(this.toolUseContext, tool.id)
       } else if (tool.status === 'executing' && !tool.isConcurrencySafe) {
         break
       }
@@ -440,67 +460,34 @@ export class StreamingToolExecutor {
   }
 
   /**
-   * Check if any tool has pending progress messages
-   */
-  private hasPendingProgress(): boolean {
-    return this.tools.some(t => t.pendingProgress.length > 0)
-  }
-
-  /**
    * Wait for remaining tools and yield their results as they complete
    * Also yields progress messages as they become available
    */
   async *getRemainingResults(): AsyncGenerator<MessageUpdate, void> {
-    if (this.discarded) {
-      return
-    }
-
-    while (this.hasUnfinishedTools()) {
-      await this.processQueue()
-
-      for (const result of this.getCompletedResults()) {
-        yield result
-      }
-
-      // If we still have executing tools but nothing completed, wait for any to complete
-      // OR for progress to become available
-      if (
-        this.hasExecutingTools() &&
-        !this.hasCompletedResults() &&
-        !this.hasPendingProgress()
-      ) {
-        const executingPromises = this.tools
-          .filter(t => t.status === 'executing' && t.promise)
-          .map(t => t.promise!)
-
-        // Also wait for progress to become available
-        const progressPromise = new Promise<void>(resolve => {
+    try {
+      while (this.hasUnfinishedTools()) {
+        await this.processQueue()
+        let emitted = false
+        for (const result of this.getCompletedResults()) {
+          emitted = true
+          yield result
+        }
+        // A peer can finish while the consumer handles a yield. Otherwise
+        // wait, even if a later error is buffered behind an exclusive tool.
+        if (emitted) continue
+        const running = this.tools.flatMap(tool =>
+          tool.status === 'executing' && tool.promise ? [tool.promise] : [],
+        )
+        if (running.length === 0) continue
+        const progress = new Promise<void>(resolve => {
           this.progressAvailableResolve = resolve
         })
-
-        if (executingPromises.length > 0) {
-          await Promise.race([...executingPromises, progressPromise])
-        }
+        await Promise.race([...running, progress])
       }
+    } finally {
+      this.progressAvailableResolve = undefined
+      if (this.hasUnfinishedTools()) this.discard()
     }
-
-    for (const result of this.getCompletedResults()) {
-      yield result
-    }
-  }
-
-  /**
-   * Check if there are any completed results ready to yield
-   */
-  private hasCompletedResults(): boolean {
-    return this.tools.some(t => t.status === 'completed')
-  }
-
-  /**
-   * Check if there are any tools still executing
-   */
-  private hasExecutingTools(): boolean {
-    return this.tools.some(t => t.status === 'executing')
   }
 
   /**
@@ -516,15 +503,4 @@ export class StreamingToolExecutor {
   getUpdatedContext(): ToolUseContext {
     return this.toolUseContext
   }
-}
-
-function markToolUseAsComplete(
-  toolUseContext: ToolUseContext,
-  toolUseID: string,
-) {
-  toolUseContext.setInProgressToolUseIDs(prev => {
-    const next = new Set(prev)
-    next.delete(toolUseID)
-    return next
-  })
 }

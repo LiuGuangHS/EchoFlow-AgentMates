@@ -12,8 +12,16 @@ function getMaxToolUseConcurrency(): number {
 }
 
 export type MessageUpdate = {
-  message?: Message
   newContext: ToolUseContext
+} & (
+  // Keep the original block on the internal update, never on the wire message.
+  | { message: Message, toolUse: ToolUseBlock }
+  | { message?: undefined, toolUse?: undefined }
+)
+
+type ToolCall = {
+  toolUse: ToolUseBlock
+  owner: AssistantMessage
 }
 
 export async function* runTools(
@@ -23,36 +31,51 @@ export async function* runTools(
   toolUseContext: ToolUseContext,
 ): AsyncGenerator<MessageUpdate, void> {
   let currentContext = toolUseContext
-  for (const { isConcurrencySafe, blocks } of partitionToolCalls(
-    toolUseMessages,
-    currentContext,
-  )) {
+  // Resolve the entire batch before any permission check or tool side effect.
+  const issued = assistantMessages.flatMap(owner =>
+    owner.message.content
+      .filter(block => block.type === 'tool_use')
+      .map(block => ({ block, owner })),
+  )
+  const claimed = new Set<(typeof issued)[number]>()
+  const calls = toolUseMessages.map(toolUse => {
+    const exact = issued.filter(({ block }) => block === toolUse)
+    // An edited permission copy must identify one block, even within a single row.
+    const [match, other] = exact.length
+      ? exact
+      : issued.filter(({ block }) => block.id === toolUse.id && block.name === toolUse.name)
+    if (!match || other || claimed.has(match)) {
+      throw new Error('Cannot identify the assistant that issued this tool call')
+    }
+    claimed.add(match)
+    return { toolUse, owner: match.owner }
+  })
+  const batches = partitionToolCalls(calls, currentContext)
+  for (const { isConcurrencySafe, calls: batch } of batches) {
     if (isConcurrencySafe) {
-      const queuedContextModifiers: Record<
-        string,
+      const queuedContextModifiers = new Map<
+        ToolUseBlock,
         ((context: ToolUseContext) => ToolUseContext)[]
-      > = {}
+      >()
       // Run read-only batch concurrently
       for await (const update of runToolsConcurrently(
-        blocks,
-        assistantMessages,
+        batch,
         canUseTool,
         currentContext,
       )) {
         if (update.contextModifier) {
-          const { toolUseID, modifyContext } = update.contextModifier
-          if (!queuedContextModifiers[toolUseID]) {
-            queuedContextModifiers[toolUseID] = []
-          }
-          queuedContextModifiers[toolUseID].push(modifyContext)
+          const modifiers = queuedContextModifiers.get(update.toolUse) ?? []
+          modifiers.push(update.contextModifier.modifyContext)
+          queuedContextModifiers.set(update.toolUse, modifiers)
         }
         yield {
           message: update.message,
           newContext: currentContext,
+          toolUse: update.toolUse,
         }
       }
-      for (const block of blocks) {
-        const modifiers = queuedContextModifiers[block.id]
+      for (const { toolUse } of batch) {
+        const modifiers = queuedContextModifiers.get(toolUse)
         if (!modifiers) {
           continue
         }
@@ -64,24 +87,21 @@ export async function* runTools(
     } else {
       // Run non-read-only batch serially
       for await (const update of runToolsSerially(
-        blocks,
-        assistantMessages,
+        batch,
         canUseTool,
         currentContext,
       )) {
-        if (update.newContext) {
-          currentContext = update.newContext
-        }
-        yield {
-          message: update.message,
-          newContext: currentContext,
-        }
+        currentContext = update.newContext
+        yield update
       }
     }
   }
 }
 
-type Batch = { isConcurrencySafe: boolean; blocks: ToolUseBlock[] }
+type Batch = {
+  isConcurrencySafe: boolean
+  calls: ToolCall[]
+}
 
 /**
  * Partition tool calls into batches where each batch is either:
@@ -89,10 +109,11 @@ type Batch = { isConcurrencySafe: boolean; blocks: ToolUseBlock[] }
  * 2. Multiple consecutive read-only tools
  */
 function partitionToolCalls(
-  toolUseMessages: ToolUseBlock[],
+  calls: ToolCall[],
   toolUseContext: ToolUseContext,
 ): Batch[] {
-  return toolUseMessages.reduce((acc: Batch[], toolUse) => {
+  return calls.reduce((acc: Batch[], call) => {
+    const { toolUse } = call
     const tool = findToolByName(toolUseContext.options.tools, toolUse.name)
     const parsedInput = tool?.inputSchema.safeParse(toolUse.input)
     const isConcurrencySafe = parsedInput?.success
@@ -107,33 +128,27 @@ function partitionToolCalls(
         })()
       : false
     if (isConcurrencySafe && acc[acc.length - 1]?.isConcurrencySafe) {
-      acc[acc.length - 1]!.blocks.push(toolUse)
+      acc[acc.length - 1]!.calls.push(call)
     } else {
-      acc.push({ isConcurrencySafe, blocks: [toolUse] })
+      acc.push({ isConcurrencySafe, calls: [call] })
     }
     return acc
   }, [])
 }
 
 async function* runToolsSerially(
-  toolUseMessages: ToolUseBlock[],
-  assistantMessages: AssistantMessage[],
+  calls: ToolCall[],
   canUseTool: CanUseToolFn,
   toolUseContext: ToolUseContext,
 ): AsyncGenerator<MessageUpdate, void> {
   let currentContext = toolUseContext
+  using progress = new ToolUseProgress(toolUseContext)
 
-  for (const toolUse of toolUseMessages) {
-    toolUseContext.setInProgressToolUseIDs(prev =>
-      new Set(prev).add(toolUse.id),
-    )
+  for (const { toolUse, owner } of calls) {
+    progress.start(toolUse)
     for await (const update of runToolUse(
       toolUse,
-      assistantMessages.find(_ =>
-        _.message.content.some(
-          _ => _.type === 'tool_use' && _.id === toolUse.id,
-        ),
-      )!,
+      owner,
       canUseTool,
       currentContext,
     )) {
@@ -143,46 +158,60 @@ async function* runToolsSerially(
       yield {
         message: update.message,
         newContext: currentContext,
+        toolUse,
       }
     }
-    markToolUseAsComplete(toolUseContext, toolUse.id)
+    progress.finish(toolUse)
   }
 }
 
 async function* runToolsConcurrently(
-  toolUseMessages: ToolUseBlock[],
-  assistantMessages: AssistantMessage[],
+  calls: ToolCall[],
   canUseTool: CanUseToolFn,
   toolUseContext: ToolUseContext,
-): AsyncGenerator<MessageUpdateLazy, void> {
+): AsyncGenerator<MessageUpdateLazy & { toolUse: ToolUseBlock }, void> {
+  using progress = new ToolUseProgress(toolUseContext)
   yield* all(
-    toolUseMessages.map(async function* (toolUse) {
-      toolUseContext.setInProgressToolUseIDs(prev =>
-        new Set(prev).add(toolUse.id),
-      )
-      yield* runToolUse(
+    calls.map(async function* ({ toolUse, owner }) {
+      progress.start(toolUse)
+      for await (const update of runToolUse(
         toolUse,
-        assistantMessages.find(_ =>
-          _.message.content.some(
-            _ => _.type === 'tool_use' && _.id === toolUse.id,
-          ),
-        )!,
+        owner,
         canUseTool,
         toolUseContext,
-      )
-      markToolUseAsComplete(toolUseContext, toolUse.id)
+      )) {
+        yield { ...update, toolUse }
+      }
+      progress.finish(toolUse)
     }),
     getMaxToolUseConcurrency(),
   )
 }
 
-function markToolUseAsComplete(
-  toolUseContext: ToolUseContext,
-  toolUseID: string,
-) {
-  toolUseContext.setInProgressToolUseIDs(prev => {
-    const next = new Set(prev)
-    next.delete(toolUseID)
-    return next
-  })
+// The UI exposes a set of IDs, but each execution owns only its own block.
+export class ToolUseProgress {
+  private readonly active = new Set<ToolUseBlock>()
+
+  constructor(private readonly context: ToolUseContext) {}
+
+  start(block: ToolUseBlock): void {
+    this.active.add(block)
+    this.context.setInProgressToolUseIDs(prev => new Set(prev).add(block.id))
+  }
+
+  finish(block: ToolUseBlock): void {
+    if (!this.active.delete(block)) return
+    for (const other of this.active) {
+      if (other.id === block.id) return
+    }
+    this.context.setInProgressToolUseIDs(prev => {
+      const next = new Set(prev)
+      next.delete(block.id)
+      return next
+    })
+  }
+
+  [Symbol.dispose](): void {
+    for (const block of this.active) this.finish(block)
+  }
 }

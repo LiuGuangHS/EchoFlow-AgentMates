@@ -139,31 +139,29 @@ function taskSummaries(source: { __stubMissing: true } | {
   return source
 }
 
+type TurnToolCall = {
+  issuer: AssistantMessage['uuid']
+  receipt?: ToolResultBlockParam
+}
+
 function* yieldMissingToolResultBlocks(
-  assistantMessages: AssistantMessage[],
+  calls: ReadonlyMap<ToolUseBlock, TurnToolCall>,
   errorMessage: string,
 ) {
-  for (const assistantMessage of assistantMessages) {
-    // Extract all tool use blocks from this assistant message
-    const toolUseBlocks = assistantMessage.message.content.filter(
-      content => content.type === 'tool_use',
-    ) as ToolUseBlock[]
-
-    // Emit an interruption message for each tool use
-    for (const toolUse of toolUseBlocks) {
-      yield createUserMessage({
-        content: [
-          {
-            type: 'tool_result',
-            content: errorMessage,
-            is_error: true,
-            tool_use_id: toolUse.id,
-          },
-        ],
-        toolUseResult: errorMessage,
-        sourceToolAssistantUUID: assistantMessage.uuid,
-      })
-    }
+  for (const [block, call] of calls) {
+    if (call.receipt) continue
+    yield createUserMessage({
+      content: [
+        {
+          type: 'tool_result',
+          content: errorMessage,
+          is_error: true,
+          tool_use_id: block.id,
+        },
+      ],
+      toolUseResult: errorMessage,
+      sourceToolAssistantUUID: call.issuer,
+    })
   }
 }
 
@@ -640,20 +638,59 @@ async function* queryLoop(
     const toolResults: (UserMessage | AttachmentMessage)[] = []
     // @see https://docs.claude.com/en/docs/build-with-claude/tool-use
     // Note: stop_reason === 'tool_use' is unreliable -- it's not always set correctly.
-    // Set during streaming whenever a tool_use block arrives — the sole
-    // loop-exit signal. If false after streaming, we're done (modulo stop-hook retry).
-    const toolUseBlocks: ToolUseBlock[] = []
-    let needsFollowUp = false
+    // Original block identity preserves request order even when wire IDs repeat
+    // and results arrive before the end of the model stream.
+    const toolCalls = new Map<ToolUseBlock, TurnToolCall>()
+    // Keep the rejection and its recovery strategy together for this attempt.
+    let withheldByOptional: {
+      message: AssistantMessage
+      reason: 'prompt_too_long' | 'image_error'
+    } | undefined
+
+    function recordToolResult(message: Message, block: ToolUseBlock) {
+      const results = normalizeMessagesForAPI(
+        [message],
+        toolUseContext.options.tools,
+      ).filter(result => result.type === 'user')
+      toolResults.push(...results)
+      const call = toolCalls.get(block)
+      if (!call || call.receipt) return
+      for (const result of results) {
+        if (
+          result.sourceToolAssistantUUID !== call.issuer ||
+          !Array.isArray(result.message.content)
+        ) {
+          continue
+        }
+        call.receipt = result.message.content.find(
+          (item): item is ToolResultBlockParam =>
+            item.type === 'tool_result' && item.tool_use_id === block.id,
+        )
+        if (call.receipt) return
+      }
+    }
 
     queryCheckpoint('query_setup_start')
-    const useStreamingToolExecution = config.gates.streamingToolExecution
-    let streamingToolExecutor = useStreamingToolExecution
-      ? new StreamingToolExecutor(
-          toolUseContext.options.tools,
-          canUseTool,
-          toolUseContext,
-        )
-      : null
+    function createStreamingExecutor() {
+      return config.gates.streamingToolExecution
+        ? new StreamingToolExecutor(
+            toolUseContext.options.tools,
+            canUseTool,
+            toolUseContext,
+          )
+        : null
+    }
+    let streamingToolExecutor = createStreamingExecutor()
+    // The consumer may close the iterator during streaming or between receipts.
+    using toolCleanup = { [Symbol.dispose]: () => streamingToolExecutor?.discard() }
+
+    function resetToolAttempt() {
+      assistantMessages.length = 0
+      toolResults.length = 0
+      toolCalls.clear()
+      withheldByOptional = undefined
+      streamingToolExecutor = createStreamingExecutor()
+    }
 
     const appState = toolUseContext.getAppState()
     const permissionMode = appState.toolPermissionContext.mode
@@ -706,12 +743,6 @@ async function* queryLoop(
     const collapseOwnsIt =
       contextCollapse?.isContextCollapseEnabled() && isAutoCompactEnabled()
     const mediaRecoveryEnabled = reactiveCompact?.isReactiveCompactEnabled() ?? false
-    // Remember the exact error withheld during streaming. Flags can change
-    // before recovery and ordinary overflow retry has a separate policy.
-    let withheldByOptional: {
-      message: AssistantMessage
-      reason: 'prompt_too_long' | 'image_error'
-    } | undefined
     // One compaction per overflow: a retry that is still too long surfaces.
     const promptTooLongRecoveryEnabled =
       !hasAttemptedReactiveCompact && canRecoverFromPromptTooLong(querySource)
@@ -810,6 +841,7 @@ async function* queryLoop(
             // with different ids and double up on full the tool_results
             if (streamingFallbackOccured) {
               streamingFallbackOccured = false
+              streamingToolExecutor?.discard()
               // Yield tombstones for orphaned messages so they're removed from UI and transcript.
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
@@ -822,22 +854,7 @@ async function* queryLoop(
                 queryDepth: queryTracking.depth,
               })
 
-              assistantMessages.length = 0
-              toolResults.length = 0
-              toolUseBlocks.length = 0
-              needsFollowUp = false
-
-              // Discard pending results from the failed streaming attempt and create
-              // a fresh executor. This prevents orphan tool_results (with old tool_use_ids)
-              // from being yielded after the fallback response arrives.
-              if (streamingToolExecutor) {
-                streamingToolExecutor.discard()
-                streamingToolExecutor = new StreamingToolExecutor(
-                  toolUseContext.options.tools,
-                  canUseTool,
-                  toolUseContext,
-                )
-              }
+              resetToolAttempt()
             }
             // Backfill tool_use inputs on a cloned message before yield so
             // SDK stream output and transcript serialization see legacy/derived
@@ -909,17 +926,11 @@ async function* queryLoop(
               const msgToolUseBlocks = message.message.content.filter(
                 content => content.type === 'tool_use',
               ) as ToolUseBlock[]
-              if (msgToolUseBlocks.length > 0) {
-                toolUseBlocks.push(...msgToolUseBlocks)
-                needsFollowUp = true
-              }
-
-              if (
-                streamingToolExecutor &&
-                !toolUseContext.abortController.signal.aborted
-              ) {
-                for (const toolBlock of msgToolUseBlocks) {
-                  streamingToolExecutor.addTool(toolBlock, message)
+              for (const toolBlock of msgToolUseBlocks) {
+                if (toolCalls.has(toolBlock)) continue
+                toolCalls.set(toolBlock, { issuer: message.uuid })
+                if (!toolUseContext.abortController.signal.aborted) {
+                  streamingToolExecutor?.addTool(toolBlock, message)
                 }
               }
             }
@@ -931,12 +942,7 @@ async function* queryLoop(
               for (const result of streamingToolExecutor.getCompletedResults()) {
                 if (result.message) {
                   yield result.message
-                  toolResults.push(
-                    ...normalizeMessagesForAPI(
-                      [result.message],
-                      toolUseContext.options.tools,
-                    ).filter(_ => _.type === 'user'),
-                  )
+                  recordToolResult(result.message, result.toolUse)
                 }
               }
             }
@@ -973,27 +979,9 @@ async function* queryLoop(
             currentModel = fallbackModel
             attemptWithFallback = true
 
-            // Clear assistant messages since we'll retry the entire request
-            yield* yieldMissingToolResultBlocks(
-              assistantMessages,
-              'Model fallback triggered',
-            )
-            assistantMessages.length = 0
-            toolResults.length = 0
-            toolUseBlocks.length = 0
-            needsFollowUp = false
-
-            // Discard pending results from the failed attempt and create a
-            // fresh executor. This prevents orphan tool_results (with old
-            // tool_use_ids) from leaking into the retry.
-            if (streamingToolExecutor) {
-              streamingToolExecutor.discard()
-              streamingToolExecutor = new StreamingToolExecutor(
-                toolUseContext.options.tools,
-                canUseTool,
-                toolUseContext,
-              )
-            }
+            streamingToolExecutor?.discard()
+            yield* yieldMissingToolResultBlocks(toolCalls, 'Model fallback triggered')
+            resetToolAttempt()
 
             // Update tool use context with new model
             toolUseContext.options.mainLoopModel = fallbackModel
@@ -1030,6 +1018,7 @@ async function* queryLoop(
         }
       }
     } catch (error) {
+      streamingToolExecutor?.discard()
       logError(error)
       const errorMessage =
         error instanceof Error ? error.message : String(error)
@@ -1059,7 +1048,7 @@ async function* queryLoop(
       // yield them as synthetic assistant messages. However if it does throw
       // due to a bug, we may end up in a state where we have already emitted
       // a tool_use block but will stop before emitting the tool_result.
-      yield* yieldMissingToolResultBlocks(assistantMessages, errorMessage)
+      yield* yieldMissingToolResultBlocks(toolCalls, errorMessage)
 
       // Surface the real error instead of a misleading "[Request interrupted
       // by user]" — this path is a model/runtime failure, not a user action.
@@ -1097,14 +1086,11 @@ async function* queryLoop(
         for await (const update of streamingToolExecutor.getRemainingResults()) {
           if (update.message) {
             yield update.message
+            recordToolResult(update.message, update.toolUse)
           }
         }
-      } else {
-        yield* yieldMissingToolResultBlocks(
-          assistantMessages,
-          'Interrupted by user',
-        )
       }
+      yield* yieldMissingToolResultBlocks(toolCalls, 'Interrupted by user')
       // chicago MCP: auto-unhide + lock release on interrupt. Same cleanup
       // as the natural turn-end path in stopHooks.ts. Main thread only —
       // see stopHooks.ts for the subagent-releasing-main's-lock rationale.
@@ -1154,16 +1140,16 @@ async function* queryLoop(
       pendingProviderContextLimit = undefined
     }
 
-    if (!needsFollowUp) {
+    const toolUseBlocks = [...toolCalls.keys()]
+    if (toolUseBlocks.length === 0) {
       const lastMessage = assistantMessages.at(-1)
 
       // Only a withheld overflow can drain staged collapses. A media
       // rejection needs stripping, which collapse cannot do.
-      const withheldReason = withheldByOptional?.message === lastMessage
-        ? withheldByOptional?.reason
+      const withheld = withheldByOptional?.message === lastMessage
+        ? withheldByOptional
         : undefined
-      const isWithheld413 = withheldReason === 'prompt_too_long'
-      if (isWithheld413) {
+      if (withheld?.reason === 'prompt_too_long') {
         // First: drain all staged context-collapses. Gated on the PREVIOUS
         // transition not being collapse_drain_retry — if we already drained
         // and the retry still 413'd, fall through to reactive compact.
@@ -1196,7 +1182,7 @@ async function* queryLoop(
           }
         }
       }
-      if (withheldReason && reactiveCompact) {
+      if (withheld && reactiveCompact) {
         const compacted = await reactiveCompact.tryReactiveCompact({
           hasAttempted: hasAttemptedReactiveCompact,
           querySource,
@@ -1244,14 +1230,13 @@ async function* queryLoop(
           state = next
           continue
         }
-
       }
-      if (withheldReason) {
+      if (withheld) {
         // No model response for stop hooks to evaluate. Running them here
         // could add more tokens and trigger the same rejection indefinitely.
-        yield lastMessage
-        void executeStopFailureHooks(lastMessage, toolUseContext)
-        return { reason: withheldReason }
+        yield withheld.message
+        void executeStopFailureHooks(withheld.message, toolUseContext)
+        return { reason: withheld.reason }
       }
 
       // The provider rejected the request as too long before auto-compact's
@@ -1517,12 +1502,7 @@ async function* queryLoop(
           shouldPreventContinuation = true
         }
 
-        toolResults.push(
-          ...normalizeMessagesForAPI(
-            [update.message],
-            toolUseContext.options.tools,
-          ).filter(_ => _.type === 'user'),
-        )
+        recordToolResult(update.message, update.toolUse)
       }
       if (update.newContext) {
         updatedToolUseContext = {
@@ -1564,37 +1544,12 @@ async function* queryLoop(
         }
       }
 
-      // Collect tool info for summary generation
       const toolUseIds = toolUseBlocks.map(block => block.id)
-      const toolInfoForSummary = toolUseBlocks.map(block => {
-        // Find the corresponding tool result
-        const toolResult = toolResults.find(
-          result =>
-            result.type === 'user' &&
-            Array.isArray(result.message.content) &&
-            result.message.content.some(
-              content =>
-                content.type === 'tool_result' &&
-                content.tool_use_id === block.id,
-            ),
-        )
-        const resultContent =
-          toolResult?.type === 'user' &&
-          Array.isArray(toolResult.message.content)
-            ? toolResult.message.content.find(
-                (c): c is ToolResultBlockParam =>
-                  c.type === 'tool_result' && c.tool_use_id === block.id,
-              )
-            : undefined
-        return {
-          name: block.name,
-          input: block.input,
-          output:
-            resultContent && 'content' in resultContent
-              ? resultContent.content
-              : null,
-        }
-      })
+      const toolInfoForSummary = toolUseBlocks.map(block => ({
+        name: block.name,
+        input: block.input,
+        output: toolCalls.get(block)?.receipt?.content ?? null,
+      }))
 
       // Fire off summary generation without blocking the next API call
       nextPendingToolUseSummary = generateToolUseSummary({
