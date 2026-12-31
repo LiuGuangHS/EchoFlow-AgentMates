@@ -471,7 +471,7 @@ type Props = {
   initialTab?: TabType;
   onRetryDenials?: (commands: string[]) => void;
 };
-export function PermissionRuleList(t0) {
+export function PermissionRuleList(t0: Props) {
   const $ = _c(113);
   const {
     onExit,
@@ -521,11 +521,11 @@ export function PermissionRuleList(t0) {
   }
   const handleDenialStateChange = t4;
   const [selectedRule, setSelectedRule] = useState<PermissionRule>();
-  const [lastFocusedRuleKey, setLastFocusedRuleKey] = useState();
-  const [addingRuleToTab, setAddingRuleToTab] = useState(null);
-  const [validatedRule, setValidatedRule] = useState(null);
+  const [lastFocusedRuleKey, setLastFocusedRuleKey] = useState<string>();
+  const [addingRuleToTab, setAddingRuleToTab] = useState<TabType | null>(null);
+  const [validatedRule, setValidatedRule] = useState<Pick<PermissionRule, 'ruleValue' | 'ruleBehavior'> | null>(null);
   const [isAddingWorkspaceDirectory, setIsAddingWorkspaceDirectory] = useState(false);
-  const [removingDirectory, setRemovingDirectory] = useState(null);
+  const [removingDirectory, setRemovingDirectory] = useState<string | null>(null);
   const [isSearchMode, setIsSearchMode] = useState(false);
   const [headerFocused, setHeaderFocused] = useState(true);
   let t5;
@@ -576,9 +576,9 @@ export function PermissionRuleList(t0) {
   const askRulesByKey = map_1;
   let t6;
   if ($[11] !== allowRulesByKey || $[12] !== askRulesByKey || $[13] !== denyRulesByKey) {
-    t6 = (tab, t7) => {
+    t6 = (tab: TabType, t7?: string) => {
       const query = t7 === undefined ? "" : t7;
-      const rulesByKey = (() => {
+      const rulesByKey: Map<string, PermissionRule> = (() => {
         switch (tab) {
           case "allow":
             {
@@ -599,7 +599,7 @@ export function PermissionRuleList(t0) {
             }
         }
       })();
-      const options = [];
+      const options: RulesTabContentProps['options'] = [];
       if (tab !== "workspace" && tab !== "recent" && !query) {
         options.push({
           label: `Add a new rule${figures.ellipsis}`,
@@ -705,7 +705,7 @@ export function PermissionRuleList(t0) {
   const handleKeyDown = t10;
   let t11;
   if ($[22] !== getRulesOptions) {
-    t11 = (selectedValue, tab_0) => {
+    t11 = (selectedValue: string, tab_0: PermissionBehavior) => {
       const {
         rulesByKey: rulesByKey_0
       } = getRulesOptions(tab_0);
@@ -735,7 +735,7 @@ export function PermissionRuleList(t0) {
   const handleRuleInputCancel = t12;
   let t13;
   if ($[25] === Symbol.for("react.memo_cache_sentinel")) {
-    t13 = (ruleValue, ruleBehavior) => {
+    t13 = (ruleValue: PermissionRuleValue, ruleBehavior: PermissionBehavior) => {
       setValidatedRule({
         ruleValue,
         ruleBehavior
@@ -786,7 +786,7 @@ export function PermissionRuleList(t0) {
   const handleRequestAddDirectory = t16;
   let t17;
   if ($[29] === Symbol.for("react.memo_cache_sentinel")) {
-    t17 = path => setRemovingDirectory(path);
+    t17 = (path: string) => setRemovingDirectory(path);
     $[29] = t17;
   } else {
     t17 = $[29];
@@ -846,7 +846,7 @@ export function PermissionRuleList(t0) {
       }
       const {
         options: options_0
-      } = getRulesOptions(selectedRule.ruleBehavior as TabType);
+      } = getRulesOptions(selectedRule.ruleBehavior);
       const selectedKey = jsonStringify(selectedRule);
       const ruleKeys = options_0.filter(_temp5).map(_temp6);
       const currentIndex = ruleKeys.indexOf(selectedKey);
@@ -951,7 +951,7 @@ export function PermissionRuleList(t0) {
   if (isAddingWorkspaceDirectory) {
     let t22;
     if ($[56] !== setAppState || $[57] !== toolPermissionContext) {
-      t22 = (path_0: string, remember: boolean) => {
+      t22 = (path_0: string, remember = false) => {
         const destination = remember ? "localSettings" : "session";
         const permissionUpdate: PermissionUpdate = {
           type: "addDirectories",

@@ -8,10 +8,11 @@ import { MessageResponse } from '../../components/MessageResponse.js';
 import { AddWorkspaceDirectory } from '../../components/permissions/rules/AddWorkspaceDirectory.js';
 import { Box, Text } from '../../ink.js';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
+import { errorMessage } from '../../utils/errors.js';
 import { applyPermissionUpdate, persistPermissionUpdate } from '../../utils/permissions/PermissionUpdate.js';
 import type { PermissionUpdateDestination } from '../../utils/permissions/PermissionUpdateSchema.js';
 import { SandboxManager } from '../../utils/sandbox/sandbox-adapter.js';
-import { addDirHelpMessage, validateDirectoryForWorkspace } from './validation.js';
+import { type AddDirectoryResult, addDirHelpMessage, validateDirectoryForWorkspace } from './validation.js';
 function AddDirError(t0) {
   const $ = _c(10);
   const {
@@ -114,10 +115,17 @@ export async function call(onDone: LocalJSXCommandOnDone, context: LocalJSXComma
       onDone('Did not add a working directory.');
     }} />;
   }
-  const result = await validateDirectoryForWorkspace(directoryPath, appState.toolPermissionContext);
+  const showError = (message: string) => (
+    <AddDirError message={message} args={directoryPath.replaceAll('\0', '\\0')} onDone={() => onDone(message)} />
+  );
+  let result: AddDirectoryResult;
+  try {
+    result = await validateDirectoryForWorkspace(directoryPath, appState.toolPermissionContext);
+  } catch (cause) {
+    return showError(errorMessage(cause));
+  }
   if (result.resultType !== 'success') {
-    const message = addDirHelpMessage(result);
-    return <AddDirError message={message} args={args ?? ''} onDone={() => onDone(message)} />;
+    return showError(addDirHelpMessage(result));
   }
   return <AddWorkspaceDirectory directoryPath={result.absolutePath} permissionContext={appState.toolPermissionContext} onAddDirectory={handleAddDirectory} onCancel={() => {
     onDone(`Did not add ${chalk.bold(result.absolutePath)} as a working directory.`);

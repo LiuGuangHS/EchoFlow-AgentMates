@@ -2,14 +2,15 @@ import { PRODUCT_NAME } from '../../../utils/productIdentity.generated.js'
 import { c as _c } from "react/compiler-runtime";
 import figures from 'figures';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useDebounceCallback } from 'usehooks-ts';
-import { addDirHelpMessage, validateDirectoryForWorkspace } from '../../../commands/add-dir/validation.js';
+import { type AddDirectoryResult, addDirHelpMessage, validateDirectoryForWorkspace } from '../../../commands/add-dir/validation.js';
 import TextInput from '../../../components/TextInput.js';
 import type { KeyboardEvent } from '../../../ink/events/keyboard-event.js';
 import { Box, Text } from '../../../ink.js';
 import { useKeybinding } from '../../../keybindings/useKeybinding.js';
 import type { ToolPermissionContext } from '../../../Tool.js';
+import { errorMessage } from '../../../utils/errors.js';
 import { getDirectoryCompletions } from '../../../utils/suggestions/directoryCompletion.js';
 import { ConfigurableShortcutHint } from '../../ConfigurableShortcutHint.js';
 import { Select } from '../../CustomSelect/select.js';
@@ -135,88 +136,60 @@ function DirectoryInput(t0) {
   return t5;
 }
 function _temp() {}
-export function AddWorkspaceDirectory(t0) {
+export function AddWorkspaceDirectory(t0: Props) {
   const $ = _c(34);
   const {
     onAddDirectory,
-    onCancel,
+    onCancel: cancel,
     permissionContext,
     directoryPath
   } = t0;
   const [directoryInput, setDirectoryInput] = useState("");
-  const [error, setError] = useState(null);
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = [];
-    $[0] = t1;
-  } else {
-    t1 = $[0];
-  }
-  const [suggestions, setSuggestions] = useState(t1);
+  const [error, setError] = useState<string | null>(null);
+  const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [selectedSuggestion, setSelectedSuggestion] = useState(0);
-  let t2;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = async path => {
-      if (!path) {
-        setSuggestions([]);
-        setSelectedSuggestion(0);
-        return;
-      }
-      const completions = await getDirectoryCompletions(path);
-      setSuggestions(completions);
-      setSelectedSuggestion(0);
-    };
-    $[1] = t2;
-  } else {
-    t2 = $[1];
-  }
-  const fetchSuggestions = t2;
+  // Only the latest input or submission can supply a path for this prompt.
+  const revision = useRef(0);
+  const fetchSuggestions = useCallback(async (path: string, request: number) => {
+    // Validation reports malformed paths on submit. Completions are optional.
+    const completions = await getDirectoryCompletions(path).catch(() => []);
+    if (request === revision.current) setSuggestions(completions);
+  }, []);
   const debouncedFetchSuggestions = useDebounceCallback(fetchSuggestions, 100);
-  let t3;
-  let t4;
-  if ($[2] !== debouncedFetchSuggestions || $[3] !== directoryInput) {
-    t3 = () => {
-      debouncedFetchSuggestions(directoryInput);
-    };
-    t4 = [directoryInput, debouncedFetchSuggestions];
-    $[2] = debouncedFetchSuggestions;
-    $[3] = directoryInput;
-    $[4] = t3;
-    $[5] = t4;
-  } else {
-    t3 = $[4];
-    t4 = $[5];
-  }
-  useEffect(t3, t4);
-  let t5;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = suggestion => {
-      const newPath = suggestion.id + "/";
-      setDirectoryInput(newPath);
-      setError(null);
-    };
-    $[6] = t5;
-  } else {
-    t5 = $[6];
-  }
-  const applySuggestion = t5;
-  let t6;
-  if ($[7] !== onAddDirectory || $[8] !== permissionContext) {
-    t6 = async newPath_0 => {
-      const result = await validateDirectoryForWorkspace(newPath_0, permissionContext);
-      if (result.resultType === "success") {
-        onAddDirectory(result.absolutePath, false);
-      } else {
-        setError(addDirHelpMessage(result));
-      }
-    };
-    $[7] = onAddDirectory;
-    $[8] = permissionContext;
-    $[9] = t6;
-  } else {
-    t6 = $[9];
-  }
-  const handleSubmit = t6;
+  const invalidatePending = useCallback(() => {
+    revision.current++;
+    debouncedFetchSuggestions.cancel();
+  }, [debouncedFetchSuggestions]);
+  useLayoutEffect(() => invalidatePending, [invalidatePending, directoryPath, permissionContext]);
+  const onCancel = useCallback(() => {
+    invalidatePending();
+    cancel();
+  }, [cancel, invalidatePending]);
+  const handleChange = useCallback((path: string) => {
+    invalidatePending();
+    setDirectoryInput(path);
+    setError(null);
+    setSuggestions([]);
+    setSelectedSuggestion(0);
+    if (path) debouncedFetchSuggestions(path, revision.current);
+  }, [debouncedFetchSuggestions, invalidatePending]);
+  const handleSubmit = useCallback(async (path: string) => {
+    invalidatePending();
+    const request = revision.current;
+    let result: AddDirectoryResult;
+    try {
+      result = await validateDirectoryForWorkspace(path, permissionContext);
+    } catch (cause) {
+      if (request === revision.current) setError(errorMessage(cause));
+      return;
+    }
+    if (request !== revision.current) return;
+    if (result.resultType === "success") {
+      onAddDirectory(result.absolutePath, false);
+    } else {
+      setError(addDirHelpMessage(result));
+    }
+  }, [invalidatePending, onAddDirectory, permissionContext]);
   let t7;
   if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
     t7 = {
@@ -228,14 +201,14 @@ export function AddWorkspaceDirectory(t0) {
   }
   useKeybinding("confirm:no", onCancel, t7);
   let t8;
-  if ($[11] !== handleSubmit || $[12] !== selectedSuggestion || $[13] !== suggestions) {
-    t8 = e => {
+  if ($[6] !== handleChange || $[11] !== handleSubmit || $[12] !== selectedSuggestion || $[13] !== suggestions) {
+    t8 = (e: KeyboardEvent) => {
       if (suggestions.length > 0) {
         if (e.key === "tab") {
           e.preventDefault();
           const suggestion_0 = suggestions[selectedSuggestion];
           if (suggestion_0) {
-            applySuggestion(suggestion_0);
+            handleChange(suggestion_0.id + "/");
           }
           return;
         }
@@ -259,6 +232,7 @@ export function AddWorkspaceDirectory(t0) {
         }
       }
     };
+    $[6] = handleChange;
     $[11] = handleSubmit;
     $[12] = selectedSuggestion;
     $[13] = suggestions;
@@ -302,7 +276,7 @@ export function AddWorkspaceDirectory(t0) {
   const t10 = directoryPath ? undefined : _temp2;
   let t11;
   if ($[19] !== directoryInput || $[20] !== directoryPath || $[21] !== error || $[22] !== handleSelect || $[23] !== handleSubmit || $[24] !== selectedSuggestion || $[25] !== suggestions) {
-    t11 = directoryPath ? <Box flexDirection="column" gap={1}><DirectoryDisplay path={directoryPath} /><Select options={REMEMBER_DIRECTORY_OPTIONS} onChange={handleSelect} onCancel={() => handleSelect("no")} /></Box> : <Box flexDirection="column" gap={1} marginX={2}><PermissionDescription /><DirectoryInput value={directoryInput} onChange={setDirectoryInput} onSubmit={handleSubmit} error={error} suggestions={suggestions} selectedSuggestion={selectedSuggestion} /></Box>;
+    t11 = directoryPath ? <Box flexDirection="column" gap={1}><DirectoryDisplay path={directoryPath} /><Select options={REMEMBER_DIRECTORY_OPTIONS} onChange={handleSelect} onCancel={() => handleSelect("no")} /></Box> : <Box flexDirection="column" gap={1} marginX={2}><PermissionDescription /><DirectoryInput value={directoryInput} onChange={handleChange} onSubmit={handleSubmit} error={error} suggestions={suggestions} selectedSuggestion={selectedSuggestion} /></Box>;
     $[19] = directoryInput;
     $[20] = directoryPath;
     $[21] = error;
