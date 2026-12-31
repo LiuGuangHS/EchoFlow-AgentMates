@@ -795,7 +795,6 @@ function parseStorageHandoff(bytes: string, name: string): StorageHandoffRequest
 }
 
 const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
-const approvalName = uuidPattern
 
 const approvalDirectory = 'storage-approvals'
 
@@ -836,7 +835,7 @@ function validWhatsAppDestination(directory: string, destination: string): boole
 
 function parseStorageApproval(value: unknown, binding: StorageBinding, id: string): StorageApprovalReceipt {
   const receipt = value as StorageApprovalReceipt
-  if (!receipt || receipt.version !== 1 || receipt.id !== id || !approvalName.test(id) ||
+  if (!receipt || receipt.version !== 1 || receipt.id !== id || !uuidPattern.test(id) ||
     receipt.root !== binding.root || !['pending', 'cancelled'].includes(receipt.state) ||
     (receipt.approvalCategory === 'im-adapters' || receipt.approvalCategory === 'whatsapp-auth'
       ? receipt.destination !== undefined || !validDirectoryIdentity(receipt.rootIdentity) || receipt.rootIdentity.canonical !== binding.root
@@ -868,7 +867,7 @@ function parseStorageApproval(value: unknown, binding: StorageBinding, id: strin
 }
 
 async function readApproval(binding: StorageBinding, id: string): Promise<StorageApprovalReceipt> {
-  if (!approvalName.test(id)) throw new Error('Invalid storage approval id')
+  if (!uuidPattern.test(id)) throw new Error('Invalid storage approval id')
   const file = path.join(approvalHome(binding), `${id}.json`)
   await assertUnlinkedDirectoryPath(approvalHome(binding))
   const identity = await regularIdentity(file)
@@ -898,7 +897,7 @@ type ApprovedFileSelection = { files: readonly string[]; cohort?: string; expect
 )
 
 async function recordApprovedFileSource(binding: StorageBinding, id: string, options: ApprovedFileSelection): Promise<StorageMigrationSource> {
-  if (!approvalName.test(id)) throw new Error('Invalid storage approval id')
+  if (!uuidPattern.test(id)) throw new Error('Invalid storage approval id')
   if (!options.files.length || (options.cohort !== undefined && (!options.cohort || typeof options.cohort !== 'string'))) throw new Error('Invalid approved storage source')
   const files = options.files.map(file => {
     if (typeof file !== 'string' || !path.isAbsolute(file) || path.resolve(file) !== file) throw new Error('Invalid approved storage file')
@@ -1013,7 +1012,7 @@ export function cancelColdStorageApproval(binding: StorageBinding, id: string): 
 }
 
 async function cancelStorageApproval(binding: StorageBinding, id: string, approvalOnly: boolean): Promise<void> {
-  if (!approvalName.test(id)) throw new Error('Invalid storage approval id')
+  if (!uuidPattern.test(id)) throw new Error('Invalid storage approval id')
   const { release } = await lockStorageMigration(binding, approvalOnly)
   try {
     if ((await readJournals(binding)).some(journal => journal.sources.some(source => source.approval === id))) {
@@ -1473,7 +1472,7 @@ function parseStorageJournal(value: unknown, binding: StorageBinding, id: string
       (source.handoff !== undefined && (!source.handoff || !isCompleteSource(source) ||
         (source.handoff.import === undefined ? source.archive === true : source.handoff.import !== true) || !validIdentity(source.handoff.identity) ||
         path.dirname(source.handoff.relative) !== handoffDirectory || !handoffName.test(path.basename(source.handoff.relative)))) ||
-      (source.approval !== undefined && (typeof source.approval !== 'string' || !approvalName.test(source.approval) ||
+      (source.approval !== undefined && (typeof source.approval !== 'string' || !uuidPattern.test(source.approval) ||
         !Array.isArray(source.approvedFiles) || !source.approvedFiles.length || !source.approvedFiles.every(file => typeof file === 'string' && path.isAbsolute(file) && path.resolve(file) === file))) ||
       (source.layout !== undefined && !['flat-indexes', 'root-config', 'desktop-state', 'legacy-controls', 'approved-external', 'indexed-sessions'].includes(source.layout))) throw new Error('Invalid storage source receipt')
     assertSourceScope(source, binding)
@@ -1661,7 +1660,7 @@ function isFlatIndexName(name: string): boolean {
 
 function assertSourceScope(source: StorageMigrationSource, binding: StorageBinding): void {
   if (source.approval !== undefined || source.approvalCategory !== undefined || source.layout === 'approved-external') {
-    if (source.layout !== 'approved-external' || typeof source.approval !== 'string' || !approvalName.test(source.approval) ||
+    if (source.layout !== 'approved-external' || typeof source.approval !== 'string' || !uuidPattern.test(source.approval) ||
       !Array.isArray(source.approvedFiles) || !source.approvedFiles.length ||
       !source.approvedFiles.every(file => typeof file === 'string' && path.isAbsolute(file) && path.resolve(file) === file) ||
       source.directory !== path.dirname(source.approvedFiles[0]!) ||
@@ -1831,6 +1830,7 @@ async function assertReplayedWal(original: string, copy: string, size: number) {
   // to the recovered commit (page size, mxFrame, nPage, checksum and salts).
   const prior = await readFileHeader(original + '-shm', 96)
   const replay = await readFileHeader(copy + '-shm', 48)
+  if (prior.length !== 96 || replay.length !== 48) throw new Error('Incomplete legacy SQLite WAL header')
   const encoded = replay.readUInt16LE(14)
   const pageSize = encoded === 1 ? 65536 : encoded
   const frames = replay.readUInt32LE(16)
@@ -2716,9 +2716,10 @@ async function splitInventory(input: StorageMigrationInput): Promise<SplitFile[]
       files.push({ relative, identity: await regularIdentity(entry.source) })
     }
   }
-  if (!input.sources.some(source => source.layout === 'desktop-state')) {
+  const shared = path.join(homedir(), '.claude')
+  if (input.sources.some(source => source.markerRoot === shared) && !input.sources.some(source => source.layout === 'desktop-state')) {
     for (const name of legacyDesktopStateNames) {
-      if (await present(path.join(homedir(), '.claude', name))) throw new Error('Windows legacy storage changed during snapshot')
+      if (await present(path.join(shared, name))) throw new Error('Windows legacy storage changed during snapshot')
     }
   }
   return orderSplitFiles(files)
@@ -3237,10 +3238,12 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
   try {
     assertImTransactionScope(input.sources)
     lock = await lockStorageMigration(binding)
-    // A split snapshot keeps its shared originals. A changed layout must never
-    // turn a retry into a move that retires those directories.
+    // Snapshot recovery owns the retained originals, including the historical
+    // namespace inside a custom root. A retry must not retire those directories.
     const shared = path.join(homedir(), '.claude')
-    if (input.sources.some(source => source.markerRoot === shared && (legacyInternalScope(source) || source.layout === 'desktop-state'))) {
+    if (input.sources.some(source =>
+      (source.markerRoot === shared && (legacyInternalScope(source) || source.layout === 'desktop-state')) ||
+      (source.markerRoot === binding.root && legacyInternalScope(source) && path.basename(source.directory) === LEGACY_INTERNAL_DIR))) {
       if (await splitReceiptState(splitHistory(binding))) {
         throw new Error('Windows legacy storage changed after snapshot')
       }
@@ -3929,6 +3932,7 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
       }
     }
     await assertMigrationInputs(binding, journal)
+    await assertIndexedSessionSources(journal)
     await prepareRelocations(binding, journal)
     for (const source of journal.sources) {
       for (const directory of source.directories) await ensurePublishedDirectory(binding, journal, destinationFor(source, directory.relative), path.join(source.directory, directory.relative), directory.mode)

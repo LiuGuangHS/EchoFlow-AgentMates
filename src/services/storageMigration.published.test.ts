@@ -238,15 +238,21 @@ test('0.7.7 desktop keeps its own account files and leaves the shared configurat
   expect(await fs.readFile(outside, 'utf8')).toBe('other client')
 })
 
-test('0.7.7 archive, pet position, team history and push registration retain their original fields', async () => {
+test.each(['empty', 'registered'])('0.7.7 archive, pet position, team history and %s push store retain their original fields', async kind => {
   const f = await fixture()
   await indexedHistory(f)
   const archive = { schemaVersion: 1, sessions: { [session]: { archived: true, extension: true } } }
+  const registrations = kind === 'registered' ? [{
+    id: 'test-registration', owner: 'fixture', platform: 'android', hostId: 'offline',
+    tokenHash: 'a'.repeat(64), encryptedToken: 'fixture', expiresAt: 2_000_000_000_000,
+    preferences: { decisions: true, completed: false, errors: true },
+    quietHours: { enabled: false, start: '22:00', end: '07:00' }, timeZone: 'UTC',
+  }] : []
   const files = new Map([
     ['session-archives.json', JSON.stringify(archive)],
     ['pet-window.json', JSON.stringify({ x: -530, y: 72, region: { x: 2, y: 1, width: 84, height: 110 } })],
     [workbench, JSON.stringify({ schemaVersion: 1, sessionId: session, teams: [], updatedAt: '2026-01-01' })],
-    ['mobile-push.json', JSON.stringify({ version: 1, registrations: [], retained: true })],
+    ['mobile-push.json', JSON.stringify({ version: 1, registrations, retained: true })],
     ['mobile-push.json.key', 'x'.repeat(32)],
     [join('diagnostics', 'cli-diagnostics.jsonl'), '{"event":"offline"}\n'],
   ])
@@ -329,6 +335,21 @@ test.each(['rewrite', 'link', 'conflict'])('0.7.7 indexed history preserves both
   expect(await fs.exists(f.index)).toBe(true)
   if (kind === 'conflict') expect(await fs.readFile(target, 'utf8')).toBe('existing conversation')
   else expect(await fs.exists(target)).toBe(false)
+})
+
+test('0.7.7 discovers a new subagent before publishing the first staged file', async () => {
+  const f = await fixture()
+  const { file, message } = await indexedHistory(f)
+  const late = join(dirname(join(f.shared, subagent)), 'agent-late.jsonl')
+  const result = await executeStorageMigration({
+    ...f, hooks: { ...hooks, prepareResources: async () => { await fs.writeFile(late, 'another turn') } },
+  })
+  expect(result.state).toBe('blocked')
+  expect(result.issues.join(' ')).toMatch(/indexed session/i)
+  expect(await fs.exists(join(f.binding.root, transcript))).toBe(false)
+  expect(await fs.exists(join(f.binding.internalDir, 'db', 'index-v1.sqlite'))).toBe(false)
+  expect(await fs.readFile(file, 'utf8')).toBe(message)
+  expect(await fs.readFile(late, 'utf8')).toBe('another turn')
 })
 
 test.each(['rewrite', 'new subagent', 'replaced subagent'])('0.7.7 history changed before acceptance: %s', async kind => {
@@ -422,6 +443,47 @@ const windows: StorageMigrationHooks = {
   lockWindowsSnapshot: async () => ({ check: async () => {}, release: async () => {} }),
   permissions: { preflight: async () => {}, preserve: async () => {}, restrictStaging: async () => {} },
 }
+
+test('Windows 0.7.7 keeps a custom snapshot independent of unrelated shared window state', async () => {
+  const f = await selectedDesktop()
+  const shared = join(home, '.claude')
+  await fs.mkdir(shared)
+  const state = join(shared, 'window-state.json')
+  await fs.writeFile(state, 'unrelated state')
+  const input = { ...f, hooks: windows }
+  expect((await migrateStartupStorage(input)).state).toBe('ready')
+  await fs.writeFile(state, 'new unrelated state')
+  expect((await migrateStartupStorage(input)).state).toBe('ready')
+  expect(await fs.readFile(state, 'utf8')).toBe('new unrelated state')
+  expect(await fs.exists(join(f.shared, 'window-state.json'))).toBe(false)
+})
+
+test.each(['pending', 'accepted'])('Windows 0.7.7 custom %s snapshot cannot fall back to retiring the source', async phase => {
+  const f = await selectedDesktop()
+  const source = join(f.directory, 'desktop-ui.json')
+  const original = JSON.stringify(desktopPreferences)
+  await fs.writeFile(source, original)
+  if (phase === 'pending') {
+    const lockWindowsSnapshot = async () => ({
+      check: async (files?: readonly string[]) => {
+        if (files?.length) throw new Error('interrupted')
+      },
+      release: async () => {},
+    })
+    await expect(migrateStartupStorage({ ...f, hooks: { ...windows, lockWindowsSnapshot } })).rejects.toThrow('interrupted')
+  } else {
+    expect((await migrateStartupStorage({ ...f, hooks: windows })).state).toBe('ready')
+  }
+  const receipt = join(f.binding.internalDir, 'migration-history', 'windows-split-v1', phase + '.json')
+  const before = await fs.readFile(receipt)
+  const result = await executeStorageMigration({ ...f, hooks: { ...windows, assertQuiescent: async () => {} } })
+  expect(result.state).toBe('blocked')
+  expect(result.issues.join(' ')).toContain('Windows legacy storage changed after snapshot')
+  expect(await fs.readFile(receipt)).toEqual(before)
+  expect(await fs.readFile(source, 'utf8')).toBe(original)
+  expect(await fs.exists(f.index)).toBe(true)
+  expect((await migrateStartupStorage({ ...f, hooks: windows })).state).toBe('ready')
+})
 
 test('Windows 0.7.7 with only indexes has no Local publications to lock', async () => {
   const f = await selectedDesktop()

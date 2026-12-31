@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PRODUCT_IDENTITY } from './productIdentity.generated'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility'
-import { buildEchoFlowOwnershipMarker, ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, getEchoFlowConfigDir, getEchoFlowInternalDir, retainedWindowsBrowserProfile, retainedWindowsProfile } from './echoFlowConfigRoot'
+import { buildEchoFlowOwnershipMarker, desktopStorageProfileNames, ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, getEchoFlowConfigDir, getEchoFlowInternalDir, retainedWindowsBrowserProfile, retainedWindowsProfile } from './echoFlowConfigRoot'
 
 describe('central product storage identity', () => {
   test('limits Windows host retention to verified Local, intact desktop state and disposable files', () => {
@@ -24,6 +24,17 @@ describe('central product storage identity', () => {
       expect(retained()).toBeUndefined()
       writeFileSync(path.join(local, 'app.json'), previous)
       expect(retained()?.sharedHost).toBe(shared)
+      for (const [name, value] of [
+        ['appearance-state.json', { isDark: true, followSystem: false, background: '#0a0a0a', lightBackground: '#FAFAFA' }],
+        ['terminal-config.json', { bash_path: null }],
+      ] as const) {
+        const file = path.join(shared, name)
+        writeFileSync(file, JSON.stringify(value))
+        expect(retained()?.sharedHost).toBe(shared)
+        writeFileSync(file, '{}')
+        expect(retained()?.sharedHost).toBeUndefined()
+        unlinkSync(file)
+      }
       const index = path.join(db, 'index-v1.sqlite')
       writeFileSync(index + '-wal', 'orphan')
       expect(retained()?.sharedHost).toBeUndefined()
@@ -58,6 +69,13 @@ describe('central product storage identity', () => {
       mkdirSync(path.join(env.LOCALAPPDATA, PRODUCT_IDENTITY.name))
       expect(retained()).toBeUndefined()
     } finally { rmSync(homeDir, { recursive: true, force: true }) }
+  })
+
+  test('Windows discovery checks both current names for competing profiles', () => {
+    const names = desktopStorageProfileNames('win32')
+    expect(names).toContain(PRODUCT_IDENTITY.name)
+    expect(names).toContain(PRODUCT_IDENTITY.slug)
+    expect(new Set(names).size).toBe(names.length)
   })
 
   test('requires verified Windows Local and a known, separate Chromium-only Roaming profile', () => {
