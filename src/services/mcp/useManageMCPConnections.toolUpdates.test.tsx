@@ -1,5 +1,6 @@
 import '../../../preload.ts'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
 import { AppStoreContext, type AppStateStore, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
@@ -7,7 +8,7 @@ import type { Tool } from '../../Tool.js'
 import * as connectorPolicy from '../connectors/toolPolicy.js'
 import * as mcp from './client.js'
 import * as config from './config.js'
-import type { ConnectedMCPServer } from './types.js'
+import type { ConnectedMCPServer, ScopedMcpServerConfig } from './types.js'
 import { useManageMCPConnections } from './useManageMCPConnections.js'
 
 const name = 'inventory'
@@ -34,6 +35,8 @@ function names() {
 async function connect(initial = 'initial', server = name, pluginSource?: string) {
   let list: () => Promise<string[] | null> = async () => [initial]
   let resources = async (): Promise<string[]> => [initial]
+  let prompts = async (): Promise<string[]> => [initial]
+  const reads = { prompts: 0, resources: 0 }
   let requests = 0
   const result = await mcp.setupSdkMcpClients(
     { [server]: { type: 'sdk', name: server } },
@@ -49,14 +52,20 @@ async function connect(initial = 'initial', server = name, pluginSource?: string
         return { jsonrpc: '2.0', id: message.id, result: { tools } }
       }
       if (message.method === 'resources/list') {
+        reads.resources++
         const items = (await resources()).map(name => ({ name, uri: `fixture://${name}` }))
         return { jsonrpc: '2.0', id: message.id, result: { resources: items } }
+      }
+      if (message.method === 'prompts/list') {
+        reads.prompts++
+        const items = (await prompts()).map(name => ({ name }))
+        return { jsonrpc: '2.0', id: message.id, result: { prompts: items } }
       }
       return {
         jsonrpc: '2.0', id: message.id,
         result: {
           protocolVersion: '2024-11-05',
-          capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
+          capabilities: { tools: { listChanged: true }, resources: { listChanged: true }, prompts: { listChanged: true } },
           serverInfo: { name, version: '1' },
         },
       }
@@ -71,6 +80,7 @@ async function connect(initial = 'initial', server = name, pluginSource?: string
   }
   return {
     result: { client, tools: result.tools, commands: [] },
+    reads,
     requests: () => requests,
     notify(next: () => Promise<string[] | null>) {
       list = next
@@ -79,6 +89,10 @@ async function connect(initial = 'initial', server = name, pluginSource?: string
     notifyResources(next: () => Promise<string[]>) {
       resources = next
       client.client.transport?.onmessage?.({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })
+    },
+    notifyPrompts(next: () => Promise<string[]>) {
+      prompts = next
+      client.client.transport?.onmessage?.({ jsonrpc: '2.0', method: 'notifications/prompts/list_changed' })
     },
   }
 }
@@ -269,6 +283,95 @@ test('resource notification during startup survives the gap before the first pub
   expect((await mcp.fetchResourcesForClient(board.result.client))[0]?.name).toBe('second')
 })
 
+test.each(['empty', 'error'] as const)('a late %s cannot replace newer resources or prompts in the store or cache', async late => {
+  const board = await connect()
+  const { client } = board.result
+  await publish(board)
+  const pending = Promise.withResolvers<string[]>()
+  try {
+    board.notifyResources(() => pending.promise)
+    await waitFor(() => board.reads.resources === 1)
+    board.notifyPrompts(() => pending.promise)
+    await Bun.sleep(0)
+    board.notifyResources(async () => ['fresh'])
+    board.notifyPrompts(async () => ['current'])
+    await Bun.sleep(40)
+    const current = store.getState().mcp
+    expect(current.resources[name]?.map(item => item.name)).toEqual(['fresh'])
+    expect(current.commands.map(command => command.name)).toEqual(['mcp__inventory__current'])
+    expect(board.reads).toEqual({ resources: 2, prompts: 2 })
+
+    if (late === 'empty') pending.resolve([])
+    else pending.reject(new Error('late failure'))
+    await Bun.sleep(40)
+    expect(store.getState().mcp).toBe(current)
+    expect(await mcp.fetchResourcesForClient(client)).toEqual(current.resources[name]!)
+    expect(await mcp.fetchCommandsForClient(client)).toEqual(current.commands)
+    expect(board.reads).toEqual({ resources: 2, prompts: 2 })
+  } finally {
+    pending.resolve([])
+  }
+})
+
+test('failed list changes retain accepted snapshots and the next empty lists remove them', async () => {
+  const board = await connect()
+  const { client } = board.result
+  await publish(board)
+  board.notifyResources(async () => ['kept'])
+  board.notifyPrompts(async () => ['kept'])
+  await waitFor(() => !!store.getState().mcp.resources[name] && store.getState().mcp.commands.length === 1)
+  const accepted = store.getState().mcp
+  const cached = await mcp.fetchResourcesForClient(client)
+  const commands = await mcp.fetchCommandsForClient(client)
+  board.notifyResources(async () => { throw new Error('unavailable') })
+  board.notifyPrompts(async () => { throw new Error('unavailable') })
+  await waitFor(() => board.reads.resources === 2 && board.reads.prompts === 2)
+  await Bun.sleep(40)
+  expect(store.getState().mcp).toBe(accepted)
+  expect(await mcp.fetchResourcesForClient(client)).toBe(cached)
+  expect(await mcp.fetchCommandsForClient(client)).toBe(commands)
+  board.notifyResources(async () => [])
+  board.notifyPrompts(async () => [])
+  await waitFor(() => !Object.hasOwn(store.getState().mcp.resources, name) && !store.getState().mcp.commands.length)
+  expect(await mcp.fetchResourcesForClient(client)).toEqual([])
+  expect(await mcp.fetchCommandsForClient(client)).toEqual([])
+  expect(board.reads).toEqual({ resources: 3, prompts: 3 })
+})
+
+test('republishing a memoized client on reload retires requests from its first publication', async () => {
+  const board = await connect()
+  const { client } = board.result
+  const snapshot = await mcp.fetchMcpMetadata(client)
+  await publish(board)
+  const pending = Promise.withResolvers<string[]>()
+  try {
+    board.notifyResources(() => pending.promise)
+    board.notifyPrompts(() => pending.promise)
+    board.notify(() => pending.promise)
+    await waitFor(() => board.reads.resources === 2 && board.requests() === 2)
+    using load = spyOn(mcp, 'getMcpToolsCommandsAndResources').mockImplementation(async publish => {
+      publish({ ...board.result, ...snapshot })
+    })
+    store.setState(prev => ({ ...prev, authVersion: prev.authVersion + 1 }))
+    await waitFor(() => store.getState().mcp.resources[name]?.[0]?.name === 'initial')
+    const accepted = store.getState().mcp
+    pending.resolve(['retired'])
+    await Bun.sleep(40)
+    expect(store.getState().mcp.resources[name]?.[0]?.name).toBe('initial')
+    expect(store.getState().mcp).toBe(accepted)
+    expect(await mcp.fetchCommandsForClient(client)).toEqual(snapshot.commands)
+    expect(await mcp.fetchResourcesForClient(client)).toEqual(snapshot.resources)
+    expect(await mcp.fetchToolsForClient(client)).toEqual(board.result.tools)
+    board.notifyResources(async () => [])
+    board.notifyPrompts(async () => [])
+    board.notify(async () => ['fresh'])
+    await waitFor(() => !store.getState().mcp.resources[name] && !store.getState().mcp.commands.length &&
+      names().includes('mcp__inventory__fresh'))
+  } finally {
+    pending.resolve([])
+  }
+})
+
 test('a successful reconnect exposes the replacement inventory before the command returns', async () => {
   await publish(await connect('old'))
   const current = await connect('new')
@@ -286,6 +389,46 @@ test('a client that closed before reconnect publication cannot restore its tools
   expect(result.client.type).toBe('failed')
   expect(result.tools).toEqual([])
   expect(names()).toEqual([])
+})
+
+test.each(['disable', 'remove'])('a pending handshake is cancelled immediately on %s', async transition => {
+  const server: ScopedMcpServerConfig = {
+    type: 'stdio', command: process.execPath, args: ['--no-env-file', '--no-install'], scope: 'dynamic',
+  }
+  store.setState(prev => ({
+    ...prev, mcp: { ...prev.mcp, clients: [{ type: 'pending', name, config: server }] },
+  }))
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  using handshake = spyOn(Client.prototype, 'connect').mockImplementation(() => {
+    started.resolve()
+    return release.promise
+  })
+  using close = spyOn(Client.prototype, 'close')
+  let disabled = false
+  using check = spyOn(config, 'isMcpServerDisabled').mockImplementation(() => disabled)
+  using persist = spyOn(config, 'setMcpServerEnabled').mockImplementation((_name, enabled) => {
+    disabled = !enabled
+  })
+  const connecting = mcp.connectToServer(name, server)
+  try {
+    await started.promise
+    if (transition === 'disable') {
+      await actions.toggleMcpServer(name)
+      await waitFor(() => store.getState().mcp.clients[0]?.type === 'disabled')
+    } else {
+      store.setState(prev => ({ ...prev, mcp: { ...prev.mcp, pluginReconnectKey: prev.mcp.pluginReconnectKey + 1 } }))
+      await waitFor(() => !store.getState().mcp.clients.length)
+    }
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(mcp.connectToServer.cache.has(mcp.getServerCacheKey(name, server))).toBe(false)
+    release.resolve()
+    expect((await connecting).type).not.toBe('connected')
+  } finally {
+    release.resolve()
+    await connecting
+    await mcp.clearServerCache(name, server)
+  }
 })
 
 test('a manual reconnect reports a disable that wins during discovery', async () => {
@@ -424,6 +567,80 @@ test.each(['notification', 'reconnect'] as const)(
     expect(Object.hasOwn(resources, name)).toBe(false)
   },
 )
+
+test.each(['cached', 'evicted'])('a newer SDK handshake retires old listeners before its first metadata read (%s)', async cache => {
+  const previous = await connect('old')
+  await publish(previous)
+  if (cache === 'evicted') mcp.fetchToolsForClient.cache.delete(mcp.getMcpClientCacheKey(previous.result.client))
+  const current = await connect('new')
+  previous.notify(async () => ['retired'])
+  previous.notifyResources(async () => ['retired'])
+  previous.notifyPrompts(async () => ['retired'])
+  await Bun.sleep(40)
+  expect(previous.reads).toEqual({ resources: 0, prompts: 0 })
+  expect(previous.requests()).toBe(1)
+  expect(store.getState().mcp.resources[name]).toBeUndefined()
+  expect(store.getState().mcp.commands).toEqual([])
+  const snapshot = await mcp.fetchMcpMetadata(current.result.client)
+  await publish(current)
+  await previous.result.client.cleanup()
+  expect(await mcp.fetchResourcesForClient(current.result.client)).toEqual(snapshot.resources)
+  expect(await mcp.fetchCommandsForClient(current.result.client)).toEqual(snapshot.commands)
+  current.notifyPrompts(async () => ['live'])
+  await waitFor(() => store.getState().mcp.commands[0]?.name === 'mcp__inventory__live')
+})
+
+test('a retired subscription cannot flush its queued result on a reused SDK object', async () => {
+  const board = await connect()
+  await publish(board)
+  const { client } = board.result
+  board.notifyResources(async () => ['retired'])
+  await Bun.sleep(0)
+  expect(board.reads.resources).toBe(1)
+  const changes: string[] = []
+  const stop = mcp.watchMcpMetadata(client, () => true, ({ resources }) => {
+    if (resources) changes.push(...resources.map(resource => resource.name))
+  })
+  try {
+    board.notifyResources(async () => ['active'])
+    await Bun.sleep(40)
+    expect(changes).toEqual(['active'])
+    expect(store.getState().mcp.resources[name]).toBeUndefined()
+    expect((await mcp.fetchResourcesForClient(client))[0]?.name).toBe('active')
+  } finally {
+    stop()
+  }
+})
+
+test('removing a pending server discards its queued discovery batch', async () => {
+  const board = await connect()
+  const { client } = board.result
+  using load = spyOn(mcp, 'getMcpToolsCommandsAndResources').mockImplementationOnce(async publish => {
+    publish(board.result)
+    store.setState(prev => ({ ...prev, mcp: { ...prev.mcp, pluginReconnectKey: prev.mcp.pluginReconnectKey + 1 } }))
+  })
+  store.setState(prev => ({
+    ...prev, authVersion: prev.authVersion + 1,
+    mcp: { ...prev.mcp, clients: [{ name, type: 'pending', config: client.config }] },
+  }))
+  await waitFor(() => load.mock.calls.length > 1)
+  await Bun.sleep(40)
+  expect(store.getState().mcp.clients.map(c => c.name)).toEqual([])
+  expect(names()).toEqual([])
+})
+
+test('a connection closed before the first batch is flushed cannot publish a live inventory', async () => {
+  const board = await connect()
+  using load = spyOn(mcp, 'getMcpToolsCommandsAndResources').mockImplementation(async publish => {
+    publish(board.result)
+    await board.result.client.cleanup()
+  })
+  store.setState(prev => ({ ...prev, authVersion: prev.authVersion + 1 }))
+  await waitFor(() => mcp.isMcpConnectionClosed(board.result.client))
+  await Bun.sleep(40)
+  expect(store.getState().mcp.clients[0]?.type).toBe('failed')
+  expect(names()).toEqual([])
+})
 
 test('an old resource response cannot restore its client and block tool updates', async () => {
   const first = await connect()

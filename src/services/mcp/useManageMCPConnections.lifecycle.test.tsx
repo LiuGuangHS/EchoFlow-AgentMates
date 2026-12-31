@@ -5,13 +5,17 @@ import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import * as chromeMcp from '@ant/claude-for-chrome-mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import {
+  ListResourcesRequestSchema,
   ToolListChangedNotificationSchema,
   PromptListChangedNotificationSchema,
   ResourceListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
+import { CLAUDE_IN_CHROME_MCP_SERVER_NAME as chromeName } from '../../utils/claudeInChrome/common.js'
 import type { AppState } from '../../state/AppState.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ConnectedMCPServer, ScopedMcpServerConfig } from './types.js'
@@ -335,6 +339,61 @@ test('ignores a previous connection close after an explicit reconnect', async ()
 
 
 describe('MCP list change notification cache isolation', () => {
+  test('notifications during cleanup cannot seed the replacement connection cache', async () => {
+    isDisabled = false
+    const config: ScopedMcpServerConfig = {
+      type: 'stdio', command: 'fixture-chrome', args: ['--claude-in-chrome-mcp'], scope: 'dynamic',
+    }
+    const capabilities = { resources: { listChanged: true } }
+    const old = new Server({ name: 'old', version: '1' }, { capabilities })
+    const next = new Server({ name: 'next', version: '1' }, { capabilities })
+    const listOld = mock(async () => ({ resources: [{ name: 'old', uri: 'fixture://old' }] }))
+    const listNew = mock(async () => ({ resources: [{ name: 'new', uri: 'fixture://new' }] }))
+    old.setRequestHandler(ListResourcesRequestSchema, listOld)
+    next.setRequestHandler(ListResourcesRequestSchema, listNew)
+    using factory = spyOn(chromeMcp, 'createClaudeForChromeMcpServer')
+      .mockReturnValueOnce(old)
+      .mockReturnValueOnce(next)
+    const closing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const close = old.close.bind(old)
+    using stop = spyOn(old, 'close').mockImplementation(async () => {
+      closing.resolve()
+      await release.promise
+      await close()
+    })
+    reconnectMcpServerImpl.mockImplementation(clientModule.reconnectMcpServerImpl)
+    state = {
+      ...state,
+      mcp: { ...state.mcp, clients: [{ name: chromeName, type: 'pending', config }] },
+    }
+    await using app = renderTestTerminal(<Harness configs={{ [chromeName]: config }} />)
+    let reconnect: ReturnType<typeof actions.reconnectMcpServer> | undefined
+    try {
+      await Bun.sleep(0)
+      const first = await actions.reconnectMcpServer(chromeName)
+      expect(first.resources).toMatchObject([{ name: 'old' }])
+      await Bun.sleep(20)
+      reconnect = actions.reconnectMcpServer(chromeName)
+      await closing.promise
+      await old.sendResourceListChanged()
+      await Bun.sleep(0)
+      release.resolve()
+      const result = await reconnect
+      await Bun.sleep(20)
+      if (!result.resources) throw new Error('Missing replacement connection resources')
+      expect(result.resources).toMatchObject([{ name: 'new' }])
+      expect(state.mcp.resources[chromeName]).toEqual(result.resources)
+      expect(listOld).toHaveBeenCalledTimes(1)
+      expect(listNew).toHaveBeenCalledTimes(1)
+    } finally {
+      release.resolve()
+      await reconnect
+      await clientModule.clearServerCache(chromeName, config)
+      await Promise.all([old.close(), next.close()])
+    }
+  })
+
   test.each(['tools', 'prompts', 'resources'] as const)(
     '%s notification refreshes only the originating project for same-name servers',
     async (kind) => {

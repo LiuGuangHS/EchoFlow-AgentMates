@@ -13,6 +13,7 @@ import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environ
 import { CLAUDE_IN_CHROME_MCP_SERVER_NAME as chromeName } from '../../utils/claudeInChrome/common.js'
 import { runCleanupFunctions } from '../../utils/cleanupRegistry.js'
 import * as linked from './InProcessTransport.js'
+import { SdkControlClientTransport } from './SdkControlTransport.js'
 import {
   clearServerCache,
   connectToServer,
@@ -22,6 +23,7 @@ import {
   getMcpToolsCommandsAndResources,
   reconnectMcpServerImpl,
   setMcpConnectionClosedHandler,
+  setupSdkMcpClients,
 } from './client.js'
 import type { ScopedMcpServerConfig } from './types.js'
 
@@ -54,10 +56,58 @@ afterEach(async () => {
 })
 
 describe('MCP connection ownership', () => {
+  test.each(['acknowledged', 'stalled'])('a close during initialized stops the SDK handshake (%s)', async delivery => {
+    const send = SdkControlClientTransport.prototype.send
+    const closed = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    spyOn(SdkControlClientTransport.prototype, 'send').mockImplementation(async function (
+      this: SdkControlClientTransport, message,
+    ) {
+      await send.call(this, message)
+      if ('method' in message && message.method === 'notifications/initialized') {
+        await this.close()
+        closed.resolve()
+        if (delivery === 'stalled') await release.promise
+      }
+    })
+    const connecting = setupSdkMcpClients({ [name]: { type: 'sdk', name } }, async (_name, message) => {
+      if (!('method' in message) || message.method !== 'initialize' || !('id' in message)) return undefined
+      return {
+        jsonrpc: '2.0', id: message.id,
+        result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name, version: '1' } },
+      }
+    })
+    try {
+      await closed.promise
+      const result = await Promise.race([connecting, Bun.sleep(0).then(() => undefined)])
+      if (!result) throw new Error('SDK still waiting for initialized after close')
+      expect(result.clients.map(({ name, type }) => ({ name, type }))).toEqual([{ name, type: 'failed' }])
+      expect(result.tools).toEqual([])
+    } finally {
+      release.resolve()
+      const result = await connecting
+      for (const client of result.clients) if (client.type === 'connected') await client.cleanup()
+    }
+  })
+
   test('clearing an absent connection does not start a server', async () => {
     const open = spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
     await clearServerCache(name, config)
     expect(open).not.toHaveBeenCalled()
+  })
+
+  test('a remote close while finishing setup cannot return a live connection', async () => {
+    spyOn(Client.prototype, 'connect').mockResolvedValue(undefined)
+    spyOn(Client.prototype, 'getServerCapabilities').mockImplementation(function (this: Client) {
+      queueMicrotask(() => this.onclose?.())
+      return {}
+    })
+    const closed = mock(() => {})
+    setMcpConnectionClosedHandler(closed)
+    const result = await connectToServer(name, config)
+    expect(result.type).toBe('failed')
+    expect(closed).not.toHaveBeenCalled()
+    expect(connectToServer.cache.has(getServerCacheKey(name, config))).toBe(false)
   })
 
   test('an old close preserves a newer connection and its tools', async () => {
@@ -151,6 +201,23 @@ describe('in-process Chrome MCP connection ownership', () => {
 
   afterEach(async () => {
     await clearServerCache(chromeName, chromeConfig)
+  })
+
+  test('a peer closing on initialized cannot publish a dead connection or start a reconnect', async () => {
+    const server = new Server({ name: 'close-on-initialized', version: '1' })
+    server.oninitialized = () => { void server.close() }
+    spyOn(chromeMcp, 'createClaudeForChromeMcpServer').mockReturnValue(server)
+    const closed = mock(() => {})
+    setMcpConnectionClosedHandler(closed)
+    try {
+      const result = await connectToServer(chromeName, chromeConfig)
+      expect(server.transport).toBeUndefined()
+      expect(result.type).toBe('failed')
+      expect(result).toMatchObject({ type: 'failed', error: expect.stringContaining('closed') })
+      expect(closed).not.toHaveBeenCalled()
+    } finally {
+      await server.close()
+    }
   })
 
   test(discoveryCase, async () => {

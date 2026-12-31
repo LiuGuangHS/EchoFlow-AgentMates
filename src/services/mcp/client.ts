@@ -145,7 +145,6 @@ import type { AssistantMessage } from 'src/types/message.js'
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { classifyMcpToolForCollapse } from '../../tools/MCPTool/classifyForCollapse.js'
 import { clearKeychainCache } from '../../utils/secureStorage/macOsKeychainHelpers.js'
-import { sleep } from '../../utils/sleep.js'
 import {
   ClaudeAuthProvider,
   clearMcpDiscoveryWithoutTokens,
@@ -696,6 +695,65 @@ async function stopWindowsStdioServerTree(
   return outcome
 }
 
+async function stopStdioProcess(
+  name: string,
+  transport: StdioClientTransport,
+  phase: 'starting' | 'connected',
+): Promise<void> {
+  const pid = transport.pid
+  if (!pid) return
+  // SDK 1.32 keeps the child until stdio 'close'. Its 'exit' can precede
+  // that by an arbitrary interval, during which the OS can reuse the PID.
+  const child: unknown = Reflect.get(transport, '_process')
+  function ownsPid() {
+    if (transport.pid !== pid || Reflect.get(transport, '_process') !== child) return false
+    if (!child || typeof child !== 'object') return true
+    return !('exitCode' in child && child.exitCode != null) &&
+      !('signalCode' in child && child.signalCode != null)
+  }
+
+  if (!ownsPid()) return
+  // A pending taskkill still needs the wrapper to anchor the Windows tree.
+  if (stopsStdioServersAsProcessTree() && await stopWindowsStdioServerTree(name, pid) !== 'failed') return
+
+  const send = (signal: NodeJS.Signals | 0) => {
+    if (!ownsPid()) return false
+    try {
+      if (signal) logMCPDebug(name, `Sending ${signal} to MCP server process`)
+      return process.kill(pid, signal)
+    } catch (error) {
+      if (signal) logMCPDebug(name, `Error sending ${signal}: ${error}`)
+      return false
+    }
+  }
+
+  if (phase === 'starting') {
+    send('SIGTERM')
+    return
+  }
+  if (!send('SIGINT')) return
+  await new Promise<void>(resolve => {
+    const poll = setInterval(() => {
+      if (!send(0)) finish()
+    }, 50)
+    const deadline = setTimeout(finish, 600)
+    let escalation = setTimeout(() => {
+      if (!send(0) || !send('SIGTERM')) return finish()
+      escalation = setTimeout(() => {
+        if (send(0)) send('SIGKILL')
+        finish()
+      }, 400)
+    }, 100)
+
+    function finish() {
+      clearInterval(poll)
+      clearTimeout(escalation)
+      clearTimeout(deadline)
+      resolve()
+    }
+  })
+}
+
 function clearServerFetchCaches(name: string, connectionKey: string): void {
   const key = `${connectionKey}-connected`
   fetchToolsForClient.cache.delete(key)
@@ -743,6 +801,24 @@ export function getMcpClientCacheKey(client: MCPServerConnection): string {
   )
 }
 
+function connectMcpClient(
+  client: Client,
+  transport: Transport,
+  interrupted = Promise.withResolvers<void>(),
+) {
+  // The peer can close while sending notifications/initialized, when the SDK
+  // has no pending request to reject and the send itself may never settle.
+  const originalOnclose = client.onclose
+  client.onclose = () => {
+    closeToolDiscovery(client)
+    // Give a failing Client.connect() its original initialization error.
+    queueMicrotask(interrupted.resolve)
+    originalOnclose?.()
+  }
+  toolConnectionOrder.set(client, ++nextToolConnection)
+  return Promise.race([client.connect(transport), interrupted.promise])
+}
+
 const connectToServerMemoized = memoize(
   async (
     name: string,
@@ -759,6 +835,7 @@ const connectToServerMemoized = memoize(
     const connectStartTime = Date.now()
     const attempt: ConnectionAttempt = { key: getServerCacheKey(name, serverRef) }
     connectionAttempts.set(attempt.key, attempt)
+    let failedCleanup: Promise<void> | undefined
     // The connected client's cleanup is registered only once the handshake and
     // setup finish. A CLI that shuts down before then (a runtime stopped while
     // it starts, or one the server no longer recognises) must still stop the
@@ -766,6 +843,7 @@ const connectToServerMemoized = memoize(
     // there is nothing to cancel yet: retiring the attempt makes the
     // superseded-attempt check refuse to spawn it at all.
     const unregisterStartupCancel = registerCleanup(async () => {
+      if (failedCleanup) return failedCleanup
       if (attempt.cleanup) return
       if (connectionAttempts.get(attempt.key) === attempt) {
         connectionAttempts.delete(attempt.key)
@@ -1208,6 +1286,10 @@ const connectToServerMemoized = memoize(
       // Capture startup output only for an actual child process. Chrome and
       // Computer Use also have stdio configs but use a linked transport.
       const stdioTransport = transport instanceof StdioClientTransport ? transport : undefined
+      if (stdioTransport) {
+        // A direct SDK close may still be draining stdin when cleanup joins it.
+        stdioTransport.close = once(stdioTransport.close.bind(stdioTransport))
+      }
       const stderr = stdioTransport?.stderr
       let stderrOutput = ''
       const stderrHandler = (data: Buffer) => {
@@ -1221,57 +1303,45 @@ const connectToServerMemoized = memoize(
       }
       stderr?.on('data', stderrHandler)
 
-      // Disable, shutdown and handshake failure may cancel the same attempt.
-      attempt.cancel = once(async () => {
+      const originalOnclose = client.onclose
+      const interrupted = Promise.withResolvers<void>()
+      const closeClient = client.close
+      const closeStartup = once(async () => {
         stderr?.off('data', stderrHandler)
-        const pid = stdioTransport?.pid
-        if (pid) {
-          // Same as a connected server: on Windows a signal would end only the
-          // cmd.exe wrapper and orphan the server under it.
-          const treeStop = stopsStdioServersAsProcessTree()
-            ? await stopWindowsStdioServerTree(name, pid)
-            : null
-          if (treeStop === null || treeStop === 'failed') {
-            try { process.kill(pid, 'SIGTERM') } catch { /* already exited */ }
-          }
-        }
-        await client.close().catch(() => {})
+        if (stdioTransport) await stopStdioProcess(name, stdioTransport, 'starting')
+        await closeClient.call(client).catch(() => {})
         await closeInProcess?.()
       })
-      toolConnectionOrder.set(client, ++nextToolConnection)
-      const connectPromise = client.connect(transport)
+      attempt.cancel = () => {
+        interrupted.resolve()
+        return closeStartup()
+      }
+      // Client.connect calls close() itself on initialization failure. Stop the
+      // Windows tree before the SDK closes stdin and forgets the wrapper PID.
+      if (stdioTransport && stopsStdioServersAsProcessTree()) client.close = closeStartup
+      const connectPromise = connectMcpClient(client, transport, interrupted)
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       const timeoutPromise = new Promise<never>((_, reject) => {
-        const timeoutId = setTimeout(() => {
+        timeoutId = setTimeout(() => {
           const elapsed = Date.now() - connectStartTime
           logMCPDebug(
             name,
             `Connection timeout triggered after ${elapsed}ms (limit: ${getConnectionTimeoutMs()}ms)`,
           )
-          // Not transport.close() alone: on Windows that ends only the cmd.exe
-          // wrapper of a server still starting (a slow first `npx -y`), and the
-          // server under it would keep running with nobody left to stop it.
-          void attempt.cancel?.()
           reject(
             new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
               `MCP server "${name}" connection timed out after ${getConnectionTimeoutMs()}ms`,
               'MCP connection timeout',
             ),
           )
+          void closeStartup()
         }, getConnectionTimeoutMs())
-
-        // Clean up timeout if connect resolves or rejects
-        connectPromise.then(
-          () => {
-            clearTimeout(timeoutId)
-          },
-          _error => {
-            clearTimeout(timeoutId)
-          },
-        )
       })
 
       try {
         await Promise.race([connectPromise, timeoutPromise])
+        if (connectionAttempts.get(attempt.key) !== attempt) throw new Error('MCP connection superseded')
+        if (closedMcpClients.has(client)) throw new Error('Connection closed during MCP initialization')
         if (stderrOutput) {
           logMCPError(name, `Server stderr: ${stderrOutput}`)
           stderrOutput = '' // Release accumulated string to prevent memory growth
@@ -1342,6 +1412,8 @@ const connectToServerMemoized = memoize(
           logMCPError(name, `Server stderr: ${stderrOutput}`)
         }
         throw error
+      } finally {
+        clearTimeout(timeoutId)
       }
 
       if (isMcpServerDisabledForExecution(name) || connectionAttempts.get(attempt.key) !== attempt) {
@@ -1350,6 +1422,7 @@ const connectToServerMemoized = memoize(
           ? { name, type: 'disabled', config: serverRef }
           : { name, type: 'failed', config: serverRef, error: 'MCP connection superseded' }
       }
+      if (client.close === closeStartup) client.close = closeClient
       connectionProjects.set(client, getCwd())
 
       const capabilities = client.getServerCapabilities()
@@ -1418,7 +1491,6 @@ const connectToServerMemoized = memoize(
 
       // Store original handlers
       const originalOnerror = client.onerror
-      const originalOnclose = client.onclose
 
       // The SDK's transport calls onerror on connection failures but doesn't call onclose,
       // which CC uses to trigger reconnection. We bridge this gap by tracking consecutive
@@ -1570,6 +1642,7 @@ const connectToServerMemoized = memoize(
       }
 
       let closingIntentionally = false
+      let published = false
 
       // Enhanced close handler with connection drop context
       client.onclose = () => {
@@ -1581,6 +1654,8 @@ const connectToServerMemoized = memoize(
           `${transportType.toUpperCase()} connection closed after ${Math.floor(uptime / 1000)}s (${hasErrorOccurred ? 'with errors' : 'cleanly'})`,
         )
 
+        unregisterCleanup()
+        stderr?.off('data', stderrHandler)
         closeToolDiscovery(client)
         originalOnclose?.()
         if (connectionAttempts.get(attempt.key) !== attempt) return
@@ -1589,7 +1664,7 @@ const connectToServerMemoized = memoize(
         connectToServer.cache.delete(attempt.key)
         logMCPDebug(name, `Cleared connection cache for reconnection`)
 
-        if (!closingIntentionally) notifyMcpConnectionClosed(name, client)
+        if (published && !closingIntentionally) notifyMcpConnectionClosed(name, client)
       }
 
       const cleanup = once(async () => {
@@ -1599,145 +1674,7 @@ const connectToServerMemoized = memoize(
         if (closeInProcess) await closeInProcess()
         stderr?.off('data', stderrHandler)
 
-        // Stop the child process before the SDK releases its PID.
-        if (stdioTransport) {
-          try {
-            const childPid = stdioTransport.pid
-
-            // Windows has no signals: every process.kill() below is a
-            // TerminateProcess on childPid alone. For `cmd /c npx …` that is
-            // cmd.exe, and the node server under it would be orphaned. Stop
-            // the whole tree instead; only a taskkill that could not run
-            // falls back to the per-pid escalation.
-            const windowsTreeStop =
-              childPid && stopsStdioServersAsProcessTree()
-                ? await stopWindowsStdioServerTree(name, childPid)
-                : null
-
-            if (childPid && (windowsTreeStop === null || windowsTreeStop === 'failed')) {
-              logMCPDebug(name, 'Sending SIGINT to MCP server process')
-
-              // First try SIGINT (like Ctrl+C)
-              process.kill(childPid, 'SIGINT')
-
-              // Wait for graceful shutdown with rapid escalation (total 500ms to keep CLI responsive)
-              await new Promise<void>(async resolve => {
-                let resolved = false
-
-                // Set up a timer to check if process still exists
-                const checkInterval = setInterval(() => {
-                  try {
-                    // process.kill(pid, 0) checks if process exists without killing it
-                    process.kill(childPid, 0)
-                  } catch {
-                    // Process no longer exists
-                    if (!resolved) {
-                      resolved = true
-                      clearInterval(checkInterval)
-                      clearTimeout(failsafeTimeout)
-                      logMCPDebug(name, 'MCP server process exited cleanly')
-                      resolve()
-                    }
-                  }
-                }, 50)
-
-                // Absolute failsafe: clear interval after 600ms no matter what
-                const failsafeTimeout = setTimeout(() => {
-                  if (!resolved) {
-                    resolved = true
-                    clearInterval(checkInterval)
-                    logMCPDebug(
-                      name,
-                      'Cleanup timeout reached, stopping process monitoring',
-                    )
-                    resolve()
-                  }
-                }, 600)
-
-                try {
-                  // Wait 100ms for SIGINT to work (usually much faster)
-                  await sleep(100)
-
-                  if (!resolved) {
-                    // Check if process still exists
-                    try {
-                      process.kill(childPid, 0)
-                      // Process still exists, SIGINT failed, try SIGTERM
-                      logMCPDebug(
-                        name,
-                        'SIGINT failed, sending SIGTERM to MCP server process',
-                      )
-                      try {
-                        process.kill(childPid, 'SIGTERM')
-                      } catch (termError) {
-                        logMCPDebug(name, `Error sending SIGTERM: ${termError}`)
-                        resolved = true
-                        clearInterval(checkInterval)
-                        clearTimeout(failsafeTimeout)
-                        resolve()
-                        return
-                      }
-                    } catch {
-                      // Process already exited
-                      resolved = true
-                      clearInterval(checkInterval)
-                      clearTimeout(failsafeTimeout)
-                      resolve()
-                      return
-                    }
-
-                    // Wait 400ms for SIGTERM to work (slower than SIGINT, often used for cleanup)
-                    await sleep(400)
-
-                    if (!resolved) {
-                      // Check if process still exists
-                      try {
-                        process.kill(childPid, 0)
-                        // Process still exists, SIGTERM failed, force kill with SIGKILL
-                        logMCPDebug(
-                          name,
-                          'SIGTERM failed, sending SIGKILL to MCP server process',
-                        )
-                        try {
-                          process.kill(childPid, 'SIGKILL')
-                        } catch (killError) {
-                          logMCPDebug(
-                            name,
-                            `Error sending SIGKILL: ${killError}`,
-                          )
-                        }
-                      } catch {
-                        // Process already exited
-                        resolved = true
-                        clearInterval(checkInterval)
-                        clearTimeout(failsafeTimeout)
-                        resolve()
-                      }
-                    }
-                  }
-
-                  // Final timeout - always resolve after 500ms max (total cleanup time)
-                  if (!resolved) {
-                    resolved = true
-                    clearInterval(checkInterval)
-                    clearTimeout(failsafeTimeout)
-                    resolve()
-                  }
-                } catch {
-                  // Handle any errors in the escalation sequence
-                  if (!resolved) {
-                    resolved = true
-                    clearInterval(checkInterval)
-                    clearTimeout(failsafeTimeout)
-                    resolve()
-                  }
-                }
-              })
-            }
-          } catch (processError) {
-            logMCPDebug(name, `Error terminating process: ${processError}`)
-          }
-        }
+        if (stdioTransport) await stopStdioProcess(name, stdioTransport, 'connected')
 
         // Close the client connection (which also closes the transport)
         try {
@@ -1754,7 +1691,10 @@ const connectToServerMemoized = memoize(
       if (serverRef.type === 'http' || serverRef.type === 'sse') {
         if (authProvider) clearMcpDiscoveryWithoutTokens(name, serverRef)
         await clearMcpAuthCache(name)
+        if (closedMcpClients.has(client)) throw new Error('MCP connection closed during setup')
+        if (connectionAttempts.get(attempt.key) !== attempt) throw new Error('MCP connection superseded')
       }
+      published = true
       const connectionDurationMs = Date.now() - connectStartTime
       logEvent('tengu_mcp_server_connection_succeeded', {
         connectionDurationMs,
@@ -1779,7 +1719,7 @@ const connectToServerMemoized = memoize(
         cleanup,
       }
     } catch (error) {
-      void (attempt.cleanup ?? attempt.cancel)?.()
+      failedCleanup = (attempt.cleanup ?? attempt.cancel)?.()
       const connectionDurationMs = Date.now() - connectStartTime
       logEvent('tengu_mcp_server_connection_failed', {
         connectionDurationMs,
@@ -1810,7 +1750,10 @@ const connectToServerMemoized = memoize(
         error: errorMessage(error),
       }
     } finally {
-      unregisterStartupCancel()
+      // Report the original failure promptly, but keep shutdown responsible
+      // for a tree stop or transport close that is still in flight.
+      if (failedCleanup) void failedCleanup.then(unregisterStartupCancel, unregisterStartupCancel)
+      else unregisterStartupCancel()
     }
   },
   getServerCacheKey,
@@ -1976,6 +1919,10 @@ const toolConnectionOrder = new WeakMap<Client, number>()
 let nextToolConnection = 0
 const toolListeners = new WeakMap<Client, ToolListener>()
 const closedMcpClients = new WeakSet<Client>()
+// SDK transports can overlap without going through connectionAttempts. List
+// ownership must outlive LRU eviction, including before the first metadata read.
+const sdkListOwners = new Map<string, WeakRef<Client>>()
+const retiredSdkClients = new WeakSet<Client>()
 
 export function isMcpConnectionClosed(client: ConnectedMCPServer): boolean {
   return closedMcpClients.has(client.client)
@@ -2293,6 +2240,7 @@ const toolInventories = memoizeWithLRU(
 )
 
 function currentInventory(client: MCPServerConnection): ToolInventory | undefined {
+  if (client.type === 'connected' && retiredSdkClients.has(client.client)) return
   const inventory = toolInventories(client)
   if (client.type !== 'connected' || !inventory.owner || inventory.owner === client.client) {
     return inventory
@@ -2362,6 +2310,7 @@ export function watchToolList(
 ): () => void {
   if (!client.capabilities?.tools?.listChanged || isMcpConnectionClosed(client)) return () => {}
   const transport = client.client
+  if (retiredSdkClients.has(transport)) return () => {}
   if (toolListeners.get(transport)?.refresh) stopToolListener(transport)
   const listener: ToolListener = toolListeners.get(transport) ?? { pending: false }
   const listening = (mcp?: AppState['mcp']) => toolListeners.get(transport) === listener && active(mcp)
@@ -2432,6 +2381,7 @@ function cachedMcpList<T>(
   )
 
   function snapshot(client: ConnectedMCPServer): Snapshot | undefined {
+    if (retiredSdkClients.has(client.client)) return
     const entry = entries(client)
     if (!entry.owner || entry.owner === client.client) return entry
     const order = toolConnectionOrder.get(client.client) ?? 0
@@ -2568,7 +2518,7 @@ const metadataBuffers = new WeakMap<Client, MetadataBuffer>()
 // from that window even if the SDK dispatches their callbacks a turn later.
 function bufferMetadataChanges(client: ConnectedMCPServer) {
   const transport = client.client
-  if (metadataSubscriptions.has(transport) || isMcpConnectionClosed(client)) return
+  if (metadataSubscriptions.has(transport) || isMcpConnectionClosed(client) || retiredSdkClients.has(transport)) return
   if (!client.capabilities.prompts?.listChanged && !client.capabilities.resources?.listChanged) return
   const buffer: MetadataBuffer = { pending: new Set() }
   const notify = (kind: ListKind) => {
@@ -2597,59 +2547,65 @@ function removeMetadataHandlers(client: ConnectedMCPServer) {
   }
 }
 
-/** Serialize the two metadata streams because MCP skills are resources but
- * share the command palette with prompts. A late reply cannot revive a client. */
+/** Each list can supersede its own slow request without blocking the other. */
 export function watchMcpMetadata(
   client: ConnectedMCPServer,
-  active: () => boolean,
-  publish: (change: { commands?: Command[]; resources?: ServerResource[] }) => void,
+  active: (mcp?: AppState['mcp']) => boolean,
+  publish: (
+    change: { commands?: Command[]; resources?: ServerResource[] },
+    isCurrent: (mcp?: AppState['mcp']) => boolean,
+  ) => void,
 ) {
   const transport = client.client
   const buffered = metadataBuffers.get(transport)
   metadataSubscriptions.get(transport)?.()
-  if (isMcpConnectionClosed(client) ||
+  if (isMcpConnectionClosed(client) || retiredSdkClients.has(transport) ||
       (!client.capabilities?.prompts?.listChanged && !client.capabilities?.resources?.listChanged)) {
     return () => {}
   }
-  const controller = createAbortController()
-  const { signal } = controller
-  const pending = new Set<ListKind>()
-  let refreshing = false
+  const requests: Partial<Record<ListKind, AbortController>> = {}
+  const listening = (mcp?: AppState['mcp']) => metadataSubscriptions.get(transport) === stop && active(mcp)
+  let commandVersion = 0
 
   async function refresh(kind: ListKind) {
-    if (signal.aborted || !active()) return
-    pending.add(kind)
-    if (refreshing) return
-    refreshing = true
+    if (!listening()) return
+    requests[kind]?.abort()
+    const request = createAbortController()
+    requests[kind] = request
+    const { signal } = request
+    const current = () => !signal.aborted && listening()
+
     try {
-      for (const field of pending) {
-        pending.delete(field)
-        const current = () => !signal.aborted && !pending.has(field) && active()
-        if (!current()) return
-        logEvent('tengu_mcp_list_changed', {
-          type: field as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        })
-        try {
-          if (field === 'resources') {
-            const resources = await fetchResourcesForClient.refresh(client, signal, current)
-            if (!resources || !current()) continue
-            publish({ resources })
-            if (!fetchMcpSkillsForClient) continue
-            fetchMcpSkillsForClient.cache.delete(client.name)
-          }
-          const [prompts, skills] = await Promise.all([
-            field === 'prompts'
-              ? fetchCommandsForClient.refresh(client, signal, current)
-              : fetchCommandsForClient(client),
-            fetchMcpSkillsForClient?.(client) ?? [],
-          ])
-          if (prompts && current()) publish({ commands: [...prompts, ...skills] })
-        } catch (error) {
-          if (!signal.aborted) logMCPError(client.name, `Failed to refresh ${field}: ${errorMessage(error)}`)
-        }
+      // Coalesce a burst dispatched by the SDK in the same turn.
+      await Promise.resolve()
+      if (!current()) return
+      logEvent('tengu_mcp_list_changed', {
+        type: kind as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+      let prompts: Command[] | undefined
+      if (kind === 'resources') {
+        const resources = await fetchResourcesForClient.refresh(client, signal, current)
+        if (!resources || !current()) return
+        publish({ resources }, listening)
+        if (!fetchMcpSkillsForClient || !current()) return
+        fetchMcpSkillsForClient.cache.delete(client.name)
+      } else {
+        prompts = await fetchCommandsForClient.refresh(client, signal, current)
+        if (!prompts || !current()) return
       }
+
+      // Resource-backed skills and prompts share the palette. Only the latest
+      // accepted list may publish their combined snapshot.
+      const version = ++commandVersion
+      const [commands, skills] = await Promise.all([
+        prompts ?? fetchCommandsForClient(client),
+        fetchMcpSkillsForClient?.(client) ?? [],
+      ])
+      if (version === commandVersion && current()) publish({ commands: [...commands, ...skills] }, listening)
+    } catch (error) {
+      if (!signal.aborted) logMCPError(client.name, `Failed to refresh ${kind}: ${errorMessage(error)}`)
     } finally {
-      refreshing = false
+      if (requests[kind] === request) delete requests[kind]
     }
   }
 
@@ -2662,9 +2618,9 @@ export function watchMcpMetadata(
   function stop() {
     if (metadataSubscriptions.get(transport) !== stop) return
     metadataSubscriptions.delete(transport)
-    controller.abort()
-    pending.clear()
     removeMetadataHandlers(client)
+    requests.prompts?.abort()
+    requests.resources?.abort()
   }
   metadataSubscriptions.set(transport, stop)
   if (buffered) {
@@ -4041,8 +3997,8 @@ export async function setupSdkMcpClients(
 
       try {
         // Connect the client
-        toolConnectionOrder.set(client, ++nextToolConnection)
-        await client.connect(transport)
+        await connectMcpClient(client, transport)
+        if (closedMcpClients.has(client)) throw new Error('Connection closed during MCP initialization')
 
         connectionProjects.set(client, getCwd())
         // Get capabilities from the server
@@ -4061,8 +4017,23 @@ export async function setupSdkMcpClients(
           }),
         }
 
+        const sdkKey = getMcpClientCacheKey(connectedClient)
+        const previous = sdkListOwners.get(sdkKey)?.deref()
+        if (previous && (toolConnectionOrder.get(previous) ?? 0) > (toolConnectionOrder.get(client) ?? 0)) {
+          // A slow handshake can still return its own uncached discovery result.
+          retiredSdkClients.add(client)
+        } else {
+          if (previous) {
+            retiredSdkClients.add(previous)
+            stopToolListener(previous)
+            metadataSubscriptions.get(previous)?.()
+          }
+          sdkListOwners.set(sdkKey, new WeakRef(client))
+        }
+
         function retire() {
           closeToolDiscovery(client)
+          if (sdkListOwners.get(sdkKey)?.deref() === client) sdkListOwners.delete(sdkKey)
           const key = getMcpClientCacheKey(connectedClient)
           if (toolInventories.cache.get(key)?.owner === client) toolInventories.cache.delete(key)
           fetchCommandsForClient.retire(connectedClient)

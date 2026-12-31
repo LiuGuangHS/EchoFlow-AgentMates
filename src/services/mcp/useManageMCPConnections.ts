@@ -6,6 +6,7 @@ import type { Command } from '../../commands.js'
 import type { Tool } from '../../Tool.js'
 import { clearSkillIndexCache } from '../skillSearch/runtime.js'
 import {
+  areMcpConfigsEqual,
   clearServerCache,
   getMcpToolsCommandsAndResources,
   isMcpConnectionClosed,
@@ -77,7 +78,7 @@ const MAX_BACKOFF_MS = 30000
 
 type DisabledConnectionUpdate = Extract<MCPServerConnection, { type: 'disabled' }>
 
-type ListSubscription = Pick<ConnectedMCPServer, 'client'> & {
+type ListSubscription = {
   stopTools?: () => void
   stopMetadata?: () => void
 }
@@ -282,7 +283,11 @@ export function useManageMCPConnections(
     setAppState(prevState => {
       let mcp = prevState.mcp
 
-      for (const update of updates) {
+      for (const queued of updates) {
+        // A peer can disappear after discovery but before this frame commits.
+        const update: PendingUpdate = queued.type === 'connected' && !queued.isCurrent && isMcpConnectionClosed(queued)
+          ? { name: queued.name, config: queued.config, type: 'failed' }
+          : queued
         // Drop stale disabled updates: if the server was re-enabled while the
         // update was queued, the config no longer reflects a disabled state.
         if (update.type === 'disabled' && !isMcpServerDisabled(update.name)) {
@@ -379,9 +384,8 @@ export function useManageMCPConnections(
       commands: Command[]
       resources?: ServerResource[]
     }) => {
-      if (client.type !== 'connected' || listListeners.current.get(client.name)?.client !== client.client) {
-        stopListListeners(client.name)
-      }
+      // A reload may publish the same memoized SDK object with a new snapshot.
+      stopListListeners(client.name)
       // A connect that completes after the server was disabled (e.g. disable
       // during a reconnect request) must not resurrect the server: close any
       // fresh connection (its caches are cleared by the close handler) and
@@ -560,9 +564,7 @@ export function useManageMCPConnections(
 
           // Register notification handlers for list_changed notifications
           // These allow the server to notify us when tools, prompts, or resources change
-          if (listListeners.current.has(client.name)) break
-          // A reconnect can reuse a transport, but never its old subscription.
-          const subscription: ListSubscription = { client: client.client }
+          const subscription: ListSubscription = {}
           listListeners.current.set(client.name, subscription)
           const isCurrent = (mcp?: AppState['mcp']) =>
             listListeners.current.get(client.name) === subscription &&
@@ -575,8 +577,8 @@ export function useManageMCPConnections(
             })
           }
 
-          subscription.stopMetadata = watchMcpMetadata(client, isCurrent, change => {
-            updateServer({ ...client, ...change, isCurrent })
+          subscription.stopMetadata = watchMcpMetadata(client, isCurrent, (change, isLatestList) => {
+            updateServer({ ...client, ...change, isCurrent: isLatestList })
             if (change.commands) clearSkillIndexCache()
           })
           break
@@ -615,27 +617,21 @@ export function useManageMCPConnections(
         // Stale servers get re-added as 'pending' below since their name is
         // now absent from mcpWithoutStale.clients.
         const { stale, ...mcpWithoutStale } = excludeStalePluginClients(prevState.mcp, configs)
-        // Clean up stale connections. Fire-and-forget — state updaters must
-        // be synchronous. Three hazards to defuse before calling cleanup:
-        //   1. Pending reconnect timer would fire with the OLD config.
-        //   2. onclose (set at L254) starts reconnectWithBackoff with the
-        //      OLD config from its closure — it checks isMcpServerDisabled
-        //      but config-changed servers aren't disabled, so it'd race the
-        //      fresh connection and last updateServer wins.
-        //   3. clearServerCache internally calls connectToServer (memoized).
-        //      For never-connected servers (disabled/pending/failed) the
-        //      cache is empty → real connect attempt → spawn/OAuth just to
-        //      immediately kill it. Only connected servers need cleanup.
+        // clearServerCache detaches the old attempt before closing it. This
+        // also cancels pending handshakes without starting an absent server.
         for (const s of stale) {
           reconnectAttempts.current.delete(s.name)
-          stopListListeners(s.name)
+          const latest = currentConnection(s.name)
+          if (!latest || areMcpConfigsEqual(latest.config, s.config)) stopListListeners(s.name)
+          pendingUpdatesRef.current = pendingUpdatesRef.current.filter(
+            update => update.name !== s.name || !areMcpConfigsEqual(update.config, s.config),
+          )
           const timer = reconnectTimersRef.current.get(s.name)
           if (timer) {
             clearTimeout(timer)
             reconnectTimersRef.current.delete(s.name)
           }
-          if (s.type === 'connected') {
-            s.client.onclose = undefined
+          if (s.type === 'connected' || s.type === 'pending') {
             void clearServerCache(s.name, s.config).catch(() => {})
           }
         }
@@ -675,6 +671,7 @@ export function useManageMCPConnections(
       )
     })
   }, [
+    currentConnection,
     isStrictMcpConfig,
     dynamicMcpConfig,
     setAppState,
@@ -1096,8 +1093,7 @@ export function useManageMCPConnections(
         reconnectAttempts.current.delete(serverName)
         stopListListeners(serverName)
 
-        // Disabling: disconnect and clean up if currently connected
-        if (client.type === 'connected') {
+        if (client.type === 'connected' || client.type === 'pending') {
           await clearServerCache(serverName, client.config)
         }
 
