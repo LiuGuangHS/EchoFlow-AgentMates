@@ -1,15 +1,23 @@
-import { lstatSync, readFileSync, symlinkSync } from 'node:fs'
+import { appendFileSync, lstatSync, readFileSync, symlinkSync } from 'node:fs'
 import path from 'node:path'
 import { Arch } from 'electron-builder'
 
 // Existing Linux shortcuts and the 0.8.0 alternatives registration use the old name.
-export function afterPack({ appOutDir, packager, electronPlatformName }) {
+export function afterPack({ appOutDir, packager, electronPlatformName, targets = [] }) {
   if (electronPlatformName !== 'linux') return
   const { executableName } = packager
   if (!lstatSync(path.join(appOutDir, executableName)).isFile()) {
     throw new Error(`Expected a regular Linux launcher: ${executableName}`)
   }
   symlinkSync(executableName, path.join(appOutDir, '@echoflowagentmates-desktop'))
+
+  // FPM's --after-upgrade replaces the normal postinst on upgrades. Extend
+  // builder's generated script so its launcher, sandbox and AppArmor setup run.
+  const deb = targets.find(target => target.name === 'deb')
+  if (deb) return deb.scriptFiles.then(({ afterInstall }) => {
+    const restore = readFileSync(new URL('../build/restore-legacy-launcher.sh', import.meta.url), 'utf8')
+    if (!readFileSync(afterInstall, 'utf8').endsWith(restore)) appendFileSync(afterInstall, '\n' + restore)
+  })
 }
 
 // electron-builder runs this hook in Node, before it constructs the file matchers.

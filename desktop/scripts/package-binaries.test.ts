@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -101,6 +101,183 @@ it.runIf(process.platform === 'linux')('removes only the old package registratio
     expect(run(action, '/opt/custom')).toBe('')
   }
 })
+
+async function linuxPackage(format: 'deb' | 'rpm') {
+  const root = mkdtempSync(path.join(tmpdir(), 'launcher-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const projectDir = path.resolve(import.meta.dirname, '..')
+  const config = require('../package.json').build
+  const executableName = config.linux.executableName
+  const appOutDir = path.join(root, 'opt', config.productName)
+  const current = path.join(appOutDir, executableName)
+  const previous = path.join(root, 'opt/EchoFlow Code/echoflow-code')
+  const command = path.join(root, 'usr/bin/echoflow-code')
+  const alternative = path.join(root, 'etc/alternatives/echoflow-code')
+  const tools = path.join(root, 'tools')
+  for (const dir of [tools, appOutDir, path.dirname(command), path.dirname(alternative)]) mkdirSync(dir, { recursive: true })
+  for (const tool of ['readlink', 'ln', 'rm', 'mkdir', 'rmdir', 'mv', 'chmod']) {
+    symlinkSync('/usr/bin/' + tool, path.join(tools, tool))
+  }
+  writeFileSync(current, 'current', { mode: 0o755 })
+  const alternativesTool = path.join(tools, 'update-alternatives')
+  writeFileSync(alternativesTool, `#!/bin/sh
+if [ "$1" = --remove ] && [ "$2" = echoflow-code ] && [ "$3" = "$(readlink "$ALT")" ]; then
+  rm "$BIN" "$ALT"
+fi
+`, { mode: 0o755 })
+
+  const { default: FpmTarget } = require('app-builder-lib/out/targets/FpmTarget')
+  const packager = {
+    projectDir, config, executableName, platformSpecificBuildOptions: config.linux,
+    appInfo: { sanitizedProductName: config.productName },
+    info: { tempDirManager: { getTempFile: ({ suffix }: { suffix: string }) => path.join(root, suffix) } },
+  }
+  const target = new FpmTarget(format, packager, {}, root)
+  const afterPack = await resolveFunction('module', path.resolve(projectDir, config.afterPack), 'afterPack')
+  await afterPack({ appOutDir, packager, electronPlatformName: 'linux', targets: [target] })
+  const { afterInstall } = await target.scriptFiles
+  const run = (file: string, ...args: string[]) => {
+    // Use the generated postinst with a private filesystem layout and tool allowlist.
+    const script = readFileSync(file, 'utf8').replaceAll(/\/(opt|usr|etc|proc)\//g, root + '/$1/')
+    const env = { PATH: tools, HOME: root, CLAUDE_CONFIG_DIR: path.join(root, 'config'), ALT: alternative, BIN: command }
+    execFileSync(file === afterInstall ? '/bin/bash' : '/bin/sh', ['-c', script, file, ...args], { cwd: root, env, stdio: 'pipe' })
+  }
+  const hook = (option: string, ...args: string[]) => {
+    const flag = config[format].fpm.find((value: string) => value.startsWith(option + '='))
+    if (flag) run(path.join(projectDir, flag.slice(option.length + 1)), ...args)
+  }
+  const install = (version?: '0.7.7' | '0.8.0', beforeRestore?: () => void) => {
+    if (format === 'deb') hook('--before-install', ...(version ? ['upgrade', version] : ['install']))
+    else {
+      const count = version ? '2' : '1'
+      hook('--before-install', count)
+      run(afterInstall, count)
+    }
+    if (version === '0.7.7') {
+      rmSync(previous)
+      const dir = path.dirname(previous)
+      if (!readdirSync(dir).length) rmSync(dir, { recursive: true })
+      // The old RPM's postun runs after the new post and can remove the command.
+      if (format === 'rpm' && readlinkSyncIfPresent(command) === alternative && readlinkSyncIfPresent(alternative) === previous) {
+        rmSync(command)
+        rmSync(alternative)
+      } else if (readlinkSyncIfPresent(command) === previous && !existsSync(alternativesTool)) {
+        rmSync(command)
+      }
+    }
+    beforeRestore?.()
+    if (format === 'deb') run(afterInstall, 'configure', version ?? '')
+    else hook('--rpm-posttrans', '1')
+    expect(readdirSync(path.join(root, 'opt'))).not.toContain('.echoflow-code-0.7.7-upgrade')
+  }
+  const remove = (upgrade = false) => {
+    if (format === 'deb') hook('--before-remove', upgrade ? 'upgrade' : 'remove')
+    else hook('--before-remove', upgrade ? '1' : '0')
+  }
+  function installPrevious() {
+    mkdirSync(path.dirname(previous))
+    writeFileSync(previous, '0.7.7', { mode: 0o755 })
+  }
+  return { root, command, alternative, alternativesTool, current, previous, installPrevious, install, remove }
+}
+
+function readlinkSyncIfPresent(file: string) {
+  return lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? readlinkSync(file) : undefined
+}
+
+for (const format of ['deb', 'rpm'] as const) {
+  const linux = it.runIf(process.platform === 'linux')
+  linux.each(['alternatives', 'direct'])(`${format} preserves 0.7.7 launcher paths on upgrade and cleans them on removal (%s)`, async kind => {
+    const f = await linuxPackage(format)
+    f.installPrevious()
+    if (kind === 'alternatives') {
+      symlinkSync(f.previous, f.alternative)
+      symlinkSync(f.alternative, f.command)
+    } else {
+      rmSync(f.alternativesTool)
+      symlinkSync(f.previous, f.command)
+    }
+    f.install('0.7.7')
+    f.remove(true)
+    expect(readFileSync(f.command, 'utf8')).toBe('current')
+    expect(readlinkSync(f.previous)).toBe(f.current)
+    expect(readdirSync(path.dirname(f.previous))).toEqual(['echoflow-code'])
+    f.remove()
+    f.remove()
+    for (const file of [f.command, f.alternative, path.dirname(f.previous)]) {
+      expect(lstatSync(file, { throwIfNoEntry: false })).toBeUndefined()
+    }
+  })
+
+  linux.each(['fresh', '0.8.0'] as const)(`${format} creates no 0.7.7 command on %s installation`, async version => {
+    const f = await linuxPackage(format)
+    f.install(version === 'fresh' ? undefined : version)
+    expect(readFileSync(path.join(path.dirname(f.current), '@echoflowagentmates-desktop'), 'utf8')).toBe('current')
+    expect(lstatSync(f.command, { throwIfNoEntry: false })).toBeUndefined()
+    expect(existsSync(path.dirname(f.previous))).toBe(false)
+  })
+
+  linux.each(['executable', 'symlink', 'alternatives'])(`${format} leaves a foreign 0.7.7 launcher name alone (%s)`, async kind => {
+    const f = await linuxPackage(format)
+    f.installPrevious()
+    const other = path.join(f.root, 'other')
+    if (kind === 'executable') writeFileSync(f.command, 'mine', { mode: 0o755 })
+    if (kind === 'symlink') symlinkSync(other, f.command)
+    if (kind === 'alternatives') {
+      symlinkSync(other, f.alternative)
+      symlinkSync(f.alternative, f.command)
+    }
+    f.install('0.7.7')
+    f.remove()
+    if (kind === 'executable') expect(readFileSync(f.command, 'utf8')).toBe('mine')
+    if (kind === 'symlink') expect(readlinkSync(f.command)).toBe(other)
+    if (kind === 'alternatives') {
+      expect(readlinkSync(f.command)).toBe(f.alternative)
+      expect(readlinkSync(f.alternative)).toBe(other)
+    }
+    expect(existsSync(path.dirname(f.previous))).toBe(false)
+  })
+
+  linux(`${format} does not overwrite a replacement at the old executable path`, async () => {
+    const f = await linuxPackage(format)
+    f.installPrevious()
+    symlinkSync(f.previous, f.command)
+    f.install('0.7.7', () => {
+      mkdirSync(path.dirname(f.previous), { recursive: true })
+      writeFileSync(f.previous, 'replacement', { mode: 0o755 })
+    })
+    f.remove()
+    expect(readFileSync(f.command, 'utf8')).toBe('replacement')
+    expect(readdirSync(path.dirname(f.previous))).toEqual(['echoflow-code'])
+  })
+
+  linux(`${format} refuses to follow a replaced installation directory`, async () => {
+    const f = await linuxPackage(format)
+    f.installPrevious()
+    symlinkSync(f.previous, f.command)
+    const other = path.join(f.root, 'other')
+    mkdirSync(other)
+    f.install('0.7.7', () => symlinkSync(other, path.dirname(f.previous)))
+    f.remove()
+    expect(readlinkSync(path.dirname(f.previous))).toBe(other)
+    expect(readdirSync(other)).toEqual([])
+  })
+
+  linux(`${format} preserves a replaced command and neighboring files on uninstall`, async () => {
+    const f = await linuxPackage(format)
+    f.installPrevious()
+    symlinkSync(f.previous, f.command)
+    f.install('0.7.7')
+    const neighbor = path.join(path.dirname(f.previous), 'keep')
+    writeFileSync(neighbor, 'user data')
+    rmSync(f.command)
+    writeFileSync(f.command, 'replacement', { mode: 0o755 })
+    f.remove()
+    expect(readFileSync(neighbor, 'utf8')).toBe('user data')
+    expect(readFileSync(f.command, 'utf8')).toBe('replacement')
+    expect(readdirSync(path.dirname(f.previous))).toEqual(['keep'])
+  })
+}
 
 it.each(targets)('packages only the $platform/$arch native payload from mixed build outputs', async target => {
   const projectDir = mkdtempSync(path.join(tmpdir(), 'mixed binaries '))

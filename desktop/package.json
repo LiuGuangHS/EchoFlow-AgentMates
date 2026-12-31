@@ -119,11 +119,18 @@
     },
     "deb": {
       "packageName": "echoflow-code",
-      "fpm": ["--before-remove=build/remove-legacy-launcher.sh"]
+      "fpm": [
+        "--before-install=build/prepare-legacy-launcher.sh",
+        "--before-remove=build/remove-legacy-launcher.sh"
+      ]
     },
     "rpm": {
       "packageName": "echoflow-code",
-      "fpm": ["--before-remove=build/remove-legacy-launcher.sh"]
+      "fpm": [
+        "--before-install=build/prepare-legacy-launcher.sh",
+        "--rpm-posttrans=build/restore-legacy-launcher.sh",
+        "--before-remove=build/remove-legacy-launcher.sh"
+      ]
     },
     "publish": [
       {
