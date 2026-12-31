@@ -386,7 +386,7 @@ test('StreamingToolExecutor keeps live progress through early errors and release
     const drain = executor.getRemainingResults()
     const updates: MessageUpdate[] = []
     for (const result of [await drain.next(), await drain.next()]) {
-      if (result.done) throw new Error('Missing progress or peer receipt')
+      if (result.done === true) throw new Error('Missing progress or peer receipt')
       updates.push(result.value)
     }
     const progress = updates.find(update => update.message?.type === 'progress')
