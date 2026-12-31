@@ -1,8 +1,9 @@
 import { DiagLogLevel, diag, trace } from '@opentelemetry/api'
 import { logs } from '@opentelemetry/api-logs'
-// OTLP/Prometheus exporters are dynamically imported inside the protocol
-// switch statements below. A process uses at most one protocol variant per
-// signal, but static imports would load all 6 (~1.2MB) on every startup.
+import type { PrometheusExporter } from '@opentelemetry/exporter-prometheus'
+import type { OTLPExporterNodeConfigBase } from '@opentelemetry/otlp-exporter-base'
+// Only load the selected OTLP and Prometheus exporters at runtime. Each
+// signal uses at most one OTLP protocol.
 import {
   envDetector,
   hostDetector,
@@ -12,6 +13,7 @@ import {
 import {
   BatchLogRecordProcessor,
   ConsoleLogRecordExporter,
+  type LogRecordExporter,
   LoggerProvider,
 } from '@opentelemetry/sdk-logs'
 import {
@@ -25,6 +27,7 @@ import {
   BasicTracerProvider,
   BatchSpanProcessor,
   ConsoleSpanExporter,
+  type SpanExporter,
 } from '@opentelemetry/sdk-trace-base'
 import {
   ATTR_SERVICE_NAME,
@@ -140,7 +143,7 @@ async function getOtlpReaders() {
   )
 
   const exporters: PushMetricExporter[] = []
-  let prometheus: (IMetricReader & { startServer(): Promise<void> }) | undefined
+  let prometheus: PrometheusExporter | undefined
   for (const exporterType of exporterTypes) {
     if (exporterType === 'console') {
       // Custom console exporter that shows resource attributes
@@ -232,7 +235,7 @@ async function getOtlpLogExporters() {
     `[3P telemetry] getOtlpLogExporters: types=${jsonStringify(exporterTypes)}, protocol=${protocol}, endpoint=${endpoint}`,
   )
 
-  const exporters = []
+  const exporters: LogRecordExporter[] = []
   for (const exporterType of exporterTypes) {
     if (exporterType === 'console') {
       exporters.push(new ConsoleLogRecordExporter())
@@ -279,7 +282,7 @@ async function getOtlpLogExporters() {
 async function getOtlpTraceExporters() {
   const exporterTypes = parseExporterTypes(process.env.OTEL_TRACES_EXPORTER)
 
-  const exporters = []
+  const exporters: SpanExporter[] = []
   for (const exporterType of exporterTypes) {
     if (exporterType === 'console') {
       exporters.push(new ConsoleSpanExporter())
@@ -778,7 +781,7 @@ function getOTLPExporterConfig() {
   const settings = getSettings_DEPRECATED()
 
   // Build base config
-  const config: Record<string, unknown> = {}
+  const config: OTLPExporterNodeConfigBase = {}
 
   // Parse static headers from env var once (doesn't change at runtime)
   const staticHeaders = parseOtelHeadersEnvVar()

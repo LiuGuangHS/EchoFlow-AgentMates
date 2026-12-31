@@ -40,11 +40,11 @@ async function mockPrometheusExporter() {
 
 if (!scenario) {
   // SDK globals, exit listeners and the cleanup registry are process-wide.
-  for (const signal of ['metrics', 'logs', 'traces', 'prometheus', 'success']) {
-    const title =
-      signal === 'success'
-        ? 'telemetry exports and shuts down on the first attempt'
-        : `telemetry can retry after ${signal} setup fails`
+  for (const signal of ['metrics', 'logs', 'traces', 'prometheus', 'success', 'http/json', 'http/protobuf']) {
+    const collector = signal.startsWith('http/')
+    let title = `telemetry can retry after ${signal} setup fails`
+    if (collector) title = `telemetry exports all three signals over ${signal}`
+    if (signal === 'success') title = 'telemetry exports and shuts down on the first attempt'
     test(title, () => {
       const home = mkdtempSync(join(tmpdir(), 'telemetry-init-'))
       try {
@@ -54,7 +54,7 @@ if (!scenario) {
           ...(signal === 'metrics' || signal === 'prometheus'
             ? ['--feature=PERFETTO_TRACING']
             : []),
-          ...(signal === 'traces' ? ['--feature=ENHANCED_TELEMETRY_BETA'] : []),
+          ...(signal === 'traces' || collector ? ['--feature=ENHANCED_TELEMETRY_BETA'] : []),
           'test', '--isolate', '--preload', './preload.ts',
           '--max-concurrency=1', '--timeout=20000',
           import.meta.path,
@@ -80,6 +80,47 @@ if (!scenario) {
       }
     })
   }
+} else if (scenario.startsWith('http/')) {
+  test('the selected OTLP exporters send headers and payloads to the configured collector', async () => {
+    const requests: { path: string; format: string | null; header: string | null; bytes: number }[] = []
+    using collector = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        requests.push({
+          path: new URL(request.url).pathname,
+          format: request.headers.get('content-type'),
+          header: request.headers.get('x-fixture'),
+          bytes: (await request.arrayBuffer()).byteLength,
+        })
+        return scenario === 'http/json' ? Response.json({}) : new Response(null)
+      },
+    })
+    process.env.OTEL_METRICS_EXPORTER = 'otlp'
+    process.env.OTEL_LOGS_EXPORTER = 'otlp'
+    process.env.OTEL_TRACES_EXPORTER = 'otlp'
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = collector.url.origin
+    process.env.OTEL_EXPORTER_OTLP_PROTOCOL = scenario
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = 'x-fixture=ok=1'
+    const { initializeTelemetry, flushTelemetry } = await import('./instrumentation.js')
+    const { getEventLogger, getTracerProvider } = await import('../../bootstrap/state.js')
+    const { runCleanupFunctions } = await import('../cleanupRegistry.js')
+    const meter = await initializeTelemetry()
+    try {
+      meter.createCounter('fixture.count').add(1)
+      getEventLogger()?.emit({ body: 'fixture-log' })
+      getTracerProvider()?.getTracer('fixture').startSpan('fixture-span').end()
+      await flushTelemetry()
+      expect(requests.map(request => request.path).sort()).toEqual(['/v1/logs', '/v1/metrics', '/v1/traces'])
+      for (const request of requests) {
+        expect(request.format).toBe(scenario === 'http/json' ? 'application/json' : 'application/x-protobuf')
+        expect(request.header).toBe('ok=1')
+        expect(request.bytes).toBeGreaterThan(0)
+      }
+    } finally {
+      await runCleanupFunctions()
+    }
+  })
 } else {
   test('telemetry owns its readers and one set of registrations', async () => {
     const prometheus =
