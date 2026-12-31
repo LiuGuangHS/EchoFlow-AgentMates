@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import { mkdtemp, readdir, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as recoverableJsonFile from './recoverableJsonFile.js'
 import { finishScheduledTaskReceipt, readScheduledTaskReceipts } from './scheduledTaskReceipts.js'
 import { CronService } from './cronService.js'
 import { ensurePersistentStorageUpgraded, resetPersistentStorageMigrationsForTests } from './persistentStorageMigrations.js'
@@ -123,15 +124,16 @@ describe('scheduled task snapshots with a writer that ignores the lease', () => 
   test('startup migration rejects an edit made after the original read', async () => {
     await writeFile(file, legacy)
     const updated = Buffer.from(JSON.stringify({ tasks: [task], extension: 'updated' }))
-    const readFile = fs.readFile
+    const readBytes = recoverableJsonFile.readOptionalBytes
     let replaced = false
-    const read = spyOn(fs, 'readFile').mockImplementation(async (...args: Parameters<typeof readFile>) => {
-      const bytes = await readFile(...args)
-      if (args[0] === file && !replaced) {
+    const read = spyOn(recoverableJsonFile, 'readOptionalBytes').mockImplementation(async path => {
+      const bytes = await readBytes(path)
+      if (path === file && !replaced) {
+        expect(bytes).toEqual(legacy)
         replaced = true
         await originalWrite(file, updated)
       }
-      return bytes as never
+      return bytes
     })
     restores.push(() => read.mockRestore())
     const report = await ensurePersistentStorageUpgraded()

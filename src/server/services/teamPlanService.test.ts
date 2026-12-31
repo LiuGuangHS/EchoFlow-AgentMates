@@ -81,6 +81,7 @@ test.each(['replacement', 'edit', 'same request', 'other request'])('approval re
       await approveTeamPlan('review', identity(plan), change === 'same request' ? ' request ' : 'other', plan)
     }
     const winner = await readTeamPlan('review')
+    if (!winner) throw new Error(`Expected a persisted team plan after ${change}`)
     release.resolve()
     if (change === 'same request') expect(await approval).toEqual(winner)
     else await expect(approval).rejects.toMatchObject({ status: 409 })

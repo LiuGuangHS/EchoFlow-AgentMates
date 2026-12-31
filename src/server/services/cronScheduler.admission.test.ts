@@ -1851,7 +1851,8 @@ async function phoneSessionOneShot() {
 async function expectSinglePhoneDelivery(taskId: string, sessionId: string, status: 'completed' | 'failed') {
   const receipts = await readScheduledTaskReceipts()
   expect(receipts).toHaveLength(1)
-  const receipt = receipts[0]!
+  const receipt = receipts[0]
+  if (!receipt?.run) throw new Error('Expected a finished phone delivery receipt with its run')
   const { runId, occurrenceId, scheduledFor } = receipt
   expect(receipt).toMatchObject({
     taskId, admitted: true, state: 'finished', historyWritten: true,

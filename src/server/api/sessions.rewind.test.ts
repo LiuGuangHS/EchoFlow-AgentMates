@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
+import { deepStrictEqual } from 'node:assert/strict'
 import { appendFileSync, constants, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
@@ -311,7 +312,7 @@ test.each(['edited', 'removed', 'mode changed', 'unchanged'])(
       if (change === 'edited') expect(after.first).toEqual(external)
       if (change === 'removed') expect(after.first).toBeNull()
       if (change === 'mode changed') {
-        expect(after.first).toEqual(restored)
+        deepStrictEqual(after.first, restored)
         expect((await stat(fixture.first)).mode & 0o777).toBe(originalMode & ~0o222)
       }
       expect(response.status).toBe(409)

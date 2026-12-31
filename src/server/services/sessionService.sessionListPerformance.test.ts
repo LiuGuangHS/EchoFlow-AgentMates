@@ -44,7 +44,7 @@ describe('indexed session list empty-page performance', () => {
     database = openLocalIndexDatabase({ path: path.join(configDir, 'index.sqlite') })
     const index = createSessionIndex(database)
     const projector = createSessionProjector({ database, index, scope: configDir })
-    const ids = []
+    const ids: string[] = []
     for (let n = 0; n < 6; n += 1) {
       const sessionId = `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`
       ids.push(sessionId)

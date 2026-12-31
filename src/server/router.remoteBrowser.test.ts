@@ -3,7 +3,7 @@ import { handleApiRequest } from './router.js'
 import { ProviderService } from './services/providerService.js'
 import { SettingsService } from './services/settingsService.js'
 import { conversationService } from './services/conversationService.js'
-import type { SavedProvider } from './types/provider.js'
+import { SavedProviderSchema, type SavedProvider, UpdateProviderSchema } from './types/provider.js'
 import { isPublicBusinessPathAllowed } from './publicAccess.js'
 import { ApiClient } from '../../mobile/src/core/client.js'
 import { loadRuntimeDirectory, loadRuntimeModels } from '../../mobile/src/core/runtimeCatalog.js'
@@ -23,12 +23,22 @@ function request(pathname: string, method = 'GET', body?: unknown, remoteBrowser
   return handleApiRequest(req, url, { remoteBrowser })
 }
 
+function updatedProvider(input: Parameters<ProviderService['updateProvider']>[1]): SavedProvider {
+  // A null edit removes a saved setting. Keep unedited extensions for the projection tests.
+  const updated: Record<string, unknown> = structuredClone(provider)
+  for (const [field, value] of Object.entries(UpdateProviderSchema.parse(input))) {
+    if (value === null) delete updated[field]
+    else if (value !== undefined) updated[field] = value
+  }
+  return SavedProviderSchema.loose().parse(updated)
+}
+
 beforeEach(() => {
   // All persistence and runtime boundaries are substituted before any request.
   spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(structuredClone(provider))
   spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({ providers: [structuredClone(provider)], activeId: provider.id, providerOrder: [provider.id] })
   spyOn(ProviderService.prototype, 'addProvider').mockImplementation(async input => ({ ...structuredClone(provider), ...input }))
-  spyOn(ProviderService.prototype, 'updateProvider').mockImplementation(async (_id, input) => ({ ...structuredClone(provider), ...input }))
+  spyOn(ProviderService.prototype, 'updateProvider').mockImplementation(async (_id, input) => updatedProvider(input))
   spyOn(ProviderService.prototype, 'deleteProvider').mockResolvedValue(undefined)
   spyOn(ProviderService.prototype, 'activateProvider').mockResolvedValue(undefined)
   spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({ language: 'en', alwaysThinkingEnabled: true, env: { API_KEY: 'fake-never-expose' }, hooks: { dangerous: true } })
@@ -149,7 +159,7 @@ describe('remote browser API routing', () => {
     const update = spyOn(ProviderService.prototype, 'updateProvider').mockImplementation(async (_id, input, signal) => {
       abortedBeforeWrite = signal?.aborted
       controller.abort()
-      return { ...provider, ...input }
+      return updatedProvider(input)
     })
     const response = await handleApiRequest(req, url, { remoteBrowser: true })
     expect(response.status).toBe(200)
@@ -230,8 +240,12 @@ describe('remote browser API routing', () => {
       expect((await response.json()).provider.requestCompatibility).toEqual(patch ?? {})
     }
     // A desktop editor owns the complete object and retains its existing reset semantics.
-    await request(`/api/providers/${provider.id}`, 'PUT', { requestCompatibility: null }, false)
+    const cleared = await request(`/api/providers/${provider.id}`, 'PUT', { requestCompatibility: null }, false)
+    expect(cleared.status).toBe(200)
     expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, { requestCompatibility: null }, expect.any(AbortSignal))
+    const saved = (await cleared.json()).provider
+    expect(saved).not.toHaveProperty('requestCompatibility')
+    expect(saved.imageGeneration).toEqual(provider.imageGeneration)
   })
 
   test('general reads exclude secrets and valid edits including language reset keep exact requested fields', async () => {

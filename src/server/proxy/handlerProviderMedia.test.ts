@@ -200,8 +200,9 @@ describe('provider image files reach the actual proxy upstream', () => {
           expect(JSON.stringify(sent.body)).toContain('base64')
           expect(JSON.stringify(sent.body)).not.toContain(fileId)
           expect(traceCalls.filter(call => call.status === 'pending')).toHaveLength(1)
-          const completed = traceCalls.find(call => call.completedAt)!
-          const tracedBeta = new Headers(completed.request.headers).get('anthropic-beta')
+          const completed = traceCalls.find(call => call.completedAt)
+          if (!completed) throw new Error('Expected a completed trace for the recovered request')
+          const tracedBeta = new Headers(completed.request.headers ?? undefined).get('anthropic-beta')
           expect(tracedBeta).toBe(sent.headers.get('anthropic-beta'))
           if (apiFormat === 'anthropic') expect(tracedBeta).toBe(originalBeta ?? null)
           expect((completed.request.body as { upstream: unknown }).upstream).toEqual(sent.body)

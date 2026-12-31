@@ -5,6 +5,7 @@ import { appendFile, chmod, mkdir, mkdtemp, open, readdir, rm, stat, symlink, ut
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { getFsImplementation } from '../../../utils/fsOperations.js'
+import type { ClaudeCodeStats, StatsDateRange } from '../../../utils/stats.js'
 import { openLocalIndexDatabase, type LocalIndexDatabase } from './database.js'
 import { getLocalIndexDatabasePath } from './config.js'
 import type { ActivityIndex } from './activityIndex.js'
@@ -775,7 +776,7 @@ describe('local index coordinator', () => {
       index = openIndex()
       await index.start()
       await waitFor(() => index.isActivityScopeReady())
-      const results = []
+      const results: Array<{ range: StatsDateRange; files: ClaudeCodeStats; indexed: ClaudeCodeStats | null }> = []
       for (const range of ['7d', '30d', 'all'] as const) {
         const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
         // Read the index directly so an all-time cache fallback cannot mask a stale projection.
@@ -836,8 +837,11 @@ describe('local index coordinator', () => {
     try {
       await index.start()
       await waitFor(() => index.isActivityScopeReady())
-      const raw = []
-      const indexed = []
+      const usage = (range: StatsDateRange, stats: ClaudeCodeStats) => ({
+        range, models: stats.modelUsage, days: stats.dailyModelTokens, unpriced: stats.unpricedModels,
+      })
+      const raw: ReturnType<typeof usage>[] = []
+      const indexed: typeof raw = []
       for (const range of ['7d', 'all'] as const) {
         const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
         expect(files.modelUsage[model], range).toMatchObject({
@@ -848,10 +852,11 @@ describe('local index coordinator', () => {
         expect(files.dailyModelTokens, range).toEqual([
           { date: first.slice(0, 10), tokensByModel: { [model]: 11 } },
         ])
-        raw.push({ range, models: files.modelUsage, days: files.dailyModelTokens, unpriced: files.unpricedModels })
+        raw.push(usage(range, files))
         // Bypass the all-time cache fallback to exercise SQLite's family reconciliation.
         const db = await index.getActivityStats(range, now)
-        indexed.push({ range, models: db?.modelUsage, days: db?.dailyModelTokens, unpriced: db?.unpricedModels })
+        if (!db) throw new Error(`Expected indexed family activity for ${range}`)
+        indexed.push(usage(range, db))
       }
       expect(indexed).toEqual(raw)
     } finally {

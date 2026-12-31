@@ -47,6 +47,11 @@ function answerInstance(service: ConversationService, instance: string) {
   )
 }
 
+function requireApprovalInstance(id: string | undefined): string {
+  if (typeof id !== 'string' || !id) throw new Error('Expected a server-issued approval instance ID')
+  return id
+}
+
 function installWorker(service: ConversationService, id: string, send: (line: string) => number | void) {
   ;(service as any).sessions.set(id, {
     teamWorker: { parentSessionId: 'session-1', teamName: id, name: 'sam' },
@@ -78,7 +83,7 @@ test('approval instance comes from the server and survives reconnect and UUID re
   service.handleSdkPayload('session-1', JSON.stringify(frame))
   expect(admitted).toBeString()
   expect(admitted).not.toBe('sdk-value')
-  expect(requests).toEqual([admitted])
+  expect(requests).toEqual([requireApprovalInstance(admitted)])
   expect(service.getPendingPermissionRequests('session-1', true)[0]?.requestInstanceId).toBe(admitted)
   expect(service.getPendingPermissionRequests('session-1')[0]).not.toHaveProperty('requestInstanceId')
   expect(service.getPendingPermissionToolName('session-1', 'req-1', 'sdk-value')).toBeUndefined()
@@ -90,7 +95,7 @@ test.each(['prompt', 'process'])('approval instance rejects an old decision afte
   const { service, session } = createPendingService(line => sent.push(line))
   const ask = () => {
     service.handleSdkPayload('session-1', permissionPayload)
-    return service.getPendingPermissionRequests('session-1', true)[0]!.requestInstanceId!
+    return requireApprovalInstance(service.getPendingPermissionRequests('session-1', true)[0]?.requestInstanceId)
   }
   const first = ask()
   if (change === 'process') {
@@ -118,7 +123,7 @@ test('approval instance keeps worker identity on countdowns and ignores stale ac
   const frames: Array<{ agent_id: string; request_instance_id: string }> = []
   service.onOutput('session-1', frame => frames.push(frame.request))
   const settings = spyOn(SettingsService.prototype, 'getUserSettings')
-    .mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+    .mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } })
   try {
     for (const worker of ['alpha', 'beta']) {
       installWorker(service, worker, () => sent.push(worker))
@@ -129,15 +134,16 @@ test('approval instance keeps worker identity on countdowns and ignores stale ac
     }
     await Promise.resolve()
     const [alpha, beta] = service.getPendingPermissionRequests('session-1', true)
-    expect(alpha?.requestInstanceId).not.toBe(beta?.requestInstanceId)
-    service.cancelAutoQuestionAnswer('session-1', 'beta', alpha!.requestInstanceId)
+    const alphaId = requireApprovalInstance(alpha?.requestInstanceId)
+    const betaId = requireApprovalInstance(beta?.requestInstanceId)
+    expect(alphaId).not.toBe(betaId)
+    service.cancelAutoQuestionAnswer('session-1', 'beta', alphaId)
     expect(service.getPendingPermissionRequests('beta')[0]?.autoAnswerDeadline).toBeNumber()
-    service.cancelAutoQuestionAnswer('session-1', 'beta', beta!.requestInstanceId)
+    service.cancelAutoQuestionAnswer('session-1', 'beta', betaId)
     expect(service.getPendingPermissionRequests('beta')[0]?.autoAnswerDeadline).toBeNull()
     expect(frames.map(frame => frame.agent_id)).toEqual(['sam@alpha', 'sam@beta', 'sam@alpha', 'sam@beta', 'sam@beta'])
     for (const frame of frames) {
-      const row = frame.agent_id === 'sam@alpha' ? alpha : beta
-      expect(frame.request_instance_id).toBe(row?.requestInstanceId)
+      expect(frame.request_instance_id).toBe(frame.agent_id === 'sam@alpha' ? alphaId : betaId)
     }
     expect(service.respondToPermission('session-1', 'beta', false)).toBe(true)
     expect(sent).toEqual(['beta'])
@@ -366,7 +372,7 @@ test.each(['control_cancel_request', 'control_response'])('approval owner forwar
     return -1
   })
   service.handleSdkPayload('worker', permissionPayload)
-  const instance = service.getPendingPermissionRequests('session-1', true)[0]!.requestInstanceId!
+  const instance = requireApprovalInstance(service.getPendingPermissionRequests('session-1', true)[0]?.requestInstanceId)
   const observed: unknown[] = []
   service.onOutput('session-1', frame => observed.push(frame))
   service.onOutput('worker', frame => observed.push(frame))
