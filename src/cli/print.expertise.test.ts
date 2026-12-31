@@ -83,8 +83,8 @@ test('desktop SDK keeps each selection and explicit reset on its own queued turn
   expect(requests).toHaveLength(frames.length)
   for (const [i, request] of requests.entries()) {
     expect(request).not.toContain('CLIENT_INSTRUCTION')
-    expect(request.match(/\[(?:research|coding|writing)\]/g) ?? [])
-      .toEqual(selections[i]?.ids.map(value => `[${value}]`) ?? [])
+    const applied: string[] = request.match(/\[(?:research|coding|writing)\]/g) ?? []
+    expect(applied).toEqual(selections[i]?.ids.map(value => `[${value}]`) ?? [])
   }
 }, 30_000)
 

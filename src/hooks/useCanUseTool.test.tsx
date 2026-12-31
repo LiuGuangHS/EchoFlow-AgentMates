@@ -223,7 +223,9 @@ describe('speculative Bash approvals', () => {
     expect(request.queue[0].classifierCheckInProgress).toBe(nativeClassifier ? true : undefined)
     expect(request.classify).toHaveBeenCalledTimes(1)
     vi.advanceTimersByTime(200)
-    request.queue[0].onUserInteraction()
+    const prompt = request.queue[0]
+    if (!prompt?.onUserInteraction) throw new Error('Expected a local permission prompt with an interaction handler')
+    prompt.onUserInteraction()
     request.check.resolve(match)
     await setImmediate()
     expect(request.queue[0].classifierCheckInProgress).toBe(nativeClassifier ? false : undefined)

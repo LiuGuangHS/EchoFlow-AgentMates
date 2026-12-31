@@ -617,7 +617,7 @@ test('a historical split preference version blocks pending adoption but keeps a 
   // versioned preferences that the current desktop cannot consume.
   const bytes = JSON.stringify({ ...original, version: 2 })
   for (const root of [f.shared, retained, f.root]) await fs.writeFile(join(root, name), bytes)
-  const entries = []
+  const entries: [relative: string, size: number, digest: string][] = []
   for (const relative of (await fs.readdir(retained, { recursive: true })).sort()) {
     const file = join(retained, relative)
     const stat = await fs.stat(file)

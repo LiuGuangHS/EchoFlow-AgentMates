@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createToolUseContext, loadToolCaller } from '../../tests/fixtures/toolUseContext.js'
+import type { Tool } from '../Tool.js'
 import { getSessionCreatedTeams } from '../bootstrap/state.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import { formatAgentId } from '../utils/agentId.js'
@@ -61,8 +62,10 @@ describe('Task tool discovery', () => {
 
 describe('Task tool execution ordering', () => {
   it('serializes task reads against concurrent task mutations', () => {
-    expect(TaskGetTool.isConcurrencySafe({ taskId: '1' })).toBe(false)
-    expect(TaskListTool.isConcurrencySafe({})).toBe(false)
+    const get: Tool<typeof TaskGetTool.inputSchema> = TaskGetTool
+    const list: Tool<typeof TaskListTool.inputSchema> = TaskListTool
+    expect(get.isConcurrencySafe(get.inputSchema.parse({ taskId: '1' }))).toBe(false)
+    expect(list.isConcurrencySafe(list.inputSchema.parse({}))).toBe(false)
   })
 
   it('joins TeamCreate, shared TaskCreate, and TeamDelete through one lifecycle token', async () => {
@@ -87,6 +90,7 @@ describe('Task tool execution ordering', () => {
           createdAt: expect.any(Number),
         },
       })
+      if (!active.activeIdentity) throw new Error('Missing active identity for My Tool Team')
       expect(getSessionCreatedTeams().get('My Tool Team')).toEqual({
         generation: 1,
         identity: active.activeIdentity,
@@ -196,6 +200,7 @@ describe('Task tool execution ordering', () => {
           deleted: false,
           activeIdentity: { teamName: name },
         })
+        if (!lifecycle.activeIdentity) throw new Error(`Missing active identity for ${name}`)
         expect(getSessionCreatedTeams().get(name)).toEqual({
           generation: 1,
           identity: lifecycle.activeIdentity,

@@ -74,6 +74,7 @@ test('SDK session metadata preserves fields extracted from a local transcript', 
   const session: SDKSessionInfo | null = parseSessionInfoFromLite('00000000-0000-4000-8000-000000000001', {
     head, tail, mtime: 1767323046000, size: Buffer.byteLength(tail),
   })
+  if (!session) throw new Error('Missing session metadata for the fixture transcript')
   expect(session).toMatchObject({
     summary: 'Project notes',
     tag: 'notes',
@@ -84,6 +85,14 @@ test('SDK session metadata preserves fields extracted from a local transcript', 
   })
   expect(SDKSessionInfoSchema().parse(session)).toEqual(session)
   expect(SDKSessionInfoSchema().safeParse({ ...session, sessionId: undefined }).success).toBe(false)
+})
+
+test('a transcript with only a tag has no SDK session summary', () => {
+  const tag = JSON.stringify({ type: 'tag', tag: 'notes' })
+  const session = parseSessionInfoFromLite('00000000-0000-4000-8000-000000000001', {
+    head: tag, tail: tag, mtime: 1767323046000, size: Buffer.byteLength(tag),
+  })
+  expect(session).toBeNull()
 })
 
 test('SDK results preserve per-model usage and cost on success and failure', () => {

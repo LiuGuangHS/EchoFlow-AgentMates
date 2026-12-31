@@ -121,6 +121,7 @@ test('invalid cache counters cannot corrupt the measured input and output', () =
   const reply = createAssistantMessage({
     content: 'Done', usage: { ...EMPTY_USAGE, input_tokens: 8, output_tokens: 3 },
   })
+  if (!reply.message.usage) throw new Error('Expected the reported input and output usage')
   Object.assign(reply.message.usage, {
     cache_creation_input_tokens: '20', cache_read_input_tokens: Infinity,
   })

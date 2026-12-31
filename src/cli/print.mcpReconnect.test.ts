@@ -719,7 +719,7 @@ test('idle stream EOF retires its SDK transport and pending deliveries without c
     enqueueControl(input, 'peer', {
       subtype: 'enqueue_session_message', text: 'Work from peer', sender_session_id: 'source', message_id: messageId,
     })
-    const frames = []
+    const frames: Extract<StdoutMessage, { subtype: 'session_message_receipt' }>[] = []
     for await (const frame of output) {
       if (frame.type === 'control_response' && frame.response.request_id === 'peer') {
         expect(frame.response).toMatchObject({ subtype: 'success', response: { status: 'queued' } })

@@ -55,15 +55,21 @@ test('a second bind failure releases the first reservation and leaves the occupy
   const bind = (port: number) => serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
   const occupied = bind(0)
   const first = bind(0)
-  const firstPort = first.port!
   try {
-    const listen = spyOn(Bun, 'serve').mockReturnValueOnce(first).mockImplementationOnce(() => bind(occupied.port!))
+    const firstPort = first.port
+    const occupiedPort = occupied.port
+    if (!firstPort || !occupiedPort) throw new Error('Expected two bound TCP ports')
+    const listen = spyOn(Bun, 'serve').mockReturnValueOnce(first).mockImplementationOnce(options => {
+      if (options.port !== 0) throw new Error('Expected a dynamic TCP port reservation')
+      options.port = occupiedPort
+      return serve(options)
+    })
     try {
       await expect(getDesktopSmokePorts()).rejects.toMatchObject({ code: 'EADDRINUSE' })
     } finally {
       listen.mockRestore()
     }
-    const rebindOccupied = async () => bind(occupied.port!).stop(true)
+    const rebindOccupied = async () => bind(occupiedPort).stop(true)
     await expect(rebindOccupied()).rejects.toMatchObject({ code: 'EADDRINUSE' })
     await bind(firstPort).stop(true)
   } finally {

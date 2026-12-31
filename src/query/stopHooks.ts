@@ -22,6 +22,7 @@ import type {
   StreamEvent,
   TombstoneMessage,
   ToolUseSummaryMessage,
+  UserMessage,
 } from '../types/message.js'
 import { getAgentContext } from '../utils/agentContext.js'
 import { createAttachmentMessage } from '../utils/attachments.js'
@@ -228,7 +229,7 @@ export async function* handleStopHooks(
   }
 
   try {
-    const blockingErrors = []
+    const blockingErrors: UserMessage[] = []
     const appState = toolUseContext.getAppState()
     const permissionMode = appState.toolPermissionContext.mode
 

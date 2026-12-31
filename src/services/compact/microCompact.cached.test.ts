@@ -98,6 +98,7 @@ if (!mode) {
       { type: 'tool_use', id: 'task', name: 'Task', input: {} },
       { type: 'tool_use', id: 'recent', name: 'Grep', input: { pattern: 'abc' } },
     ] })
+    if (!assistant.message.usage) throw new Error('Expected usage on the tool call fixture')
     Object.assign(assistant.message.usage, { cache_deleted_input_tokens: 120 })
     const user = createUserMessage({ content: [
       { type: 'tool_result', tool_use_id: 'old', content: 'file contents' },
@@ -134,7 +135,8 @@ if (!mode) {
     const block = mc.consumePendingCacheEdits()
     expect(block).toEqual({ type: 'cache_edits', edits: [{ type: 'delete', cache_reference: 'old' }] })
     expect(mc.consumePendingCacheEdits()).toBeNull()
-    mc.pinCacheEdits(1, block!)
+    if (!block) throw new Error('Missing cache edit block for the deleted tool')
+    mc.pinCacheEdits(1, block)
     expect(mc.getPinnedCacheEdits()).toEqual([{ userMessageIndex: 1, block }])
 
     const latest = createAssistantMessage({ content: [
@@ -168,14 +170,20 @@ if (!mode) {
       const result = createUserMessage({ content: [
         { type: 'tool_result', tool_use_id: 'read-1', content: 'file' },
       ] })
-      const baselines = []
+      const baselines: number[] = []
       for (const count of [10, 0, undefined, '22', -1, Infinity, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
         const latest = createAssistantMessage({ content: 'Read complete' })
-        if (count === undefined) delete latest.message.usage
-        else Object.assign(latest.message.usage, { cache_deleted_input_tokens: count })
+        if (count === undefined) {
+          delete latest.message.usage
+        } else {
+          if (!latest.message.usage) throw new Error('Expected usage on the assistant fixture')
+          Object.assign(latest.message.usage, { cache_deleted_input_tokens: count })
+        }
         deletions.mockReturnValueOnce(['read-1'])
         const edit = await mc.microcompactMessages([call, result, latest], ctx, 'repl_main_thread')
-        baselines.push(edit.compactionInfo?.pendingCacheEdits?.baselineCacheDeletedTokens)
+        const pending = edit.compactionInfo?.pendingCacheEdits
+        if (!pending) throw new Error('Missing pending cache edits for read-1')
+        baselines.push(pending.baselineCacheDeletedTokens)
         mc.resetMicrocompactState()
       }
       expect(baselines).toEqual([10, 0, 0, 0, 0, 0, 0, 0])
