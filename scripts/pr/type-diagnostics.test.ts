@@ -1251,7 +1251,7 @@ test('three-way mixed repeated errors count the minimum surviving errors and fla
   expect(dropped.output).toContain('caller.ts')
 })
 
-test('three-way baselines require the same clean revision, inputs, options, runtime and distinct installations', () => {
+test('three-way baselines require a clean revision and distinct installations', () => {
   const { checker, oldDir, previous, baseline, recordBoth, recordPrevious, compare } = threeWayFixture()
   expect(runChecker(oldDir, [checker, '--write-previous-install', previous], 'HEAD^'))
     .toMatchObject({ code: 1, output: expect.stringContaining('PR_BASE_REF') })
@@ -1266,10 +1266,15 @@ test('three-way baselines require the same clean revision, inputs, options, runt
     .toMatchObject({ code: 1, output: expect.stringContaining('--write-baseline') })
   expect(runChecker(candidate, [checker, '--baseline', baseline, '--previous-install', baseline]))
     .toMatchObject({ code: 1, output: expect.stringContaining('--write-previous-install') })
-  const data = JSON.parse(original)
   const current = JSON.parse(readFileSync(baseline, 'utf8'))
   writeFileSync(previous, JSON.stringify({ ...current, installation: 'previous' }))
   expect(compare()).toMatchObject({ code: 1, output: expect.stringContaining('distinct historical') })
+})
+
+test('three-way baselines bind the source, checker, runtime, compiler and installation inputs', () => {
+  const { oldDir, previous, recordBoth, compare } = threeWayFixture()
+  recordBoth()
+  const data = JSON.parse(readFileSync(previous, 'utf8'))
   for (const [field, invalid, message] of [
     ['sourceCommit', git(oldDir, 'rev-parse', 'HEAD^'), 'source commit'],
     ['checker', '0'.repeat(64), 'comparison script'],
@@ -1279,6 +1284,17 @@ test('three-way baselines require the same clean revision, inputs, options, runt
     ['compilerOptions', {}, 'compiler options mismatch'],
     ['installInputs', {}, 'candidate install inputs'],
     ['sourceInstallInputs', {}, 'manifests'],
+  ] as const) {
+    writeFileSync(previous, JSON.stringify({ ...data, [field]: invalid }))
+    expect(compare()).toMatchObject({ code: 1, output: expect.stringContaining(message) })
+  }
+})
+
+test('three-way baselines validate source scope, dependencies and diagnostic fingerprints', () => {
+  const { previous, recordBoth, compare } = threeWayFixture()
+  recordBoth()
+  const data = JSON.parse(readFileSync(previous, 'utf8'))
+  for (const [field, invalid, message] of [
     ['inputs', ['api.ts'], 'baseline sources'],
     ['sources', ['api.ts'], 'baseline sources'],
     ['scope', { ...data.scope, include: [] }, 'baseline sources'],
