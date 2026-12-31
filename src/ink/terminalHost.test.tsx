@@ -15,6 +15,7 @@ import { useTerminalSize } from '../hooks/useTerminalSize.js'
 import { getYogaCounters } from '../native-ts/yoga-layout/index.js'
 import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
+import * as debug from '../utils/debug.js'
 import { withTimeout } from '../utils/sleep.js'
 import { renderToString } from '../utils/staticRender.js'
 import {
@@ -112,6 +113,48 @@ testInjectedTTY('injected TTY shutdown stays on the supplied streams', async (st
   expect(stdin.readableLength).toBe(0)
   expect(stdout.listenerCount('resize')).toBe(0)
   await stdout.expectShutdown()
+})
+
+testInjectedTTY('stderr preserves nested write callbacks and restores the original stream on exit', async (stdin, stdout) => {
+  const stderr = process.stderr
+  const original = stderr.write
+  const callbacks: (Error | null | undefined)[] = []
+  const written: string[] = []
+  const error = new Error('fixture output closed')
+  const receive = (value?: Error | null) => { callbacks.push(value) }
+  let draining = true
+  using log = spyOn(debug, 'logForDebugging').mockImplementation(message => {
+    if (message !== '[stderr] outer') return
+    draining = stderr.write('first', 'utf8', receive)
+    stderr.write(Buffer.from('second'), receive)
+  })
+  function nested(
+    chunk: string | Uint8Array,
+    encodingOrCallback?: BufferEncoding | typeof receive,
+    callback?: typeof receive,
+  ): boolean {
+    const done = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback
+    written.push(chunk.toString())
+    done?.(written.length === 1 ? null : error)
+    return false
+  }
+  try {
+    stderr.write = nested
+    const app = renderSync(<ink-text>ready</ink-text>, { stdin, stdout, stderr: stdout, patchConsole: true })
+    try {
+      expect(stderr.write('outer', receive)).toBe(true)
+    } finally {
+      app.unmount()
+      await app.waitUntilExit()
+    }
+    expect(stderr.write).toBe(nested)
+    expect(written).toEqual(['first', 'second'])
+    expect(draining).toBe(false)
+    expect(callbacks).toEqual([null, error, undefined])
+    expect(log).toHaveBeenCalledWith('[stderr] outer', { level: 'warn' })
+  } finally {
+    stderr.write = original
+  }
 })
 
 testInjectedTTY('an injected TTY also isolates an exit during render', async (stdin, stdout) => {
