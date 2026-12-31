@@ -226,10 +226,11 @@ describe('OAuth requests on the wire', () => {
     test(`single-stack browser login over ${host} keeps localhost for the token exchange`, async () => {
       // Only the missing address family is simulated. The working listener and token API are real.
       const missing = host === '::1' ? '127.0.0.1' : '::1'
-      const servers: Server[] = []
+      const bindings: { server: Server; host: string }[] = []
       const listen = Server.prototype.listen
       using binding = spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...args: unknown[]) {
-        servers.push(this)
+        if (typeof args[1] !== 'string') throw new Error('Expected an explicit loopback address')
+        bindings.push({ server: this, host: args[1] })
         if (args[1] !== missing) return Reflect.apply(listen, this, args)
         const code = missing === '::1' ? 'EAFNOSUPPORT' : 'EADDRNOTAVAIL'
         queueMicrotask(() => this.emit('error', Object.assign(new Error(code), { code })))
@@ -255,8 +256,8 @@ describe('OAuth requests on the wire', () => {
         const exchanges = recorded.slice(before).filter(req => req.path === '/v1/oauth/token')
         expect(exchanges).toHaveLength(1)
         expect(JSON.parse(exchanges[0].body)).toMatchObject({ code: 'single-stack', redirect_uri: redirect })
-        expect(binding.mock.calls.map(args => args[1]).sort()).toEqual(['127.0.0.1', '::1'])
-        for (const server of servers) {
+        expect(bindings.map(entry => entry.host).sort()).toEqual(['127.0.0.1', '::1'])
+        for (const { server } of bindings) {
           expect(server.listening).toBe(false)
           expect(server.listenerCount('request')).toBe(0)
           expect(server.listenerCount('error')).toBe(0)
