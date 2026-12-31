@@ -1,10 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { offlineFetch } from '../../../src/server/__tests__/helpers/offlineFetch'
 import { LEGACY_ENV_PREFIXES, LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 import { PRODUCT_IDENTITY } from '../../../src/utils/productIdentity.generated'
-import { checkReady, hasLiveGroup, installDmg } from './upgrade'
+import { checkReady, hasLiveGroup, installDmg, verifyLaunch } from './upgrade'
 import { sha256File, upgradePackages } from './previous'
 import { freezeUpgradeRelease, selectUpgradePackages, verifySmokeReports } from '../../../desktop/scripts/verify-desktop-upgrade'
 
@@ -320,6 +321,48 @@ test('requires a visible window, healthy sidecar and HTML from the recorded port
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test.each(['reconciled', 'still missing', 'other failure', 'unrelated row', 'duplicate'] as const)(
+  'checks both upgraded sessions after a degraded index snapshot: %s', async variant => {
+    const fixture = (sessionId: string) => ({
+      sessionId, messageId: sessionId + '-message', content: sessionId + '-content', relative: sessionId + '.jsonl', data: '',
+    })
+    const shared = fixture('shared')
+    const profile = fixture('profile')
+    const opened: string[] = []
+    let polls = 0
+    let now = 0
+    using clock = spyOn(Date, 'now').mockImplementation(() => now)
+    using request = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async input => {
+      const url = new URL(String(input))
+      const path = url.pathname + url.search
+      if (path === '/api/status') return Response.json({ status: 'ok', version: '0.9.1' })
+      if (path === '/api/status/diagnostics') return Response.json({ platform: process.platform, arch: process.arch, configDir: tmpdir() })
+      if (path === '/api/sessions') {
+        polls++
+        if (variant === 'still missing' && polls === 2) now += 10_000
+        const index = { state: 'degraded', indexed: 3, lastErrorCode: variant === 'other failure' ? 'SQLITE_CORRUPT' : 'LOCAL_INDEX_SOURCE_CHANGED' }
+        const sessions = [{ id: variant === 'unrelated row' ? 'foreign' : profile.sessionId }]
+        if (polls > 1 && variant !== 'still missing') sessions.push({ id: shared.sessionId })
+        if (variant === 'duplicate') sessions.push({ id: profile.sessionId })
+        return Response.json({ sessions, index })
+      }
+      const session = [shared, profile].find(item => path === '/api/sessions/' + item.sessionId + '/messages?mode=full')
+      if (!session) throw new Error('Unexpected request ' + path)
+      opened.push(session.sessionId)
+      return Response.json({ messages: [{ type: 'user', id: session.messageId, content: session.content }], page: { historyComplete: true } })
+    }))
+    const result = verifyLaunch(32222, '0.9.1', '0.9.1', new AbortController().signal, tmpdir(), { shared, profile })
+    if (variant === 'reconciled') {
+      expect((await result).history.messageId).toBe(shared.messageId)
+      expect(opened).toEqual(['shared', 'profile'])
+    } else {
+      await expect(result).rejects.toThrow(variant === 'duplicate' ? 'duplicate session' : 'session list missing original session')
+      expect(opened).toEqual([])
+    }
+    expect(polls).toBe(variant === 'reconciled' || variant === 'still missing' ? 2 : 1)
+  },
+)
 
 function upgradeCli(dir: string) {
   const temp = join(dir, 'tmp')

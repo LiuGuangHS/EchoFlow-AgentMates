@@ -132,7 +132,7 @@ function legacyIndexReady(root: string, session: SessionFixture) {
   return true
 }
 
-async function verifyLaunch(
+export async function verifyLaunch(
   port: number, stage: string, version: string, signal: AbortSignal, root: string, { profile, shared }: UpgradeSessions,
 ) {
   const status = JSON.parse(await request(port, '/api/status'))
@@ -160,15 +160,20 @@ async function verifyLaunch(
     const remaining = Math.max(1, deadline - Date.now())
     const timeout = AbortSignal.timeout(Math.min(legacy ? 10_000 : 2000, remaining))
     const list = JSON.parse(await request(port, '/api/sessions', AbortSignal.any([signal, timeout])))
-    const listed = expected.every(session => {
+    let listed = 0
+    for (const session of expected) {
       const matches = list.sessions.filter((item: { id: string }) => item.id === session.sessionId)
       assert(matches.length <= 1, `${stage} duplicate session ${session.sessionId}`)
-      return matches.length === 1
-    })
+      listed += matches.length
+    }
     const indexed = !legacy || (Number.isSafeInteger(list.index?.indexed) && list.index.indexed > 0 && legacyIndexReady(root, original))
-    if (listed && indexed) break
+    if (listed === expected.length && indexed) break
+    // The API samples index status after listing. Reconciliation of the retained
+    // 0.7.7 source can finish while the list still contains just one fixture.
+    const partialImport = checkBoth && listed === 1 && list.sessions.length === 1 &&
+      list.index?.state === 'degraded' && list.index.lastErrorCode === 'LOCAL_INDEX_SOURCE_CHANGED'
     // An imported index can still report ready while reconciling its old paths.
-    const reconciling = list.index?.state === 'building' || (checkBoth && list.index?.state === 'ready')
+    const reconciling = list.index?.state === 'building' || (checkBoth && list.index?.state === 'ready') || partialImport
     assert(Date.now() < deadline && (!indexed || reconciling),
       indexed ? `${stage} session list missing original session` : `${stage} original session or search index not ready`)
     await Bun.sleep(250)
