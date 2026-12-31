@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { resolveHostTriple } from '../electron/services/sidecarManager'
+import * as sidecarManager from '../electron/services/sidecarManager'
 import { resolvePreparationTarget } from './sidecar-target'
 import {
   extractArchive,
@@ -95,13 +95,30 @@ function linuxExecutable(arch: 'x64' | 'arm64') {
   return header
 }
 
+function nativeExecutable(target: string) {
+  const arm = target.startsWith('aarch64-')
+  if (target.includes('-linux-')) return linuxExecutable(arm ? 'arm64' : 'x64')
+  if (target.endsWith('-darwin')) {
+    const header = Buffer.alloc(32)
+    header.writeUInt32LE(0xfeedfacf)
+    header.writeUInt32LE(arm ? 0x0100000c : 0x01000007, 4)
+    header.writeUInt32LE(2, 12)
+    return header
+  }
+  const header = Buffer.alloc(512)
+  header.write('MZ')
+  header.writeUInt32LE(0x80, 0x3c)
+  header.write('PE', 0x80)
+  header.writeUInt16LE(arm ? 0xaa64 : 0x8664, 0x80 + 4)
+  header.writeUInt16LE(0x20b, 0x80 + 24)
+  return header
+}
+
 describe('ripgrep preparation and offline staging', () => {
-  const host = resolveHostTriple()
+  const host = sidecarManager.resolveHostTriple()
   const foreign = host === supportedTargets[0] ? supportedTargets[1]! : supportedTargets[0]!
 
-  async function cached(targetTriple: string, contents = targetTriple.includes('-linux-')
-    ? linuxExecutable(targetTriple.startsWith('aarch64-') ? 'arm64' : 'x64')
-    : Buffer.from('verified executable fixture')) {
+  async function cached(targetTriple: string, contents = nativeExecutable(targetTriple)) {
     vi.stubEnv('ECHOFLOW_RIPGREP_ARCHIVE', undefined)
     const download = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
     const desktopRoot = await mkdtemp(path.join(tmpdir(), 'agentmates-offline-rg-'))
@@ -163,10 +180,76 @@ describe('ripgrep preparation and offline staging', () => {
   })
 
   test.each(['x64', 'arm64'] as const)('rejects a mismatched %s Linux ELF even with a matching digest', async arch => {
-    const target = resolveHostTriple('linux', arch)
+    const target = sidecarManager.resolveHostTriple('linux', arch)
     const { dir, options } = await cached(target, linuxExecutable(arch === 'x64' ? 'arm64' : 'x64'))
     await expect(stageOfflineRipgrep(dir, target, null)).rejects.toThrow('prepare:ripgrep')
     await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+  })
+
+  const foreignCpus = [
+    ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+    ['x86_64-apple-darwin', 'aarch64-apple-darwin'],
+    ['aarch64-pc-windows-msvc', 'x86_64-pc-windows-msvc'],
+    ['x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc'],
+  ] as const
+
+  test.each(foreignCpus)('rejects a foreign CPU in the %s cache despite a matching digest', async (target, wrong) => {
+    const { dir, options } = await cached(target, nativeExecutable(wrong))
+    await expect(stageOfflineRipgrep(dir, target, null)).rejects.toThrow('prepare:ripgrep')
+    await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+  })
+
+  test.each(foreignCpus)('checks a %s PATH tool before invoking it or replacing a stale cache', async (target, wrong) => {
+    vi.spyOn(sidecarManager, 'resolveHostTriple').mockReturnValue(target)
+    const { dir, binary, manifest, contents } = await cached(wrong)
+    const previous = await readFile(manifest)
+    const system = path.join(dir, 'system-' + getBundledRipgrepName(target))
+    await writeFile(system, contents, { mode: 0o755 })
+    vi.mocked(execFileSync).mockReturnValue('ripgrep 15.0.0\n')
+    await expect(stageOfflineRipgrep(dir, target, system)).rejects.toThrow('Failed to validate system ripgrep')
+    expect(execFileSync).not.toHaveBeenCalled()
+    expect(await readFile(binary)).toEqual(contents)
+    expect(await readFile(manifest)).toEqual(previous)
+    await writeFile(system, nativeExecutable(target))
+    await stageOfflineRipgrep(dir, target, system)
+    expect(execFileSync).toHaveBeenCalledOnce()
+    expect(await readFile(binary)).toEqual(nativeExecutable(target))
+    await stageOfflineRipgrep(dir, target, null)
+  })
+
+  test.each(['aarch64-pc-windows-msvc', 'aarch64-apple-darwin'])(
+    'rejects a truncated executable and an incompatible format for %s', async target => {
+      for (const bytes of [nativeExecutable(target).subarray(0, 7), linuxExecutable('arm64')]) {
+        const { dir } = await cached(target, bytes)
+        await expect(stageOfflineRipgrep(dir, target, null)).rejects.toThrow('prepare:ripgrep')
+      }
+    },
+  )
+
+  test('requires PE32+ even with a matching Windows machine type', async () => {
+    const target = 'x86_64-pc-windows-msvc'
+    const pe = nativeExecutable(target)
+    pe.writeUInt16LE(0x10b, 0x80 + 24)
+    const { dir } = await cached(target, pe)
+    await expect(stageOfflineRipgrep(dir, target, null)).rejects.toThrow('prepare:ripgrep')
+  })
+
+  test.each([false, true])('accepts universal Mach-O only with the requested slice (fat64: %s)', async fat64 => {
+    const target = 'aarch64-apple-darwin'
+    const stride = fat64 ? 32 : 20
+    const header = Buffer.alloc(8 + 2 * stride)
+    header.writeUInt32BE(fat64 ? 0xcafebabf : 0xcafebabe)
+    header.writeUInt32BE(2, 4)
+    header.writeUInt32BE(0x01000007, 8)
+    header.writeUInt32BE(0x0100000c, 8 + stride)
+    const valid = await cached(target, header)
+    await stageOfflineRipgrep(valid.dir, target, null)
+    header.writeUInt32BE(1, 4)
+    const foreignOnly = await cached(target, header)
+    await expect(stageOfflineRipgrep(foreignOnly.dir, target, null)).rejects.toThrow('prepare:ripgrep')
+    header.writeUInt32BE(3, 4)
+    const truncated = await cached(target, header)
+    await expect(stageOfflineRipgrep(truncated.dir, target, null)).rejects.toThrow('prepare:ripgrep')
   })
 
   test('reuses a complete pinned cross-target cache and refuses mismatched bytes', async () => {

@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveHostTriple } from '../electron/services/sidecarManager'
-import { matchesLinuxExecutable } from './native-architecture'
+import { matchesLinuxExecutable, matchesMacExecutable, windowsPeHeader } from './native-architecture'
 import { resolvePreparationTarget } from './sidecar-target'
 
 export const RIPGREP_VERSION = '15.1.0'
@@ -229,14 +229,24 @@ async function fileDigest(file: string): Promise<string> {
   return createHash('sha256').update(await readFile(file)).digest('hex')
 }
 
-async function assertLinuxRipgrep(file: string, targetTriple: string) {
-  if (!targetTriple.includes('-linux-')) return
+async function assertRipgrepArchitecture(file: string, targetTriple: string) {
   const arch = targetTriple.startsWith('aarch64-') ? 'arm64' : 'x64'
   const handle = await open(file, 'r')
   try {
-    const header = Buffer.alloc(64)
-    const { bytesRead } = await handle.read(header)
-    if (!matchesLinuxExecutable(header.subarray(0, bytesRead), arch)) {
+    // Match the package inspector's header window, including the PE offset and fat Mach-O table.
+    const buffer = Buffer.alloc(4096)
+    const { bytesRead } = await handle.read(buffer)
+    const header = buffer.subarray(0, bytesRead)
+    if (targetTriple.endsWith('-windows-msvc')) {
+      const pe = windowsPeHeader(header)
+      if (pe.getUint16(24, true) !== 0x20b || pe.getUint16(4, true) !== (arch === 'arm64' ? 0xaa64 : 0x8664)) {
+        throw new Error(`Expected a PE32+ ${arch} ripgrep executable: ${file}`)
+      }
+    } else if (targetTriple.endsWith('-apple-darwin')) {
+      if (!matchesMacExecutable(header, arch)) {
+        throw new Error(`Expected a Mach-O ${arch} ripgrep executable: ${file}`)
+      }
+    } else if (!matchesLinuxExecutable(header, arch)) {
       throw new Error(`Expected an ELF64 ${arch} ripgrep executable: ${file}`)
     }
   } finally {
@@ -257,7 +267,7 @@ async function stageRipgrepBinary(
     const binary = path.join(staging, name)
     const manifest = path.join(staging, 'ripgrep-manifest.json')
     await copyFile(source, binary)
-    await assertLinuxRipgrep(binary, targetTriple)
+    await assertRipgrepArchitecture(binary, targetTriple)
     await chmod(binary, 0o755)
     const record = { ...metadata, targetTriple, binarySha256: await fileDigest(binary) }
     await writeFile(manifest, `${JSON.stringify(record, null, 2)}\n`)
@@ -286,7 +296,7 @@ async function hasPreparedRipgrep(binary: string, target: string, mode: 'release
     const info = await lstat(binary)
     if (!info.isFile() || !info.size) return false
     await access(binary, constants.X_OK)
-    await assertLinuxRipgrep(binary, target)
+    await assertRipgrepArchitecture(binary, target)
     return manifest.binarySha256 === await fileDigest(binary)
   } catch {
     return false
@@ -308,7 +318,7 @@ export async function stageOfflineRipgrep(
   }
   let version: string | undefined
   try {
-    await assertLinuxRipgrep(systemRipgrep, targetTriple)
+    await assertRipgrepArchitecture(systemRipgrep, targetTriple)
     const output = execFileSync(systemRipgrep, ['--version'], {
       encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
     })
