@@ -612,6 +612,195 @@ test.each(['@phone', 'desk'])('%s 从列表进入详情，启停、改时间、�
   `)
 })
 
+test.each(['skipped', 'uncertain', 'diverged', 'reviewed', 'legacy'])('配对 Git 审查 %s 在列表、详情和结果页使用同一次运行', outcome => {
+  phoneScreen("route.host = 'desk'\n" + setup + `
+    const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
+    const { RunRow } = require('./src/ui/schedules/RunRow')
+    const { RunResultSheet } = require('./src/ui/schedules/RunResultSheet')
+    const { ConfirmSheet } = require('./src/ui/activity/ConfirmSheet')
+    const outcome = '${outcome}'
+    const legacy = outcome === 'legacy'
+    const blocked = outcome === 'uncertain' || outcome === 'diverged'
+    const linked = outcome === 'uncertain' || outcome === 'reviewed'
+    const label = {
+      skipped: '无新提交，已跳过', uncertain: '审查结果未确认', diverged: '审查基线已偏离分支',
+      reviewed: '已审查', legacy: '完成',
+    }[outcome]
+    tasks.push({
+      id: taskId, name: '检查', prompt: '检查', enabled: true, revision: 2, cron: '0 9 * * *',
+      scheduleState: blocked ? 'paused' : 'active', execution: { kind: 'new-session' },
+      ...(!legacy && { review: outcome === 'reviewed' ? null : { branch: 'current' } }),
+      ...(blocked && { reviewState: { blocked: { reason: outcome, runId } } }),
+    })
+    const summary = {
+      id: runId, taskId, startedAt: '2026-10-23T01:00:00Z',
+      status: outcome === 'uncertain' ? 'timeout' : outcome === 'diverged' ? 'failed' : 'completed',
+      hasOutput: outcome === 'reviewed', hasError: blocked,
+      ...(!legacy && { review: { outcome } }), ...(linked && { sessionId }),
+    }
+    runs.push(summary)
+    const path = base + '/runs/' + runId
+    const range = {
+      branch: 'release/test', base: 'a'.repeat(40), head: (outcome === 'skipped' ? 'a' : 'b').repeat(40),
+      count: outcome === 'skipped' ? 0 : 3,
+    }
+    responses[path] = { run: {
+      ...summary, taskName: '检查', prompt: '运行记录内部提示', ...(blocked && { error: '诊断信息' }),
+      ...(outcome === 'reviewed' && { output: '审查报告' }),
+      ...(!legacy && { review: { outcome, ...(outcome !== 'diverged' && { range }) } }),
+    } }
+    route.id = taskId
+    const detail = screen(Detail().type)
+    const view = () => detail.render(Detail().props)
+    try {
+      list()
+      view()
+      await tick()
+      const row = ScheduleRow(find(list(), ScheduleRow).props)
+      const recent = RunRow(find(view(), RunRow).props)
+      assert.ok(JSON.stringify(row).includes(label), '列表缺少 ' + label)
+      assert.ok(recent.props.accessibilityLabel.includes(label), '运行记录缺少 ' + label)
+      const run = find(view(), 'Button', '现在跑一次').props
+      assert.equal(run.disabled, blocked)
+      if (blocked) {
+        assert.match(find(view(), 'Callout').props.children, /暂停.*电脑.*重置/)
+        assert.equal(find(row, 'Switch'), undefined)
+        assert.equal(find(view(), 'Switch'), undefined)
+        run.onPress()
+        assert.equal(find(view(), ConfirmSheet).props.visible, false)
+      }
+      assert.ok(!reads.includes(path))
+      recent.props.onPress()
+      await tick()
+      assert.equal(reads.filter(url => url === path).length, 1)
+      const sheet = RunResultSheet(find(view(), RunResultSheet).props)
+      const rendered = JSON.stringify(sheet)
+      assert.equal(sheet.props.visible, true)
+      assert.doesNotMatch(rendered, /运行记录内部提示|current/)
+      if (blocked) assert.equal(find(sheet, 'InlineError').props.text, '诊断信息')
+      if (outcome === 'reviewed') assert.equal(find(sheet, 'Mono').props.children, '审查报告')
+      if (legacy) assert.match(rendered, /暂无输出记录/)
+      else {
+        assert.ok(rendered.includes(label), '结果页缺少 ' + label)
+        assert.doesNotMatch(rendered, /暂无输出记录/)
+        if (outcome === 'diverged') assert.doesNotMatch(rendered, /个提交/)
+        else {
+          assert.ok(rendered.includes('release/test'))
+          assert.ok(rendered.includes(range.count + ' 个提交'))
+          if (linked) assert.ok(rendered.includes('aaaaaaaaaaaa..bbbbbbbbbbbb'))
+        }
+      }
+      const session = find(sheet, 'Button', '打开关联会话')
+      if (linked) {
+        session.props.onPress()
+        assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { id: sessionId, host: host.id } })
+        recent.props.onPress()
+        await tick()
+        const previous = RunResultSheet(find(view(), RunResultSheet).props)
+        client = connect()
+        view()
+        await tick()
+        assert.equal(find(view(), RunResultSheet).props.run, null)
+        find(previous, 'Button', '打开关联会话').props.onPress()
+        assert.deepEqual(navigation, [])
+      } else assert.equal(session, undefined)
+      assert.deepEqual(writes, [])
+    } finally { detail.dispose(); page.dispose() }
+  `)
+})
+
+test('配对 Git 审查阻塞会撤销同修订的旧确认和开关，按阻塞记录核对，电脑重置后恢复', () => {
+  manualRun('desk', `
+    const { ScheduleRow } = require('./src/ui/schedules/ScheduleRow')
+    const { RunResultSheet } = require('./src/ui/schedules/RunResultSheet')
+    const oldConfirm = submit().onPress
+    const oldToggle = find(view(), 'Switch').props.onValueChange
+    const range = { branch: 'main', head: 'c'.repeat(40), count: 1 }
+    tasks[0].review = { branch: 'main' }
+    tasks[0].reviewState = { pending: { occurrenceId: 'pending', runId, range } }
+    await refresh()
+    assert.equal(run().disabled, true)
+    assert.match(find(view(), 'Callout').props.children, /等待审查回执.*main.*cccccccccccc/)
+    assert.equal(sheet().visible, false)
+    oldConfirm()
+    assert.deepEqual(writes, [])
+
+    const detailPoll = poll
+    const row = () => ScheduleRow(find(list(), ScheduleRow).props)
+    list()
+    await tick()
+    const oldListToggle = find(row(), 'Switch').props.onValueChange
+    tasks[0].reviewState = { blocked: { reason: 'uncertain', runId } }
+    tasks[0].scheduleState = 'paused'
+    runs.push({ id: '222222222222', taskId, status: 'completed', startedAt: '2026-10-24T01:00:00Z' })
+    find(list(), 'ScrollView').props.refreshControl.props.onRefresh()
+    detailPoll()
+    await tick()
+    assert.match(find(row(), 'Pressable').props.accessibilityLabel, /未确认/)
+    assert.equal(run().disabled, true)
+    oldListToggle(true)
+    oldToggle(true)
+    assert.deepEqual(writes, [])
+    const path = base + '/runs/' + runId
+    const record = { id: runId, taskId, startedAt: '2026-10-23T01:00:00Z', status: 'failed', review: { outcome: 'uncertain', range } }
+    responses[path] = { run: { ...record, taskId: 'deadbeef', sessionId } }
+    const check = () => find(view(), 'TextButton', '核对运行记录').props.onPress()
+    check()
+    await tick()
+    assert.equal(reads.filter(url => url === path).length, 1)
+    assert.equal(find(view(), RunResultSheet).props.run, null)
+    assert.deepEqual(navigation, [])
+    responses[path] = { run: { ...record, id: '222222222222', sessionId } }
+    check()
+    await tick()
+    assert.match(find(view(), 'InlineError').props.text, /不匹配/)
+    assert.equal(find(view(), RunResultSheet).props.run, null)
+    responses[path] = { run: record }
+    check()
+    await tick()
+    const result = find(view(), RunResultSheet).props
+    assert.equal(result.run.id, runId)
+    assert.match(JSON.stringify(RunResultSheet(result)), /cccccccccccc/)
+    result.onClose()
+    tasks[0].reviewState = {}
+    tasks[0].scheduleState = 'active'
+    runs[0] = record
+    detailPoll()
+    await tick()
+    assert.equal(run().disabled, false)
+    assert.equal(find(view(), 'TextButton', '核对运行记录'), undefined)
+    assert.deepEqual(writes, [])
+  `)
+})
+
+test('配对 Git 审查两次读取间出现阻塞时立即核对任务，历史分叉不阻止重置后运行', () => {
+  manualRun('desk', `
+    const stale = submit().onPress
+    tasks[0].review = { branch: 'main' }
+    const path = taskPath + '/runs?limit=20&summaryOnly=true'
+    runs.push({ id: runId, taskId, startedAt: '2026-10-23T01:00:00Z', status: 'failed', review: { outcome: 'diverged' } })
+    responses[path] = () => {
+      tasks[0].reviewState = { blocked: { reason: 'diverged', runId } }
+      tasks[0].scheduleState = 'paused'
+      return Response.json({ runs })
+    }
+    await refresh()
+    assert.equal(run().disabled, true)
+    assert.match(find(view(), 'Callout').props.children, /第一父链/)
+    stale()
+    assert.deepEqual(writes, [])
+    responses[path] = { runs }
+    tasks[0].reviewState = {}
+    tasks[0].scheduleState = 'active'
+    tasks[0].revision++
+    await refresh()
+    assert.equal(run().disabled, false)
+    const before = reads.length
+    await refresh()
+    assert.deepEqual(reads.slice(before), [base, path])
+  `)
+})
+
 test('配对设备定时任务的运行记录打开工作区原会话', () => {
   phoneScreen("route.host = 'desk'\n" + setup + `
     const { RunRow } = require('./src/ui/schedules/RunRow')

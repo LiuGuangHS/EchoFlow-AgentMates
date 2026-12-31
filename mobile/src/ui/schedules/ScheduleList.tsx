@@ -4,8 +4,7 @@ import { RefreshControl, ScrollView, View } from 'react-native'
 import { router } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
 import { phoneId } from '../../core/localRuntime'
-import type { ScheduledTask } from '../../core/operations'
-import { latestByTask, taskIsActive, type RunSummary } from '../../core/schedulesView'
+import { latestByTask, taskIsActive, type RunSummary, type ScheduledTask } from '../../core/schedulesView'
 import { useFocusedResource } from '../../core/useFocusedResource'
 import {
   Button,
@@ -59,7 +58,7 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
   const runs = useMemo(() => latestByTask(resource.value?.runs ?? []), [resource.value])
   const server = useMemo(
     () => new Map((tasks ?? [])
-      .filter((task) => task.scheduleState !== 'completed')
+      .filter((task) => task.scheduleState !== 'completed' && !task.reviewState?.blocked)
       .map((task) => [task.id, taskIsActive(task)])),
     [tasks]
   )

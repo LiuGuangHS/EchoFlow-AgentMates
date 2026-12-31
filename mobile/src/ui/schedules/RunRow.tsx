@@ -22,10 +22,11 @@ export function RunRow({
   const result = runResultLine(run)
   const when = dayTimeLabel(run.startedAt, new Date(now))
   const duration = runDuration(run, now)
+  const action = run.review ? '查看审查结果' : run.sessionId ? '打开会话' : '查看结果'
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${when}，${result.text}${run.sessionId ? '，打开会话' : '，查看结果'}`}
+      accessibilityLabel={`${when}，${result.text}，${action}`}
       accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}

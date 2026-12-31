@@ -4,15 +4,16 @@ import { useFocusEffect } from 'expo-router'
 import { useConnection } from '../../state/AppContext'
 import { ApiError } from '../../core/client'
 import { phoneId } from '../../core/localRuntime'
-import type { ScheduledTask, TaskRun } from '../../core/operations'
 import type { scheduleUpdate } from '../../core/scheduleDraft'
 import {
   legacyTaskMode,
   newestFirst,
   nextRunAt,
+  reviewRangeLabel,
   taskIsActive,
   taskNextRunLabel,
   type RunSummary,
+  type ScheduledTask,
 } from '../../core/schedulesView'
 import { useFocusedResource } from '../../core/useFocusedResource'
 import { openSession } from '../navigation'
@@ -31,6 +32,7 @@ import {
   SectionHeader,
   Separator,
   Switch,
+  TextButton,
   goBack,
   useColors,
 } from '../kit'
@@ -78,6 +80,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   const [conflict, setConflict] = useState<typeof source | null>(null)
   const lastSubmission = useRef<{ hostId: string; id: string } | null>(null)
   const [review, setReview] = useState<typeof lastSubmission.current>(null)
+  const checkedBlock = useRef<{ source: typeof source; runId: string } | null>(null)
   const resource = useFocusedResource(
     useCallback(
       async (signal: AbortSignal) => {
@@ -85,16 +88,27 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
         if (!client) throw new Error(local ? '正在连接本机' : '正在连接电脑')
         // 提交前已在途的轮询即使晚到，也不能作为这次提交后的核对依据。
         const afterSubmission = lastSubmission.current
-        const { tasks } = await client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', {
-          signal,
-        })
-        const task = tasks.find((item) => item.id === id) ?? null
+        const readTask = async () => {
+          const { tasks } = await client.get<{ tasks: ScheduledTask[] }>('/api/scheduled-tasks', { signal })
+          return tasks.find((item) => item.id === id) ?? null
+        }
+        let task = await readTask()
         if (!task) return { source, task: null, runs: [] as RunSummary[] }
-        const { runs } = await client.get<{ runs: RunSummary[] }>(
+        const history = await client.get<{ runs: RunSummary[] }>(
           `${schedulePath(id)}/runs?limit=20&summaryOnly=true`,
           { signal }
         )
-        return { source, task, runs: newestFirst(runs ?? []), afterSubmission, receivedAt: Date.now() }
+        const runs = newestFirst(history.runs ?? [])
+        const latest = runs[0]
+        const outcome = latest?.review?.outcome
+        // 两次读取之间可能刚暂停。每个新阻塞结果只复核一次，重置后仍以任务为准。
+        if (task.review && !task.reviewState?.blocked && latest &&
+            (outcome === 'uncertain' || outcome === 'diverged') &&
+            (checkedBlock.current?.source !== source || checkedBlock.current.runId !== latest.id)) {
+          task = await readTask()
+          if (!signal.aborted) checkedBlock.current = { source, runId: latest.id }
+        }
+        return { source, task, runs, afterSubmission, receivedAt: Date.now() }
       },
       [source, local]
     ),
@@ -106,6 +120,8 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   const task = data?.task ?? leaving
   const runs = data?.runs ?? []
   const latest = runs[0]
+  const blocked = task?.reviewState?.blocked
+  const pendingReview = task?.reviewState?.pending
   // 旧服务没有版本号时，轮询读到的内容变化也要撤销确认。请求只携带服务端给出的版本。
   const legacyTask = task && task.revision === undefined ? JSON.stringify(task) : undefined
   const snapshot = useMemo(() => ({
@@ -118,7 +134,15 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
     scheduleState: task?.scheduleState,
     runId: latest?.id,
     status: latest?.status,
-  }), [source, task?.id, task?.revision, task?.cronRunsOnce, legacyTask, task?.enabled, task?.scheduleState, latest?.id, latest?.status])
+    // 审查回执会改变是否允许执行，但不一定改变任务修订号。
+    outcome: latest?.review?.outcome,
+    pendingRunId: pendingReview?.runId,
+    blockedRunId: blocked?.runId,
+    reason: blocked?.reason,
+  }), [
+    source, task?.id, task?.revision, task?.cronRunsOnce, legacyTask, task?.enabled, task?.scheduleState,
+    latest?.id, latest?.status, latest?.review?.outcome, pendingReview?.runId, blocked?.runId, blocked?.reason,
+  ])
   const focused = useRef<typeof snapshot | null>(null)
   const [pending, setPending] = useState<{
     action: 'run' | 'delete'
@@ -144,7 +168,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   }, [])
   const [editing, setEditing] = useState(false)
   const [editKey, setEditKey] = useState(0)
-  const [result, setResult] = useState<TaskRun | null>(null)
+  const [result, setResult] = useState<{ source: typeof source; run: RunSummary } | null>(null)
   useFocusEffect(useCallback(() => {
     focused.current = snapshot
     return () => {
@@ -154,8 +178,8 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   }, [snapshot, closeConfirm]))
   const completed = task?.scheduleState === 'completed'
   const server = useMemo(
-    () => new Map<string, boolean>(task && !completed ? [[task.id, taskIsActive(task)]] : []),
-    [task, completed]
+    () => new Map<string, boolean>(task && !completed && !blocked ? [[task.id, taskIsActive(task)]] : []),
+    [task, completed, blocked]
   )
   const switches = usePendingSwitches(server)
   const tick = useNow(true, latest?.status === 'running' ? 1000 : 30000)
@@ -210,7 +234,8 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   const needsReview = review?.hostId === hostId && review.id === id
   const canReview = needsReview && data?.afterSubmission === review &&
     !!client && !resource.busy && !resource.error
-  const runDisabled = resource.busy || !client || task.id !== id || latest?.status === 'running' || needsReview
+  const runDisabled = resource.busy || !client || task.id !== id || latest?.status === 'running' ||
+    needsReview || !!pendingReview || !!blocked
   const confirmAction = () => {
     if (!client || !confirm || activeConfirm.current !== confirm) return
     const running = confirm.action === 'run'
@@ -262,20 +287,25 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
       () => setEditing(false)
     )
   }
-  const openRun = (run: RunSummary) => {
-    if (run.sessionId) {
+  const openRun = (run: Pick<RunSummary, 'id' | 'sessionId' | 'review'>) => {
+    if (focused.current?.source !== source) return
+    if (run.sessionId && !run.review) {
       openSession(hostId, run.sessionId)
       return
     }
-    if (client)
-      void resource.run(
-        (signal) =>
-          client.get<{ run: TaskRun }>(
-            `/api/scheduled-tasks/runs/${encodeURIComponent(run.id)}`,
-            { signal }
-          ),
-        (value) => setResult(value.run)
-      )
+    if (!client) return
+    // 轮询摘要只有审查状态。点开后再取这次运行的范围和关联会话。
+    void resource.run(
+      async (signal) => {
+        const { run: detail } = await client.get<{ run: RunSummary }>(
+          `/api/scheduled-tasks/runs/${encodeURIComponent(run.id)}`,
+          { signal }
+        )
+        if (detail?.id !== run.id || detail.taskId !== id) throw new Error('运行记录与当前任务不匹配，请刷新后重试。')
+        return { ...detail, review: detail.review ?? run.review }
+      },
+      (run) => setResult({ source, run })
+    )
   }
   // 弹层打开时错误显示在弹层里，页面不再重复。
   const sheetOpen = !!confirm || editing
@@ -306,14 +336,14 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
               size={14}
               extras={[
                 scheduleTarget(task, phoneProject),
-                completed ? '已完成' : enabled ? (next && timing ? `下次${timing}` : '') : '已暂停',
+                completed ? (latest?.review ? '计划已结束' : '已完成') : enabled ? (next && timing ? `下次${timing}` : '') : '已暂停',
               ]}
             />
             {!next && timing && latest?.status !== 'running' ? (
               <Text style={{ ...type.meta, color: colors.ink2 }}>{timing}</Text>
             ) : null}
           </View>
-          {!completed && (
+          {!completed && !blocked && (
             <View style={{ marginTop: 2 }}>
               <Switch
                 label="启用"
@@ -325,7 +355,28 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
           )}
         </View>
         <InlineError text={pageError} style={{ marginBottom: 12 }} />
+        {blocked ? (
+          <View style={{ marginBottom: 8 }}>
+            <Callout>
+              {blocked.reason === 'diverged'
+                ? '审查基线已偏离分支的第一父链，任务已暂停。请在电脑上核对起始提交，编辑任务并重置审查进度。'
+                : '审查结果未确认，任务已暂停。请先核对运行记录和关联会话，再在电脑上编辑任务，重置审查进度。'}
+            </Callout>
+            <TextButton
+              title="核对运行记录"
+              disabled={resource.busy || !client}
+              onPress={() => openRun({ id: blocked.runId, review: { outcome: blocked.reason } })}
+            />
+          </View>
+        ) : pendingReview ? (
+          <Callout tone="info" style={{ marginBottom: 12 }}>
+            {['正在等待审查回执', reviewRangeLabel(pendingReview.range)].filter(Boolean).join(' · ')}
+          </Callout>
+        ) : null}
         <Card style={{ borderRadius: 16, gap: 6 }}>
+          {task.review && (
+            <Text selectable style={{ ...type.meta, color: colors.ink2 }}>增量 Git 审查 · {task.review.branch}</Text>
+          )}
           <Text style={{ ...type.meta, color: colors.ink3 }}>执行内容</Text>
           <Text selectable style={{ ...type.reading, color: colors.ink }}>
             {task.prompt}
@@ -406,7 +457,15 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
         onSave={saveSchedule}
         onClose={() => setEditing(false)}
       />
-      <RunResultSheet run={result} onClose={() => setResult(null)} />
+      <RunResultSheet
+        run={result?.source === source ? result.run : null}
+        onClose={() => setResult(null)}
+        onOpenSession={(sessionId) => {
+          if (focused.current?.source !== source) return
+          setResult(null)
+          openSession(hostId, sessionId)
+        }}
+      />
     </ScreenView>
   )
 }

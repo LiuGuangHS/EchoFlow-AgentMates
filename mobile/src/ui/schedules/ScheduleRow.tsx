@@ -1,6 +1,5 @@
 import { Pressable, View } from 'react-native'
-import type { ScheduledTask } from '../../core/operations'
-import { latestRunLine, type RunSummary } from '../../core/schedulesView'
+import { latestRunLine, type RunSummary, type ScheduledTask } from '../../core/schedulesView'
 import { Switch, useColors } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
@@ -30,12 +29,14 @@ export function ScheduleRow({
   const name = task.name || '未命名任务'
   const completed = task.scheduleState === 'completed'
   const line = latestRunLine(run, task, now)
-  const waiting = enabled && line.tone === 'attn'
+  const blocked = task.reviewState?.blocked
+  const review = !!(blocked || task.reviewState?.pending || run?.review)
+  const attention = (enabled || review) && line.tone === 'attn'
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={waiting ? `打开 ${name}，${line.text}` : `打开 ${name}`}
+        accessibilityLabel={attention || review ? `打开 ${name}，${line.text}` : `打开 ${name}`}
         onPress={onOpen}
         style={({ pressed }) => ({ flex: 1, minWidth: 0, gap: 3, opacity: pressed ? 0.6 : 1 })}
       >
@@ -47,14 +48,14 @@ export function ScheduleRow({
         </Text>
         <ScheduleLine
           task={task}
-          extras={[scheduleTarget(task, phoneProject), completed ? '已完成' : enabled ? '' : '已暂停']}
+          extras={[scheduleTarget(task, phoneProject), completed ? (review ? '计划已结束' : '已完成') : enabled || blocked ? '' : '已暂停']}
           color={enabled ? colors.ink2 : colors.ink3}
         />
-        {waiting ? (
+        {attention ? (
           <Text style={{ ...type.meta, color: colors.ink2 }}>{line.text}</Text>
-        ) : enabled && <DotLine tone={line.tone} text={line.text} />}
+        ) : (enabled || review) && <DotLine tone={line.tone} text={line.text} />}
       </Pressable>
-      {!completed && (
+      {!completed && !blocked && (
         <Switch
           label={`启用${name}`}
           value={enabled}

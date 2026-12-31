@@ -11,6 +11,7 @@ import {
   nextRunAt,
   parseDailyCron,
   projectLabel,
+  reviewRangeLabel,
   runDuration,
   runResultLine,
   scheduleParts,
@@ -212,6 +213,51 @@ test('run result line uses real previews when the computer sends them', () => {
   })
   expect(runResultLine(run({ status: 'timeout' })).tone).toBe('attn')
   expect(runResultLine(run({ status: 'running' }))).toEqual({ tone: 'run', text: '正在执行' })
+})
+
+test('Git 审查摘要按实际结果区分跳过、未确认、分叉和已审查，旧记录沿用执行状态', () => {
+  const now = at(23, 12)
+  for (const [status, outcome, tone, label] of [
+    ['completed', 'skipped', 'none', '无新提交，已跳过'],
+    ['timeout', 'uncertain', 'attn', '审查结果未确认'],
+    ['failed', 'diverged', 'attn', '审查基线已偏离分支'],
+    ['completed', 'reviewed', 'ok', '已审查'],
+    ['failed', 'failed', 'err', '审查失败'],
+    ['timeout', 'failed', 'attn', '审查超时'],
+    ['running', 'running', 'run', '正在审查'],
+    ['completed', undefined, 'ok', '完成'],
+  ] as const) {
+    const summary = run({ status, ...(outcome && { review: { outcome } }) })
+    for (const line of [latestRunLine(summary, '0 9 * * *', now), runResultLine(summary)]) {
+      expect(line.tone).toBe(tone)
+      expect(line.text).toContain(label)
+      if (outcome === 'skipped') expect(line.text).not.toContain('完成')
+    }
+  }
+})
+
+test('Git 审查暂停原因来自本次任务快照，历史未确认不代表任务仍被阻塞', () => {
+  const task = { id: 't', cron: '0 9 * * *', prompt: '检查', createdAt: 1, review: { branch: 'main' } }
+  const previous = run({ status: 'failed', review: { outcome: 'uncertain' } })
+  for (const reason of ['uncertain', 'diverged'] as const) {
+    const blocked = { ...task, reviewState: { blocked: { reason, runId: 'other' } } }
+    for (const latest of [undefined, run({}), previous]) {
+      const line = latestRunLine(latest, blocked)
+      expect(line.tone).toBe('attn')
+      expect(line.text).toContain('暂停')
+      expect(line.text).toContain(reason === 'diverged' ? '偏离' : '未确认')
+    }
+  }
+  expect(latestRunLine(previous, task).text).not.toContain('暂停')
+})
+
+test('Git 审查只显示记录中的有效范围，首提交和空范围保留实际数量', () => {
+  const first = { branch: 'release/v2', head: 'a'.repeat(64), count: 1 }
+  expect(reviewRangeLabel(first)).toBe('release/v2 · aaaaaaaaaaaa · 1 个提交')
+  expect(reviewRangeLabel({ ...first, base: first.head, count: 0 })).toBe('release/v2 · aaaaaaaaaaaa · 0 个提交')
+  expect(reviewRangeLabel()).toBe('')
+  for (const patch of [{ branch: 'HEAD' }, { head: 'abc' }, { base: 'main' }, { count: -1 }, { count: 1.5 }])
+    expect(reviewRangeLabel({ ...first, ...patch })).toBe('')
 })
 
 test('run duration prefers durationMs, then timestamps, and counts running runs to now', () => {

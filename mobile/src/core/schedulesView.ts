@@ -1,13 +1,19 @@
 import { formatDuration } from './dashboard'
-import type { ScheduledTask, TaskRun } from './operations'
+import type { ScheduledTask as Task, TaskRun } from './operations'
 import {
   dateTimeInZone,
   hostClockNotes,
+  isReviewBranch,
+  isReviewCommit,
   parseCron,
   pendingTaskRun,
   upcomingTaskRun,
   validScheduleInstant,
   validScheduleTimeZone,
+  type TaskReview,
+  type TaskReviewRange,
+  type TaskReviewRun,
+  type TaskReviewState,
 } from '../../../src/shared/taskSchedule'
 export { taskIsActive } from '../../../src/shared/taskSchedule'
 
@@ -17,6 +23,12 @@ export { taskIsActive } from '../../../src/shared/taskSchedule'
  */
 
 export type DailySchedule = { hour: number; minute: number; weekdays: boolean }
+
+/** 电脑维护审查进度，停用审查后旧运行记录仍可核对。 */
+export type ScheduledTask = Task & {
+  readonly review?: TaskReview | null
+  readonly reviewState?: TaskReviewState
+}
 
 /** 运行记录摘要：summaryOnly 列表不带 taskName/output/error，详情接口才带。 */
 export type RunSummary = Pick<TaskRun, 'id' | 'taskId' | 'startedAt' | 'status'> &
@@ -32,7 +44,7 @@ export type RunSummary = Pick<TaskRun, 'id' | 'taskId' | 'startedAt' | 'status'>
       | 'outputPreview'
       | 'errorPreview'
     >
-  > & { hasOutput?: boolean; hasError?: boolean }
+  > & { hasOutput?: boolean; hasError?: boolean; review?: TaskReviewRun }
 
 export type Tone = 'ok' | 'err' | 'attn' | 'run' | 'none'
 
@@ -245,18 +257,52 @@ export function taskNextRunLabel(task: ScheduledTask, next: Date | null, now = n
   return `${day} ${wall.slice(11)}`
 }
 
+const reviewReasons = {
+  uncertain: '审查结果未确认',
+  diverged: '审查基线已偏离分支',
+}
+
+/** 摘要只有 outcome。历史范围只取本次运行记录，不能用当前任务的游标替代。 */
+export function reviewRangeLabel(range?: TaskReviewRange) {
+  if (!range || !isReviewBranch(range.branch) || !isReviewCommit(range.head) ||
+      (range.base !== undefined && !isReviewCommit(range.base)) ||
+      !Number.isSafeInteger(range.count) || range.count < 0) return ''
+  const base = range.base && range.base !== range.head ? range.base.slice(0, 12) + '..' : ''
+  return `${range.branch} · ${base}${range.head.slice(0, 12)} · ${range.count} 个提交`
+}
+
+export function reviewResult(run: RunSummary): { tone: Tone; text: string } | undefined {
+  const outcome = run.review?.outcome
+  switch (outcome) {
+    case 'skipped': return { tone: 'none', text: '无新提交，已跳过' }
+    case 'uncertain':
+    case 'diverged': return { tone: 'attn', text: reviewReasons[outcome] }
+    case 'running': return { tone: 'run', text: '正在审查' }
+    case 'reviewed': return { tone: 'ok', text: '已审查' }
+    case 'failed': return run.status === 'timeout'
+      ? { tone: 'attn', text: '审查超时' }
+      : { tone: 'err', text: '审查失败' }
+  }
+}
+
 /** 列表里每个任务的“最近运行”一行。 */
 export function latestRunLine(
   run: RunSummary | undefined,
   cron: string | ScheduledTask,
   now = new Date()
 ): { tone: Tone; text: string } {
+  if (typeof cron !== 'string' && cron.reviewState?.blocked) {
+    return { tone: 'attn', text: reviewReasons[cron.reviewState.blocked.reason] + '，已暂停' }
+  }
   if (typeof cron !== 'string' && run?.status !== 'running') {
+    if (cron.reviewState?.pending) return { tone: 'run', text: '正在等待审查回执' }
     const pending = pendingRunLabel([cron], now)
     if (pending) return { tone: 'attn', text: pending }
   }
   if (!run) return { tone: 'none', text: '还没有执行记录' }
   const at = dayTimeLabel(run.startedAt, now)
+  const review = reviewResult(run)
+  if (review && run.status !== 'completed') return { tone: review.tone, text: at + ' ' + review.text }
   if (run.status === 'failed')
     return { tone: 'err', text: `${at} 失败 · 点开看结果` }
   if (run.status === 'timeout')
@@ -264,9 +310,10 @@ export function latestRunLine(
   if (run.status === 'running')
     return { tone: 'run', text: `${at} 开始 · 正在执行` }
   const next = nextRunAt(cron, now)
+  const label = at + ' ' + (review?.text ?? '完成')
   return {
-    tone: 'ok',
-    text: next ? `${at} 完成 · 下次${typeof cron === 'string' ? `${nextDayLabel(next, now)} ${clockLabel(next)}` : taskNextRunLabel(cron, next, now)}` : `${at} 完成`,
+    tone: review?.tone ?? 'ok',
+    text: next ? `${label} · 下次${typeof cron === 'string' ? `${nextDayLabel(next, now)} ${clockLabel(next)}` : taskNextRunLabel(cron, next, now)}` : label,
   }
 }
 
@@ -285,6 +332,8 @@ const firstLine = (text?: string) =>
 
 /** 详情页“最近运行”的结果一行：有电脑给的预览就带上，没有就只说状态。 */
 export function runResultLine(run: RunSummary): { tone: Tone; text: string } {
+  const review = reviewResult(run)
+  if (review) return review
   if (run.status === 'running') return { tone: 'run', text: '正在执行' }
   if (run.status === 'completed') {
     const preview = firstLine(run.outputPreview ?? run.output)
