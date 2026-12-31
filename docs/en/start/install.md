@@ -67,6 +67,12 @@ When upgrading in place, the installer inspects user data in the old install dir
 
 ## Linux
 
+:::warning Custom browser directories in v0.7.7
+If you used only `--user-data-dir` to set your browser profile in v0.7.7 and the old command fails to start the app or your chats are missing, quit completely. Back up the specified directory, `~/.claude` and the default data directory (usually `~/.local/share/echoflow-code`), including lock files and migration records.
+
+Use the same account, `HOME` and XDG settings. Temporarily omit that option and its path when launching v0.9.1. Check the paths under **Settings → Data & Storage**, then open an old chat to verify its messages and attachments. Keep the external directory, which may hold the only copy of your browser profile and sign-in data. If you use a portable installation or a separate app storage override, keep your existing storage settings.
+:::
+
 **AppImage** (no installation, just run it):
 
 ```bash
