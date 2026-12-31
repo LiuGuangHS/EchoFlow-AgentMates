@@ -24,6 +24,7 @@
     "artifactName": "EchoFlow-AgentMates-${version}-${os}-${arch}.${ext}",
     "asar": true,
     "beforePack": "./scripts/package-binaries.mjs",
+    "afterPack": "./scripts/package-binaries.mjs",
     "asarUnpack": [
       "dist/**",
       "node_modules/node-pty/**",
@@ -117,10 +118,12 @@
       "maintainer": "LiuGuangHS <zhijun2003@users.noreply.github.com>"
     },
     "deb": {
-      "packageName": "echoflow-code"
+      "packageName": "echoflow-code",
+      "fpm": ["--before-remove=build/remove-legacy-launcher.sh"]
     },
     "rpm": {
-      "packageName": "echoflow-code"
+      "packageName": "echoflow-code",
+      "fpm": ["--before-remove=build/remove-legacy-launcher.sh"]
     },
     "publish": [
       {

@@ -1,6 +1,16 @@
-import { lstatSync, readFileSync } from 'node:fs'
+import { lstatSync, readFileSync, symlinkSync } from 'node:fs'
 import path from 'node:path'
 import { Arch } from 'electron-builder'
+
+// Existing Linux shortcuts and the 0.8.0 alternatives registration use the old name.
+export function afterPack({ appOutDir, packager, electronPlatformName }) {
+  if (electronPlatformName !== 'linux') return
+  const { executableName } = packager
+  if (!lstatSync(path.join(appOutDir, executableName)).isFile()) {
+    throw new Error(`Expected a regular Linux launcher: ${executableName}`)
+  }
+  symlinkSync(executableName, path.join(appOutDir, '@echoflowagentmates-desktop'))
+}
 
 // electron-builder runs this hook in Node, before it constructs the file matchers.
 // Keep other architectures' build caches on disk and select this package's payload.

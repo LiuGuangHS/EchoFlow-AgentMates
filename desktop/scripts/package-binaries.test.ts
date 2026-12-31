@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -47,6 +48,59 @@ const targets = ([
 
 const inputs = new Set(targets.flatMap(t => [...t.binaries, ...t.recovery]))
 const noise = ['._rg', 'agent-desktop.pdb', 'build.o', 'thumbs.db', `${helper}/Resources/._icon.icns`]
+
+it.skipIf(process.platform === 'win32')('keeps the 0.8.0 Linux launcher working across package upgrades', async () => {
+  const appOutDir = mkdtempSync(path.join(tmpdir(), 'legacy launcher '))
+  onTestFinished(() => rmSync(appOutDir, { recursive: true, force: true }))
+  const config = require('../package.json').build
+  const hook = path.resolve(import.meta.dirname, '..', String(config.afterPack))
+  const afterPack = await resolveFunction('module', hook, 'afterPack')
+  const executableName = config.linux.executableName
+  const context = { appOutDir, packager: { executableName }, electronPlatformName: 'linux' }
+  const legacy = path.join(appOutDir, '@echoflowagentmates-desktop')
+  writeFileSync(path.join(appOutDir, executableName), 'current', { mode: 0o755 })
+  for (const electronPlatformName of ['darwin', 'win32']) {
+    await afterPack({ ...context, electronPlatformName })
+    expect(readdirSync(appOutDir)).toEqual([executableName])
+  }
+  writeFileSync(legacy, 'occupied')
+  expect(() => afterPack(context)).toThrow('EEXIST')
+  expect(readFileSync(legacy, 'utf8')).toBe('occupied')
+  rmSync(legacy)
+  await afterPack(context)
+  expect(readlinkSync(legacy)).toBe(executableName)
+  expect(readFileSync(legacy, 'utf8')).toBe('current')
+  rmSync(legacy)
+  mkdirSync(path.join(appOutDir, 'invalid'))
+  expect(() => afterPack({ ...context, packager: { executableName: 'invalid' } })).toThrow('regular Linux launcher')
+  expect(readdirSync(appOutDir)).not.toContain(path.basename(legacy))
+})
+
+it.runIf(process.platform === 'linux')('removes only the old package registration on final uninstall', () => {
+  const bin = mkdtempSync(path.join(tmpdir(), 'launcher uninstall '))
+  onTestFinished(() => rmSync(bin, { recursive: true, force: true }))
+  const config = require('../package.json').build
+  const script = 'build/remove-legacy-launcher.sh'
+  for (const format of ['deb', 'rpm']) {
+    expect(config[format].fpm).toContain(`--before-remove=${script}`)
+  }
+  const name = '@echoflowagentmates-desktop'
+  const alternative = `/etc/alternatives/${name}`
+  const target = `/opt/EchoFlow AgentMates/${name}`
+  writeFileSync(path.join(bin, 'readlink'), '#!/bin/sh\necho "$LINK"\n', { mode: 0o755 })
+  for (const tool of ['update-alternatives', 'rm']) {
+    writeFileSync(path.join(bin, tool), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 })
+  }
+  const run = (action: string, link: string) => execFileSync('/bin/sh', [script, action], {
+    cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', env: { PATH: bin, LINK: link },
+  })
+  for (const action of ['upgrade', '1']) expect(run(action, alternative)).toBe('')
+  for (const action of ['remove', '0']) {
+    expect(run(action, alternative)).toBe(`--remove\n${name}\n${target}\n`)
+    expect(run(action, target)).toBe(`-f\n/usr/bin/${name}\n`)
+    expect(run(action, '/opt/custom')).toBe('')
+  }
+})
 
 it.each(targets)('packages only the $platform/$arch native payload from mixed build outputs', async target => {
   const projectDir = mkdtempSync(path.join(tmpdir(), 'mixed binaries '))
