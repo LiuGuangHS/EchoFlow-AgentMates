@@ -20,7 +20,15 @@ const providerTests: Record<string, string[]> = {
     'provider write guard preserves a post-startup unknown proxy mode',
     'provider write guard preserves a post-startup string env',
   ],
-  'src/server/__tests__/provider-echoflow-browser-auth.test.ts': [],
+  'src/server/__tests__/provider-echoflow-browser-auth.test.ts': [
+    'browser sign-in recovers an expired desktop session through free model setup',
+  ],
+  'src/server/services/echoFlowMainFreeService.test.ts': [
+    'free setup waits for device approval before creating a missing call token',
+    'concurrent free setup shares one creation while keeping separate model choices',
+    'free setup never replays an uncertain create and can use a later confirmed token',
+    'free setup rejects a retired explicit choice even when another model is still available',
+  ].map(name => 'main free-tier service > ' + name),
   'src/server/__tests__/echoflowsihub-app-oauth.test.ts': [
     'the URL opened by Electron satisfies the dedicated app registration before token exchange',
     'keeps pre-channel OAuth sessions usable through refresh until reauthorization',

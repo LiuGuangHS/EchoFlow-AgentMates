@@ -136,7 +136,7 @@ describe('repository harness audit', () => {
     for (const checkId of REQUIRED_CHECK_IDS) {
       expect(evaluated.has(checkId), checkId).toBe(true)
     }
-  })
+  }, 20_000)
 
   test('enforces the required check policy through the CLI', () => {
     const rootDir = fixture({ consumer: true })

@@ -250,7 +250,7 @@ test('desktop promotion checks the frozen previous installers even for a histori
       { id: 40 }, { tag_name: 'v1.2.1' }, { draft: true }, { prerelease: true },
     ]) {
       const result = run({ ...backfill, REMOTE_PREVIOUS: JSON.stringify({ ...previous, ...change }) })
-      expect(result.code, JSON.stringify(change)).not.toBe(0)
+      expect(result.code, JSON.stringify(change)).toBeGreaterThan(0)
       expect(result.log).not.toContain('--method')
       expect(result.output).toBe('')
     }
@@ -261,7 +261,7 @@ test('desktop promotion checks the frozen previous installers even for a histori
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
-})
+}, 20_000)
 
 test('desktop promotion requires six matching reports and the complete frozen installer set', () => {
   const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))

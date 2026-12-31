@@ -144,6 +144,8 @@ test('a passing neighbor cannot cover missing or skipped SiHub behaviors', async
     for (const [file, required] of [
       [oauthFile, 'dedicated app registration'],
       [credentialsFile, 'a bound SiHub route'],
+      ['src/server/__tests__/provider-echoflow-browser-auth.test.ts', 'browser sign-in recovers an expired desktop session'],
+      ['src/server/services/echoFlowMainFreeService.test.ts', 'free setup waits for device approval'],
     ]) {
       const path = join(root, file)
       mkdirSync(dirname(path), { recursive: true })

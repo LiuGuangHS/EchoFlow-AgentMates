@@ -556,6 +556,13 @@ describe('evaluateChangePolicy', () => {
     expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
   })
 
+  test.each([
+    'src/server/api/echoflow.ts',
+    'src/server/services/echoFlowMainFreeService.ts',
+  ])('routes main station setup in %s to the provider contract without an import graph', file => {
+    expect(evaluateChangePolicy([file]).checks.providerContract).toBe(true)
+  })
+
   test('routes changes to the contract runners even without an import graph', () => {
     expect(evaluateChangePolicy(['scripts/pr/run-chat-contract-tests.ts']).checks.chatContract).toBe(true)
     const shared = evaluateChangePolicy(['scripts/pr/contract-tests.ts'])
@@ -1039,22 +1046,34 @@ describe('change-policy CLI owner exemption', () => {
   test('publishes the CODEOWNER exemption from the author and base CODEOWNERS files', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'change-policy-owner-'))
     try {
+      // Exercise the real dependency walk for both authors on the same small project.
+      mkdirSync(join(dir, 'src/utils/__tests__'), { recursive: true })
+      mkdirSync(join(dir, 'desktop/src'), { recursive: true })
+      writeFileSync(join(dir, 'src/utils/context.ts'), 'export const context = {}')
+      writeFileSync(join(dir, 'src/utils/__tests__/context.test.ts'), "import '../context'")
+      writeFileSync(join(dir, 'desktop/src/client.ts'), "import '../../src/utils/context'")
+      writeFileSync(join(dir, 'files.txt'), 'src/utils/context.ts\nsrc/utils/__tests__/context.test.ts\n')
+      writeFileSync(join(dir, 'labels.txt'), '')
+      writeFileSync(join(dir, 'CODEOWNERS'), '/src/utils/ @NanmiCoder\n')
       const run = async (author: string) => {
         const outputPath = join(dir, `github-output-${author}.txt`)
-        writeFileSync(join(dir, 'files.txt'), 'src/utils/context.ts\nsrc/utils/__tests__/context.test.ts\n')
-        writeFileSync(join(dir, 'labels.txt'), '')
         writeFileSync(join(dir, 'author.txt'), `${author}\n`)
-        writeFileSync(join(dir, 'CODEOWNERS'), '/src/utils/ @NanmiCoder\n')
         const proc = Bun.spawn([
-          'bun', 'run', 'scripts/pr/change-policy.ts',
+          process.execPath, '--no-env-file', 'run', join(import.meta.dir, 'change-policy.ts'),
           '--files', join(dir, 'files.txt'),
           '--labels-file', join(dir, 'labels.txt'),
           '--author-file', join(dir, 'author.txt'),
           '--codeowners-file', join(dir, 'CODEOWNERS'),
           '--plan-only',
-        ], { cwd: process.cwd(), env: { ...process.env, GITHUB_OUTPUT: outputPath }, stdout: 'pipe', stderr: 'pipe' })
-        expect(await proc.exited).toBe(0)
-        return readFileSync(outputPath, 'utf8')
+        ], {
+          cwd: dir, env: createSandboxedTestEnvironment(join(dir, 'home'), { GITHUB_OUTPUT: outputPath }),
+          stdout: 'ignore', stderr: 'pipe',
+        })
+        const stderr = await new Response(proc.stderr).text()
+        expect(await proc.exited, stderr).toBe(0)
+        const output = readFileSync(outputPath, 'utf8')
+        expect(output).toContain('"desktop":"importer"')
+        return output
       }
 
       const owner = await run('NanmiCoder')
