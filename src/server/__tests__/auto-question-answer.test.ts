@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { withTimeout } from '../../utils/sleep.js'
 import * as questionDecision from '../services/autoQuestionDecisionService.js'
 import { ConversationService } from '../services/conversationService.js'
 import { ProviderService } from '../services/providerService.js'
@@ -237,14 +238,26 @@ describe('automatic AskUserQuestion answers', () => {
       autoQuestion: { enabled: true, timeoutMinutes: 5 },
     }))
     const { service, session, request } = createPendingService()
-    ;(request as any).autoAnswerCreatedAt = Date.now() - 4 * 60_000
-    await (service as any).scheduleAutoQuestionAnswer('session-1', session, 'req-1', request)
-    const initialTimer = (request as any).autoAnswerTimer
-    service.refreshAutoQuestionSettings()
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    expect((request as any).autoAnswerTimer).toBeDefined()
-    expect((request as any).autoAnswerTimer).not.toBe(initialTimer)
-    service.cancelAutoQuestionAnswer('session-1', 'req-1')
+    const createdAt = Date.now() - 4 * 60_000
+    const waiting: typeof request & { autoAnswerTimer?: ReturnType<typeof setTimeout> } = request
+    Object.assign(waiting, { autoAnswerCreatedAt: createdAt })
+    try {
+      await (service as any).scheduleAutoQuestionAnswer('session-1', session, 'req-1', waiting)
+      const initialTimer = waiting.autoAnswerTimer
+      expect(initialTimer).toBeDefined()
+      const refreshed = Promise.withResolvers<number>()
+      service.onOutput('session-1', message => {
+        if (message.type === 'control_request' && message.request_id === 'req-1') {
+          refreshed.resolve(message.request.auto_answer_deadline)
+        }
+      })
+      service.refreshAutoQuestionSettings()
+      expect(await withTimeout(refreshed.promise, 500, 'Missing refreshed question deadline')).toBe(createdAt + 5 * 60_000)
+      expect(waiting.autoAnswerTimer).toBeDefined()
+      expect(waiting.autoAnswerTimer).not.toBe(initialTimer)
+    } finally {
+      service.cancelAutoQuestionAnswer('session-1', 'req-1')
+    }
   })
 
   it('applies a five-to-one-minute change to an overdue question without restarting', async () => {
@@ -265,10 +278,12 @@ describe('automatic AskUserQuestion answers', () => {
       await fs.writeFile(settingsPath, JSON.stringify({
         autoQuestion: { enabled: true, timeoutMinutes: 1 },
       }))
+      const answered = Promise.withResolvers<void>()
+      service.onOutput('session-1', message => {
+        if (message.type === 'control_response' && message.response.request_id === 'req-1') answered.resolve()
+      })
       service.refreshAutoQuestionSettings()
-      for (let i = 0; i < 100 && sent.length === 0; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
+      await withTimeout(answered.promise, 500, 'Missing answer to overdue question')
       expect(sent).toHaveLength(1)
       expect(sent[0].response.response.updatedInput).toMatchObject({
         answers: { 'Which scope?': '本地（推荐）' },
