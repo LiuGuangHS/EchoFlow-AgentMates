@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/Input'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { connectionSignal } from '../../api/connectionLifetime'
 import { wsManager } from '../../api/websocket'
+import { isFormComposing, pickerInputHandlers } from '../../lib/ime'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { pairedComputerUseRequests } from '../../lib/sessionAttention'
 import { useTabStore } from '../../stores/tabStore'
@@ -52,6 +53,7 @@ function computerUseDenial(requestId: string, request: ComputerUsePermissionRequ
 /** This request can arrive without a tool approval, including on a wide phone. */
 export function PairedComputerUseNotice({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
+  const noticeId = useId()
   const workspace = getPhoneWorkspace()
   const owner = connectionSignal()
   const session = useChatStore(state => state.sessions[sessionId])
@@ -91,8 +93,9 @@ export function PairedComputerUseNotice({ sessionId }: { sessionId: string }) {
       </div>
       <p>{t('settings.computerUse.osPermTitle')} · {t('h5Settings.desktopOnly')}</p>
       <p>{t('settings.computerUse.enableRiskAllApps')}</p>
-      {requests.map(pending => {
+      {requests.map((pending, index) => {
         const { requestId, request, approvalError, submitting } = pending
+        const errorId = approvalError ? `${noticeId}-error-${index}` : undefined
         const denial = computerUseDenial(requestId, request)
         const reason = typeof request?.reason === 'string' ? request.reason : ''
         return (
@@ -100,12 +103,13 @@ export function PairedComputerUseNotice({ sessionId }: { sessionId: string }) {
             <div className="min-w-0 flex-1">
               {reason && <p>{reason}</p>}
               {approvalError ? (
-                <p role="alert" className="text-[var(--color-error)]">{t(approvalError)}</p>
+                <p id={errorId} role="alert" className="text-[var(--color-error)]">{t(approvalError)}</p>
               ) : submitting && <p role="status">{t('trace.waitingForResult')}</p>}
             </div>
             <Button
               variant="secondary"
               className="shrink-0"
+              aria-describedby={errorId}
               disabled={!denial || submitting || !approvalConnectionReady(session)}
               onClick={() => {
                 const live = currentSession()
@@ -214,10 +218,6 @@ export function MobileApprovalDock({ sessionId, stopButton }: { sessionId: strin
           </div>
           {stopButton}
         </div>
-
-        {current.approvalError && (
-          <p role="alert" className="text-sm text-[var(--color-error)]">{t(current.approvalError)}</p>
-        )}
       </MobileApprovalActions>
     </div>
   )
@@ -240,6 +240,8 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
   const [reasonOpen, setReasonOpen] = useState(false)
   const [reason, setReason] = useState('')
   const reasonId = useId()
+  const errorId = useId()
+  const describedBy = current.approvalError ? errorId : undefined
   const detailLabel = t(kind === 'question' && !current.submitting ? 'mobile.approval.answer' : 'mobile.approval.viewDetails')
   const workspace = getPhoneWorkspace()
   const owner = connectionSignal()
@@ -250,8 +252,9 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
     return getActionablePermission(live, current.requestId) === current &&
       (!choices.runtime || getRuntimeApproval(live, current.requestId) === current.runtimeApproval)
   }
-  const submitReason = (event: FormEvent) => {
+  const submitReason = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (isFormComposing(event.currentTarget)) return
     const message = reason.trim()
     if (choices.runtime || !canDecide() || !message) return
     respondToPermission(sessionId, current.requestId, false, { denyMessage: message })
@@ -259,8 +262,16 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
 
   return (
     <>
-      <div className="min-h-0 space-y-2.5 overflow-y-auto overscroll-contain p-3">
+      <div
+        role="group"
+        aria-label={title}
+        aria-describedby={describedBy}
+        className="min-h-0 space-y-2.5 overflow-y-auto overscroll-contain p-3"
+      >
         {children}
+        {current.approvalError && (
+          <p id={errorId} role="alert" className="text-sm text-[var(--color-error)]">{t(current.approvalError)}</p>
+        )}
         {kind === 'tool' ? (
           <>
             {(choices.deny || choices.allow) && (
@@ -271,6 +282,7 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
                     size="lg"
                     block
                     disabled={disabled}
+                    aria-describedby={describedBy}
                     onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, false)}
                   >
                     {t('permission.deny')}
@@ -282,6 +294,7 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
                     size="lg"
                     block
                     disabled={disabled}
+                    aria-describedby={describedBy}
                     onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, true)}
                   >
                     {t('permission.allow')}
@@ -298,6 +311,7 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
                   variant="ghost"
                   size="md"
                   disabled={disabled}
+                  aria-describedby={describedBy}
                   onClick={() => canDecide() && respondToPermission(sessionId, current.requestId, true, { rule: 'always' })}
                 >
                   {choices.alwaysLabel ?? t('permission.allowForSession')}
@@ -316,7 +330,7 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
             )}
           </>
         ) : (
-          <Button variant="primary" size="lg" block onClick={() => setDetailOpen(true)}>
+          <Button variant="primary" size="lg" block aria-describedby={describedBy} onClick={() => setDetailOpen(true)}>
             {kind === 'plan' && !current.submitting ? t('mobile.approval.reviewPlan') : detailLabel}
           </Button>
         )}
@@ -328,10 +342,12 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
             size="xl"
             containerClassName="flex-1"
             id={reasonId}
+            aria-describedby={describedBy}
             disabled={disabled}
             value={reason}
             autoFocus
             onChange={(event) => setReason(event.target.value)}
+            {...pickerInputHandlers({})}
             placeholder={t('mobile.approval.reasonPlaceholder')}
           />
           <Button
@@ -341,6 +357,7 @@ function MobileApprovalActions({ sessionId, current, choices, kind, title, disab
             shape="circle"
             disabled={disabled || !reason.trim()}
             aria-label={t('mobile.approval.denyWithReason')}
+            aria-describedby={describedBy}
             className="h-11 w-11 shrink-0"
             icon={<ArrowUp size={18} strokeWidth={2} aria-hidden="true" />}
           />

@@ -32,6 +32,29 @@ it('prevents invalid project names and accepts the 64-character boundary after t
   expect(onSelect).toHaveBeenCalledExactlyOnceWith(root + '/' + 'a'.repeat(64))
 })
 
+it('leaves the project and draft in place during IME selection and accepts the committed name', () => {
+  const onSelect = vi.fn()
+  const onRetarget = vi.fn()
+  render(<PhoneProjectPicker root={root} workDir={root} disabled={false} onSelect={onSelect} onRetarget={onRetarget} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+  const input = screen.getByRole('textbox', { name: 'Project name' })
+  input.focus()
+  fireEvent.compositionStart(input)
+  fireEvent.change(input, { target: { value: ' 新项目 ' } })
+  fireEvent.keyDown(input, { key: 'Escape' })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+  fireEvent.submit(input.closest('form')!)
+  expect(onSelect).not.toHaveBeenCalled()
+  expect(input).toHaveFocus()
+  expect(input).toHaveValue(' 新项目 ')
+  fireEvent.click(screen.getByRole('button', { name: 'Use current draft here' }))
+  expect(onRetarget).not.toHaveBeenCalled()
+  fireEvent.compositionEnd(input)
+  fireEvent.submit(input.closest('form')!)
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(root + '/新项目')
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
 it('discards a cancelled edit, restores focus and respects the launch lock', () => {
   const props = { root, workDir: root + '/Notes', onSelect: vi.fn() }
   const view = render(<PhoneProjectPicker {...props} disabled={false} />)

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { readStoredH5Connection, saveAndVerifyH5Connection } from '../../lib/desktopRuntime'
+import { isFormComposing, pickerInputHandlers } from '../../lib/ime'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { Input } from '@/components/ui/Input'
@@ -37,8 +38,8 @@ export function H5ConnectionView({
     setSubmitting(false)
   }
 
-  const connect = async (credential: string) => {
-    if (pending.current) return
+  const connect = async (form: HTMLFormElement | null, credential: string) => {
+    if (pending.current || isFormComposing(form)) return
     const request = new AbortController()
     pending.current = request
     setSubmitting(true)
@@ -82,12 +83,13 @@ export function H5ConnectionView({
 
         <form className="space-y-4" onSubmit={event => {
           event.preventDefault()
-          void connect(token)
+          void connect(event.currentTarget, token)
         }}>
           <Input
             label={t('h5Connect.serverUrl')}
             placeholder="https://chat.example.com"
             value={serverUrl}
+            {...pickerInputHandlers({})}
             onChange={event => {
               cancelPending()
               setServerUrl(event.target.value)
@@ -101,6 +103,7 @@ export function H5ConnectionView({
             type="password"
             placeholder="h5_..."
             value={token}
+            {...pickerInputHandlers({})}
             onChange={event => {
               cancelPending()
               setToken(event.target.value)
@@ -122,7 +125,13 @@ export function H5ConnectionView({
             {t('h5Connect.submit')}
           </Button>
           {retryToken && (
-            <Button type="button" variant="secondary" className="w-full" disabled={submitting} onClick={() => void connect(retryToken)}>
+            <Button
+              type="button"
+              variant="secondary"
+              className="w-full"
+              disabled={submitting}
+              onClick={event => void connect(event.currentTarget.form, retryToken)}
+            >
               {t('common.retry')}
             </Button>
           )}

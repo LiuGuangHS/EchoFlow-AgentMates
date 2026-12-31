@@ -22,6 +22,52 @@ it('retries a remembered pairing after a network failure without asking for its 
   expect(saveAndVerifyH5Connection).toHaveBeenCalledWith('https://paired.example', 'saved-token', expect.any(AbortController))
 })
 
+it.each(['server', 'token'])('waits for IME completion in the %s field before verifying a connection', async field => {
+  const connected = vi.fn()
+  const outside = vi.fn()
+  render(<div onKeyDown={outside}><H5ConnectionView initialServerUrl="https://paired.example" onConnected={connected} /></div>)
+  const server = screen.getByLabelText(/Server URL/)
+  const token = screen.getByLabelText(/H5 Token/)
+  fireEvent.change(token, { target: { value: 'fixture-token' } })
+  const input = field === 'server' ? server : token
+  input.focus()
+  fireEvent.compositionStart(input)
+  fireEvent.keyDown(input, { key: 'Escape' })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+  await act(async () => { fireEvent.submit(input.closest('form')!) })
+  expect(saveAndVerifyH5Connection).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(saveAndVerifyH5Connection).not.toHaveBeenCalled()
+  expect(connected).not.toHaveBeenCalled()
+  expect(outside).not.toHaveBeenCalled()
+  expect(input).toHaveFocus()
+  fireEvent.compositionEnd(input)
+  await act(async () => { fireEvent.submit(input.closest('form')!) })
+  expect(saveAndVerifyH5Connection).toHaveBeenCalledExactlyOnceWith('https://paired.example', 'fixture-token', expect.any(AbortController))
+  expect(connected).toHaveBeenCalledOnce()
+})
+
+it('scopes IME state to the submitting form and clears it on blur without a composition end', async () => {
+  const connected = vi.fn()
+  render(
+    <>
+      <H5ConnectionView initialServerUrl="https://first.example" onConnected={connected} />
+      <H5ConnectionView initialServerUrl="https://paired.example" onConnected={connected} />
+    </>,
+  )
+  const first = screen.getByDisplayValue('https://first.example')
+  first.focus()
+  fireEvent.compositionStart(first)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
+  expect(saveAndVerifyH5Connection).toHaveBeenCalledExactlyOnceWith('https://paired.example', 'saved-token', expect.any(AbortController))
+  fireEvent.blur(first)
+  const token = screen.getAllByLabelText(/H5 Token/)[0]!
+  fireEvent.change(token, { target: { value: 'first-token' } })
+  await act(async () => { fireEvent.submit(first.closest('form')!) })
+  expect(saveAndVerifyH5Connection).toHaveBeenLastCalledWith('https://first.example', 'first-token', expect.any(AbortController))
+  expect(connected).toHaveBeenCalledTimes(2)
+})
+
 it('does not offer the saved credential to another entered server', () => {
   render(<H5ConnectionView initialServerUrl="https://other.example" onConnected={vi.fn()} />)
   expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()

@@ -8,6 +8,11 @@ export function isImeComposing(event: KeyboardEvent) {
     (event.target instanceof HTMLElement && Boolean(event.target.dataset.imeComposing))
 }
 
+/** An implicit submit has no keyboard event. Check the fields of this form only. */
+export function isFormComposing(form: HTMLFormElement | null) {
+  return Boolean(form?.querySelector('[data-ime-composing]'))
+}
+
 /** Keep picker navigation and dismissal out of the IME's candidate list. */
 export function pickerInputHandlers({
   onCompositionStart, onCompositionEnd, onBlur, onKeyDown,

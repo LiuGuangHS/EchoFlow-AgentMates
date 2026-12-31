@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { useTranslation } from '@/i18n'
-import { pickerInputHandlers } from '@/lib/ime'
+import { isFormComposing, pickerInputHandlers } from '@/lib/ime'
 import { phoneProjectDirectory } from '../../../../src/shared/phoneWorkspace'
 
 export function phoneProjectWorkDir(root: string, path: string) {
@@ -148,7 +148,7 @@ function PhoneProjectForm({ root, workDir, onSelect, onRetarget }: ProjectSelect
       onSubmit={event => {
         event.preventDefault()
         event.stopPropagation()
-        if (target) onSelect(target)
+        if (target && !isFormComposing(event.currentTarget)) onSelect(target)
       }}
     >
       <Input
@@ -168,7 +168,9 @@ function PhoneProjectForm({ root, workDir, onSelect, onRetarget }: ProjectSelect
         {onRetarget ? t('openProject.openProject') : t('common.select')}
       </Button>
       {onRetarget && target && target !== workDir && (
-        <Button variant="secondary" className="min-h-11" onClick={() => onRetarget(target)}>
+        <Button variant="secondary" className="min-h-11" onClick={event => {
+          if (!isFormComposing(event.currentTarget.form)) onRetarget(target)
+        }}>
           {t('mobile.workspace.retargetDraft')}
         </Button>
       )}

@@ -40,6 +40,7 @@ import { copyTextToClipboard } from '@/lib/clipboard'
 import { phoneFileTarget, reportOpenFailure } from '@/lib/systemFileOpen'
 import { cx } from '@/lib/cx'
 import { formatBytes } from '../../lib/formatBytes'
+import { isImeComposing, pickerInputHandlers } from '../../lib/ime'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import type { WorkspaceDiffCommentSelection, WorkspaceDiffDraft } from '@/components/workspace/WorkspaceDiffSurface'
@@ -577,12 +578,13 @@ export function WorkspaceReviewTab({
       autoComplete="off"
       spellCheck={false}
       onChange={event => { setRefValue(event.target.value); setRefError(null) }}
-      onKeyDown={event => {
-        if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+      {...pickerInputHandlers({
+        onKeyDown: event => {
+          if (event.key !== 'Enter') return
           event.preventDefault()
           void submitRef()
-        }
-      }}
+        },
+      })}
     />
   )
   const fileFilter = (
@@ -733,7 +735,7 @@ export function WorkspaceReviewTab({
         <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] p-3" onKeyDown={event => {
           if (event.key === 'Escape') {
             event.stopPropagation()
-            if (!refSubmitting) closeRefEditor()
+            if (!refSubmitting && !isImeComposing(event.nativeEvent)) closeRefEditor()
           }
         }}>
           {refField}
@@ -1217,6 +1219,7 @@ function ReviewFileSection({
   const diff = patch?.diff
   const diffUnavailable = patch && (phone ? patch.state !== 'ok' : patch.state === 'missing' || patch.state === 'error')
   const diffTruncated = patch?.truncated || (phone && file.statsTruncated)
+  const binary = file.binary || (phone && patch?.binary)
   const diffPartial = patch?.partial
   const unstage = isIndexOnlyReviewFile(source, file)
   const hunks = useMemo(() => {
@@ -1228,6 +1231,8 @@ function ReviewFileSection({
   const { head, tail } = splitForStartTruncation(display)
   const sectionRef = useRef<HTMLElement | null>(null)
   const contentId = useId()
+  const errorId = open && !file.conflicted && !binary && !diffTruncated && diffUnavailable
+    ? `${contentId}-error` : undefined
   const rows = useMemo(() => parseWorkspaceDiff(diff ?? '').flatMap(item => item.rows), [diff])
   const firstChangeLine = useMemo(() => {
     return rows.find(row => row.kind === 'addition')?.newLine
@@ -1326,6 +1331,7 @@ function ReviewFileSection({
               aria-label={t('workspace.diffGridLabel', { path: file.path })}
               aria-expanded={open}
               aria-controls={open ? contentId : undefined}
+              aria-describedby={errorId}
               onClick={onToggleOpen}
               icon={open ? <ChevronDown size={16} strokeWidth={1.75} /> : <ChevronRight size={16} strokeWidth={1.75} />}
             >
@@ -1352,6 +1358,7 @@ function ReviewFileSection({
           label={t(open ? 'workspace.review.collapseFile' : 'workspace.review.expandFile')}
           aria-expanded={open}
           aria-controls={contentId}
+          aria-describedby={errorId}
           size="xs"
           tone="muted"
           onClick={onToggleOpen}
@@ -1450,7 +1457,7 @@ function ReviewFileSection({
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
           {t(phone ? 'workspace.review.git.conflicts' : 'workspace.review.conflicted')}
         </p>
-      ) : file.binary || (phone && patch?.binary) ? (
+      ) : binary ? (
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
           {t('workspace.review.binary')}
         </p>
@@ -1458,8 +1465,8 @@ function ReviewFileSection({
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
           {patch?.bytes === undefined ? t('workspace.review.git.partial') : t('workspace.review.diffTruncated', { size: formatBytes(patch.bytes) })}
         </p>
-      ) : diffUnavailable ? (
-        <p role="alert" className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
+      ) : errorId ? (
+        <p id={errorId} role="alert" className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
           {t(source.kind === 'turn' ? 'workspace.review.historyUnavailable' : 'workspace.review.refUnavailable')}
         </p>
       ) : diffLoading ? (

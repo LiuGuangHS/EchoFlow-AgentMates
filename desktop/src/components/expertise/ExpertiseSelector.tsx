@@ -23,6 +23,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { Input } from '@/components/ui/Input'
 import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
+import { isFormComposing, isImeComposing, pickerInputHandlers } from '@/lib/ime'
 
 type Props = {
   value: ExpertiseId[]
@@ -205,7 +206,8 @@ export function ExpertiseSelector({ value, onChange, preferences, onUpdate, proj
   return (
     <Popover.Root
       modal="trap-focus"
-      onOpenChange={open => {
+      onOpenChange={(open, details) => {
+        if (details.reason === 'escape-key' && isImeComposing(details.event)) return details.cancel()
         if (open && !saving && !error) navigate('selection')
       }}
     >
@@ -330,6 +332,7 @@ export function ExpertiseSelector({ value, onChange, preferences, onUpdate, proj
                 onSubmit={event => {
                   event.preventDefault()
                   event.stopPropagation()
+                  if (isFormComposing(event.currentTarget)) return
                   if (canSave) void update({ type: 'savePreset', preset: { name, ids: draft.ids } })
                 }}
               >
@@ -343,6 +346,7 @@ export function ExpertiseSelector({ value, onChange, preferences, onUpdate, proj
                     disabled={saving}
                     error={nameError}
                     aria-describedby={error ? errorId : undefined}
+                    {...pickerInputHandlers({})}
                     onChange={event => setDraft({ ...draft, name: event.target.value })}
                   />
                 )}

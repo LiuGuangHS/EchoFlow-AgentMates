@@ -334,6 +334,32 @@ describe('MobileApprovalDock', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(t('permission.notSent'))
   })
 
+  it('describes the current approval error on refocus and clears it when retrying', () => {
+    seed([bash], sendPermission)
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    const deny = screen.getByRole('button', { name: 'Deny' })
+    vi.mocked(wsManager.send).mockImplementationOnce(() => { throw new Error('offline') })
+    fireEvent.click(deny)
+    const error = screen.getByRole('alert')
+    const group = screen.getByRole('group')
+    deny.focus()
+    expect(deny).toHaveFocus()
+    expect(group).toHaveAttribute('aria-describedby', error.id)
+    expect(group).toHaveAccessibleDescription(t('permission.notSent'))
+    expect(deny).toHaveAccessibleDescription(t('permission.notSent'))
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
+    expect(screen.getByLabelText('Reason for denying')).toHaveAccessibleDescription(t('permission.notSent'))
+    fireEvent.click(deny)
+    expect(wsManager.send).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(group).not.toHaveAttribute('aria-describedby')
+    expect(deny).not.toHaveAttribute('aria-describedby')
+    expect(screen.getByLabelText('Reason for denying')).not.toHaveAttribute('aria-describedby')
+    receive({ type: 'permission_request', ...edit })
+    expect(screen.getByRole('group')).not.toHaveAttribute('aria-describedby')
+    expect(screen.getByRole('button', { name: 'Deny' })).not.toHaveAccessibleDescription()
+  })
+
   it('uses the engine’s approval scope and hides persistent approval when unavailable', () => {
     seed([{ ...bash, allowAlwaysLabel: 'Always allow ls in this folder' }])
     const { unmount } = render(<MobileApprovalDock sessionId={SESSION} />)
@@ -590,6 +616,44 @@ describe('MobileApprovalDock', () => {
     expect(respondToPermission).toHaveBeenCalledExactlyOnceWith(SESSION, bash.requestId, true)
   })
 
+  it('associates a Computer Use send error with only its own refusal until a successful retry', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      seed([])
+      for (const requestId of ['first', 'second']) {
+        receive({
+          type: 'computer_use_permission_request', requestId,
+          request: { requestId, reason: requestId, apps: [], requestedFlags: {}, screenshotFiltering: 'native' },
+        })
+      }
+      render(<PairedComputerUseNotice sessionId={SESSION} />)
+      const [first, second] = screen.getAllByRole('button', { name: 'Deny' })
+      if (!first || !second) throw new Error('Expected both pending refusals')
+      vi.mocked(wsManager.send).mockImplementationOnce(() => { throw new Error('offline') })
+      fireEvent.click(second)
+      const alert = screen.getByRole('alert')
+      first.focus()
+      expect(first).not.toHaveAccessibleDescription()
+      second.focus()
+      expect(second).toHaveFocus()
+      expect(second).toHaveAttribute('aria-describedby', alert.id)
+      expect(second).toHaveAccessibleDescription(t('permission.notSent'))
+      receive({ type: 'permission_resolved', permissionType: 'computer_use', requestId: 'first', allowed: false })
+      expect(second).toHaveAccessibleDescription(t('permission.notSent'))
+      fireEvent.click(second)
+      expect(wsManager.send).toHaveBeenCalledTimes(2)
+      expect(wsManager.send).toHaveBeenLastCalledWith(SESSION, expect.objectContaining({
+        type: 'computer_use_permission_response', requestId: 'second',
+      }))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(second).not.toHaveAttribute('aria-describedby')
+    } finally {
+      host.mockRestore()
+    }
+  })
+
   it('keeps paired Computer Use refusal bound to the current host, request and snapshot', () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     workspace.connected = true
@@ -669,6 +733,29 @@ describe('MobileApprovalDock', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Deny' }))
     expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, {
       type: 'permission_response', requestId: bash.requestId, requestInstanceId: 'second', allowed: false,
+    })
+  })
+
+  it('keeps IME candidate keys and implicit submissions from sending a denial', () => {
+    seed([{ ...bash, requestInstanceId: 'active' }], sendPermission)
+    const outside = vi.fn()
+    render(<div onKeyDown={outside}><MobileApprovalDock sessionId={SESSION} /></div>)
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
+    const field = screen.getByLabelText('Reason for denying')
+    fireEvent.compositionStart(field)
+    fireEvent.change(field, { target: { value: '先检查路径' } })
+    fireEvent.keyDown(field, { key: 'Escape' })
+    fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })
+    fireEvent.submit(field.closest('form')!)
+    expect(wsManager.send).not.toHaveBeenCalled()
+    expect(outside).not.toHaveBeenCalled()
+    expect(field).toHaveFocus()
+    expect(field).toHaveValue('先检查路径')
+    fireEvent.compositionEnd(field)
+    fireEvent.submit(field.closest('form')!)
+    expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, {
+      type: 'permission_response', requestId: bash.requestId, requestInstanceId: 'active',
+      allowed: false, denyMessage: '先检查路径',
     })
   })
 

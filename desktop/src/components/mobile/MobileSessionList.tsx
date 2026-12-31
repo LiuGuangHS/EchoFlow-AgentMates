@@ -12,6 +12,7 @@ import { Spinner } from '@/components/ui/Spinner'
 import { StatusDot } from '@/components/ui/Badge'
 import { useLongPress } from '../../hooks/useLongPress'
 import { formatRelativeTime } from '../../lib/formatRelativeTime'
+import { isFormComposing, pickerInputHandlers } from '../../lib/ime'
 import { releaseWorkspaceSession } from '../../lib/workspace/releaseSession'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useChatStore } from '../../stores/chatStore'
@@ -84,9 +85,9 @@ export function MobileSessionList({
     setActionSession(null)
   }
 
-  const submitRename = async (event: FormEvent) => {
+  const submitRename = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!renaming) return
+    if (!renaming || isFormComposing(event.currentTarget)) return
     const title = renameValue.trim()
     const session = renaming
     setRenaming(null)
@@ -216,6 +217,7 @@ export function MobileSessionList({
             size="xl"
             value={renameValue}
             autoFocus
+            {...pickerInputHandlers({})}
             onChange={(event) => setRenameValue(event.target.value)}
           />
           <div className="grid grid-cols-2 gap-2">

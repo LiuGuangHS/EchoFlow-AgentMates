@@ -206,6 +206,37 @@ describe('ExpertiseSelector', () => {
     expect(onUpdate).not.toHaveBeenCalled()
   })
 
+  it('keeps IME selection inside the preset editor and saves only the committed name', async () => {
+    const close = vi.fn()
+    const update = vi.fn<Props['onUpdate']>().mockResolvedValue(undefined)
+    render(
+      <Modal open onClose={close}>
+        <ExpertiseSelector value={['research']} onChange={vi.fn()} onUpdate={update} preferences={preferences} />
+      </Modal>,
+    )
+    const trigger = button('专长：科研')
+    fireEvent.click(trigger)
+    fireEvent.click(button('组合预设'))
+    fireEvent.click(button('保存为预设'))
+    const name = screen.getByRole('textbox', { name: '预设名称' })
+    fireEvent.compositionStart(name)
+    fireEvent.change(name, { target: { value: '资料核对' } })
+    fireEvent.keyDown(name, { key: 'Escape' })
+    fireEvent.keyDown(name, { key: 'Enter', keyCode: 229 })
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    expect(close).not.toHaveBeenCalled()
+    fireEvent.submit(name.closest('form')!)
+    expect(update).not.toHaveBeenCalled()
+    expect(name).toHaveValue('资料核对')
+    fireEvent.compositionEnd(name)
+    fireEvent.keyDown(name, { key: 'Escape', keyCode: 229 })
+    expect(trigger).toHaveAttribute('aria-expanded', 'true')
+    await act(async () => { fireEvent.submit(name.closest('form')!) })
+    expect(update).toHaveBeenCalledExactlyOnceWith({ type: 'savePreset', preset: { name: '资料核对', ids: ['research'] } })
+    expect(screen.queryByRole('textbox', { name: '预设名称' })).toBeNull()
+    expect(close).not.toHaveBeenCalled()
+  })
+
   it('restores the failed draft on reopen and discards it when the user goes back', async () => {
     const { trigger, onUpdate } = mount({ value: ['research'] })
     fireEvent.click(trigger)
