@@ -3,6 +3,7 @@ import { cp, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writ
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { relocateManagedData } from './storageMigrationMetadata.js'
+import { buildEchoFlowOwnershipMarker } from './echoFlowConfigRoot.js'
 import { loadInstalledPluginsFromDisk } from './plugins/installedPluginsManager.js'
 import { loadKnownMarketplacesConfig } from './plugins/marketplaceManager.js'
 
@@ -229,6 +230,75 @@ describe('copied storage metadata migration', () => {
     await relocateManagedData(source, target, stage)
     expect(JSON.parse(await readFile(join(stage, 'cowork_plugins/installed_plugins.json'), 'utf8')).plugins['plugin@market'].installPath)
       .toBe(join(target, 'cowork_plugins/cache/plugin'))
+  })
+
+  test('only the configured, marked plugin registry in the staged profile is relocated', async () => {
+    const { source, target, stage, put } = await fixture()
+    const folder = 'tools/custom plugins'
+    const filename = 'installed_plugins_v2.json'
+    const bytes = (base: string) => Buffer.from('\uFEFF' + JSON.stringify({
+      version: 2, plugins: { 'tool@market': [{
+        installPath: join(base, folder, 'cache/tool'), scope: 'user', futurePath: source,
+      }] },
+    }) + '\r\n', 'utf16le')
+    const marker = buildEchoFlowOwnershipMarker()
+    const original = bytes(source)
+    await put(join(folder, filename), original)
+    await put(join(folder, 'cache/tool/plugin.json'), { name: 'tool' })
+    await put(join('other', filename), original)
+    const unrelated = { env: { CLAUDE_CODE_PLUGIN_CACHE_DIR: join(source, 'other') } }
+    await put('projects/fixture/.claude/settings.json', unrelated)
+    await put('settings.json', { schemaVersion: 999, ...unrelated })
+    await put('cowork_settings.json', JSON.stringify(unrelated) + 'truncated')
+    const history = join('echoflow-code/migration-history/previous', filename)
+    await put(history, original)
+    await cp(source, stage, { recursive: true })
+    const previous = process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+    try {
+      const staged = join(stage, folder, filename)
+      process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = join(source, folder)
+      await relocateManagedData(source, target, stage, wholeRoot)
+      expect(await readFile(staged)).toEqual(original)
+      await put('app.json', marker)
+      await cp(join(source, 'app.json'), join(stage, 'app.json'))
+      for (const outside of [source + '-elsewhere', target, join(source, 'echoflow-code/migration-history/previous')]) {
+        process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = outside
+        await relocateManagedData(source, target, stage, wholeRoot)
+        expect(await readFile(staged)).toEqual(original)
+        expect(await readFile(join(stage, history))).toEqual(original)
+      }
+      process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = join(source, folder)
+      await relocateManagedData(source, target, stage, wholeRoot)
+      expect(await readFile(staged)).toEqual(bytes(target))
+      expect(await readFile(join(stage, 'other', filename))).toEqual(original)
+      expect(await readFile(join(stage, 'settings.json'))).toEqual(await readFile(join(source, 'settings.json')))
+      expect(await readFile(join(source, folder, filename))).toEqual(original)
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+      else process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = previous
+    }
+  })
+
+  test('an in-place plugin override needs the selected root marker and the matching staged namespace', async () => {
+    const { source, target, stage } = await fixture()
+    const legacy = join(target, 'cc-haha')
+    const settings = join(target, 'cowork_settings.json')
+    const file = join(stage, 'echoflow-code/tools/installed_plugins.json')
+    const registry = (root: string) => JSON.stringify({
+      version: 1, plugins: { 'tool@market': { installPath: join(root, 'tools/cache/tool') } },
+    })
+    await mkdir(legacy, { recursive: true })
+    await mkdir(join(stage, 'echoflow-code/tools'), { recursive: true })
+    await writeFile(file, registry(legacy))
+    await writeFile(settings, JSON.stringify({ env: { CLAUDE_CODE_PLUGIN_CACHE_DIR: join(legacy, 'tools') } }))
+    const internal = { internalDirectory: 'echoflow-code', internalOnly: true, writeRelocations: false } as const
+    await relocateManagedData(legacy, target, stage, internal)
+    expect(await readFile(file, 'utf8')).toBe(registry(legacy))
+    await writeFile(join(target, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+    await relocateManagedData(source, target, stage, internal)
+    expect(await readFile(file, 'utf8')).toBe(registry(legacy))
+    await relocateManagedData(legacy, target, stage, internal)
+    expect(await readFile(file, 'utf8')).toBe(registry(join(target, 'echoflow-code')))
   })
 
   test('rejects unsupported schemas and overlapping previous roots', async () => {

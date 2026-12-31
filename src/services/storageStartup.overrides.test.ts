@@ -9,6 +9,8 @@ const repository = resolve(import.meta.dir, '../..')
 const cases = ['plugin', 'zip', 'cowork', 'remote', 'setting', 'trace', 'oauth', 'whatsapp']
   .map(consumer => ({ consumer, inPlace: false }))
 cases.push({ consumer: 'plugin', inPlace: true })
+cases.push({ consumer: 'plugin-settings', inPlace: false })
+cases.push({ consumer: 'plugin-settings', inPlace: true })
 
 for (const { consumer, inPlace } of cases) {
   test(`retired configured ${consumer} paths consume the migrated ${inPlace ? 'in-place namespace' : 'owned profile'} without recreating it`, async () => {
@@ -33,7 +35,10 @@ for (const { consumer, inPlace } of cases) {
         await fs.writeFile(path.join(oldCustom, 'state'), raw)
         const tokens = { accessToken: 'fixture-access', refreshToken: 'fixture-refresh', expiresAt: 9999999999999 }
         await fs.writeFile(path.join(oldCustom, 'oauth.json'), JSON.stringify(tokens))
-        await fs.writeFile(path.join(old, 'settings.json'), JSON.stringify({ autoMemoryDirectory: oldCustom }))
+        const consumer = ${JSON.stringify(consumer)}
+        const plugin = consumer === 'plugin' || consumer === 'zip' || consumer === 'plugin-settings'
+        const settings = { autoMemoryDirectory: oldCustom }
+        if (plugin) settings.enabledPlugins = { 'fixture@market': true }
         const transcript = JSON.stringify({ type: 'user', content: oldCustom, unknown: true }) + '\\n'
         await fs.mkdir(path.join(old, 'projects', 'fixture'), { recursive: true })
         await fs.writeFile(path.join(old, 'projects', 'fixture', 'session.jsonl'), transcript)
@@ -42,7 +47,49 @@ for (const { consumer, inPlace } of cases) {
         process.env.ECHOFLOW_TRACE_DIR = oldCustom
         process.env.OPENAI_CODEX_OAUTH_FILE = path.join(oldCustom, 'oauth.json')
         process.env.WHATSAPP_AUTH_DIR = oldCustom
-        const consumer = ${JSON.stringify(consumer)}
+        if (consumer === 'plugin-settings') {
+          delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+          delete process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE
+          settings.env = { CLAUDE_CODE_PLUGIN_CACHE_DIR: '~/' + path.relative(home, oldCustom) }
+        }
+        await fs.writeFile(path.join(old, 'settings.json'), JSON.stringify(settings))
+        const cache = consumer === 'zip' ? 'cache/market/fixture/1.0.0.zip' : 'cache/fixture'
+        const manifest = JSON.stringify({ name: 'fixture', version: '1.0.0' })
+        const external = path.join(home, 'read-only-seed', 'fixture')
+        const registry = directory => '\\uFEFF' + JSON.stringify({
+          version: 2, future: { id: 'large-id', path: oldCustom },
+          plugins: { 'fixture@market': [
+            { scope: 'user', version: '1.0.0', installPath: path.join(directory, cache) },
+            { scope: 'project', projectPath: oldCustom, version: '1.0.0', installPath: external },
+          ] },
+        }).replace('"large-id"', '9007199254740993') + '\\r\\n'
+        const markets = directory => {
+          const local = path.join(directory, 'marketplaces', 'market')
+          return JSON.stringify({
+            market: { source: { source: 'directory', path: local }, installLocation: local, lastUpdated: '2026-01-01' },
+            seed: { source: { source: 'file', path: external }, installLocation: external, lastUpdated: '2026-01-01' },
+          }) + '\\n'
+        }
+        if (plugin) {
+          const put = async (relative, contents) => {
+            const file = path.join(oldCustom, relative)
+            await fs.mkdir(path.dirname(file), { recursive: true })
+            await fs.writeFile(file, contents)
+          }
+          await put('installed_plugins.json', registry(oldCustom))
+          await put('known_marketplaces.json', markets(oldCustom))
+          await put('marketplaces/market/.claude-plugin/marketplace.json', JSON.stringify({
+            name: 'market', owner: { name: 'fixture' },
+            plugins: [{ name: 'fixture', source: { source: 'github', repo: 'fixture/sample' } }],
+          }))
+          await put('data/fixture-market/saved', raw)
+          if (consumer === 'zip') {
+            const { zipSync, strToU8 } = await import('fflate')
+            await put(cache, zipSync({ '.claude-plugin/plugin.json': strToU8(manifest) }))
+          } else {
+            await put(path.join(cache, '.claude-plugin/plugin.json'), manifest)
+          }
+        }
         if (consumer === 'cowork') process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = oldCustom
         if (consumer === 'remote') process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR = oldCustom
         const inventory = await import('./src/server/migrationInventory.ts')
@@ -58,7 +105,15 @@ for (const { consumer, inPlace } of cases) {
         try {
           await assert.rejects(fs.lstat(retired), { code: 'ENOENT' })
           let selected
-          if (consumer === 'plugin') {
+          if (consumer === 'plugin-settings') {
+            // User settings are loaded after the startup migration has committed.
+            const { getSettingsForSource } = await import('./src/utils/settings/settings.ts')
+            const configured = getSettingsForSource('userSettings').env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+            assert.equal(configured, '~/' + path.relative(home, oldCustom))
+            assert.equal(await fs.readFile(path.join(root, 'settings.json'), 'utf8'), JSON.stringify(settings))
+            process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = configured
+          }
+          if (consumer === 'plugin' || consumer === 'plugin-settings') {
             const { getPluginsDirectory, getPluginDataDir, getPluginSeedDirs } = await import('./src/utils/plugins/pluginDirectories.ts')
             selected = getPluginsDirectory()
             const data = getPluginDataDir('fixture@market')
@@ -99,6 +154,30 @@ for (const { consumer, inPlace } of cases) {
             selected = loadConfig().whatsapp.authDir
           }
           assert.equal(selected, destination)
+          if (plugin) {
+            const { loadInstalledPluginsFromDisk } = await import('./src/utils/plugins/installedPluginsManager.ts')
+            const { getMarketplaceCacheOnly } = await import('./src/utils/plugins/marketplaceManager.ts')
+            const { getLegacyCachePath, getVersionedZipCachePath, hasPluginPayload, loadInstalledPluginsForProject } = await import('./src/utils/plugins/pluginLoader.ts')
+            const { getPluginDataDir } = await import('./src/utils/plugins/pluginDirectories.ts')
+            const entries = loadInstalledPluginsFromDisk().plugins['fixture@market']
+            const installed = entries[0].installPath
+            const expected = consumer === 'zip'
+              ? getVersionedZipCachePath('fixture@market', '1.0.0')
+              : getLegacyCachePath('fixture')
+            assert.equal(installed, expected)
+            assert.equal(await hasPluginPayload(installed, consumer !== 'zip'), true)
+            assert.equal((await getMarketplaceCacheOnly('market'))?.plugins[0]?.name, 'fixture')
+            const { cleanupSessionPluginCache } = await import('./src/utils/plugins/zipCache.ts')
+            try {
+              const loaded = await loadInstalledPluginsForProject(path.join(root, 'projects', 'fixture'))
+              assert.deepEqual(loaded.errors, [])
+              assert.deepEqual(loaded.enabled.map(p => [p.source, p.manifest.version]), [['fixture@market', '1.0.0']])
+              assert.equal(await fs.readFile(path.join(loaded.enabled[0].path, '.claude-plugin/plugin.json'), 'utf8'), manifest)
+            } finally { await cleanupSessionPluginCache() }
+            assert.equal(await fs.readFile(path.join(getPluginDataDir('fixture@market'), 'saved'), 'utf8'), raw)
+            assert.equal(await fs.readFile(path.join(selected, 'installed_plugins.json'), 'utf8'), registry(destination))
+            assert.equal(await fs.readFile(path.join(selected, 'known_marketplaces.json'), 'utf8'), markets(destination))
+          }
           assert.equal(await fs.readFile(path.join(selected, 'state'), 'utf8'), raw)
           assert.equal(await fs.readFile(path.join(root, 'projects', 'fixture', 'session.jsonl'), 'utf8'), transcript)
           await assert.rejects(fs.lstat(retired), { code: 'ENOENT' })

@@ -1,4 +1,5 @@
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep, basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { applyEdits, visit, type Edit } from 'jsonc-parser/lib/esm/main.js'
@@ -7,6 +8,7 @@ import type { ConnectorInstallation } from '../services/connectors/types.js'
 import { renderNativeConnectorSkill } from '../services/connectors/nativeConnectorSkill.js'
 import { LEGACY_CONNECTOR_MARKETPLACE, connectorPluginName } from '../services/connectors/pluginIdentity.js'
 import { parseStorageRelocations } from './storageRelocations.js'
+import { ECHOFLOW_INTERNAL_DIR, ECHOFLOW_MARKER_FILE, isEchoFlowOwnershipMarker } from './echoFlowConfigRoot.js'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility.js'
 import { decodeJsonText, parseStoredJson, preserveStoredNumber, stripBOM } from './jsonRead.js'
 
@@ -60,6 +62,23 @@ async function readRegistry(stage: string, file: string): Promise<Registry | nul
   const original = decodeJsonText(bytes, { preserveBOM: true })
   const text = stripBOM(original)
   return { text, bom: text !== original, encoding, value: object(parseStoredJson(text), 'storage metadata') }
+}
+
+// Startup applies settings after migration. Read the explicit override without
+// applying environment changes or consulting any project configuration.
+async function readPluginCacheOverride(root: string, file: string): Promise<string | undefined> {
+  const bytes = await optionalBytes(root, join(root, file))
+  if (!bytes) return
+  try {
+    const settings = object(parseStoredJson(decodeJsonText(bytes)), 'settings')
+    if (settings.schemaVersion !== undefined && settings.schemaVersion !== 0 && settings.schemaVersion !== 1) return
+    if (!settings.env) return
+    const cache = object(settings.env, 'settings environment').CLAUDE_CODE_PLUGIN_CACHE_DIR
+    if (typeof cache === 'string') return cache
+  } catch {
+    // Opaque or ambiguous settings cannot identify a managed registry.
+    return
+  }
 }
 
 /** Only path strings change. Re-serializing the registry would round unknown numeric IDs. */
@@ -171,8 +190,33 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
     await saveRegistry(stage, connectorPath, connectorRegistry)
   }
 
+  const pluginFolders = new Set(['plugins', 'cowork_plugins'])
+  // In-place upgrades stage only the old namespace. The marker and user
+  // settings stay at the selected root. Never consult another shared parent.
+  const profile = options?.internalOnly ? target : stage
+  const sameProfile = !options?.internalOnly || source === join(target, LEGACY_INTERNAL_DIRNAMES[0])
+  const marker = sameProfile && await readRegistry(profile, join(profile, ECHOFLOW_MARKER_FILE))
+  if (marker && isEchoFlowOwnershipMarker(marker.value, options?.internalOnly ? target : source)) {
+    const overrides = [
+      process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR,
+      await readPluginCacheOverride(profile, 'settings.json'),
+      await readPluginCacheOverride(profile, 'cowork_settings.json'),
+      await readPluginCacheOverride(stage, join(ECHOFLOW_INTERNAL_DIR, 'settings.json')),
+    ]
+    for (const configured of overrides) {
+      if (!configured || configured.includes('\0')) continue
+      // Use the loader's home expansion without initializing the plugin runtime.
+      const cache = configured === '~' || configured.startsWith('~/') || configured.startsWith(`~${sep}`)
+        ? homedir() + configured.slice(1) : configured
+      const moved = rebase(cache)
+      if (typeof moved !== 'string' || moved === cache || !inside(target, moved)) continue
+      if (inside(join(target, ECHOFLOW_INTERNAL_DIR, 'migration-history'), moved)) continue
+      pluginFolders.add(relative(target, moved))
+    }
+  }
+
   const ownedSkills = new Map<string, string>()
-  for (const folder of ['plugins', 'cowork_plugins']) {
+  for (const folder of pluginFolders) {
     const marketplacesPath = join(stage, folder, 'known_marketplaces.json')
     const marketplaces = await readRegistry(stage, marketplacesPath)
     let legacyMarketplaceOwned = false
