@@ -221,6 +221,66 @@ export interface MessageClient extends Pick<Anthropic, 'baseURL' | 'apiKey' | 'a
   withOptions(options: Partial<ClientOptions>): MessageClient
 }
 
+function cloudConstructor<T>(client: T): T {
+  if (typeof client !== 'function') throw new TypeError('Invalid cloud client')
+  // Check constructibility without running SDK initialization or authentication.
+  Reflect.construct(Object, [], client)
+  return client
+}
+
+// Resolve just the selected exports before OAuth, credential helpers or cloud metadata.
+async function cloudModule<T extends object, R>(
+  name: string,
+  loading: Promise<T>,
+  select: (module: T) => R,
+): Promise<R> {
+  try {
+    const sdk = await loading
+    if ('__stubMissing' in sdk) throw new TypeError('Unavailable module')
+    return select(sdk)
+  } catch {
+    throw new Error(`Unavailable cloud dependency: ${name}`)
+  }
+}
+
+async function loadCloudProvider() {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)) {
+    const AnthropicBedrock = await cloudModule(
+      '@anthropic-ai/bedrock-sdk', import('@anthropic-ai/bedrock-sdk'),
+      sdk => cloudConstructor(sdk.AnthropicBedrock),
+    )
+    return { kind: 'bedrock' as const, AnthropicBedrock }
+  }
+  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)) {
+    const AnthropicFoundry = await cloudModule(
+      '@anthropic-ai/foundry-sdk', import('@anthropic-ai/foundry-sdk'),
+      sdk => cloudConstructor(sdk.AnthropicFoundry),
+    )
+    const key = process.env.ANTHROPIC_FOUNDRY_API_KEY
+    const identity = key || isEnvTruthy(process.env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH)
+      ? undefined
+      : await cloudModule('@azure/identity', import('@azure/identity'), sdk => {
+          const { getBearerTokenProvider, DefaultAzureCredential } = sdk
+          if (typeof getBearerTokenProvider !== 'function') throw new TypeError('Invalid Azure token provider')
+          return { getBearerTokenProvider, DefaultAzureCredential: cloudConstructor(DefaultAzureCredential) }
+        })
+    return { kind: 'foundry' as const, AnthropicFoundry, key, identity }
+  }
+  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)) {
+    const skipAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)
+    const AnthropicVertex = await cloudModule(
+      '@anthropic-ai/vertex-sdk', import('@anthropic-ai/vertex-sdk'),
+      sdk => cloudConstructor(sdk.AnthropicVertex),
+    )
+    const auth = await cloudModule('google-auth-library', import('google-auth-library'), sdk => ({
+      GoogleAuth: cloudConstructor(sdk.GoogleAuth),
+      PassThroughClient: skipAuth ? cloudConstructor(sdk.PassThroughClient) : undefined,
+    }))
+    return { kind: 'vertex' as const, AnthropicVertex, ...auth }
+  }
+  return null
+}
+
 export async function getAnthropicClient({
   apiKey,
   maxRetries,
@@ -287,6 +347,7 @@ export async function getAnthropicClient({
     })
   }
 
+  const cloud = await loadCloudProvider()
   logForDebugging('[API:auth] OAuth token check starting')
   await checkAndRefreshOAuthTokenIfNeeded()
   logForDebugging('[API:auth] OAuth token check complete')
@@ -350,8 +411,8 @@ export async function getAnthropicClient({
       fetch: resolvedFetch,
     }),
   }
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK)) {
-    const { AnthropicBedrock } = await import('@anthropic-ai/bedrock-sdk')
+  if (cloud?.kind === 'bedrock') {
+    const { AnthropicBedrock } = cloud
     // Use region override for small fast model if specified
     const awsRegion =
       model === getSmallFastModel() &&
@@ -373,56 +434,44 @@ export async function getAnthropicClient({
           Authorization: `Bearer ${bearerToken}`,
         },
       }),
-      ...(credentials && {
-        awsAccessKey: credentials.accessKeyId,
-        awsSecretKey: credentials.secretAccessKey,
-        awsSessionToken: credentials.sessionToken,
-      }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
-    } satisfies ConstructorParameters<typeof AnthropicBedrock>[0]
-    return new AnthropicBedrock(bedrockArgs)
+    }
+    if (!credentials) return new AnthropicBedrock(bedrockArgs)
+    return new AnthropicBedrock({
+      ...bedrockArgs,
+      awsAccessKey: credentials.accessKeyId,
+      awsSecretKey: credentials.secretAccessKey,
+      awsSessionToken: credentials.sessionToken,
+    })
   }
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)) {
-    const { AnthropicFoundry } = await import('@anthropic-ai/foundry-sdk')
-    // Determine Azure AD token provider based on configuration
-    // SDK reads ANTHROPIC_FOUNDRY_API_KEY by default
+  if (cloud?.kind === 'foundry') {
+    const { AnthropicFoundry, identity, key } = cloud
     let azureADTokenProvider: (() => Promise<string>) | undefined
-    if (!process.env.ANTHROPIC_FOUNDRY_API_KEY) {
-      if (isEnvTruthy(process.env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH)) {
-        // Mock token provider for testing/proxy scenarios
-        azureADTokenProvider = () => Promise.resolve('')
-      } else {
-        // Use real Azure AD authentication with DefaultAzureCredential
-        const {
-          DefaultAzureCredential: AzureCredential,
-          getBearerTokenProvider,
-        } = await import('@azure/identity')
-        azureADTokenProvider = getBearerTokenProvider(
-          new AzureCredential(),
-          'https://cognitiveservices.azure.com/.default',
-        )
-      }
+    if (identity) {
+      azureADTokenProvider = identity.getBearerTokenProvider(
+        new identity.DefaultAzureCredential(),
+        'https://cognitiveservices.azure.com/.default',
+      )
+    } else if (!key) {
+      azureADTokenProvider = () => Promise.resolve('')
     }
 
     const foundryArgs: ConstructorParameters<typeof AnthropicFoundry>[0] = {
       ...ARGS,
+      ...(key && { apiKey: key }),
       ...(azureADTokenProvider && { azureADTokenProvider }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
     return new AnthropicFoundry(foundryArgs)
   }
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)) {
+  if (cloud?.kind === 'vertex') {
     // Refresh GCP credentials if gcpAuthRefresh is configured and credentials are expired
     // This is similar to how we handle AWS credential refresh for Bedrock
-    const skipAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)
-    if (!skipAuth) {
+    const { AnthropicVertex, GoogleAuth, PassThroughClient } = cloud
+    if (!PassThroughClient) {
       await refreshGcpCredentialsIfNeeded()
     }
 
-    const [{ AnthropicVertex }, { GoogleAuth, PassThroughClient }] = await Promise.all([
-      import('@anthropic-ai/vertex-sdk'),
-      import('google-auth-library'),
-    ])
     // TODO: Cache either GoogleAuth instance or AuthClient to improve performance
     // Currently we create a new GoogleAuth instance for every getAnthropicClient() call
     // This could cause repeated authentication flows and metadata server checks
@@ -458,7 +507,7 @@ export async function getAnthropicClient({
       process.env['google_application_credentials']
 
     const proxyProjectId = process.env.ANTHROPIC_VERTEX_PROJECT_ID || projectFromEnv
-    const googleAuth = skipAuth
+    const googleAuth = PassThroughClient
       ? new GoogleAuth({
           authClient: new PassThroughClient(),
           projectId: proxyProjectId,
@@ -481,7 +530,7 @@ export async function getAnthropicClient({
         })
     // PassThroughClient skips credentials, but GoogleAuth can still probe gcloud
     // and the metadata server if the SDK asks for an unconfigured project.
-    if (skipAuth && !proxyProjectId) {
+    if (PassThroughClient && !proxyProjectId) {
       googleAuth.getProjectId = missingVertexProxyProject
     }
 
