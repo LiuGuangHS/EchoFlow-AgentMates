@@ -17,6 +17,7 @@ import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION
 import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from '../../src/lib/workspace/storageKey'
 import { LEGACY_WORKSPACE_BROWSER_PARTITION, WORKSPACE_BROWSER_PARTITION } from '../../src/lib/workspace/browserGuestContract'
 import { discoverDesktopStorage, initializeDesktopStorage } from './desktopStorageStartup'
+import { installXdgPaths } from './fixtures/xdgPaths'
 import { assertDesktopStoragePreserved, createDesktopStorageHooks, isBrowserNetworkState, runRestrictedStorageChild, validateDesktopSQLite, validateDesktopStorageSnapshot, validateRestrictedDesktopStorage, type NativeStorageSnapshot } from './desktopStorageValidation'
 
 const directories: string[] = []
@@ -553,8 +554,7 @@ describe('production desktop storage validators', () => {
       `)
       const reader = { executable: process.execPath, childEntry }
       if (variant === 'paired') {
-        vi.stubEnv('XDG_CONFIG_HOME', env.XDG_CONFIG_HOME)
-        vi.stubEnv('XDG_DATA_HOME', env.XDG_DATA_HOME)
+        const restoreXdg = installXdgPaths(env)
         try {
           const launch = discoverDesktopStorage({
             getPath: name => name === 'userData' ? source : name === 'home' ? home : path.join(home, 'install', 'echo'),
@@ -568,7 +568,7 @@ describe('production desktop storage validators', () => {
           })
           await lease.release()
           expect((await fs.readFile(path.join(home, 'copies'), 'utf8')).trim().split('\n')).toHaveLength(2)
-        } finally { vi.unstubAllEnvs() }
+        } finally { restoreXdg() }
         return
       }
       const result = await executeStorageMigration({ binding, sources: [{ directory: source, markerRoot: source }], hooks })

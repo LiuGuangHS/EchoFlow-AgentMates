@@ -10,6 +10,7 @@ import { LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../../../sr
 import { acquireStorageWriter, armStorageHandoff, completeStorageMigration, executeStorageMigration, legacyStorageArchive, migrationManifest, prepareStorageHandoff, prepareStorageMigration, readStorageLocation, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from '../../../src/services/storageMigration'
 import { desktopStorageIdentity, desktopStorageRelaunchArgs, discoverDesktopStorage, initializeDesktopStorage, type DesktopStorageLaunch } from './desktopStorageStartup'
 import { desktopMoveRelaunchArgs } from './desktopStorageMove'
+import { installXdgPaths } from './fixtures/xdgPaths'
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
@@ -352,7 +353,11 @@ describe('desktop cold storage discovery', () => {
   })
 
   describe.skipIf(process.platform !== 'linux')('Linux --user-data-dir', () => {
-    afterEach(() => { vi.unstubAllEnvs() })
+    let restoreXdg: (() => void) | undefined
+    afterEach(() => {
+      restoreXdg?.()
+      restoreXdg = undefined
+    })
 
     function addPartitions(directory: string) {
       const browser = LEGACY_SESSION_PARTITIONS.workspaceBrowser.slice('persist:'.length)
@@ -363,8 +368,7 @@ describe('desktop cold storage discovery', () => {
 
     function splitProfile(custom = false) {
       const f = fixture()
-      vi.stubEnv('XDG_CONFIG_HOME', f.env.XDG_CONFIG_HOME)
-      vi.stubEnv('XDG_DATA_HOME', f.env.XDG_DATA_HOME)
+      restoreXdg = installXdgPaths(f.env)
       const root = path.join(f.env.XDG_DATA_HOME!, PRODUCT_IDENTITY.configDir)
       const owner = PRODUCT_IDENTITY.legacyDesktopNames[0]
       const profile = custom ? path.join(f.home, 'My Projects 工作区') : path.join(f.env.XDG_CONFIG_HOME!, owner)
