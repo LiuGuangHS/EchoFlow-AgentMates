@@ -90,29 +90,28 @@ export async function onRequest({ request, env, fetchImpl = fetch }) {
       headers,
       signal: AbortSignal.timeout(8000),
     })
-    if (!response.ok) return jsonResponse({ error: 'release_unavailable' }, 502)
+    if (!response.ok) return jsonResponse({ error: 'release_unavailable' }, response.status === 404 ? 404 : 502, 'no-store')
     const release = await response.json()
+    if (release.draft || release.prerelease) return jsonResponse({ error: 'release_unavailable' }, 404, 'no-store')
     const manifest = buildReleaseManifest(release)
     let androidReadIncomplete = false
-    if (!release.draft && !release.prerelease) {
-      manifest.android = await readAndroidDownload(manifest.tag, release.assets, async asset => {
-        androidReadIncomplete = true
-        const record = await fetchImpl(`${releaseApiBase}/assets/${asset.id}`, {
-          headers: { ...headers, Accept: 'application/octet-stream' },
-          signal: AbortSignal.timeout(4000),
-        })
-        if (!record.ok) return null
-        const data = await record.json()
-        androidReadIncomplete = false
-        return data
+    manifest.android = await readAndroidDownload(manifest.tag, release.assets, async asset => {
+      androidReadIncomplete = true
+      const record = await fetchImpl(`${releaseApiBase}/assets/${asset.id}`, {
+        headers: { ...headers, Accept: 'application/octet-stream' },
+        signal: AbortSignal.timeout(4000),
       })
-    }
+      if (!record.ok) return null
+      const data = await record.json()
+      androidReadIncomplete = false
+      return data
+    })
     const result = jsonResponse(manifest, 200, androidReadIncomplete ? 'no-store' : undefined)
     if (request.method === 'HEAD') {
       return new Response(null, { status: result.status, headers: result.headers })
     }
     return result
   } catch {
-    return jsonResponse({ error: 'release_unavailable' }, 502)
+    return jsonResponse({ error: 'release_unavailable' }, 502, 'no-store')
   }
 }

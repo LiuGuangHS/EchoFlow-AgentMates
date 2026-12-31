@@ -11,6 +11,10 @@ order: 1
 
 产品名称统一为 **EchoFlow AgentMates**。升级会检查已有数据、配置和登录状态。请保留旧目录，等迁移完成后核对项目和会话。
 
+:::warning
+桌面版 v0.8.0 已撤回。如果它无法启动，请保留原安装目录和数据目录，备份重要资料。完全退出程序后，用与电脑架构相符的 v0.9.1 或更高正式版安装包覆盖升级。请勿降级到 v0.7.7。升级后打开旧会话，确认消息、附件和项目目录。
+:::
+
 ## 挑对安装包
 
 从[下载页](https://agentmates.echoflow.cn/download)选择系统和处理器架构。也可以打开 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases)，展开 **Assets** 查找对应安装包。如果只看到源码压缩包，请从列表中选择提供桌面安装包的版本。旧版安装包的文件名前缀可能不同。

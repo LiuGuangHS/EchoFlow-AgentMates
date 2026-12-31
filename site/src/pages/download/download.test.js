@@ -13,14 +13,22 @@ import {
 const pageSource = await readFile(new URL('./DownloadPage.tsx', import.meta.url), 'utf8')
 const styleSource = await readFile(new URL('./download.css', import.meta.url), 'utf8')
 
-test('a desktop-only release points Android users to the labeled previous companion without offering it as an update', () => {
+test('a desktop-only release offers browser pairing and omits the withdrawn Android download', () => {
   const desktopOnly = { version: '0.9.0', tag: 'v0.9.0', assets: { 'win-x64': 'desktop.exe' } }
   assert.equal(resolveDownloadTarget(desktopOnly, 'android', null), null)
   assert.deepEqual(buildDownloadCandidates(desktopOnly, 'android', null), [])
   assert.match(pageSource, /!loading && !hasTarget && [\s\S]*?android \? c\.androidMissing : c\.missing/)
-  assert.match(pageSource, /android \? `\$\{GITHUB_RELEASES_URL\}\/tag\/v0\.8\.0` : GITHUB_RELEASES_URL/)
+  assert.doesNotMatch(pageSource, /\/tag\/v0\.8\.0/)
+  assert.match(pageSource, /手机浏览器/)
+  assert.match(pageSource, /phone browser/)
   assert.match(pageSource, /Android 0\.1\.7 配对版/)
   assert.match(pageSource, /Android 0\.1\.7 companion app/)
+})
+
+test('warns existing users against downgrading when the previous installer is temporarily mirrored', () => {
+  assert.match(pageSource, /manifest\?\.tag === 'v0\.7\.7'/)
+  assert.match(pageSource, /请勿降级/)
+  assert.match(pageSource, /do not downgrade/i)
 })
 
 test('an Android link downloads the matching public APK directly from its desktop release tag', async () => {

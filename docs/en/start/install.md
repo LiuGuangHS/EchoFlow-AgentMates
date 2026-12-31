@@ -11,6 +11,10 @@ Install and go. You don't need Node.js, Python, or any external CLI tool — the
 
 The product is now called **EchoFlow AgentMates**. An upgrade checks existing data, settings, and sign-in state. Keep the previous directories until migration completes and you have verified your projects and sessions.
 
+:::warning
+Desktop v0.8.0 has been withdrawn. If it fails to start, keep the original installation and data directories and back up important files. Quit the app completely, then upgrade in place using the stable v0.9.1 or later installer for your processor. Do not downgrade to v0.7.7. Reopen an existing chat to check its messages, attachments and project directory.
+:::
+
 ## Pick the right package
 
 Choose your OS and CPU on the [download page](https://agentmates.echoflow.cn/en/download). You can also expand **Assets** on [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). If a release contains only source archives, look for a release with a desktop installer. Older builds may use a different filename prefix.

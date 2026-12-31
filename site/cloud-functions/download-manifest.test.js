@@ -122,6 +122,23 @@ test('rejects an installer from the old release identity', () => {
   )
 })
 
+test('a withdrawn or pre-release version cannot populate the public download cache', async () => {
+  for (const upstream of [
+    new Response(null, { status: 404 }),
+    Response.json({ tag_name: 'v0.8.0', assets, draft: true }),
+    Response.json({ tag_name: 'v0.8.0', assets, prerelease: true }),
+  ]) {
+    const response = await onRequest({
+      request: new Request('https://agentmates.echoflow.cn/download/manifest.json'),
+      env: { RELEASE_TAG: 'v0.8.0' },
+      fetchImpl: async () => upstream,
+    })
+    assert.equal(response.status, 404)
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await response.json(), { error: 'release_unavailable' })
+  }
+})
+
 test('requests the configured fixed release tag', async () => {
   const calls = []
   const response = await onRequest({

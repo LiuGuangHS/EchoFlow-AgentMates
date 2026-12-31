@@ -25,12 +25,12 @@ See [desktop remote access](../desktop/remote.md) for enabling connections on th
 
 | How to open EchoFlow AgentMates on your phone | Availability | How to get started |
 |---|---|---|
-| Android release | Scan a QR code to pair with a computer. Tasks run on that computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) or get the published APK from [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). For updates, open **设置 → 关于 → 检查应用更新** (Settings → About → Check for app updates), download the update, and confirm installation in Android. |
+| Android release | Scan a QR code to pair with a computer. Tasks run on that computer. | Choose Android on the [download page](https://agentmates.echoflow.cn/en/download?platform=android) to see whether a verified APK is available. For updates, open **设置 → 关于 → 检查应用更新** (Settings → About → Check for app updates). |
 | Android ARM64 standalone development build | Choose **此手机** (This phone) to run tasks on your phone, or pair with a computer. | Install and update manually through GitHub Actions. See “Work on this phone” below. |
 | iPhone / iPad app | Distribution channel pending verification | This page does not link the upstream TestFlight group; use the phone browser instead |
 | Phone browser (H5) | Available now | Select **Use phone browser** on the desktop, then enable the connection and scan as described in [desktop remote access](../desktop/remote.md) |
 
-If the latest desktop release lacks the Android APK or its update record, the phone may report a network error during update checks. You can keep using the Android 0.1.7 companion app. For a first installation, choose the APK whose name starts with `agentmates-mobile-0.1.7-` in the [v0.8.0 assets](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0). You can also scan the desktop QR code to connect in a mobile browser.
+The Android 0.1.7 companion APK went offline when desktop v0.8.0 was withdrawn. You can keep using the installed app. For a first connection, choose **先用浏览器连接** on the computer and scan the QR code with your phone. Update checks may report a network error if the latest desktop release lacks an APK or its update record.
 
 If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
 

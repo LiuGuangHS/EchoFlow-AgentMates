@@ -24,6 +24,7 @@ export type SiteReleaseAsset = {
 }
 
 export type SiteReleaseInfo = {
+  id?: number
   tagName: string
   draft?: boolean
   prerelease?: boolean
@@ -137,13 +138,17 @@ function isInstallerName(name: string): boolean {
   return /\.(?:exe|dmg|AppImage|deb|rpm)$/.test(name)
 }
 
-function buildDownloadManifest(release: SiteReleaseInfo): DownloadManifest {
+function buildDownloadManifest(release: SiteReleaseInfo, requestedTag: string): DownloadManifest {
   const assets: Record<string, string> = {}
   const extras: Record<string, string> = {}
+  // Only the pinned, original pre-rename release can supply rollback installers.
+  const original = requestedTag === 'v0.7.7' && release.tagName === requestedTag &&
+    release.id === 447165522 && release.draft === false && release.prerelease === false
+  const prefix = original ? 'EchoFlow-Code-0.7.7-' : PRIMARY_RELEASE_ASSET_PREFIX
 
   for (const asset of release.assets) {
     if (!isInstallerName(asset.name)) continue
-    if (!asset.name.startsWith(PRIMARY_RELEASE_ASSET_PREFIX)) {
+    if (!asset.name.startsWith(prefix)) {
       throw new Error(`Installer asset is not branded for ${PRIMARY_RELEASE_REPOSITORY}: ${asset.name}`)
     }
     const mapped = installerKey(asset.name)
@@ -197,12 +202,14 @@ function createGhApi(repo: string, token: string | null): SiteReleaseApi {
       const ref = release === 'latest' ? 'releases/latest' : `releases/tags/${release}`
       const payload = runGh(['api', `repos/${repo}/${ref}`], token)
       const parsed = JSON.parse(new TextDecoder().decode(payload)) as {
+        id: number
         tag_name: string
         draft: boolean
         prerelease: boolean
         assets: SiteReleaseAsset[]
       }
       return {
+        id: parsed.id,
         tagName: parsed.tag_name,
         draft: parsed.draft,
         prerelease: parsed.prerelease,
@@ -237,7 +244,11 @@ export async function generateSiteReleaseManifest(
   }
   const token = options.githubToken ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN ?? null
   const api = options.api ?? createGhApi(options.repo, token)
-  const release = await api.fetchRelease(normalizeReleaseRef(options.release))
+  const requestedTag = normalizeReleaseRef(options.release)
+  const release = await api.fetchRelease(requestedTag)
+  if (release.draft || release.prerelease || (requestedTag !== 'latest' && release.tagName !== requestedTag)) {
+    throw new Error(`Expected a public stable release matching ${requestedTag}`)
+  }
 
   const channelFiles = [...REQUIRED_CHANNEL_FILES, ...OPTIONAL_CHANNEL_FILES]
   const channelAssets = new Map(
@@ -249,11 +260,9 @@ export async function generateSiteReleaseManifest(
     }
   }
 
-  const manifest = buildDownloadManifest(release)
-  if (!release.draft && !release.prerelease) {
-    manifest.android = await readAndroidDownload(manifest.tag, release.assets, async (asset: SiteReleaseAsset) =>
-      JSON.parse(new TextDecoder().decode(await api.downloadAsset(asset))))
-  }
+  const manifest = buildDownloadManifest(release, requestedTag)
+  manifest.android = await readAndroidDownload(manifest.tag, release.assets, async (asset: SiteReleaseAsset) =>
+    JSON.parse(new TextDecoder().decode(await api.downloadAsset(asset))))
   manifest.summary = readReleaseSummary(release.tagName, options.releaseNotesDir ?? join(process.cwd(), 'release-notes'))
   if (!manifest.summary) delete manifest.summary
 

@@ -134,6 +134,44 @@ describe('site release manifest', () => {
     })).rejects.toThrow(/not branded/)
   })
 
+  test('mirrors the original 0.7.7 packages only when the public release is explicitly pinned', async () => {
+    const outDir = tempDir()
+    const original = {
+      id: 447165522, tagName: 'v0.7.7', draft: false, prerelease: false,
+      assets: RELEASE_FIXTURE.assets.map(asset => ({ ...asset, name: asset.name.replace('0.7.2', '0.7.7') })),
+    }
+    const mirror = (release: string, result = original) => generateSiteReleaseManifest({
+      release, repo: RELEASE_REPOSITORY, outDir, api: fixtureApi({ fetchRelease: async () => result }),
+    })
+    try {
+      await expect(mirror('latest')).rejects.toThrow(/not branded/)
+      await expect(mirror('v0.7.7', { ...original, id: 1 })).rejects.toThrow(/not branded/)
+      await expect(mirror('v0.7.7', { ...original, assets: RELEASE_FIXTURE.assets })).rejects.toThrow(/not branded/)
+      const { manifestPath } = await mirror('v0.7.7')
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+      expect(manifest.tag).toBe('v0.7.7')
+      expect(manifest.assets['win-x64']).toBe('EchoFlow-Code-0.7.7-win-x64.exe')
+      expect(manifest.extras['rpm-arm64']).toBe('EchoFlow-Code-0.7.7-linux-aarch64.rpm')
+    } finally {
+      rmSync(outDir, { recursive: true, force: true })
+    }
+  })
+
+  test('keeps withdrawn and pre-release assets out of the public download and update mirrors', async () => {
+    const outDir = tempDir()
+    const release = await fixtureApi().fetchRelease('latest')
+    try {
+      for (const state of [{ draft: true }, { prerelease: true }, { tagName: 'v0.7.3' }]) {
+        const api = fixtureApi({ fetchRelease: async () => ({ ...release, ...state }) })
+        await expect(generateSiteReleaseManifest({
+          release: release.tagName, repo: RELEASE_REPOSITORY, outDir, api,
+        })).rejects.toThrow(/public stable release/)
+      }
+    } finally {
+      rmSync(outDir, { recursive: true, force: true })
+    }
+  })
+
   test('omits the summary when notes are missing or their title does not match the release tag', async () => {
     const missingOutDir = tempDir()
     const missing = await generateSiteReleaseManifest({

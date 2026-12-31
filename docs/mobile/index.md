@@ -25,12 +25,12 @@ EchoFlow AgentMates 的 iOS 和 Android 版共用一个基于 Expo 和 React Nat
 
 | 手机上的打开方式 | 当前状态 | 如何使用 |
 |---|---|---|
-| Android 正式版 | 扫码连接电脑，任务在电脑上运行 | 在[官网下载页](https://agentmates.echoflow.cn/download?platform=android)选择 Android，或从 [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases) 下载已发布的 APK。安装后打开「设置 → 关于 → 检查应用更新」，下载新版并按系统提示确认安装。 |
+| Android 正式版 | 扫码连接电脑，任务在电脑上运行 | 在[官网下载页](https://agentmates.echoflow.cn/download?platform=android)选择 Android。提供正式 APK 后可下载安装。已安装的用户可打开「设置 → 关于 → 检查应用更新」。 |
 | Android ARM64 本机开发版 | 选择「此手机」可在手机上运行任务，也可连接电脑 | 通过 GitHub Actions 手动安装和更新，步骤见下方「在本机使用」。 |
 | iPhone / iPad App | 分发渠道尚未核验 | 本页不提供上游 TestFlight 群组入口，可先用手机浏览器连接 |
 | 手机浏览器（H5） | 现在可用 | 在桌面端点击「先用浏览器连接」，按[桌面端远程访问](../desktop/remote.md)开启连接并扫码 |
 
-当最新桌面版本的附件缺少 Android APK 或更新记录时，手机检查更新可能提示「网络连接中断」。已安装 Android 0.1.7 配对版的用户可以继续使用。首次安装可在 [v0.8.0 的附件](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0)中选择以 `agentmates-mobile-0.1.7-` 开头的 APK。也可以扫码使用电脑提供的手机网页版。
+桌面 v0.8.0 已撤回，随附的 Android 0.1.7 配对版也已下线。已安装的用户可继续使用。首次连接时，可以在电脑上选择「先用浏览器连接」，用手机扫码。最新桌面版附件缺少 Android APK 或更新记录时，手机检查更新可能提示「网络连接中断」。
 
 Android 正式版通过电脑下载更新时，如果安装包发生变化，请重新检查更新并确认新版安装包。旧包会停止续传。
 
