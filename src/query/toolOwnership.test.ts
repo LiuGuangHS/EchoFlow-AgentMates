@@ -505,25 +505,42 @@ test('a buffered error waits behind a serial tool without starving its completio
   expect(updates.map(update => update.toolUse)).toEqual([first, second])
 })
 
-test('an external approval returned after discard cannot start the abandoned tool', async () => {
+test.each(['external approval', 'approved hook rule check'])('%s returned after discard cannot start the abandoned tool', async phase => {
   const pending = block('waiting')
   const owner = createAssistantMessage({ content: [pending] })
   const ready = Promise.withResolvers<void>()
   const resume = Promise.withResolvers<void>()
   const call = mock<Tool['call']>(async () => ({ data: 'late' }))
-  const tool: Tool = { ...base, call }
-  const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
-  const delayed: CanUseToolFn = async (_tool, input) => {
+  const hook = phase === 'approved hook rule check'
+  using pre = spyOn(await import('../utils/hooks.js'), 'executePreToolHooks')
+    .mockImplementation(async function* () {
+      if (hook) yield { permissionBehavior: 'allow' as const }
+    })
+  const waitForApproval = async () => {
     ready.resolve()
     await resume.promise
-    return { behavior: 'allow', updatedInput: input }
   }
+  const tool: Tool = {
+    ...base,
+    call,
+    async checkPermissions() {
+      await waitForApproval()
+      return { behavior: 'passthrough', message: 'ask' }
+    },
+  }
+  const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+  const delayed = mock<CanUseToolFn>(async (_tool, input) => {
+    await waitForApproval()
+    return { behavior: 'allow', updatedInput: input }
+  })
   const executor = new StreamingToolExecutor([tool], delayed, context)
   executor.addTool(pending, owner)
   await ready.promise
   executor.discard()
   resume.resolve()
   await new Promise<void>(resolve => setImmediate(resolve))
+  expect(pre).toHaveBeenCalledTimes(1)
+  expect(delayed).toHaveBeenCalledTimes(hook ? 0 : 1)
   expect(context.abortController.signal.aborted).toBe(false)
   expect(call).not.toHaveBeenCalled()
 })

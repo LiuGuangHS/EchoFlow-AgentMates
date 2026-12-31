@@ -81,6 +81,104 @@ async function runFailedTool(error: Error, agentId?: AgentId) {
 }
 
 if (!childScenario) {
+  test.each(['hook rule check', 'permission prompt', 'prompt cancellation'])(
+    'cancellation during %s returns one receipt without running the tool',
+    phase => withToolSandbox(async () => {
+      const { CANCEL_MESSAGE, createAssistantMessage, REJECT_MESSAGE, withMemoryCorrectionHint } =
+        await import('../../utils/messages.js')
+      const { createPermissionContext } = await import('../../hooks/toolPermission/PermissionContext.js')
+      const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+      const { runToolUse } = await import('./toolExecution.js')
+      const waiting = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const ruleCheck = phase === 'hook rule check'
+      const rejected = phase === 'prompt cancellation'
+      using pre = spyOn(await import('../../utils/hooks.js'), 'executePreToolHooks')
+        .mockImplementation(async function* () {
+          if (ruleCheck) yield { permissionBehavior: 'allow' as const }
+        })
+      using post = spyOn(await import('./toolHooks.js'), 'runPostToolUseHooks')
+      const call = mock<Tool['call']>(async () => ({ data: 'late' }))
+      const tool: Tool = {
+        ...permissionTool({ permissionDecision: { behavior: 'passthrough', message: 'ask' } }),
+        async checkPermissions() {
+          waiting.resolve()
+          await resume.promise
+          return { behavior: 'passthrough', message: 'ask' }
+        },
+        call,
+        mapToolResultToToolResultBlockParam: (data, id) => ({
+          type: 'tool_result', tool_use_id: id, content: String(data),
+        }),
+      }
+      const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+      const block: ToolUseBlock = {
+        type: 'tool_use', name: tool.name, id: 'pending', input: {}, caller: { type: 'direct' },
+      }
+      const assistant = createAssistantMessage({ content: [block] })
+      const check = mock<CanUseToolFn>(async (tool, input, ctx, owner, id) => {
+        waiting.resolve()
+        await resume.promise
+        if (rejected) {
+          return createPermissionContext(tool, input, ctx, owner, id, () => {}).cancelAndAbort()
+        }
+        return { behavior: 'allow' as const, updatedInput: input }
+      })
+      const pending = Array.fromAsync(runToolUse(block, assistant, check, context))
+      await waiting.promise
+      if (!rejected) context.abortController.abort()
+      resume.resolve()
+      const updates = await pending
+      expect(context.abortController.signal.aborted).toBe(true)
+      expect(pre).toHaveBeenCalledTimes(1)
+      expect(check).toHaveBeenCalledTimes(ruleCheck ? 0 : 1)
+      expect(call).not.toHaveBeenCalled()
+      expect(post).not.toHaveBeenCalled()
+      expect(updates).toHaveLength(1)
+      const content = withMemoryCorrectionHint(rejected ? REJECT_MESSAGE : CANCEL_MESSAGE)
+      expect(updates[0]?.message).toMatchObject({
+        type: 'user',
+        sourceToolAssistantUUID: assistant.uuid,
+        toolUseResult: rejected ? `Error: ${content}` : CANCEL_MESSAGE,
+        message: { content: [{ type: 'tool_result', tool_use_id: block.id, is_error: true, content }] },
+      })
+    }),
+    20_000,
+  )
+
+  test('a tool that ends the turn after dispatch keeps its own single exit receipt', () => withToolSandbox(async () => {
+    const { createAssistantMessage } = await import('../../utils/messages.js')
+    const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+    const { runToolUse } = await import('./toolExecution.js')
+    const call = mock<Tool['call']>(async (_input, ctx) => {
+      ctx.abortController.abort()
+      return { data: 'exited' }
+    })
+    const tool: Tool = {
+      ...permissionTool({ permissionDecision: { behavior: 'allow', updatedInput: {} } }),
+      call,
+      mapToolResultToToolResultBlockParam: (data, id) => ({
+        type: 'tool_result', tool_use_id: id, content: String(data),
+      }),
+    }
+    const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+    const block: ToolUseBlock = {
+      type: 'tool_use', name: tool.name, id: 'exit-call', input: {}, caller: { type: 'direct' },
+    }
+    const assistant = createAssistantMessage({ content: [block] })
+    const updates = await Array.fromAsync(runToolUse(block, assistant, async () => ({
+      behavior: 'allow', updatedInput: {},
+    }), context))
+    expect(context.abortController.signal.aborted).toBe(true)
+    expect(call).toHaveBeenCalledTimes(1)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]?.message).toMatchObject({
+      sourceToolAssistantUUID: assistant.uuid,
+      toolUseResult: 'exited',
+      message: { content: [{ type: 'tool_result', tool_use_id: block.id, content: 'exited' }] },
+    })
+  }), 20_000)
+
   test.each(['legacy', 'identified'])('%s messages with a reused tool ID keep separate permission decisions and receipts', kind => withToolSandbox(async () => {
     const { createAssistantMessage } = await import('../../utils/messages.js')
     const { createPermissionContext } = await import('../../hooks/toolPermission/PermissionContext.js')

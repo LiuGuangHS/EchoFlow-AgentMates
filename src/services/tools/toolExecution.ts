@@ -336,6 +336,18 @@ function getMcpServerBaseUrlFromToolName(
   return getLoggingSafeMcpBaseUrl(serverConnection.config)
 }
 
+function cancelledToolResult(toolUseID: string, assistantMessage: AssistantMessage): MessageUpdateLazy {
+  const content = createToolResultStopMessage(toolUseID)
+  content.content = withMemoryCorrectionHint(CANCEL_MESSAGE)
+  return {
+    message: createUserMessage({
+      content: [content],
+      toolUseResult: CANCEL_MESSAGE,
+      sourceToolAssistantUUID: assistantMessage.uuid,
+    }),
+  }
+}
+
 export async function* runToolUse(
   toolUse: ToolUseBlock,
   assistantMessage: AssistantMessage,
@@ -461,15 +473,7 @@ export async function* runToolUse(
           mcpServerBaseUrl,
         ),
       })
-      const content = createToolResultStopMessage(toolUse.id)
-      content.content = withMemoryCorrectionHint(CANCEL_MESSAGE)
-      yield {
-        message: createUserMessage({
-          content: [content],
-          toolUseResult: CANCEL_MESSAGE,
-          sourceToolAssistantUUID: assistantMessage.uuid,
-        }),
-      }
+      yield cancelledToolResult(toolUse.id, assistantMessage)
       return
     }
 
@@ -944,6 +948,14 @@ async function checkPermissionsAndCallTool(
     toolUseID,
   )
   const permissionDecision = resolved.decision
+  // A rule check or prompt can finish after cancellation. Keep explicit
+  // denials (including ExitPlanMode's abort) and their original feedback.
+  if (permissionDecision.behavior === 'allow' && toolUseContext.abortController.signal.aborted) {
+    endToolBlockedOnUserSpan()
+    endToolSpan()
+    resultingMessages.push(cancelledToolResult(toolUseID, assistantMessage))
+    return resultingMessages
+  }
   processedInput = resolved.input
   const permissionDurationMs = Date.now() - permissionStart
   // In auto mode, canUseTool awaits the classifier (side_query) — if that's
