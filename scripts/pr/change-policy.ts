@@ -390,6 +390,9 @@ const persistencePrefixes = [
   'src/server/__tests__/persistence-upgrade',
   'src/server/services/desktopUiPreferencesService',
   'src/server/__tests__/desktop-ui-preferences',
+  'mobile/src/state/workspaceStorage.ts',
+  'mobile/src/state/nativeTaskDrafts.ts',
+  'desktop/src/features/taskInbox/inboxReminders.ts',
   'desktop/src/i18n/locale.ts',
   'desktop/src/lib/appZoom.ts',
   'desktop/src/lib/chatAppearance.ts',
@@ -417,8 +420,11 @@ const persistencePrefixes = [
 // renderer, including styles, so these files select on a direct change only.
 const workspacePersistenceInputs = new Set([
   'desktop/src/main.tsx',
+  'desktop/src/features/taskInbox/inboxReminders.test.ts',
   'desktop/src/lib/workspace/persistence.test.ts',
   'desktop/src/lib/workspace/persistenceBridge.test.ts',
+  'mobile/src/state/workspaceStorage.test.ts',
+  'mobile/src/state/nativeTaskDrafts.test.ts',
 ])
 
 const rootTestInputs = new Set(['package.json', 'bun.lock', 'bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])

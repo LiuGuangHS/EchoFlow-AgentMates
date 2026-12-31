@@ -248,6 +248,22 @@ test.each([
 })
 
 test.each([
+  'desktop/src/features/taskInbox/inboxReminders',
+  'mobile/src/state/workspaceStorage',
+  'mobile/src/state/nativeTaskDrafts',
+])('routes the persistent writer and its regression directly without importers: %s', base => {
+  const writer = base + '.ts'
+  const regression = base + '.test.ts'
+  for (const files of [[writer], [regression], [writer, regression]]) {
+    expect(buildChangePlan(files, [], direct).selectedBy.persistence).toBe('path')
+  }
+})
+
+test('a task inbox stylesheet alone keeps the direct persistence check off', () => {
+  expect(buildChangePlan(['desktop/src/features/taskInbox/inboxReminders.css'], [], direct).selectedBy.persistence).toBeUndefined()
+})
+
+test.each([
   'desktop/src/lib/workspace/persistence.test.ts',
   'desktop/src/lib/workspace/persistenceBridge.test.ts',
   'src/services/connectors/pluginBridge.compatibility.test.ts',

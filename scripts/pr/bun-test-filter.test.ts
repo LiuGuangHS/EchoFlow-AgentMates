@@ -196,6 +196,8 @@ test.each([
   ['src/server/__tests__/sessions.test.ts', 'rewind keeps a committed trim', 1],
   ['src/server/__tests__/sessions.test.ts', 'when the transcript changes during file restore', 2],
   ['src/services/api/traceCapture.storage.test.ts', 'share the managed settings lease', 1],
+  ['mobile/src/state/workspaceStorage.test.ts', 'a version 1 manifest without follow-ups', 1],
+  ['mobile/src/state/nativeTaskDrafts.test.ts', 'a newer document stays read-only', 1],
   ['src/services/storageStartup.inProcess.test.ts', 'retries provider recovery', process.platform === 'linux' ? 1 : 0],
 ] as const)('requires the selected JUnit cases for %s: %s', (file, fragment, expected) => {
   const selected = checks.filter(check => check.command.includes('./' + file))
@@ -214,6 +216,7 @@ test.each([
 })
 
 test.each([
+  ['src/features/taskInbox/inboxReminders.test.ts', 'inbox reminder storage > retains extensions and refuses to clear another window’s later reminder'],
   ['src/lib/workspace/persistence.test.ts', 'bridge > isolates review source extensions by tab and exact turn when storage changes before flush'],
   ['src/lib/workspace/persistenceBridge.test.ts', 'workspace writer lifecycle > leaves an uncertain workspace copy untouched on pagehide'],
   ['src/lib/workspace/persistenceBridge.test.ts', 'workspace writer lifecycle > checks the global schema again when another window upgrades before flush'],

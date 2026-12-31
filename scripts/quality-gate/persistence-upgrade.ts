@@ -503,8 +503,23 @@ export const checks: Check[] = [
     },
   },
   {
-    title: 'Mobile push registration encryption and schema migration',
-    command: ['bun', 'test', './src/server/services/mobilePushService.test.ts', '--test-name-pattern', 'migration|extensions|encrypted'],
+    title: 'Mobile push registration encryption, workspace and native draft migrations',
+    command: [
+      'bun', 'test', '--isolate',
+      './src/server/services/mobilePushService.test.ts',
+      './mobile/src/state/workspaceStorage.test.ts',
+      './mobile/src/state/nativeTaskDrafts.test.ts',
+      '--test-name-pattern', 'migration|extensions|encrypted|a version 1 manifest|cold start restores|a future .* blocks edits|a newer document stays read-only',
+    ],
+    required: {
+      'mobile/src/state/workspaceStorage.test.ts': [
+        'a version 1 manifest without follow-ups retains existing fields when typing and promoting a new draft',
+        'cold start restores the pending first send and the next edit with independent attachments',
+      ],
+      'mobile/src/state/nativeTaskDrafts.test.ts': [
+        'a newer document stays read-only and does not authorize a fresh draft',
+      ],
+    },
   },
   {
     title: 'Public browser device store migration',
@@ -604,6 +619,7 @@ export const checks: Check[] = [
       'bun', 'run', 'test', '--', '--run', '--maxWorkers=1', '--no-file-parallelism',
       'src/theme/systemAppearance.test.ts',
       'src/theme/bootstrapScript.test.ts',
+      'src/features/taskInbox/inboxReminders.test.ts',
       'src/stores/uiStore.test.ts',
       'src/stores/tabStore.test.ts',
       'src/stores/powerSettingsStore.test.ts',
@@ -629,6 +645,9 @@ export const checks: Check[] = [
     ],
     cwd: 'desktop',
     required: {
+      'src/features/taskInbox/inboxReminders.test.ts': [
+        'inbox reminder storage > retains extensions and refuses to clear another window’s later reminder',
+      ],
       'src/lib/workspace/persistence.test.ts': [
         'bridge > isolates review source extensions by tab and exact turn when storage changes before flush',
       ],
