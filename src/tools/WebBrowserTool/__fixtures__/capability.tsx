@@ -4,11 +4,11 @@ import { writeFileSync, writeSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
 import React from 'react'
-import { permissionTool } from '../../../tests/fixtures/toolUseContext.js'
-import type { Tools } from '../../Tool.js'
-import * as preconnect from '../../utils/apiPreconnect.js'
-import * as keychain from '../../utils/secureStorage/keychainPrefetch.js'
-import * as mdm from '../../utils/settings/mdm/rawRead.js'
+import { permissionTool } from '../../../../tests/fixtures/toolUseContext.js'
+import type { Tools } from '../../../Tool.js'
+import * as preconnect from '../../../utils/apiPreconnect.js'
+import * as keychain from '../../../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../../../utils/settings/mdm/rawRead.js'
 
 const scenario = process.env.WEB_BROWSER_FIXTURE
 assert.ok(scenario)
@@ -45,13 +45,13 @@ const tool = {
 }
 if (scenario === 'no-webview' || scenario === 'webview-error') {
   // Bun.WebView is non-configurable. Inject an unsupported runtime into the real probe.
-  const capability = await import('./capability.js')
+  const capability = await import('../capability.js')
   const probe = capability.hasWebView
   spyOn(capability, 'hasWebView').mockImplementation(() => probe(scenario === 'no-webview'
     ? {} : { get WebView() { throw new Error('WebView unavailable') } }))
 }
 if (scenario !== 'shipped') {
-  mock.module('./WebBrowserTool.js', () => {
+  mock.module('../WebBrowserTool.js', () => {
     toolLoaded = true
     if (scenario === 'tool-init') throw new Error('fixture tool initialization failed')
     if (scenario === 'missing') return {}
@@ -64,7 +64,7 @@ if (scenario !== 'shipped') {
       WebBrowserTool: scenario === 'incomplete' ? { ...tool, call: undefined } : tool,
     }
   })
-  mock.module('./WebBrowserPanel.js', () => {
+  mock.module('../WebBrowserPanel.js', () => {
     panelLoaded = true
     if (scenario === 'panel-init') throw new Error('fixture panel initialization failed')
     if (scenario === 'missing-panel') return {}
@@ -85,31 +85,31 @@ if (scenario !== 'shipped') {
 }
 
 // Skip external startup work without selecting the simple tool preset.
-spyOn(await import('../../utils/envUtils.js'), 'isBareMode').mockReturnValue(true)
-const state = await import('../../bootstrap/state.js')
+spyOn(await import('../../../utils/envUtils.js'), 'isBareMode').mockReturnValue(true)
+const state = await import('../../../bootstrap/state.js')
 state.setSessionTrustAccepted(true)
-const chrome = await import('../../utils/claudeInChrome/setup.js')
+const chrome = await import('../../../utils/claudeInChrome/setup.js')
 spyOn(chrome, 'shouldAutoEnableClaudeInChrome').mockImplementation(() =>
   state.getIsInteractive() && scenario !== 'chrome-off' && scenario !== 'unsubscribed',
 )
-spyOn(await import('../../utils/auth.js'), 'isClaudeAISubscriber').mockReturnValue(scenario === 'explicit')
+spyOn(await import('../../../utils/auth.js'), 'isClaudeAISubscriber').mockReturnValue(scenario === 'explicit')
 const setup = spyOn(chrome, 'setupClaudeInChrome').mockImplementation(() => {
   if (scenario === 'chrome-error') throw new Error('fixture Chrome setup failed')
   return { mcpConfig: {}, allowedTools: [], systemPrompt: 'explicit Chrome' }
 })
 spyOn(chrome, 'isChromeExtensionInstalled').mockResolvedValue(false)
-spyOn(await import('../../interactiveHelpers.js'), 'showSetupScreens').mockResolvedValue(false)
-spyOn(await import('../../hooks/useIDEIntegration.js'), 'useIDEIntegration').mockImplementation(() => {})
-spyOn(await import('../../hooks/useManagePlugins.js'), 'useManagePlugins').mockImplementation(() => {})
-spyOn(await import('../../hooks/useInboxPoller.js'), 'useInboxPoller').mockImplementation(() => {})
-spyOn(await import('../../utils/backgroundHousekeeping.js'), 'startBackgroundHousekeeping').mockImplementation(() => {})
-spyOn(await import('../../utils/plugins/performStartupChecks.js'), 'performStartupChecks').mockResolvedValue(undefined)
-spyOn(await import('../../services/mcp/MCPConnectionManager.js'), 'MCPConnectionManager')
+spyOn(await import('../../../interactiveHelpers.js'), 'showSetupScreens').mockResolvedValue(false)
+spyOn(await import('../../../hooks/useIDEIntegration.js'), 'useIDEIntegration').mockImplementation(() => {})
+spyOn(await import('../../../hooks/useManagePlugins.js'), 'useManagePlugins').mockImplementation(() => {})
+spyOn(await import('../../../hooks/useInboxPoller.js'), 'useInboxPoller').mockImplementation(() => {})
+spyOn(await import('../../../utils/backgroundHousekeeping.js'), 'startBackgroundHousekeeping').mockImplementation(() => {})
+spyOn(await import('../../../utils/plugins/performStartupChecks.js'), 'performStartupChecks').mockResolvedValue(undefined)
+spyOn(await import('../../../services/mcp/MCPConnectionManager.js'), 'MCPConnectionManager')
   .mockImplementation(({ children }) => children)
-const query = spyOn(await import('../../query.js'), 'query').mockImplementation(() => {
+const query = spyOn(await import('../../../query.js'), 'query').mockImplementation(() => {
   throw new Error('Unexpected model query')
 })
-const field = spyOn(await import('../../components/TextInput.js'), 'default')
+const field = spyOn(await import('../../../components/TextInput.js'), 'default')
 
 function finish(tools: Tools, prompt?: string, draft?: string): never {
   assert.equal(query.mock.calls.length, 0)
@@ -125,17 +125,17 @@ function finish(tools: Tools, prompt?: string, draft?: string): never {
 }
 
 if (scenario === 'print') {
-  mock.module('../../cli/print.js', () => ({
-    async runHeadless(...args: Parameters<typeof import('../../cli/print.js').runHeadless>) {
+  mock.module('../../../cli/print.js', () => ({
+    async runHeadless(...args: Parameters<typeof import('../../../cli/print.js').runHeadless>) {
       assert.ok(state.getIsNonInteractiveSession())
       finish(args[4], args[7].appendSystemPrompt)
     },
   }))
 }
-const launcher = await import('../../replLauncher.js')
+const launcher = await import('../../../replLauncher.js')
 const launchRepl = launcher.launchRepl
 spyOn(launcher, 'launchRepl').mockImplementation(async (root, app, props) => {
-  const { getAllBaseTools, getTools, getToolsForDefaultPreset } = await import('../../tools.js')
+  const { getAllBaseTools, getTools, getToolsForDefaultPreset } = await import('../../../tools.js')
   const tools = getTools(app.initialState.toolPermissionContext)
   const base = getAllBaseTools()
   assert.ok(!base.some(t => t.name === 'Other'))

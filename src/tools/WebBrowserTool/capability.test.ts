@@ -20,7 +20,7 @@ async function start(scenario: string, ...args: string[]) {
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       ...(scenario === 'default' ? [] : ['--feature=WEB_BROWSER_TOOL']),
       '--preload', join(import.meta.dir, '../../../preload.ts'),
-      '--preload', join(import.meta.dir, 'capability.fixture.tsx'),
+      '--preload', join(import.meta.dir, '__fixtures__/capability.tsx'),
       join(import.meta.dir, '../../entrypoints/cli.tsx'),
       '--no-computer-use', '--strict-mcp-config', '--append-system-prompt', 'original', ...args,
     ], {
