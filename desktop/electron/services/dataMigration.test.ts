@@ -24,6 +24,14 @@ import { legacyEnvName } from '../../../src/shared/brandCompatibility'
 
 const roots: string[] = []
 const launchControllers = new Set<AbortController>()
+
+// Both runners must cancel the child before tearing down its profile on timeout.
+function launchSignal() {
+  const controller = new AbortController()
+  launchControllers.add(controller)
+  return controller.signal
+}
+
 afterEach(async () => {
   for (const controller of launchControllers) controller.abort()
   launchControllers.clear()
@@ -182,11 +190,12 @@ describe('desktop OpenAI sign-in migration', () => {
       `], {
         cwd: path.resolve(import.meta.dirname, '../../..'),
         env: { ...createSandboxedTestEnvironment(f.home), CLAUDE_CONFIG_DIR: root },
+        signal: launchSignal(),
         timeout: 10_000,
       })
       await expect(fs.lstat(f.file)).rejects.toMatchObject({ code: 'ENOENT' })
       await expect(fs.readFile(path.join(path.dirname(f.file), 'unrelated.json'), 'utf8')).resolves.toBe('keep')
-    })
+    }, 20_000)
   })
 
   it.each(['refreshToken', 'expiresAt'] as const)('retains the original when %s is null', async field => {
@@ -297,6 +306,7 @@ describe('desktop WhatsApp sign-in migration', () => {
     `], {
       cwd: path.resolve(import.meta.dirname, '../../..'),
       env: createSandboxedTestEnvironment(f.home, { CLAUDE_CONFIG_DIR: f.source, ...(override && { WHATSAPP_AUTH_DIR: override }) }),
+      signal: launchSignal(),
       timeout: 10_000,
     })
     await run(`
@@ -397,9 +407,7 @@ describe('desktop durable cold handoff', () => {
   function freshLauncher(f: Awaited<ReturnType<typeof fixture>>) {
     // Bun treats a test callback argument as done, while Vitest passes a context.
     // Own the subprocess lifetime in the fixture so both runners await the same promise.
-    const controller = new AbortController()
-    launchControllers.add(controller)
-    const { signal } = controller
+    const signal = launchSignal()
     return (switches: Record<string, string>, validation: string, interruptBackup = false) => promisify(execFile)('bun', ['--no-env-file', '--eval', `
       import { readFile } from 'node:fs/promises'
       import { dirname, join } from 'node:path'
@@ -428,7 +436,7 @@ describe('desktop durable cold handoff', () => {
     `], { cwd: path.resolve(import.meta.dirname, '../../..'), env: createSandboxedTestEnvironment(f.home), signal, timeout: 10_000 })
   }
 
-  it.each(['armed', 'validating'])('recovers an interrupted %s move in a fresh process without migration arguments', async phase => {
+  it.each(['armed', 'validating'])('recovers an interrupted %s move in a fresh process without migration arguments', { timeout: 20_000 }, async phase => {
     const f = await fixture(true)
     await f.start()
     const run = freshLauncher(f)
@@ -506,7 +514,7 @@ describe('desktop durable cold handoff', () => {
       await initializeProcessStorage()
       console.log(getEchoFlowConfigDir())
       await releaseProcessStorage()
-    `], { cwd: path.resolve(import.meta.dirname, '../../..'), env, timeout: 10_000 })
+    `], { cwd: path.resolve(import.meta.dirname, '../../..'), env, signal: launchSignal(), timeout: 10_000 })
     expect(stdout.trim()).toBe(f.target)
     expect(launch.binding.root).toBe(f.target)
     const { binding, release } = await initializeDesktopStorage(launch, {
@@ -516,7 +524,7 @@ describe('desktop durable cold handoff', () => {
       expect(await fs.readFile(path.join(binding.root, 'uploads/session/file.txt'), 'utf8')).toBe('attachment bytes')
       await expect(fs.lstat(f.source)).rejects.toMatchObject({ code: 'ENOENT' })
     } finally { await release() }
-  })
+  }, 20_000)
 
   describe.each(['new directory', 'previous directory'] as const)('second move crash recovery to a %s', destination => {
     let f: Awaited<ReturnType<typeof fixture>>
@@ -524,12 +532,10 @@ describe('desktop durable cold handoff', () => {
       f = await fixture(true)
       await f.start()
       await f.cold()
-    })
+    }, 10_000)
 
     it('resumes successive process exits and admits two ordinary cold starts', async () => {
-      const controller = new AbortController()
-      launchControllers.add(controller)
-      const { signal } = controller
+      const signal = launchSignal()
       const next = destination === 'previous directory' ? f.source : path.join(f.root, 'next profile')
       const binding = resolveStorageBinding({ env: {}, roots: [next] })
       const location = storageLocationFile(f.home)
@@ -648,7 +654,7 @@ describe('desktop durable cold handoff', () => {
       await f.start()
       await f.cold()
       mark('initialMove')
-    })
+    }, 10_000)
 
     // Reach the interrupted journal state before exercising recovery on an ordinary launch.
     beforeEach(async () => {
@@ -675,7 +681,7 @@ describe('desktop durable cold handoff', () => {
         ...hooks, cleanupResources: async () => { throw new Error('interrupted cleanup') },
       }, async () => mark('coldValidation'))).rejects.toThrow('interrupted cleanup')
       mark('acceptBeforeInterruption')
-    })
+    }, 10_000)
 
     it('recovers a second move and refuses fallback if the profile goes offline', async () => {
       const ordinary = { ...app, commandLine: { hasSwitch: () => false, getSwitchValue: () => '' } }
@@ -775,7 +781,7 @@ describe('desktop durable cold handoff', () => {
     expect(await fs.readFile(path.join(f.home, '.claude.json'), 'utf8')).toBe('shared user sentinel')
     expect(await fs.readFile(resolveRelocatedAttachmentPath(path.join(f.source, 'uploads/session/file.txt'), f.target), 'utf8')).toBe('attachment bytes')
     expect(f.hooks.resume).not.toHaveBeenCalled()
-  })
+  }, 10_000)
 
   it('recovers accepted teardown after source coordination directories were already removed without recreating them', async () => {
     const f = await fixture()
