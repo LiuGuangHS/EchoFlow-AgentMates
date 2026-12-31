@@ -1,12 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { clearRegisteredPluginHooks, getRegisteredHooks } from '../../bootstrap/state.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
 import { isEnabledPluginSettingValue } from '../../utils/plugins/dependencyResolver.js'
-import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
-import { clearPluginCache, loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
+import { clearInstalledPluginsCache, getInMemoryInstalledPlugins } from '../../utils/plugins/installedPluginsManager.js'
+import * as pluginHooks from '../../utils/plugins/loadPluginHooks.js'
+import * as marketplaces from '../../utils/plugins/marketplaceManager.js'
+import { clearPluginCache, loadAllPlugins, loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
 import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { handlePluginsApi } from '../api/plugins.js'
@@ -38,13 +41,17 @@ function makeRequest(
 }
 
 describe('Plugins API', () => {
+  function resetPluginCaches(reason: string) {
+    clearInstalledPluginsCache()
+    clearPluginCache(reason)
+    resetSettingsCache()
+  }
+
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-plugins-api-'))
     originalConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tmpDir
-    clearInstalledPluginsCache()
-    clearPluginCache('plugins-api-test-setup')
-    resetSettingsCache()
+    resetPluginCaches('plugins-api-test-setup')
     __resetWebSocketHandlerStateForTests()
     originalHasSession = conversationService.hasSession.bind(conversationService)
     originalRequestControl = conversationService.requestControl.bind(conversationService)
@@ -54,9 +61,11 @@ describe('Plugins API', () => {
     conversationService.hasSession = originalHasSession
     conversationService.requestControl = originalRequestControl
     __resetWebSocketHandlerStateForTests()
-    clearInstalledPluginsCache()
-    clearPluginCache('plugins-api-test-teardown')
-    resetSettingsCache()
+    // Even a reload with no plugins registers an empty hook table. Leaving
+    // it in place starts background hook pruning in unrelated API tests.
+    pluginHooks.clearPluginHookCache()
+    clearRegisteredPluginHooks()
+    resetPluginCaches('plugins-api-test-teardown')
     if (originalConfigDir === undefined) {
       delete process.env.CLAUDE_CONFIG_DIR
     } else {
@@ -629,7 +638,99 @@ describe('Plugins API', () => {
     await expect(fs.access(deleteDir)).rejects.toThrow()
   })
 
-  it('refreshActivePlugins rereads settings after an external enable toggle', async () => {
+  it('an invalidated uninstall hook prune cannot seed the next settings snapshot', async () => {
+    const reload = makeRequest('POST', '/api/plugins/reload', {})
+    expect((await handlePluginsApi(reload.req, reload.url, reload.segments)).status).toBe(200)
+
+    const id = 'demo@test'
+    await writeUninstallFixture(id, 'delete')
+    const registry = path.join(tmpDir, 'plugins', 'installed_plugins.json')
+    const installed = await fs.readFile(registry)
+    // Warm the uninstall lookup so only its post-removal hook prune is held.
+    await loadAllPlugins()
+    const release = Promise.withResolvers<void>()
+    using read = spyOn(marketplaces, 'loadKnownMarketplacesConfigSafe')
+      .mockImplementationOnce(async () => {
+        await release.promise
+        return {}
+      })
+    try {
+      const remove = makeRequest('POST', '/api/plugins/uninstall', {
+        id, scope: 'user', keepData: false,
+      })
+      expect((await handlePluginsApi(remove.req, remove.url, remove.segments)).status).toBe(200)
+      expect(read).toHaveBeenCalledTimes(1)
+      const pruning = loadAllPluginsCacheOnly()
+      resetPluginCaches('plugins-api-test-invalidated-prune')
+      release.resolve()
+      await pruning
+    } finally {
+      release.resolve()
+    }
+
+    await fs.writeFile(registry, installed)
+    await writeDrawFixture()
+    const result = await loadAllPluginsCacheOnly()
+    expect(result.disabled).toContainEqual(
+      expect.objectContaining({ source: 'draw@test-market', enabled: false }),
+    )
+    expect(getInMemoryInstalledPlugins().plugins[id]).toHaveLength(1)
+  })
+
+  it('a late uninstall prune preserves reloaded hooks until the next uninstall', async () => {
+    const id = 'draw@test-market'
+    await writeDrawFixture()
+    const hooks = path.join(tmpDir, 'marketplace-root', 'plugins', 'draw', 'hooks')
+    await fs.mkdir(hooks)
+    await fs.writeFile(path.join(hooks, 'hooks.json'), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'fixture-only' }] }] },
+    }))
+    const registered = () => (getRegisteredHooks()?.Stop ?? [])
+      .flatMap(matcher => 'pluginId' in matcher ? [matcher.pluginId] : [])
+
+    async function installAndReload() {
+      await writeUninstallFixture(id, 'drawing')
+      const reload = makeRequest('POST', '/api/plugins/reload', {})
+      expect((await handlePluginsApi(reload.req, reload.url, reload.segments)).status).toBe(200)
+      expect(registered()).toEqual([id])
+    }
+
+    async function uninstall() {
+      using prune = spyOn(pluginHooks, 'pruneRemovedPluginHooks')
+      const remove = makeRequest('POST', '/api/plugins/uninstall', {
+        id, scope: 'user', keepData: false,
+      })
+      expect((await handlePluginsApi(remove.req, remove.url, remove.segments)).status).toBe(200)
+      expect(prune).toHaveBeenCalledTimes(1)
+      const result = prune.mock.results[0]
+      if (result?.type !== 'return') throw new Error('Expected an uninstall prune')
+      return { done: result.value }
+    }
+
+    await installAndReload()
+    await loadAllPlugins()
+    const release = Promise.withResolvers<void>()
+    using read = spyOn(marketplaces, 'loadKnownMarketplacesConfigSafe')
+      .mockImplementationOnce(async () => {
+        await release.promise
+        return {}
+      })
+    let first: Promise<void> | undefined
+    try {
+      first = (await uninstall()).done
+      expect(read).toHaveBeenCalledTimes(1)
+      await installAndReload()
+    } finally {
+      release.resolve()
+      await first
+    }
+    expect(registered()).toEqual([id])
+    const second = await uninstall()
+    await second.done
+    expect(registered()).toEqual([])
+  })
+
+  async function writeDrawFixture() {
     const marketplaceRoot = path.join(tmpDir, 'marketplace-root')
     const pluginRoot = path.join(marketplaceRoot, 'plugins', 'draw')
     const pluginsDir = path.join(tmpDir, 'plugins')
@@ -702,6 +803,11 @@ describe('Plugins API', () => {
       'utf-8',
     )
 
+    return settingsPath
+  }
+
+  it('refreshActivePlugins rereads settings after an external enable toggle', async () => {
+    const settingsPath = await writeDrawFixture()
     const disabledResult = await loadAllPluginsCacheOnly()
     expect(disabledResult.enabled).toEqual([])
     expect(disabledResult.disabled).toContainEqual(
@@ -759,8 +865,10 @@ describe('Plugins API', () => {
 
   async function writeUninstallFixture(pluginId: string, sentinel: string) {
     const pluginsDir = path.join(tmpDir, 'plugins')
-    const installPath = path.join(pluginsDir, 'cache', 'test', 'demo', '1.0.0')
-    const dataDir = path.join(pluginsDir, 'data', 'demo-test')
+    const [name, market] = pluginId.split('@')
+    if (!name || !market) throw new Error('Expected a marketplace plugin ID')
+    const installPath = path.join(pluginsDir, 'cache', market, name, '1.0.0')
+    const dataDir = path.join(pluginsDir, 'data', name + '-' + market)
     await fs.mkdir(installPath, { recursive: true })
     await fs.mkdir(dataDir, { recursive: true })
     await fs.writeFile(path.join(dataDir, 'sentinel.txt'), sentinel, 'utf-8')
@@ -787,9 +895,7 @@ describe('Plugins API', () => {
       }),
       'utf-8',
     )
-    clearInstalledPluginsCache()
-    clearPluginCache('plugins-api-uninstall-fixture')
-    resetSettingsCache()
+    resetPluginCaches('plugins-api-uninstall-fixture')
     return dataDir
   }
 })

@@ -1,12 +1,12 @@
-import memoize from 'lodash-es/memoize.js'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import {
   clearRegisteredPluginHooks,
   getRegisteredHooks,
   registerHookCallbacks,
 } from '../../bootstrap/state.js'
-import type { LoadedPlugin } from '../../types/plugin.js'
+import type { LoadedPlugin, PluginLoadResult } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
+import { logError } from '../log.js'
 import { settingsChangeDetector } from '../settings/changeDetector.js'
 import {
   getSettings_DEPRECATED,
@@ -85,11 +85,46 @@ function convertPluginHooksToMatchers(
   return pluginMatchers
 }
 
-/**
- * Load and register hooks from all enabled plugins
- */
-export const loadPluginHooks = memoize(async (): Promise<void> => {
-  const { enabled } = await loadAllPluginsCacheOnly()
+type PluginSnapshot = ReturnType<typeof loadAllPluginsCacheOnly>
+
+// A full scan can supersede a cache-only scan without clearing hook caches.
+// Concurrent readers of the same snapshot share a single registration.
+let registrations = new WeakMap<PluginSnapshot, Promise<void>>()
+
+export function loadPluginHooks(): Promise<void> {
+  return applyPluginSnapshot('register', loadAllPluginsCacheOnly())
+}
+
+function applyPluginSnapshot(
+  action: 'register' | 'prune',
+  snapshot: PluginSnapshot,
+): Promise<void> {
+  const cache = registrations
+  const existing = cache.get(snapshot)
+  if (action === 'register' && existing) return existing
+
+  function apply(result: PluginLoadResult | { error: unknown }): void | Promise<void> {
+    // A promoted full scan takes precedence even if the earlier scan failed.
+    // Never start another scan from a stale continuation after invalidation.
+    const active: PluginSnapshot | undefined = cache === registrations
+      ? loadAllPluginsCacheOnly.cache?.get(undefined)
+      : undefined
+    if (active && active !== snapshot) return applyPluginSnapshot(action, active)
+    if ('error' in result) throw result.error
+    if (!active) return
+    if (action === 'register') registerPluginHooks(result.enabled)
+    else prunePluginHooks(result.enabled)
+  }
+
+  const pending = snapshot.then(apply, error => apply({ error }))
+  if (action === 'register') {
+    cache.set(snapshot, pending)
+    void pending.catch(() => cache.delete(snapshot))
+  }
+  return pending
+}
+
+function registerPluginHooks(enabled: LoadedPlugin[]): void {
   const allPluginHooks: Record<HookEvent, PluginHookMatcher[]> = {
     PreToolUse: [],
     PostToolUse: [],
@@ -154,16 +189,12 @@ export const loadPluginHooks = memoize(async (): Promise<void> => {
   logForDebugging(
     `Registered ${totalHooks} hooks from ${enabled.length} plugins`,
   )
-})
+}
 
 export function clearPluginHookCache(): void {
-  // Only invalidate the memoize — do NOT wipe STATE.registeredHooks here.
-  // Wiping here left plugin hooks dead between clearAllCaches() and the next
-  // loadPluginHooks() call, which for Stop hooks might never happen
-  // (gh-29767). The clear now lives inside loadPluginHooks() as an atomic
-  // clear-then-register, so old hooks stay valid until the fresh load swaps
-  // them out.
-  loadPluginHooks.cache?.clear?.()
+  // Retire pending registrations and prunes together. Keep active Stop hooks
+  // until the next successful registration or prune (gh-29767).
+  registrations = new WeakMap()
 }
 
 /**
@@ -180,12 +211,10 @@ export async function pruneRemovedPluginHooks(): Promise<void> {
   // Early return when nothing to prune — avoids seeding the loadAllPluginsCacheOnly
   // memoize in test/preload.ts beforeEach (which clears registeredHooks).
   if (!getRegisteredHooks()) return
-  const { enabled } = await loadAllPluginsCacheOnly()
-  const enabledRoots = new Set(enabled.map(p => p.path))
+  return applyPluginSnapshot('prune', loadAllPluginsCacheOnly())
+}
 
-  // Re-read after the await: a concurrent loadPluginHooks() (hot-reload)
-  // could have swapped STATE.registeredHooks during the gap. Holding the
-  // pre-await reference would compute survivors from stale data.
+function prunePluginHooks(enabled: LoadedPlugin[]): void {
   const current = getRegisteredHooks()
   if (!current) return
 
@@ -193,15 +222,23 @@ export async function pruneRemovedPluginHooks(): Promise<void> {
   // the existing clear+register pair (same atomic-pair pattern as
   // loadPluginHooks above). Callback hooks are preserved by
   // clearRegisteredPluginHooks; we only need to re-register survivors.
+  // Builtins share a root, and the same ID can move to a different installation.
+  const active = new Set(enabled.map(plugin => plugin.source + '\0' + plugin.path))
   const survivors: Partial<Record<HookEvent, PluginHookMatcher[]>> = {}
+  let removed = false
   for (const [event, matchers] of Object.entries(current)) {
-    const kept = matchers.filter(
-      (m): m is PluginHookMatcher =>
-        'pluginRoot' in m && enabledRoots.has(m.pluginRoot),
-    )
-    if (kept.length > 0) survivors[event as HookEvent] = kept
+    for (const matcher of matchers) {
+      if (!('pluginRoot' in matcher)) continue
+      if (active.has(matcher.pluginId + '\0' + matcher.pluginRoot)) {
+        const kept: PluginHookMatcher[] = survivors[event as HookEvent] ??= []
+        kept.push(matcher)
+      } else {
+        removed = true
+      }
+    }
   }
 
+  if (!removed) return
   clearRegisteredPluginHooks()
   registerHookCallbacks(survivors)
 }
@@ -280,8 +317,12 @@ export function setupPluginHookHotReload(): void {
       clearPluginCache('loadPluginHooks: plugin-affecting settings changed')
       clearPluginHookCache()
 
-      // Reload hooks (fire-and-forget, don't block)
-      void loadPluginHooks()
+      // A failed reload must not suppress the next identical notification.
+      const cache = registrations
+      void loadPluginHooks().catch(error => {
+        if (cache === registrations) lastPluginSettingsSnapshot = undefined
+        logError(error)
+      })
     }
   })
 }

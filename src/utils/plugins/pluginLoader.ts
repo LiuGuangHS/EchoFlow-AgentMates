@@ -1841,6 +1841,10 @@ async function loadPluginsFromMarketplaces({
     },
   )
 
+  // Capture the session registry alongside enabledPlugins. A late hook prune
+  // must not populate a newly cleared installation cache after marketplace I/O.
+  const installedPluginsData = project ? undefined : getInMemoryInstalledPlugins()
+
   // Load known marketplaces config to look up sources for policy checking.
   // Use the Safe variant so a corrupted config file doesn't crash all plugin
   // loading — this is a read-only path, so returning {} degrades gracefully.
@@ -1880,10 +1884,6 @@ async function loadPluginsFromMarketplaces({
       marketplaceCatalogs.set(name, await getMarketplaceCacheOnly(name))
     }),
   )
-
-  // Look up installed versions once so the first-pass ZIP cache check
-  // can hit even when the marketplace entry omits `version`.
-  const installedPluginsData = project ? undefined : getInMemoryInstalledPlugins()
 
   // Load all marketplace plugins in parallel for faster startup
   const results = await Promise.allSettled(
@@ -3025,19 +3025,7 @@ export function mergePluginSources(sources: {
  *   - disabled: Array of disabled LoadedPlugin objects
  *   - errors: Array of loading errors with source information
  */
-export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
-  const result = await assemblePluginLoadResult(() =>
-    loadPluginsFromMarketplaces({ cacheOnly: false }),
-  )
-  // A fresh full-load result is strictly valid for cache-only callers
-  // (both variants share assemblePluginLoadResult). Warm the separate
-  // memoize so refreshActivePlugins()'s downstream getPluginCommands() /
-  // getAgentDefinitionsWithOverrides() — which now call
-  // loadAllPluginsCacheOnly — see just-cloned plugins instead of reading
-  // an installed_plugins.json that nothing writes mid-session.
-  loadAllPluginsCacheOnly.cache?.set(undefined, Promise.resolve(result))
-  return result
-})
+export const loadAllPlugins = memoize(() => loadAndCachePlugins(false))
 
 /**
  * Cache-only variant of loadAllPlugins.
@@ -3066,16 +3054,38 @@ export const loadAllPlugins = memoize(async (): Promise<PluginLoadResult> => {
  * the full loader don't get plugin-cache-miss from their downstream
  * cache-only consumers.
  */
-export const loadAllPluginsCacheOnly = memoize(
-  async (): Promise<PluginLoadResult> => {
-    if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
-      return loadAllPlugins()
-    }
-    return assemblePluginLoadResult(() =>
-      loadPluginsFromMarketplaces({ cacheOnly: true }),
-    )
-  },
-)
+export const loadAllPluginsCacheOnly = memoize(() => {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_SYNC_PLUGIN_INSTALL)) {
+    return loadAllPlugins()
+  }
+  return loadAndCachePlugins(true)
+})
+
+function loadAndCachePlugins(cacheOnly: boolean): Promise<PluginLoadResult> {
+  // memoize stores the returned promise. A clear or a successful full load
+  // can replace it while the scan is in flight. Only its original callers
+  // should see a displaced result.
+  const pending: Promise<PluginLoadResult> = assemblePluginLoadResult(cacheOnly)
+    .then(result => {
+      const loader = cacheOnly ? loadAllPluginsCacheOnly : loadAllPlugins
+      if (loader.cache?.get(undefined) !== pending) return result
+
+      cachePluginSettings(result.enabled)
+      // Refresh consumers must see just-cloned plugins even if the session's
+      // installed_plugins.json snapshot does not include them yet.
+      if (!cacheOnly) loadAllPluginsCacheOnly.cache?.set(undefined, pending)
+      return result
+    })
+    .catch(error => {
+      // Sync install can share this promise across both caches. Let the next
+      // explicit reader recover without evicting a newer successful scan.
+      for (const loader of [loadAllPlugins, loadAllPluginsCacheOnly]) {
+        if (loader.cache?.get(undefined) === pending) loader.cache.delete(undefined)
+      }
+      throw error
+    })
+  return pending
+}
 
 /** Select the same installation for market details, project tools and skills. */
 export function pickProjectInstallation(entries: PluginInstallationEntry[], cwd?: string): PluginInstallationEntry | null {
@@ -3140,27 +3150,21 @@ export async function loadInstalledPluginsForProject(
  * Shared body of loadAllPlugins and loadAllPluginsCacheOnly.
  *
  * The only difference between the two is which marketplace loader runs —
- * session plugins, builtins, merge, verifyAndDemote, and cachePluginSettings
- * are identical (invariants 1-3).
+ * session plugins, builtins, merge and verifyAndDemote are identical.
  */
 async function assemblePluginLoadResult(
-  marketplaceLoader: () => Promise<{
-    plugins: LoadedPlugin[]
-    errors: PluginError[]
-  }>,
+  cacheOnly: boolean,
 ): Promise<PluginLoadResult> {
-  // Load marketplace plugins and session-only plugins in parallel.
-  // getInlinePlugins() is a synchronous state read with no dependency on
-  // marketplace loading, so these two sources can be fetched concurrently.
+  // Builtins read the merged settings cache. Read them in the same turn as
+  // marketplace settings so an invalidated scan cannot seed a new session.
+  const builtinResult = getBuiltinPlugins()
   const inlinePlugins = getInlinePlugins()
   const [marketplaceResult, sessionResult] = await Promise.all([
-    marketplaceLoader(),
+    loadPluginsFromMarketplaces({ cacheOnly }),
     inlinePlugins.length > 0
       ? loadSessionOnlyPlugins(inlinePlugins)
       : Promise.resolve({ plugins: [], errors: [] }),
   ])
-  // 3. Load built-in plugins that ship with the CLI
-  const builtinResult = getBuiltinPlugins()
 
   // Session plugins (--plugin-dir) override installed ones by name,
   // UNLESS the installed plugin is locked by managed settings
@@ -3191,9 +3195,6 @@ async function assemblePluginLoadResult(
     `Found ${allPlugins.length} plugins (${enabledPlugins.length} enabled, ${allPlugins.length - enabledPlugins.length} disabled)`,
   )
 
-  // 3. Cache plugin settings for synchronous access by the settings cascade
-  cachePluginSettings(enabledPlugins)
-
   return {
     enabled: enabledPlugins,
     disabled: allPlugins.filter(p => !p.enabled),
@@ -3221,11 +3222,7 @@ export function clearPluginCache(reason?: string): void {
   }
   loadAllPlugins.cache?.clear?.()
   loadAllPluginsCacheOnly.cache?.clear?.()
-  // If a plugin previously contributed settings, the session settings cache
-  // holds a merged result that includes them. cachePluginSettings() on reload
-  // won't bust the cache when the new base is empty (the startup perf win),
-  // so bust it here to drop stale plugin overrides. When the base is already
-  // undefined (startup, or no prior plugin settings) this is a no-op.
+  // Drop merged plugin overrides immediately, even if no reload follows.
   if (getPluginSettingsBase() !== undefined) {
     resetSettingsCache()
   }
@@ -3267,21 +3264,19 @@ function mergePluginSettings(
 
 /**
  * Store merged plugin settings in the synchronous cache.
- * Called after loadAllPlugins resolves.
+ * Only the load that still owns its cache entry may publish settings.
  */
 export function cachePluginSettings(plugins: LoadedPlugin[]): void {
   const settings = mergePluginSettings(plugins)
+  const keys = settings && Object.keys(settings)
+  const hadSettings = getPluginSettingsBase() !== undefined
   setPluginSettingsBase(settings)
-  // Only bust the session settings cache if there are actually plugin settings
-  // to merge. In the common case (no plugins, or plugins without settings) the
-  // base layer is empty and loadSettingsFromDisk would produce the same result
-  // anyway — resetting here would waste ~17ms on startup re-reading and
-  // re-validating every settings file on the next getSettingsWithErrors() call.
-  if (settings && Object.keys(settings).length > 0) {
-    resetSettingsCache()
-    logForDebugging(
-      `Cached plugin settings with keys: ${Object.keys(settings).join(', ')}`,
-    )
+  // A full load can remove the last cache-only override. Skip the expensive
+  // settings re-read on startup when both layers are empty.
+  if (!hadSettings && !keys?.length) return
+  resetSettingsCache()
+  if (keys?.length) {
+    logForDebugging(`Cached plugin settings with keys: ${keys.join(', ')}`)
   }
 }
 
