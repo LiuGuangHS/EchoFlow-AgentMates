@@ -480,7 +480,7 @@ function legacyCompiler(installation: ReturnType<typeof loadInstallation>) {
 }
 
 // Keep the historical file selection and path mappings. Only translate the
-// legacy root configuration and opt into the candidate's stronger null checks.
+// legacy root configuration and opt into the candidate's stronger checks.
 function loadConfig(api: API, installation: ReturnType<typeof loadInstallation>, optionsFrom?: string) {
   const original = api.parseConfigFile(configFileName)
   if (!optionsFrom) return original
@@ -497,9 +497,21 @@ function loadConfig(api: API, installation: ReturnType<typeof loadInstallation>,
     delete options.baseUrl
   }
   if (legacy === 5 && options.strict === undefined && target.options.strict === false) options.strict = false
-  // TS 6+ defaults to strict. Preserve the target's explicit or inherited form.
-  if (target.options.strictNullChecks ?? target.options.strict ?? true) {
-    options.strictNullChecks = target.options.strictNullChecks
+  // TS 6+ defaults to strict. Mirror explicit and inherited checks only when
+  // enabled so removing an existing restriction still fails the comparison.
+  for (const key of [
+    'strictNullChecks',
+    'strictFunctionTypes',
+    'strictBindCallApply',
+    'strictPropertyInitialization',
+    'strictBuiltinIteratorReturn',
+    'useUnknownInCatchVariables',
+    'noImplicitThis',
+    'alwaysStrict',
+  ] as const) {
+    if (target.options[key] ?? target.options.strict ?? true) {
+      options[key] = target.options[key]
+    }
   }
   if (legacy && options.allowImportingTsExtensions === undefined && target.options.allowImportingTsExtensions) {
     options.allowImportingTsExtensions = true

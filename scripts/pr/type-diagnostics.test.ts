@@ -473,7 +473,7 @@ test('migration uses only target options and rejects dropping existing files', (
   expect(run(candidate)).toMatchObject({ code: 1, output: expect.stringContaining('compiler options mismatch') })
 })
 
-test('migration cannot turn off explicit null checks or the native strict default', () => {
+test('migration cannot turn off individual checks or the native strict default', () => {
   const { history, baseline } = candidateComparison()
   const target = join(candidate, 'tsconfig.json')
   const options = { types: [], lib: ['es5'] }
@@ -483,6 +483,9 @@ test('migration cannot turn off explicit null checks or the native strict defaul
   for (const [original, proposed] of [
     [{ strict: false, strictNullChecks: true }, { strict: false }],
     [{ strict: true }, { strict: true, strictNullChecks: false }],
+    [{ strict: false, strictFunctionTypes: true }, { strict: false, strictNullChecks: true }],
+    [{ strict: true }, { strict: true, useUnknownInCatchVariables: false }],
+    [{ strict: false, noImplicitThis: true }, { strict: false, noImplicitThis: false }],
     [{}, { strict: false }],
     [{ baseUrl: '.' }, { strict: false }],
     [{ strict: false, baseUrl: '.' }, { strict: false, strictNullChecks: true }],
@@ -1216,6 +1219,45 @@ test.each(['explicit', 'default', 'legacy'])('both installations use inherited s
   expect(regression.code, regression.output).toBe(1)
   expect(regression.output).toContain('4 diagnostics, 1 new')
   expect(regression.output).toContain('caller.ts(2,1): error TS2532')
+})
+
+test('both historical installations check callback variance and catch variables before comparing sources', () => {
+  const shared = join(candidate, 'shared.json')
+  const original = { types: [], lib: ['es5'], rootDir: '.', strict: false, strictNullChecks: true }
+  writeFileSync(shared, JSON.stringify({ compilerOptions: original }))
+  const source = [
+    "import { parse } from 'contract'",
+    'const callback: (input: string | number) => void = parse',
+    'try { callback(1) } catch (error) { error.message }',
+  ].join('\n')
+  const { caller, previous, baseline, recordBoth, compare } = threeWayFixture(
+    source,
+    'export function parse(input: string | number): void',
+    'export function parse(input: string): void',
+  )
+  const checks = {
+    strictFunctionTypes: true,
+    strictBindCallApply: true,
+    strictPropertyInitialization: true,
+    strictBuiltinIteratorReturn: true,
+    useUnknownInCatchVariables: true,
+    noImplicitThis: true,
+    alwaysStrict: true,
+  }
+  writeFileSync(shared, JSON.stringify({ compilerOptions: { ...original, ...checks } }))
+  recordBoth()
+  for (const [file, count] of [[previous, 4], [baseline, 5]] as const) {
+    const recorded = JSON.parse(readFileSync(file, 'utf8'))
+    expect(recorded.compilerOptions).toMatchObject({ ...checks, strict: false, strictNullChecks: true })
+    expect(recorded.inputs).toEqual(['api.ts', 'caller.ts', 'literals.ts'])
+    expect(recorded.diagnostics).toHaveLength(count)
+  }
+  const result = compare()
+  expect(result.code, result.output).toBe(1)
+  expect(result.output).toContain('Dependency changes: 1 introduced, 0 removed, 1 remaining')
+  expect(result.output).toContain('caller.ts(2,7): error TS2322')
+  writeFileSync(caller, "import { parse } from 'contract'\nparse('fixed')")
+  expect(compare()).toMatchObject({ code: 0, output: expect.stringContaining('3 diagnostics, 0 new') })
 })
 
 test('three-way comparison exposes residual dependency errors without cancelling source regressions', () => {
