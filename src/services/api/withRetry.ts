@@ -463,16 +463,18 @@ export function getMaxStreamRetries(kind: StreamRetryKind): number {
   return override === undefined ? apiRetries : Math.min(override, apiRetries)
 }
 
-function captureClientOAuthRequest(client: Anthropic, model: string) {
+type RetryClient = Pick<Anthropic, 'baseURL' | 'authToken' | 'apiKey'>
+
+function captureClientOAuthRequest(client: RetryClient, model: string) {
   if (!client.authToken || client.apiKey || getProviderRouteForModel(model)) return null
   const sender = captureOAuthRequest({ allowDesktopRotation: true })
   return sender?.accessToken === client.authToken ? sender : null
 }
 
-export async function* withRetry<T>(
-  getClient: () => Promise<Anthropic>,
+export async function* withRetry<T, Client extends RetryClient = Anthropic>(
+  getClient: () => Promise<Client>,
   operation: (
-    client: Anthropic,
+    client: Client,
     attempt: number,
     context: RetryContext,
   ) => Promise<T>,
@@ -484,7 +486,7 @@ export async function* withRetry<T>(
     thinkingConfig: options.thinkingConfig,
     ...(isFastModeEnabled() && { fastMode: options.fastMode }),
   }
-  let client: Anthropic | null = null
+  let client: Client | null = null
   const previous = options.authorization?.previous?.()
   let oauthRequest = previous?.oauth ?? null
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0

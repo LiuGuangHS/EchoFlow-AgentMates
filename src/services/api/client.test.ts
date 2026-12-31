@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { GROK_CLI_API_ENDPOINT, GROK_OAUTH_DUMMY_KEY } from '../grokAuth/fetch.js'
 import { currentEnvName } from '../../shared/brandCompatibility.js'
+import type { ProviderRoute } from '../../utils/model/providerEnvScope.js'
 
 function messageResponse(model: string) {
   return Response.json({
@@ -286,6 +287,7 @@ describe('getAnthropicClient', () => {
           max_tokens: 16,
           messages,
         })
+        if (typeof client.beta.messages.countTokens !== 'function') throw new Error('Direct client is missing countTokens')
         const count = await client.beta.messages.countTokens({ model: 'claude-sonnet-4-6', messages })
 
         expect(response.id).toBe('msg-test-base-url')
@@ -468,7 +470,7 @@ describe('getAnthropicClient', () => {
 
   test('authenticates the host-managed desktop provider proxy with the local access token', async () => {
     const { getAnthropicClient } = await import('./client.js')
-    let requestHeaders: Headers | null = null
+    const requests: Headers[] = []
     const previous = {
       authToken: process.env.ANTHROPIC_AUTH_TOKEN,
       apiKey: process.env.ANTHROPIC_API_KEY,
@@ -490,7 +492,7 @@ describe('getAnthropicClient', () => {
         maxRetries: 0,
         model: 'openai-compatible-model',
         fetchOverride: async (_input, init) => {
-          requestHeaders = new Headers(init?.headers)
+          requests.push(new Headers(init?.headers))
           return Response.json({
             id: 'msg-local-proxy-auth',
             type: 'message',
@@ -510,6 +512,8 @@ describe('getAnthropicClient', () => {
         max_tokens: 16,
         messages: [{ role: 'user', content: 'hello' }],
       })
+      expect(requests).toHaveLength(1)
+      const [requestHeaders] = requests
       expect(requestHeaders?.get('x-api-key')).toBe('proxy-managed')
       expect(requestHeaders?.get('Authorization')).toBe('Bearer desktop-local-secret')
     } finally {
@@ -622,7 +626,7 @@ describe('getAnthropicClient', () => {
       const client = await getAnthropicClient({ maxRetries: 0, model, fetchOverride })
       await client.messages.create({ model, max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] })
     }
-    const routes = [
+    const routes: ProviderRoute[] = [
       {
         providerId: 'deepseek-direct', providerName: 'DeepSeek', model: 'deepseek-v4-pro',
         env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.example/anthropic', ANTHROPIC_API_KEY: '', ANTHROPIC_AUTH_TOKEN: 'fake-deepseek-token' },

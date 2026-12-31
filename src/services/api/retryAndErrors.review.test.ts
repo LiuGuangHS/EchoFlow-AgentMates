@@ -1,9 +1,12 @@
 import { expect, spyOn, test } from 'bun:test'
 import { APIError } from '@anthropic-ai/sdk'
-import type Anthropic from '@anthropic-ai/sdk'
 import { clearFastModeCooldown } from '../../utils/fastMode.js'
 import { classifyAPIError, getAssistantMessageFromError } from './errors.js'
 import { BASE_DELAY_MS, CannotRetryError, getRetryDelay, withRetry } from './withRetry.js'
+
+async function retryClient() {
+  return { baseURL: 'https://fixture.invalid', apiKey: null, authToken: null }
+}
 
 function display(error: APIError) {
   const result = getAssistantMessageFromError(error, 'claude-opus-5-5')
@@ -58,7 +61,7 @@ test('final nonretryable errors ignore a zero retry hint in ordinary and fast mo
     clearFastModeCooldown()
     let attempts = 0
     const error = new APIError(400, { error: { message: 'invalid field' } }, undefined, new Headers({ 'retry-after': '0' }))
-    const generator = withRetry(async () => ({} as Anthropic), async () => {
+    const generator = withRetry(retryClient, async () => {
       attempts++
       throw error
     }, { model: 'claude-opus-5-5', thinkingConfig: { type: 'disabled' }, fastMode, maxRetries: 2 })
@@ -88,7 +91,7 @@ test('fast retry threshold keeps 19 seconds fast and switches 20 seconds to stan
     for (const seconds of ['19', '20']) {
       clearFastModeCooldown()
       const fast: Array<boolean | undefined> = []
-      const generator = withRetry(async () => ({} as Anthropic), async (_client, attempt, context) => {
+      const generator = withRetry(retryClient, async (_client, attempt, context) => {
         fast.push(context.fastMode)
         if (attempt === 1) throw new APIError(529, {}, 'capacity', new Headers({ 'retry-after': seconds }))
         return 'ok'

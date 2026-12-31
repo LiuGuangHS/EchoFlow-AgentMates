@@ -211,6 +211,16 @@ export function shouldUseOpenAICodexTransport({
   )
 }
 
+// Keep the SDK's create overloads. Cloud providers can omit token counting
+// and model discovery even when they support message creation.
+type BetaMessages = Anthropic['beta']['messages']
+export interface MessageClient extends Pick<Anthropic, 'baseURL' | 'apiKey' | 'authToken' | 'fetchOptions'> {
+  messages: Pick<Anthropic['messages'], 'create'>
+  beta: { messages: Pick<BetaMessages, 'create'> & Partial<Pick<BetaMessages, 'countTokens'>> }
+  models?: Pick<Anthropic['models'], 'list'>
+  withOptions(options: Partial<ClientOptions>): MessageClient
+}
+
 export async function getAnthropicClient({
   apiKey,
   maxRetries,
@@ -229,7 +239,7 @@ export async function getAnthropicClient({
   openAITurnState?: OpenAICodexTurnState
   agentId?: string
   authorization?: RequestAuthorization
-}): Promise<Anthropic> {
+}): Promise<MessageClient> {
   const containerId = process.env.CLAUDE_CODE_CONTAINER_ID
   const remoteSessionId = process.env.CLAUDE_CODE_REMOTE_SESSION_ID
   const clientApp = process.env.CLAUDE_AGENT_SDK_CLIENT_APP
@@ -370,8 +380,7 @@ export async function getAnthropicClient({
       }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     } satisfies ConstructorParameters<typeof AnthropicBedrock>[0]
-    // we have always been lying about the return type - this doesn't support batching or models
-    return new AnthropicBedrock(bedrockArgs) as unknown as Anthropic
+    return new AnthropicBedrock(bedrockArgs)
   }
   if (isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)) {
     const { AnthropicFoundry } = await import('@anthropic-ai/foundry-sdk')
@@ -400,8 +409,7 @@ export async function getAnthropicClient({
       ...(azureADTokenProvider && { azureADTokenProvider }),
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
-    // we have always been lying about the return type - this doesn't support batching or models
-    return new AnthropicFoundry(foundryArgs) as unknown as Anthropic
+    return new AnthropicFoundry(foundryArgs)
   }
   if (isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)) {
     // Refresh GCP credentials if gcpAuthRefresh is configured and credentials are expired
@@ -483,8 +491,7 @@ export async function getAnthropicClient({
       googleAuth,
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
-    // we have always been lying about the return type - this doesn't support batching or models
-    return new AnthropicVertex(vertexArgs) as unknown as Anthropic
+    return new AnthropicVertex(vertexArgs)
   }
 
   // Determine authentication method based on available tokens

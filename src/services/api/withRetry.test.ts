@@ -1,8 +1,8 @@
-import { describe, expect, spyOn, test } from 'bun:test'
-import type Anthropic from '@anthropic-ai/sdk'
+import { describe, expect, mock, spyOn, test } from 'bun:test'
 import { APIConnectionError, APIError, APIUserAbortError } from '@anthropic-ai/sdk'
 import { clearFastModeCooldown, getFastModeRuntimeState } from '../../utils/fastMode.js'
 import { _resetKeepAliveForTesting, getProxyFetchOptions } from '../../utils/proxy.js'
+import type { RequestAuthorization } from './requestAuthorization.js'
 import { StreamEndedEarlyError } from './streamFallback.js'
 import { createStreamWatchdogState } from './streamWatchdog.js'
 import {
@@ -21,6 +21,41 @@ import {
   withRetry,
 } from './withRetry.js'
 
+async function retryClient() {
+  return { baseURL: 'https://fixture.invalid', apiKey: null, authToken: null }
+}
+
+test('retry retains the client operation and refuses a resumed request on another endpoint', async () => {
+  const authorization: RequestAuthorization = {}
+  const options = { model: 'fixture', thinkingConfig: { type: 'disabled' } as const, authorization }
+  const client = { ...await retryClient(), read: mock(() => 'original') }
+  const first = withRetry(async () => client, async current => current.read(), options)
+  expect(await first.next()).toEqual({ done: true, value: 'original' })
+  const resumed = withRetry(
+    async () => ({ ...client, baseURL: 'https://other.invalid' }),
+    async current => current.read(),
+    options,
+  )
+  await expect(resumed.next()).rejects.toBeInstanceOf(CannotRetryError)
+  expect(client.read).toHaveBeenCalledTimes(1)
+  expect(authorization.previous?.()).toEqual({ baseURL: client.baseURL, oauth: null })
+})
+
+test('cancellation during client creation prevents dispatch', async () => {
+  const controller = new AbortController()
+  let attempts = 0
+  const request = withRetry(
+    async () => {
+      controller.abort()
+      return retryClient()
+    },
+    async () => { attempts++ },
+    { model: 'fixture', thinkingConfig: { type: 'disabled' }, signal: controller.signal },
+  )
+  await expect(request.next()).rejects.toBeInstanceOf(APIUserAbortError)
+  expect(attempts).toBe(0)
+})
+
 describe('withRetry stale connections', () => {
   test('disables keep-alive before retrying ECONNRESET connection failures', async () => {
     _resetKeepAliveForTesting()
@@ -34,7 +69,7 @@ describe('withRetry stale connections', () => {
     })
 
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         if (attempts === 1) {
@@ -84,7 +119,7 @@ describe('withRetry context overflow recovery', () => {
     )
 
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async (_client, attempt, context) => {
         overrides.push(context.maxTokensOverride)
         if (attempt === 1) {
@@ -130,7 +165,7 @@ describe('withRetry context overflow recovery', () => {
     )
 
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         throw overflow
@@ -175,7 +210,7 @@ describe('context overflow wrapped in 401 (#1162)', () => {
     )
 
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         throw overflow401
@@ -214,7 +249,7 @@ describe('context overflow wrapped in 401 (#1162)', () => {
     )
 
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         throw overflow500
@@ -265,7 +300,7 @@ describe('withRetry local service refused', () => {
     let thrown: unknown
     try {
       const generator = withRetry(
-        async () => ({} as Anthropic),
+        retryClient,
         async () => {
           attempts += 1
           throw error
@@ -320,7 +355,7 @@ describe('withRetry shared API attempt budget', () => {
     const budget = { remaining: 2 }
     const connectionError = new APIConnectionError({ message: 'Connection error.' })
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         throw connectionError
@@ -353,7 +388,7 @@ describe('withRetry shared API attempt budget', () => {
   test('makes no request when another layer already spent the budget', async () => {
     let attempts = 0
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async () => {
         attempts += 1
         return 'ok'
@@ -745,7 +780,10 @@ describe('policy rejection retry boundaries', () => {
     let clientCalls = 0
     let attempts = 0
     const generator = withRetry(
-      async () => { clientCalls++; return {} as Anthropic },
+      () => {
+        clientCalls++
+        return retryClient()
+      },
       async () => { attempts++; throw rejection },
       { model: 'gpt-6', fallbackModel: 'fallback', initialConsecutive529Errors: 2, thinkingConfig: { type: 'disabled' }, maxRetries: 3 },
     )
@@ -812,7 +850,7 @@ describe('Retry-After compatibility and retry loop boundaries', () => {
         let attempts = 0
         const error = new APIError(status, {}, 'capacity', new Headers({ 'retry-after': '0' }))
         const generator = withRetry(
-          async () => ({} as Anthropic),
+          retryClient,
           async () => { attempts++; throw error },
           { model: 'claude-sonnet-4-6', thinkingConfig: { type: 'disabled' }, fastMode, maxRetries: 1 },
         )
@@ -847,7 +885,7 @@ describe('Retry-After compatibility and retry loop boundaries', () => {
       }) as typeof setTimeout)
       let attempts = 0
       const generator = withRetry(
-        async () => ({} as Anthropic),
+        retryClient,
         async () => {
           attempts++
           throw new APIError(429, {}, 'capacity', new Headers({ 'retry-after': '0' }))
@@ -891,7 +929,7 @@ describe('fast Retry-After compatibility', () => {
     }) as typeof setTimeout)
     const seenFast: Array<boolean | undefined> = []
     const generator = withRetry(
-      async () => ({} as Anthropic),
+      retryClient,
       async (_client, attempt, context) => {
         seenFast.push(context.fastMode)
         if (attempt === 1) throw new APIError(429, {}, 'capacity', new Headers({ 'retry-after': header }))
