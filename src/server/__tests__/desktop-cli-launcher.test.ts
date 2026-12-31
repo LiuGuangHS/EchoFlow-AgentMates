@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 
 import {
@@ -99,6 +100,38 @@ describe('ensureDesktopCliLauncherInstalled', () => {
     expect(await readFile(shellConfigPath, 'utf8')).toContain(
       'export PATH="$HOME/.local/bin:$PATH"',
     )
+  })
+
+  unixOnly('keeps installed CLI wrappers usable before and after the first launch of an in-place upgrade', async () => {
+    const unpacked = join(tempSourceDir, '中文 install', 'app.asar.unpacked')
+    const previousDirectory = join(unpacked, 'src-tauri', 'binaries')
+    const executable = 'agentmates-sidecar-x86_64-unknown-linux-gnu'
+    process.env.CLAUDE_CLI_PATH = join(previousDirectory, executable)
+    process.env.CLAUDE_CONFIG_DIR = join(tempHome, 'portable config')
+    await mkdir(previousDirectory, { recursive: true })
+    await writeFile(process.env.CLAUDE_CLI_PATH, '#!/bin/sh\necho previous\n', { mode: 0o755 })
+    const { launcherPath } = await ensureDesktopCliLauncherInstalled()
+    const launch = () => spawnSync(launcherPath!, ['a b', '--flag'], {
+      env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8',
+    })
+    expect(launch().stdout).toBe('previous\n')
+
+    // Replace the installation with the layout declared by the current desktop package.
+    const manifest = JSON.parse(await readFile(join(import.meta.dir, '../../../desktop/package.json'), 'utf8'))
+    const binaries = manifest.build.files.find((entry: { from?: string }) => entry.from === 'resources/binaries')
+    const nextDirectory = join(unpacked, binaries.to)
+    await rename(previousDirectory, join(tempSourceDir, 'previous'))
+    await mkdir(nextDirectory, { recursive: true })
+    await writeFile(join(nextDirectory, executable), '#!/bin/sh\nprintf "%s\\n" "$CLAUDE_CONFIG_DIR" "$@"\n', { mode: 0o755 })
+    const expected = [process.env.CLAUDE_CONFIG_DIR, 'cli', '--app-root', previousDirectory, 'a b', '--flag', ''].join('\n')
+    expect(launch()).toMatchObject({ status: 0, stdout: expected })
+    process.env.CLAUDE_CLI_PATH = join(nextDirectory, executable)
+    for (let startup = 0; startup < 2; startup++) {
+      expect((await ensureDesktopCliLauncherInstalled()).lastError).toBeNull()
+      expect(launch()).toMatchObject({ status: 0, stdout: expected })
+    }
+    const config = await readFile(join(tempHome, '.zshrc'), 'utf8')
+    expect(config.match(/# >>> AgentMates PATH >>>/g)).toHaveLength(1)
   })
 
   unixOnly('pins portable config dir in the installed launcher wrapper', async () => {

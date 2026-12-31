@@ -33,7 +33,7 @@ bun run prepare:cloudflared
 bun run prepare:ripgrep
 ```
 
-使用仓库隔离预览环境，在 `desktop/` 编译 sidecar 后启动窗口。本机离线开发也可用 `PATH` 中可运行的 `rg`，发布构建使用固定版本。
+使用仓库隔离预览环境，在 `desktop/` 编译 sidecar 后启动窗口。旧检出的 `src-tauri/binaries/` 缓存需重建到 `resources/binaries/`。本机离线开发也可用 `PATH` 中可运行的 `rg`，发布构建使用固定版本。
 
 ```bash
 bun run build:sidecars
@@ -54,7 +54,9 @@ bun run dev:browser
 
 构建会导出手机 H5，需预先准备 `mobile/` 的锁定依赖。安装移动依赖须先获授权。目录包还需 Node ≥ 24.9.0 和独立的 harness 依赖。联网准备阶段在仓库根目录运行 `npm --prefix harness ci` 和 `node desktop/node_modules/electron/install.js`，再使用下方离线目录打包入口。[依赖准备](../docs/internals/contributing.md)
 
-`electron:dev` 和 `build` 均从 `src/preview-agent/index.ts` 生成 `resources/preview-agent.js`。
+`electron:dev` 和 `build` 均从 `src/preview-agent/index.ts` 生成 `resources/preview-agent.js`。原生程序的构建输入在 `resources/binaries/`，打包后使用 `app.asar.unpacked/src-tauri/binaries/`，兼容已有 CLI 脚本和 macOS helper 的进程校验。
+
+构建目标按 `SIDECAR_TARGET_TRIPLE`、`CARGO_BUILD_TARGET`、本机架构的顺序选择。旧构建脚本请将 `TAURI_ENV_TARGET_TRIPLE` 改为 `SIDECAR_TARGET_TRIPLE`。本地 `electron:package` 和 `electron:package:dir` 仅支持本机目标。目录包使用已有缓存，完整打包先准备固定版本的 ripgrep 和 cloudflared。跨架构使用对应平台的构建脚本。
 
 ```bash
 # renderer、TypeScript 和 H5

@@ -22,6 +22,7 @@
     },
     "artifactName": "EchoFlow-AgentMates-${version}-${os}-${arch}.${ext}",
     "asar": true,
+    "beforePack": "./scripts/package-binaries.mjs",
     "asarUnpack": [
       "dist/**",
       "node_modules/node-pty/**",
@@ -30,7 +31,7 @@
       "node_modules/@img/**",
       "node_modules/detect-libc/**",
       "node_modules/semver/**",
-      "src-tauri/binaries/**"
+      "resources/binaries/**"
     ],
     "npmRebuild": false,
     "directories": {
@@ -41,8 +42,14 @@
       "electron-dist/**",
       "node_modules/node-pty/**",
       "dist/m/assets/node_modules/**",
-      "src-tauri/binaries/**",
-      "!src-tauri/binaries/installer-storage-recovery-*",
+      {
+        "from": "resources/binaries",
+        "to": "src-tauri/binaries",
+        "filter": [
+          "**/*",
+          "!installer-storage-recovery-*"
+        ]
+      },
       "resources/icons/**",
       "resources/preview-agent.js",
       "package.json"
@@ -78,7 +85,7 @@
           "to": "app-icon.ico"
         },
         {
-          "from": "src-tauri/binaries",
+          "from": "resources/binaries",
           "to": "installer-recovery",
           "filter": [
             "installer-storage-recovery-*.exe"
@@ -140,9 +147,9 @@
     "build:linux-arm64": "LINUX_ARCH=arm64 bash ./scripts/build-linux.sh",
     "electron:dev": "bun run build:preview-agent && bun run build:electron && bun run ./scripts/electron-dev.ts",
     "electron:build": "bun run build:sidecars && bun run build && bun run build:electron",
-    "electron:package": "bun run prepare:cloudflared && bun run clean:electron-output && bun run electron:build && node ./node_modules/electron-builder/out/cli/cli.js --publish never",
+    "electron:package": "bun ./scripts/sidecar-target.ts && bun run clean:electron-output --check-only && bun run prepare:ripgrep && bun run prepare:cloudflared && bun run electron:build && bun run clean:electron-output && node ./node_modules/electron-builder/out/cli/cli.js --publish never",
     "electron:package:dir": "bun run ./scripts/package-electron-directory.ts",
-    "test:package:dir": "vitest run scripts/package-electron-directory.test.ts",
+    "test:package:dir": "vitest run scripts/package-electron-directory.test.ts scripts/package-binaries.test.ts scripts/prepare-ripgrep.test.ts",
     "check:electron": "bun run test:package:dir && bun run typecheck:electron && bun test ./electron && bun run build:electron",
     "preview": "vite preview",
     "test": "vitest",

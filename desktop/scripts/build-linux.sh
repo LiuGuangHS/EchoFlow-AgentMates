@@ -82,16 +82,20 @@ if [[ "${SKIP_INSTALL:-0}" != "1" ]]; then
   (cd "${REPO_ROOT}/mobile" && bun install --frozen-lockfile)
 fi
 
+(cd "${DESKTOP_DIR}" && bun run ./scripts/assert-electron-output-idle.ts "${ELECTRON_OUTPUT_DIR}" "${CANONICAL_OUTPUT_DIR}")
+echo "[build-linux] Preparing tools for ${TARGET_TRIPLE}..."
+(cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run prepare:ripgrep)
+(cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run prepare:cloudflared)
+
 echo "[build-linux] Cleaning stale Electron outputs..."
 rm -rf "${DESKTOP_DIR}/dist"
 rm -rf "${DESKTOP_DIR}/electron-dist"
 rm -rf "${ELECTRON_OUTPUT_DIR}"
 rm -rf "${CANONICAL_OUTPUT_DIR}"
 rm -f "${DESKTOP_DIR}/tsconfig.tsbuildinfo"
-rm -rf "${DESKTOP_DIR}/src-tauri/binaries/agentmates-sidecar-"*
+rm -rf "${DESKTOP_DIR}/resources/binaries/agentmates-sidecar-"*
 
 echo "[build-linux] Building sidecars for ${TARGET_TRIPLE}..."
-(cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run prepare:cloudflared)
 (cd "${DESKTOP_DIR}" && SIDECAR_TARGET_TRIPLE="${TARGET_TRIPLE}" bun run build:sidecars)
 
 echo "[build-linux] Building renderer and Electron main/preload bundles..."

@@ -61,7 +61,7 @@ export async function stageNativeAgentDesktopLicenses(
 
 export async function buildNativeAgentDesktop({
   repoRoot = path.resolve(scriptDirectory, '../..'),
-  binariesDir = path.join(repoRoot, 'desktop/src-tauri/binaries'),
+  binariesDir = path.join(repoRoot, 'desktop/resources/binaries'),
   targetTriple,
   profile = 'release',
   env = process.env,

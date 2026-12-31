@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
+import { AGENT_DESKTOP_LICENSE_FILES, AGENT_DESKTOP_UPSTREAM_COMMIT, nativeAgentDesktopTarget } from '../../../desktop/scripts/native-agent-desktop'
+import { CLOUDFLARED_LICENSE_FILES, CLOUDFLARED_VERSION, getBundledCloudflaredName, getCloudflaredAsset } from '../../../desktop/scripts/prepare-cloudflared'
+import { getRipgrepAsset, RIPGREP_LICENSE_FILES, RIPGREP_VERSION } from '../../../desktop/scripts/prepare-ripgrep'
 import {
   currentPackageSmokeArch,
   currentPackageSmokePlatform,
@@ -19,6 +23,7 @@ import {
 function inspectPackagedArtifacts(rootDir: string, options: Parameters<typeof inspectPackage>[1]) {
   return inspectPackage(rootDir, {
     hostPlatform: 'linux',
+    cloudflaredAsset: fixtureConnector,
     ...(options.platform === 'windows' ? {
       commandRunner: (command: string, args: string[]) => {
         expect(command).toBe('bun')
@@ -50,46 +55,75 @@ function createRepoRoot() {
 
 function writeFile(rootDir: string, relativePath: string, content: string | Uint8Array = 'ok') {
   const fullPath = join(rootDir, relativePath)
-  mkdirSync(dirname(fullPath), { recursive: true })
-  writeFileSync(fullPath, content)
-
-  const fileName = basename(fullPath)
-  if (fileName.startsWith('agentmates-sidecar-')) {
-    const ripgrepName = fileName.endsWith('.exe') ? 'rg.exe' : 'rg'
-    writeFileSync(join(dirname(fullPath), ripgrepName), content)
-    writeFileSync(
-      join(dirname(fullPath), 'ripgrep-manifest.json'),
-      JSON.stringify({ targetTriple: fileName.replace(/^agentmates-sidecar-/, '').replace(/\.exe$/, '') }),
-    )
-    const licensesDir = join(dirname(fullPath), 'ripgrep-licenses')
-    mkdirSync(licensesDir, { recursive: true })
-    for (const licenseName of ['COPYING', 'LICENSE-MIT', 'UNLICENSE']) {
-      writeFileSync(join(licensesDir, licenseName), content)
-    }
-    if (!fileName.includes('apple-darwin')) {
-      const nativeName = fileName.endsWith('.exe') ? 'agent-desktop.exe' : 'agent-desktop'
-      writeFileSync(join(dirname(fullPath), nativeName), content)
-      writeFileSync(join(dirname(fullPath), 'agent-desktop-manifest.json'), '{}')
-      if (fileName.includes('linux')) writeFileSync(join(dirname(fullPath), 'agent-desktop-linux-clipboard-owner'), content)
-      const nativeLicenses = join(dirname(fullPath), 'agent-desktop-licenses')
-      mkdirSync(nativeLicenses, { recursive: true })
-      for (const name of ['LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES', 'UPSTREAM.json', 'PATCHES.md']) {
-        writeFileSync(join(nativeLicenses, name), content)
-      }
-    }
-    if (fileName.includes('apple-darwin')) {
-      const helperRoot = join(dirname(fullPath), 'agentmates-computer-use.app', 'Contents')
-      mkdirSync(join(helperRoot, 'MacOS'), { recursive: true })
-      writeFileSync(
-        join(helperRoot, 'Info.plist'),
-        '<plist><dict><key>LSMinimumSystemVersion</key><string>14.4</string></dict></plist>',
-      )
-      writeFileSync(join(helperRoot, 'MacOS', 'agentmates-computer-use'), content)
-      const sequence = join(helperRoot, 'Resources', 'cu-helper_agentmates-computer-use.bundle', 'LensSequence')
-      mkdirSync(sequence, { recursive: true })
-      writeFileSync(join(sequence, 'README.md'), 'Optional cursor frames are absent in this fixture.')
-    }
+  const bin = dirname(fullPath)
+  mkdirSync(bin, { recursive: true })
+  const sidecar = basename(fullPath).match(/^agentmates-sidecar-(.+?)(?:\.exe)?$/)
+  if (!sidecar) {
+    writeFileSync(fullPath, content)
+    return
   }
+  const targetTriple = sidecar[1]!
+  const isWindows = targetTriple.endsWith('windows-msvc')
+  const arch = targetTriple.startsWith('aarch64') ? 'arm64' : 'x64'
+  const binary = content === 'ok' ? programHeader(targetTriple, arch) : content
+  function program(name: string, bytes = binary) {
+    writeFileSync(join(bin, name), bytes)
+    chmodSync(join(bin, name), 0o755)
+  }
+  function licenses(group: string, names: readonly string[]) {
+    for (const file of names) writeFile(bin, `${group}-licenses/${file}`)
+  }
+
+  program(basename(fullPath))
+  program(isWindows ? 'rg.exe' : 'rg')
+  const { archiveName, sha256 } = getRipgrepAsset(targetTriple)
+  writeFile(bin, 'ripgrep-manifest.json', JSON.stringify({
+    version: RIPGREP_VERSION, targetTriple, archiveName, sha256, binarySha256: digest(binary),
+  }))
+  licenses('ripgrep', RIPGREP_LICENSE_FILES)
+
+  const connector = getBundledCloudflaredName(targetTriple)
+  const asset = fixtureConnector(targetTriple)
+  const executable = programHeader(targetTriple, asset.architecture === 'amd64' ? 'x64' : 'arm64')
+  program(connector, executable)
+  writeFile(bin, `${connector}.json`, JSON.stringify({
+    version: CLOUDFLARED_VERSION, targetTriple, asset: asset.name, assetArchitecture: asset.architecture,
+    compatibility: asset.compatibility, assetSha256: asset.sha256, binarySha256: digest(executable),
+  }))
+  licenses('cloudflared', CLOUDFLARED_LICENSE_FILES)
+
+  const native = nativeAgentDesktopTarget(targetTriple)
+  if (native) {
+    for (const file of native.binaries) program(file)
+    writeFile(bin, 'agent-desktop-manifest.json', JSON.stringify({
+      commit: AGENT_DESKTOP_UPSTREAM_COMMIT, version: '1.0.2', targetTriple, profile: 'release', binaries: native.binaries,
+    }))
+    licenses('agent-desktop', AGENT_DESKTOP_LICENSE_FILES)
+    return
+  }
+  const helper = 'agentmates-computer-use.app/Contents'
+  writeFile(bin, `${helper}/Info.plist`,
+    '<plist><dict><key>LSMinimumSystemVersion</key><string>14.4</string></dict></plist>')
+  mkdirSync(join(bin, helper, 'MacOS'), { recursive: true })
+  program(`${helper}/MacOS/agentmates-computer-use`)
+  writeFile(bin, `${helper}/Resources/cu-helper_agentmates-computer-use.bundle/LensSequence/README.md`,
+    'Optional cursor frames are absent in this fixture.')
+}
+
+function digest(bytes: string | Uint8Array) {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function programHeader(triple: string, arch: 'x64' | 'arm64') {
+  if (triple.includes('linux')) return linuxElf(arch)
+  if (triple.includes('darwin')) return thinMachO(arch)
+  const pe = Buffer.alloc(512)
+  pe.write('MZ')
+  pe.writeUInt32LE(0x80, 0x3c)
+  pe.write('PE\0\0', 0x80)
+  pe.writeUInt16LE(arch === 'arm64' ? 0xaa64 : 0x8664, 0x84)
+  pe.writeUInt16LE(0x20b, 0x98)
+  return pe
 }
 
 function thinMachO(arch: 'arm64' | 'x64', minimum = '14.4') {
@@ -155,6 +189,15 @@ function linuxElf(arch: 'arm64' | 'x64', versionNeeds?: Record<string, string[]>
   header.writeUInt16LE(64, 0x3a)
   header.writeUInt16LE(3, 0x3c)
   return Buffer.concat([header, dynstr, needs, sections])
+}
+
+const linuxTriples = { x64: 'x86_64-unknown-linux-gnu', arm64: 'aarch64-unknown-linux-gnu' }
+
+function fixtureConnector(triple: string) {
+  const asset = getCloudflaredAsset(triple)
+  if (asset.archive) return asset
+  const arch = asset.architecture === 'amd64' ? 'x64' : 'arm64'
+  return { ...asset, sha256: digest(programHeader(triple, arch)) }
 }
 
 function writeWindowsBranding(rootDir: string, unpackedDir: string) {
@@ -261,6 +304,25 @@ describe('final macOS package verification', () => {
     const helper = join(rootDir, binaries, 'agentmates-computer-use.app')
     return { rootDir, resources, helper, sequence: join(helper, sequenceRelative) }
   }
+
+  test.each(['x64', 'arm64'] as const)('checks packaged macOS %s tools and licenses after signing', async arch => {
+    const { rootDir, helper } = fixture(arch)
+    const bin = dirname(helper)
+    const triple = arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'
+    const connector = getBundledCloudflaredName(triple)
+    const inspect = () => inspectPackagedArtifacts(rootDir, { platform: 'macos', arch, packageKind: 'dir' })
+    expect((await inspect()).passed).toBe(true)
+    // Code signing can change Mach-O bytes after staging. The signed tools must still run on this CPU.
+    writeFile(bin, 'rg', Buffer.concat([thinMachO(arch), Buffer.from('signature')]))
+    expect((await inspect()).passed).toBe(true)
+    writeFile(bin, 'rg', thinMachO(arch === 'arm64' ? 'x64' : 'arm64'))
+    rmSync(join(bin, connector))
+    rmSync(join(bin, connector + '.json'))
+    rmSync(join(bin, 'cloudflared-licenses/NOTICE'))
+    writeFile(bin, '../../resources/binaries/rg')
+    const missing = (await inspect()).missingChecks.map(check => basename(check.path))
+    expect(missing.sort()).toEqual([connector, connector + '.json', 'NOTICE', 'rg', 'rg'].sort())
+  })
 
   test.each(['arm64', 'x64'] as const)('checks both final %s archives against their own blockmaps without rewriting them', async arch => {
     const { rootDir, resources } = fixture(arch)
@@ -448,6 +510,7 @@ describe('packaged artifact inspection', () => {
     writeFile(rootDir, `${appRoot}/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/pty.node`)
     writeFile(rootDir, `${appRoot}/Contents/Resources/app.asar.unpacked/node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper`)
     rmSync(join(rootDir, sidecarRoot, 'rg'))
+    writeFile(rootDir, `${sidecarRoot}/harness/node_modules/@vscode/ripgrep/bin/rg`)
 
     const report = await inspectPackagedArtifacts(rootDir, {
       platform: 'macos',
@@ -796,6 +859,35 @@ describe('packaged artifact inspection', () => {
     expect(report.notes.join('\n')).toContain('spctl Gatekeeper assessment exited with status 1: bundle format unrecognized')
   })
 
+  test.each(['x64', 'arm64'] as const)('verifies packaged Windows %s programs and connector compatibility', async arch => {
+    const rootDir = createRepoRoot()
+    tempDirs.push(rootDir)
+    const unpacked = arch === 'arm64' ? 'win-arm64-unpacked' : 'win-unpacked'
+    const dir = `desktop/build-artifacts/electron/${unpacked}`
+    const triple = arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc'
+    const bin = join(rootDir, dir, 'resources/app.asar.unpacked/src-tauri/binaries')
+    writeWindowsBranding(rootDir, dir)
+    writeFile(rootDir, `${dir}/resources/app.asar`)
+    writeFile(bin, `agentmates-sidecar-${triple}.exe`)
+    writeFile(bin, '../../node_modules/node-pty/package.json')
+    writeFile(bin, `../../node_modules/node-pty/prebuilds/win32-${arch}/pty.node`)
+    const inspect = () => inspectPackagedArtifacts(rootDir, { platform: 'windows', arch, packageKind: 'dir' })
+    expect((await inspect()).passed).toBe(true)
+
+    const connector = getBundledCloudflaredName(triple)
+    // The official connector runs as x64 on both Windows targets.
+    writeFile(bin, connector, programHeader(triple, 'arm64'))
+    writeFile(bin, 'rg.exe', programHeader(triple, arch === 'arm64' ? 'x64' : 'arm64'))
+    writeFile(bin, 'agent-desktop.exe', 'not PE')
+    writeFile(bin, 'stale.exe')
+    rmSync(join(bin, connector + '.json'))
+    rmSync(join(bin, 'cloudflared-licenses/LICENSE'))
+    const missing = (await inspect()).missingChecks.map(check => basename(check.path))
+    expect(missing.sort()).toEqual([
+      connector, connector + '.json', 'LICENSE', 'rg.exe', 'ripgrep-manifest.json', 'agent-desktop.exe', 'stale.exe',
+    ].sort())
+  })
+
   test('treats Windows checks as static inspection on non-Windows hosts', async () => {
     const rootDir = createRepoRoot()
     tempDirs.push(rootDir)
@@ -995,6 +1087,17 @@ describe('packaged artifact inspection', () => {
 
     expect(report.passed).toBe(true)
     expect(report.artifactsDir.replaceAll('\\', '/').endsWith('desktop/build-artifacts/linux-x64')).toBe(true)
+
+    // build-linux.sh forwards custom Electron Builder artifact names and always supplies --arch.
+    const inspectLocal = () => inspectPackagedArtifacts(rootDir, {
+      platform: 'linux', arch: 'x64', packageKind: 'release', artifactsDir: report.artifactsDir,
+    })
+    writeFile(report.artifactsDir, 'Local Build.AppImage')
+    writeFile(report.artifactsDir, 'latest-linux.yml', 'path: Local%20Build.AppImage\n')
+    expect((await inspectLocal()).passed).toBe(true)
+    writeFile(report.artifactsDir, 'Local-arm64.AppImage')
+    writeFile(report.artifactsDir, 'latest-linux.yml', 'path: Local-arm64.AppImage\n')
+    expect((await inspectLocal()).passed).toBe(false)
   })
 
   test('accepts Linux architecture-specific update metadata from arm64 builds', async () => {
@@ -1118,18 +1221,212 @@ describe('packaged artifact inspection', () => {
     expect(report.missingChecks.some((check) => check.label.includes('linux-unpacked'))).toBe(true)
   })
 
-  function writeLinuxRelease(rootDir: string, nodePtyFiles: Record<string, Uint8Array>) {
-    const resources = 'desktop/build-artifacts/electron/linux-unpacked/resources'
-    writeFile(rootDir, 'desktop/build-artifacts/electron/EchoFlow-AgentMates-0.3.1-linux-amd64.deb')
-    writeFile(rootDir, 'desktop/build-artifacts/electron/latest-linux.yml', 'path: EchoFlow-AgentMates-0.3.1-linux-amd64.deb\n')
+  const linuxOutput = 'desktop/build-artifacts/electron'
+  const nativeHelpers = ['agent-desktop', 'agent-desktop-linux-clipboard-owner']
+  const x64Connector = `cloudflared-${linuxTriples.x64}`
+
+  function writeLinuxRelease(rootDir: string, nodePtyFiles: Record<string, Uint8Array>, arch: 'x64' | 'arm64' = 'x64') {
+    const resources = `${linuxOutput}/${arch === 'x64' ? 'linux-unpacked' : 'linux-arm64-unpacked'}/resources`
+    const binaries = `${resources}/app.asar.unpacked/src-tauri/binaries`
+    const deb = `EchoFlow-AgentMates-0.3.1-linux-${arch === 'x64' ? 'amd64' : 'arm64'}.deb`
+    const metadata = arch === 'x64' ? 'latest-linux.yml' : 'latest-linux-arm64.yml'
+    writeFile(rootDir, `${linuxOutput}/${deb}`)
+    writeFile(rootDir, `${linuxOutput}/${metadata}`, `path: ${deb}\n`)
     writeFile(rootDir, `${resources}/app.asar`)
     writeFile(rootDir, `${resources}/app-update.yml`)
-    writeFile(rootDir, `${resources}/app.asar.unpacked/src-tauri/binaries/agentmates-sidecar-x86_64-unknown-linux-gnu`)
+    const targetTriple = linuxTriples[arch]
+    const sidecar = `agentmates-sidecar-${targetTriple}`
+    const bin = join(rootDir, binaries)
+    writeFile(bin, sidecar, linuxElf(arch))
     writeFile(rootDir, `${resources}/app.asar.unpacked/node_modules/node-pty/package.json`)
     for (const [relativePath, content] of Object.entries(nodePtyFiles)) {
       writeFile(rootDir, `${resources}/app.asar.unpacked/node_modules/node-pty/${relativePath}`, content)
     }
+    return bin
   }
+
+  function linuxFixture() {
+    const rootDir = createRepoRoot()
+    tempDirs.push(rootDir)
+    const bin = writeLinuxRelease(rootDir, { 'build/Release/pty.node': linuxElf('x64') })
+    const inspect = (packageKind: 'dir' | 'release' | 'auto' = 'release') =>
+      inspectPackagedArtifacts(rootDir, { platform: 'linux', arch: 'x64', packageKind })
+    return { rootDir, bin, output: join(rootDir, linuxOutput), inspect }
+  }
+
+  test('checks Linux connector files and stale copies even without --arch', async () => {
+    const { rootDir, bin } = linuxFixture()
+    const inspect = () => inspectPackagedArtifacts(rootDir, { platform: 'linux', packageKind: 'dir' })
+    expect((await inspect()).passed).toBe(true)
+    rmSync(join(bin, x64Connector))
+    writeFile(bin, 'stale.exe')
+    const missing = (await inspect()).missingChecks.map(check => basename(check.path))
+    expect(missing.sort()).toEqual([x64Connector, 'stale.exe'].sort())
+  })
+
+  const x64Programs = [`agentmates-sidecar-${linuxTriples.x64}`, 'rg', ...nativeHelpers, x64Connector]
+  test.each(x64Programs)('requires an executable Linux x64 ELF for %s', async name => {
+    const { bin, inspect } = linuxFixture()
+    const file = join(bin, name)
+    expect((await inspect()).passed).toBe(true)
+    for (const bytes of [linuxElf('arm64'), Buffer.alloc(0), Buffer.from('not ELF')]) {
+      writeFileSync(file, bytes)
+      expect((await inspect()).missingChecks.map(check => basename(check.path))).toContain(name)
+    }
+    writeFileSync(file, linuxElf('x64'))
+    chmodSync(file, 0o644)
+    expect((await inspect()).missingChecks.map(check => basename(check.path))).toContain(name)
+  })
+
+  test.each(['arm64', 'x64'] as const)('inspects only the selected Linux %s output in a mixed release', async arch => {
+    const { rootDir } = linuxFixture()
+    writeLinuxRelease(rootDir, { 'build/Release/pty.node': linuxElf('arm64') }, 'arm64')
+
+    const report = await inspectPackagedArtifacts(rootDir, { platform: 'linux', arch, packageKind: 'release' })
+    expect(report.passed, report.notes.join('\n')).toBe(true)
+    expect(report.packagedArtifacts.map(file => basename(file.path))).toEqual([
+      `EchoFlow-AgentMates-0.3.1-linux-${arch === 'x64' ? 'amd64' : 'arm64'}.deb`,
+    ])
+    expect(report.optionalArtifacts.map(file => basename(file.path))).toEqual([
+      arch === 'x64' ? 'latest-linux.yml' : 'latest-linux-arm64.yml',
+    ])
+    const expected = arch === 'x64' ? 'linux-unpacked' : 'linux-arm64-unpacked'
+    expect(report.passedChecks.find(check => check.label === 'Linux app.asar')?.path).toContain(expected)
+  })
+
+  test('accepts system-dev-fallback only for a matching Linux directory build', async () => {
+    const { bin, inspect } = linuxFixture()
+    const dev = { source: 'system-dev-fallback', version: '16.0.0 (rev 669cb4c755)', targetTriple: linuxTriples.x64 }
+    writeFile(bin, 'ripgrep-manifest.json', JSON.stringify(dev))
+    expect((await inspect('dir')).passed).toBe(true)
+    for (const kind of ['release', 'auto'] as const) {
+      expect((await inspect(kind)).missingChecks.map(check => check.label)).toContain('Linux ripgrep build manifest')
+    }
+    writeFile(bin, 'ripgrep-manifest.json', JSON.stringify({ ...dev, targetTriple: linuxTriples.arm64 }))
+    expect((await inspect('dir')).passed).toBe(false)
+  })
+
+  test.each(['release', 'dir'] as const)('checks Linux rg bytes when the %s manifest includes binarySha256', async kind => {
+    const { bin, inspect } = linuxFixture()
+    const { binarySha256, ...official } = JSON.parse(readFileSync(join(bin, 'ripgrep-manifest.json'), 'utf8'))
+    const legacy = kind === 'release' ? official : {
+      source: 'system-dev-fallback', version: '16.0.0', targetTriple: linuxTriples.x64,
+    }
+    writeFile(bin, 'ripgrep-manifest.json', JSON.stringify(legacy))
+    expect((await inspect(kind)).passed).toBe(true)
+    writeFile(bin, 'ripgrep-manifest.json', JSON.stringify({ ...legacy, binarySha256 }))
+    expect((await inspect(kind)).passed).toBe(true)
+    writeFile(bin, 'rg', Buffer.concat([linuxElf('x64'), Buffer.from('replaced')]))
+    expect((await inspect(kind)).missingChecks.map(check => check.label)).toContain('Linux ripgrep build manifest')
+  })
+
+  test.each([
+    [`${x64Connector}.json`, { targetTriple: linuxTriples.arm64 }],
+    [`${x64Connector}.json`, { assetSha256: '0'.repeat(64) }],
+    [`${x64Connector}.json`, { binarySha256: '0'.repeat(64) }],
+    ['ripgrep-manifest.json', { targetTriple: linuxTriples.arm64 }],
+    ['ripgrep-manifest.json', { sha256: '0'.repeat(64) }],
+    ['ripgrep-manifest.json', { binarySha256: '' }],
+    ['ripgrep-manifest.json', { archiveName: 'foreign.tar.gz' }],
+    ['agent-desktop-manifest.json', { targetTriple: linuxTriples.arm64 }],
+    ['agent-desktop-manifest.json', { binaries: ['agent-desktop'] }],
+    ['agent-desktop-manifest.json', { commit: 'outdated' }],
+  ] as const)('rejects a mismatched Linux %s (%j)', async (name, fields) => {
+    const { bin, inspect } = linuxFixture()
+    const manifest = JSON.parse(readFileSync(join(bin, name), 'utf8'))
+    writeFile(bin, name, JSON.stringify({ ...manifest, ...fields }))
+    const report = await inspect()
+    expect(report.missingChecks.map(check => basename(check.path))).toEqual([name])
+  })
+
+  test.each([x64Connector, `${x64Connector}.json`, 'cloudflared-licenses/LICENSE', 'cloudflared-licenses/NOTICE'])(
+    'requires the packaged Linux connector file %s', async name => {
+      const { bin, inspect } = linuxFixture()
+      rmSync(join(bin, name))
+      const report = await inspect('dir')
+      expect(report.missingChecks.map(check => basename(check.path))).toContain(basename(name))
+    },
+  )
+
+  test('checks the Linux connector bytes against the pinned release, independent of its manifest', async () => {
+    const { rootDir, bin, inspect } = linuxFixture()
+    const options = { platform: 'linux', arch: 'x64', packageKind: 'release' } as const
+    // Synthetic bytes and their matching manifest must fail against the real pin.
+    const pinned = await inspectPackage(rootDir, options)
+    expect(pinned.missingChecks.map(check => basename(check.path))).toEqual([x64Connector, `${x64Connector}.json`])
+    expect((await inspect()).passed).toBe(true)
+    writeFile(bin, x64Connector, Buffer.concat([linuxElf('x64'), Buffer.from('modified')]))
+    const report = await inspect()
+    expect(report.missingChecks.map(check => basename(check.path))).toContain(x64Connector)
+  })
+
+  test.each([
+    `agentmates-sidecar-${linuxTriples.arm64}`, `cloudflared-${linuxTriples.arm64}`,
+    `cloudflared-${linuxTriples.arm64}.json`, 'rg.exe', 'agent-desktop.exe',
+  ])('rejects stale Linux package input %s beside the active programs but allows harness copies', async name => {
+    const { bin, inspect } = linuxFixture()
+    writeFile(bin, `harness/${name}`)
+    expect((await inspect()).passed).toBe(true)
+    writeFileSync(join(bin, name), linuxElf('arm64'))
+    expect((await inspect()).missingChecks.map(check => basename(check.path))).toEqual([name])
+  })
+
+  test('rejects a second Linux runtime under the development path inside the package', async () => {
+    const { bin, inspect } = linuxFixture()
+    writeFile(bin, '../../resources/binaries/agent-desktop', linuxElf('x64'))
+    expect((await inspect('dir')).passed).toBe(false)
+  })
+
+  test('rejects foreign, empty and nested Linux artifacts even when an update channel exists', async () => {
+    const { bin, output, inspect } = linuxFixture()
+    const deb = 'EchoFlow-AgentMates-0.3.1-linux-amd64.deb'
+    const foreign = 'EchoFlow-AgentMates-0.3.1-linux-arm64.AppImage'
+    writeFile(output, foreign)
+    writeFile(output, 'latest-linux-arm64.yml', `path: ${foreign}\n`)
+    writeFile(bin, `harness/${deb}`)
+    writeFile(output, deb, '')
+    rmSync(join(output, 'latest-linux.yml'))
+
+    const report = await inspect('auto')
+    expect(report.passed).toBe(false)
+    expect(report.packagedArtifacts).toEqual([])
+    expect(report.missingChecks.map(check => check.label)).toContain('Linux update metadata (latest-linux*.yml)')
+  })
+
+  test.each(['x86_64.AppImage', 'x86_64.rpm'] as const)('checks Linux %s and every update URL against the selected architecture', async suffix => {
+    const { output, inspect } = linuxFixture()
+    const asset = `EchoFlow-AgentMates-0.3.1-linux-${suffix}`
+    const foreign = 'EchoFlow-AgentMates-0.3.1-linux-arm64.AppImage'
+    writeFile(output, asset)
+    writeFile(output, foreign)
+    writeFile(output, 'latest-linux.yml', `path: ${asset}\nfiles:\n  - url: ${asset}\n`)
+    expect((await inspect()).passed).toBe(true)
+    writeFile(output, 'latest-linux.yml', `path: ${asset}\nfiles:\n  - url: ${foreign}\n`)
+    expect((await inspect()).passed).toBe(false)
+    writeFile(output, 'latest-linux.yml', `path: ${asset}\nurl: missing.deb\n`)
+    expect((await inspect()).passed).toBe(false)
+  })
+
+  test('requires the selected sidecar and its own ripgrep even when harness has copies', async () => {
+    const rootDir = createRepoRoot()
+    tempDirs.push(rootDir)
+    writeLinuxRelease(rootDir, { 'build/Release/pty.node': linuxElf('x64') })
+    const binaries = 'desktop/build-artifacts/electron/linux-unpacked/resources/app.asar.unpacked/src-tauri/binaries'
+    const expected = 'agentmates-sidecar-x86_64-unknown-linux-gnu'
+    writeFile(rootDir, `${binaries}/harness/${expected}`)
+    writeFile(rootDir, `${binaries}/agentmates-sidecar-aarch64-unknown-linux-gnu`)
+    rmSync(join(rootDir, binaries, expected))
+    rmSync(join(rootDir, binaries, 'rg'))
+
+    const report = await inspectPackagedArtifacts(rootDir, {
+      platform: 'linux',
+      arch: 'x64',
+      packageKind: 'dir',
+    })
+    const missing = report.missingChecks.map(check => check.label)
+    expect(missing).toContain('Linux bundled ripgrep binary')
+    expect(missing).toContain('Linux unpacked sidecar binary')
+  })
 
   test('rejects a Linux package whose node-pty only ships macOS and Windows prebuilds', async () => {
     const rootDir = createRepoRoot()

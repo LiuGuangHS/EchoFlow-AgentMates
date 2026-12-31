@@ -93,7 +93,7 @@ function relativeImports(file: string, contents: string) {
 
 const SOURCE_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs'])
 // 测试文件不会被编进 sidecar；它们还会在子进程源码字符串里写相对仓库根的
-// import('./src/...')，按测试文件目录解析会在 src/ 下生成假 stub。
+// 动态导入路径（如 ./src/...），按测试文件目录解析会在 src/ 下生成假 stub。
 const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/
 
 async function* walk(dir: string): AsyncGenerator<string> {

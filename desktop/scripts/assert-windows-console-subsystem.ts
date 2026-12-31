@@ -1,20 +1,12 @@
+import { windowsPeHeader } from './native-architecture'
+
 // Subsystem values of the PE optional header (winnt.h).
 const IMAGE_SUBSYSTEM_WINDOWS_GUI = 2
 const IMAGE_SUBSYSTEM_WINDOWS_CUI = 3
 
 export function readWindowsSubsystem(executable: Uint8Array): number {
-  const view = new DataView(executable.buffer, executable.byteOffset, executable.byteLength)
-  if (executable.byteLength < 0x40 || view.getUint16(0, true) !== 0x5a4d) {
-    throw new Error('Not a PE executable: missing MZ header')
-  }
-  const peOffset = view.getUint32(0x3c, true)
-  // PE signature (4 bytes) and COFF file header (20 bytes) precede the optional
-  // header; Subsystem is at offset 68 in both its PE32 and PE32+ layouts.
-  const subsystemOffset = peOffset + 24 + 68
-  if (subsystemOffset + 2 > executable.byteLength || view.getUint32(peOffset, true) !== 0x00004550) {
-    throw new Error('Not a PE executable: missing PE header')
-  }
-  return view.getUint16(subsystemOffset, true)
+  // Subsystem is at offset 68 in both PE32 and PE32+ optional headers.
+  return windowsPeHeader(executable).getUint16(24 + 68, true)
 }
 
 // The Windows sidecar must stay a console-subsystem program. Electron

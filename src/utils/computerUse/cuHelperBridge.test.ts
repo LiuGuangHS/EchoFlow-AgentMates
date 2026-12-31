@@ -95,6 +95,16 @@ describe('resolveCuHelperBinary', () => {
     }
   })
 
+  test('loads the helper staged for desktop development without consulting the old build cache', () => {
+    process.env.CLAUDE_APP_ROOT = '/source/desktop'
+    const suffix = 'agentmates-computer-use.app/Contents/MacOS/agentmates-computer-use'
+    const staged = path.join('/source/desktop', 'resources/binaries', suffix)
+    const stale = path.join('/source/desktop', 'src-tauri/binaries', suffix)
+    expect(resolveCuHelperBinary(file => file === stale)).toBeNull()
+    __resetCuHelperCache()
+    expect(resolveCuHelperBinary(file => file === staged)).toBe(staged)
+  })
+
   test('resolves the bundled unpacked path from CLAUDE_APP_ROOT (.asar → .asar.unpacked)', () => {
     process.env.CLAUDE_APP_ROOT = '/Applications/App.app/Contents/Resources/app.asar'
     const unpacked =
@@ -111,6 +121,14 @@ describe('resolveCuHelperBinary', () => {
     expect(found).toMatch(
       /[/\\]src-tauri[/\\]binaries[/\\]agentmates-computer-use\.app[/\\]Contents[/\\]MacOS[/\\]agentmates-computer-use$/,
     )
+  })
+
+  test('finds the signed helper beside the sidecar when launched by an installed CLI wrapper', () => {
+    const appRoot = '/Applications/App.app/Contents/Resources/app.asar.unpacked/src-tauri/binaries'
+    process.env.CLAUDE_APP_ROOT = appRoot
+    process.env.ECHOFLOW_CU_HELPER_PATH = '/tmp/development-helper'
+    const helper = path.join(appRoot, 'agentmates-computer-use.app', 'Contents', 'MacOS', 'agentmates-computer-use')
+    expect(resolveCuHelperBinary(file => file === helper || file === process.env.ECHOFLOW_CU_HELPER_PATH)).toBe(helper)
   })
 
   test('uses only the bundled path in a packaged app when dev and bundled paths both exist', () => {

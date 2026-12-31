@@ -31,7 +31,7 @@ function createDesktopRootFixture(withExecutables = true) {
   writeFileSync(path.join(dist, 'electron.exe'), '')
   writeFileSync(path.join(dist, 'electron'), '')
   writeFileSync(path.join(dist, 'Electron.app', 'Contents', 'MacOS', 'Electron'), '')
-  const binaries = path.join(root, 'src-tauri', 'binaries')
+  const binaries = path.join(root, 'resources', 'binaries')
   mkdirSync(binaries, { recursive: true })
   writeFileSync(path.join(binaries, sidecarName), 'fixture')
   return root
@@ -109,13 +109,17 @@ describe('desktop dev launcher environment', () => {
     expect(viteConfig.server).toMatchObject({ host, port: 1420, ws: { host: wsHost, port: 1420 } })
   })
 
-  it('gives preparation commands before starting Vite when the sidecar is missing or empty', () => {
+  it('gives preparation commands before starting Vite when only a previous checkout cache exists', () => {
     const root = createDesktopRootFixture(false)
+    const old = path.join(root, 'src-tauri', 'binaries')
+    mkdirSync(old, { recursive: true })
+    writeFileSync(path.join(old, sidecarName), 'stale')
+
     const launch = () => createElectronDevLaunch(root, {})
-    expect(launch).toThrow(path.join(root, 'src-tauri', 'binaries', sidecarName))
+    expect(launch).toThrow(path.join(root, 'resources', 'binaries', sidecarName))
     expect(launch).toThrow(/bun run prepare:cloudflared.*bun run prepare:ripgrep.*bun run build:sidecars/)
-    mkdirSync(path.join(root, 'src-tauri', 'binaries'), { recursive: true })
-    writeFileSync(path.join(root, 'src-tauri', 'binaries', sidecarName), '')
+    mkdirSync(path.join(root, 'resources', 'binaries'), { recursive: true })
+    writeFileSync(path.join(root, 'resources', 'binaries', sidecarName), '')
     expect(launch).toThrow('bun run build:sidecars')
   })
 

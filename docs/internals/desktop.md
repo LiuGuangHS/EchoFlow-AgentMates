@@ -36,7 +36,7 @@ Electron main
 
 图标源文件位于 `desktop/resources/`。开发启动和打包都会把 `desktop/src/preview-agent/index.ts` 编译为 `resources/preview-agent.js`。Electron 从 `app.asar` 读取图标和预览脚本。
 
-原生程序的构建输入位于 `desktop/src-tauri/binaries/`。
+开发时，原生程序从 `desktop/resources/binaries/` 启动。打包时，electron-builder 把这些文件映射到 `app.asar.unpacked/src-tauri/binaries/`。已安装的 CLI 脚本记录此处的绝对路径，macOS helper 也会校验该路径。手动原地升级需要保留这项约定。
 
 ## 当前技术栈
 

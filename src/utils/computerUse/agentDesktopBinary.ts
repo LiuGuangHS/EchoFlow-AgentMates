@@ -2,6 +2,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { desktopBinariesSubpath } from '../../shared/brandCompatibility.js'
 
 export type AgentDesktopBinaryOptions = {
   platform?: NodeJS.Platform
@@ -60,7 +61,7 @@ function binaryCandidates(options: AgentDesktopBinaryOptions): string[] {
   const candidates: string[] = []
   if (appRoot) {
     const unpacked = appRoot.replace(/\.asar(?=$|[/\\])/, '.asar.unpacked')
-    candidates.push(path.join(unpacked, 'src-tauri', 'binaries', file))
+    candidates.push(path.join(unpacked, desktopBinariesSubpath(unpacked), file))
   }
   if (resources) {
     candidates.push(
@@ -75,7 +76,7 @@ function binaryCandidates(options: AgentDesktopBinaryOptions): string[] {
     const triple = cpu && (platform === 'win32' ? `${cpu}-pc-windows-msvc`
       : platform === 'linux' ? `${cpu}-unknown-linux-gnu`
         : platform === 'darwin' ? `${arch === 'arm64' ? 'aarch64' : 'x86_64'}-apple-darwin` : null)
-    candidates.push(path.join(root, 'desktop', 'src-tauri', 'binaries', file))
+    candidates.push(path.join(root, 'desktop', 'resources', 'binaries', file))
     for (const profile of ['release', 'debug']) {
       if (triple) candidates.push(path.join(target, triple, profile, file))
       candidates.push(path.join(target, profile, file))

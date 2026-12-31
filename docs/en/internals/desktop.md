@@ -34,7 +34,7 @@ Electron main
 
 Icon sources live in `desktop/resources/`. Both development startup and packaging compile `desktop/src/preview-agent/index.ts` into `resources/preview-agent.js`. Electron reads the icons and preview script from `app.asar`.
 
-The build stages native executables in `desktop/src-tauri/binaries/`.
+Development builds run native executables from `desktop/resources/binaries/`. During packaging, electron-builder maps these files to `app.asar.unpacked/src-tauri/binaries/`. Installed CLI wrappers store this absolute path, and the macOS helper checks it when verifying the sidecar. In-place upgrades must preserve it.
 
 ## Current stack
 

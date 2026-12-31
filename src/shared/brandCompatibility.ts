@@ -190,6 +190,16 @@ export const LEGACY_SIDECAR_NAMES = [
   'claude-sidecar.exe',
 ] as const
 export const LEGACY_SIDECAR_PREFIX = 'claude-sidecar'
+
+// Installed CLI wrappers and macOS helper attestation depend on the original
+// unpacked path. Development uses only the current build's staging directory.
+export function desktopBinariesSubpath(unpackedRoot: string): string {
+  const root = unpackedRoot.replaceAll('\\', '/').replace(/\/+$/, '')
+  // Installed CLI wrappers pass the sidecar's own directory as --app-root.
+  if (root.endsWith('.asar.unpacked/src-tauri/binaries') || root.endsWith('/resources/binaries')) return '.'
+  return root.endsWith('.asar.unpacked') ? 'src-tauri/binaries' : 'resources/binaries'
+}
+
 export function legacySidecarFileNames(targetTriple?: string): string[] {
   return targetTriple
     ? [`claude-sidecar-${targetTriple}`, `claude-sidecar-${targetTriple}.exe`]

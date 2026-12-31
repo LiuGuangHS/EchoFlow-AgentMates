@@ -33,7 +33,7 @@ export async function runComputerUseAgentDesktopScenario(rootDir: string, artifa
   })
   const workDir = join(sandbox.home, 'project')
   const appRoot = join(sandbox.home, 'app')
-  const binaries = join(appRoot, 'src-tauri', 'binaries')
+  const binaries = join(appRoot, 'resources', 'binaries')
   const log = join(sandbox.configDir, 'agent-desktop-native.ndjson')
   const platform = process.platform === 'win32' ? 'win32' : 'linux'
   mkdirSync(workDir, { recursive: true })

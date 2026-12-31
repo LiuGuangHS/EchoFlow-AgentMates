@@ -1,7 +1,12 @@
-import { afterEach, describe, expect, test } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+// @vitest-environment node
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { resolvePreparationTarget } from './sidecar-target'
 import {
   extractArchive,
   getArchiveExtractCommands,
@@ -11,12 +16,18 @@ import {
   prepareRipgrep,
   RIPGREP_LICENSE_FILES,
   RIPGREP_VERSION,
+  stageOfflineRipgrep,
   stageRipgrepLicenses,
 } from './prepare-ripgrep'
+
+vi.mock('node:child_process', { spy: true })
 
 const tempDirs: string[] = []
 
 afterEach(async () => {
+  vi.mocked(execFileSync).mockReset()
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   await Promise.all(tempDirs.splice(0).map(dir =>
     rm(dir, { recursive: true, force: true })))
 })
@@ -73,17 +84,148 @@ describe('prepare-ripgrep target mapping', () => {
       expect(await readFile(path.join(licensesDir, fileName), 'utf8')).not.toHaveLength(0)
     }
   })
+})
 
-  test('rejects a local archive that does not match the pinned checksum', async () => {
-    const fixtureDir = await mkdtemp(path.join(tmpdir(), 'agentmates-ripgrep-test-'))
-    tempDirs.push(fixtureDir)
-    const archivePath = path.join(fixtureDir, 'ripgrep.tar.gz')
+function linuxExecutable(arch: 'x64' | 'arm64') {
+  const header = Buffer.alloc(64)
+  header.writeUInt32BE(0x7f454c46)
+  header[4] = 2
+  header[5] = 1
+  header.writeUInt16LE(arch === 'arm64' ? 0xb7 : 0x3e, 18)
+  return header
+}
+
+describe('ripgrep preparation and offline staging', () => {
+  const host = resolveHostTriple()
+  const foreign = host === supportedTargets[0] ? supportedTargets[1]! : supportedTargets[0]!
+
+  async function cached(targetTriple: string, contents = targetTriple.includes('-linux-')
+    ? linuxExecutable(targetTriple.startsWith('aarch64-') ? 'arm64' : 'x64')
+    : Buffer.from('verified executable fixture')) {
+    vi.stubEnv('ECHOFLOW_RIPGREP_ARCHIVE', undefined)
+    const download = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+    const desktopRoot = await mkdtemp(path.join(tmpdir(), 'agentmates-offline-rg-'))
+    tempDirs.push(desktopRoot)
+    const dir = path.join(desktopRoot, 'resources', 'binaries')
+    await mkdir(dir, { recursive: true })
+    const asset = getRipgrepAsset(targetTriple)
+    const binary = path.join(dir, getBundledRipgrepName(targetTriple))
+    const manifest = path.join(dir, 'ripgrep-manifest.json')
+    await writeFile(binary, contents)
+    await chmod(binary, 0o755)
+    const record = {
+      targetTriple, archiveName: asset.archiveName, version: RIPGREP_VERSION,
+      sha256: asset.sha256, binarySha256: createHash('sha256').update(contents).digest('hex'),
+    }
+    await writeFile(manifest, JSON.stringify(record))
+    return { dir, binary, manifest, contents, record, download, options: { targetTriple, desktopRoot } }
+  }
+
+  test.each(supportedTargets)('reuses a pinned %s binary offline and repairs its licenses', async target => {
+    const { dir, options, binary, download } = await cached(target)
+    const licenses = path.join(dir, 'ripgrep-licenses')
+    await mkdir(licenses)
+    await writeFile(path.join(licenses, 'COPYING'), 'incomplete')
+    await expect(prepareRipgrep(options)).resolves.toBe(binary)
+    expect(download).not.toHaveBeenCalled()
+    for (const name of RIPGREP_LICENSE_FILES) {
+      const original = await readFile(path.join(import.meta.dirname, 'ripgrep-licenses', name))
+      expect(await readFile(path.join(licenses, name))).toEqual(original)
+    }
+  })
+
+  test('checks an explicit archive even with a valid cache and keeps the cache on failure', async () => {
+    const { dir, options, binary, contents, download } = await cached(host)
+    const archivePath = path.join(dir, 'ripgrep.tar.gz')
     await writeFile(archivePath, 'not an official ripgrep archive')
+    await expect(prepareRipgrep({ ...options, archivePath })).rejects.toThrow('SHA256 mismatch')
+    expect(await readFile(binary)).toEqual(contents)
+    expect(download).not.toHaveBeenCalled()
+  })
 
-    await expect(prepareRipgrep({
-      targetTriple: 'aarch64-apple-darwin',
-      archivePath,
-    })).rejects.toThrow('SHA256 mismatch')
+  test.each(['targetTriple', 'version', 'archiveName', 'sha256', 'binarySha256', 'source'])(
+    'requires fresh release input when the cached %s is invalid', async field => {
+      const { manifest, options, record, download } = await cached(host)
+      const value = field === 'source' ? 'system-dev-fallback' : 'stale'
+      await writeFile(manifest, JSON.stringify({ ...record, [field]: value }))
+      await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+      expect(download).toHaveBeenCalledOnce()
+    },
+  )
+
+  test('detects corruption beyond the header and preserves the cache if downloading fails', async () => {
+    const { binary, contents, options, manifest, record } = await cached('x86_64-unknown-linux-gnu')
+    const corrupt = Buffer.concat([contents, Buffer.from('corruption')])
+    await writeFile(binary, corrupt)
+    await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+    expect(await readFile(binary)).toEqual(corrupt)
+    expect(JSON.parse(await readFile(manifest, 'utf8'))).toEqual(record)
+  })
+
+  test.each(['x64', 'arm64'] as const)('rejects a mismatched %s Linux ELF even with a matching digest', async arch => {
+    const target = resolveHostTriple('linux', arch)
+    const { dir, options } = await cached(target, linuxExecutable(arch === 'x64' ? 'arm64' : 'x64'))
+    await expect(stageOfflineRipgrep(dir, target, null)).rejects.toThrow('prepare:ripgrep')
+    await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+  })
+
+  test('reuses a complete pinned cross-target cache and refuses mismatched bytes', async () => {
+    const { dir, binary } = await cached(foreign)
+    await stageOfflineRipgrep(dir, foreign, null)
+    await writeFile(binary, 'interrupted replacement')
+    await expect(stageOfflineRipgrep(dir, foreign, process.execPath)).rejects.toThrow('prepare:ripgrep')
+  })
+
+  test('rejects a stale target when the system tool is absent or unusable', async () => {
+    const { dir, binary, manifest, contents } = await cached(host)
+    const stale = JSON.stringify({ targetTriple: foreign })
+    await writeFile(manifest, stale)
+    for (const systemRipgrep of [null, process.execPath, binary]) {
+      await expect(stageOfflineRipgrep(dir, host, systemRipgrep)).rejects.toThrow('prepare:ripgrep')
+    }
+    expect(await readFile(binary)).toEqual(contents)
+    expect(await readFile(manifest, 'utf8')).toBe(stale)
+  })
+
+  test.skipIf(process.platform !== 'linux')('refuses script shims in the offline cache and on PATH', async () => {
+    const shim = Buffer.from('#!/bin/sh\necho "ripgrep 15.0.0"\n')
+    const { dir, binary, manifest, record } = await cached(host, shim)
+    await writeFile(manifest, JSON.stringify({ ...record, source: 'system-dev-fallback' }))
+    await expect(stageOfflineRipgrep(dir, host, null)).rejects.toThrow('prepare:ripgrep')
+    const system = path.join(dir, 'system-rg')
+    await writeFile(system, shim, { mode: 0o755 })
+    await rm(binary)
+    await expect(stageOfflineRipgrep(dir, host, system)).rejects.toThrow('prepare:ripgrep')
+    expect(await readdir(dir)).not.toContain('rg')
+  })
+
+  test.skipIf(process.platform === 'win32')('can stage and reuse a host-only offline tool', async () => {
+    const { dir, binary, manifest, contents, options } = await cached(host)
+    const system = path.join(dir, 'system-rg')
+    await writeFile(system, contents, { mode: 0o755 })
+    vi.mocked(execFileSync).mockReturnValueOnce('ripgrep 15.0.0\n')
+    await rm(binary)
+    await stageOfflineRipgrep(dir, host, system)
+    expect(await readFile(binary)).toEqual(await readFile(system))
+    expect((await readdir(dir)).sort()).toEqual(['rg', 'ripgrep-manifest.json', 'system-rg'])
+    expect(JSON.parse(await readFile(manifest, 'utf8'))).toMatchObject({
+      targetTriple: host, version: '15.0.0', source: 'system-dev-fallback',
+    })
+    await stageOfflineRipgrep(dir, host, null)
+    await expect(prepareRipgrep(options)).rejects.toThrow('offline')
+    await chmod(binary, 0o644)
+    await expect(stageOfflineRipgrep(dir, host, null)).rejects.toThrow('prepare:ripgrep')
+  })
+
+  test('resolves both dependency preparation commands like the build and rejects missing flags', () => {
+    vi.stubEnv('SIDECAR_TARGET_TRIPLE', '   ')
+    vi.stubEnv('CARGO_BUILD_TARGET', ' ' + foreign + ' ')
+    expect(resolvePreparationTarget([])).toBe(foreign)
+    vi.stubEnv('SIDECAR_TARGET_TRIPLE', host)
+    expect(resolvePreparationTarget([])).toBe(host)
+    expect(resolvePreparationTarget(['--target-triple', ' ' + foreign + ' '])).toBe(foreign)
+    expect(() => resolvePreparationTarget(['--target-triple'])).toThrow('--target-triple')
+    expect(() => resolvePreparationTarget(['--target-triple', '  '])).toThrow('--target-triple')
   })
 })
 

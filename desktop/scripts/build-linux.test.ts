@@ -20,12 +20,23 @@ function runBuild(unpacked: string, overrides: Record<string, string> = {}) {
   const script = join(desktop, 'scripts/build-linux.sh')
   for (const dir of ['desktop/scripts', 'adapters', 'mobile']) mkdirSync(join(root, dir), { recursive: true })
   copyFileSync(join(import.meta.dirname, 'build-linux.sh'), script)
+  for (const dir of ['electron', 'linux-x64']) {
+    const output = join(desktop, 'build-artifacts', dir)
+    mkdirSync(output, { recursive: true })
+    writeFileSync(join(output, 'previous'), 'last good build')
+  }
 
   // Run the copied Bash entrypoint with local stand-ins for dependency and build commands.
   const commands = join(root, 'commands.sh')
   writeFileSync(commands, `
 bun() {
   echo "$PWD: bun $*"
+  if [[ "$1" == run && "$2" == "$TEST_FAIL_STEP" ]]; then
+    return 44
+  fi
+  if [[ "$*" == "run prepare:ripgrep" ]]; then
+    echo "ripgrep target $SIDECAR_TARGET_TRIPLE"
+  fi
   if [[ "$1" == install && "$PWD" == "$FIXTURE_ROOT/adapters" ]]; then
     return "$ADAPTER_EXIT"
   fi
@@ -44,17 +55,30 @@ bunx() {
     cwd: desktop, encoding: 'utf8', timeout: 10_000,
     env: createSandboxedTestEnvironment(join(root, 'home'), {
       PATH: '/usr/bin:/bin', BASH_ENV: commands, FIXTURE_ROOT: root,
-      UNPACKED: unpacked, ADAPTER_EXIT: '0', ...overrides,
+      UNPACKED: unpacked, ADAPTER_EXIT: '0', TEST_FAIL_STEP: '', ...overrides,
     }, {}),
   })
   return { root, result, artifacts: join(desktop, 'build-artifacts') }
 }
 
 describe.skipIf(process.platform !== 'linux')('local Linux packaging', () => {
+  it.each(['./scripts/assert-electron-output-idle.ts', 'prepare:ripgrep', 'prepare:cloudflared'])(
+    'preserves both outputs when %s fails', step => {
+      const { result, artifacts } = runBuild('linux-unpacked', { TEST_FAIL_STEP: step })
+      expect(result.status, result.stderr).toBe(44)
+      expect(result.stdout).not.toContain('bun run build:sidecars')
+      if (step.endsWith('.ts')) expect(result.stdout).not.toContain('bun run prepare:')
+      for (const dir of ['electron', 'linux-x64']) {
+        expect(readFileSync(join(artifacts, dir, 'previous'), 'utf8')).toBe('last good build')
+      }
+    },
+  )
+
   it('installs all four packages before building sidecars and checks the default x64 output', () => {
     const { root, result, artifacts } = runBuild('linux-unpacked')
     expect(result.status, result.stderr).toBe(0)
     const [setup, build] = result.stdout.split('bun run build:sidecars')
+    expect(setup).toContain('ripgrep target x86_64-unknown-linux-gnu')
     expect(build).toContain('bunx electron-builder --linux AppImage deb --x64 --publish never')
     for (const dir of ['', 'desktop', 'adapters', 'mobile']) {
       expect(setup).toContain(`${join(root, dir)}: bun install --frozen-lockfile`)
@@ -73,6 +97,7 @@ describe.skipIf(process.platform !== 'linux')('local Linux packaging', () => {
     })
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).not.toContain('bun install')
+    expect(result.stdout.split('bun run build:sidecars')[0]).toContain('ripgrep target aarch64-unknown-linux-gnu')
     expect(result.stdout).toContain('bunx electron-builder --linux AppImage deb rpm --arm64 --publish never')
     expect(result.stdout).toContain(
       'bun run test:package-smoke --platform linux --arch arm64 --package-kind release --artifacts-dir desktop/build-artifacts/linux-arm64',

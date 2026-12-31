@@ -1,9 +1,21 @@
 #!/usr/bin/env bun
 
-import { cpSync, type Dirent, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import { cpSync, type Dirent, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { parse as parseYaml } from 'yaml'
+import { resolveHostTriple } from '../../../desktop/electron/services/sidecarManager'
+import { matchesLinuxExecutable, parseElfArchitecture, windowsPeHeader } from '../../../desktop/scripts/native-architecture'
+import {
+  AGENT_DESKTOP_LICENSE_FILES, AGENT_DESKTOP_UPSTREAM_COMMIT, nativeAgentDesktopTarget,
+} from '../../../desktop/scripts/native-agent-desktop'
+import {
+  CLOUDFLARED_LICENSE_FILES, CLOUDFLARED_VERSION, getBundledCloudflaredName, getCloudflaredAsset,
+} from '../../../desktop/scripts/prepare-cloudflared'
+import { getBundledRipgrepName, getRipgrepAsset, RIPGREP_LICENSE_FILES, RIPGREP_VERSION } from '../../../desktop/scripts/prepare-ripgrep'
+import { sha256File } from './upgrade'
 import { verifyMacosBlockmap } from '../../macos-blockmap'
 import { createSandboxedTestEnvironment } from '../../pr/test-environment'
 import { CURRENT_CU_HELPER_IDENTIFIERS } from '../../../src/shared/brandCompatibility.js'
@@ -27,6 +39,8 @@ type InspectOptions = {
   maxLinuxGlibc?: string
   packageKind?: PackageKind
   commandRunner?: PackageSmokeCommandRunner
+  // Synthetic fixtures provide their own pin. CLI inputs always use the official release.
+  cloudflaredAsset?: typeof getCloudflaredAsset
   hostPlatform?: string
   hostArch?: string
 }
@@ -198,48 +212,135 @@ function normalizePath(targetPath: string) {
   return targetPath.replaceAll('\\', '/')
 }
 
-function bundledRipgrepNeedle(platform: PackageSmokePlatform) {
-  return platform === 'windows' ? '/rg.exe' : '/rg'
-}
-
-function addBundledRipgrepLicenseChecks(
+async function checkBundledPrograms(
   report: PackageSmokeReport,
   rootDir: string,
-  sidecarDir: string,
-  platformLabel: string,
+  binaries: string,
+  releaseMode: boolean,
+  options: InspectOptions,
 ) {
-  addPresenceCheck(
-    report,
-    rootDir,
-    `${platformLabel} ripgrep build manifest`,
-    join(sidecarDir, 'ripgrep-manifest.json'),
-  )
-  const licensesDir = join(sidecarDir, 'ripgrep-licenses')
-  for (const fileName of ['COPYING', 'LICENSE-MIT', 'UNLICENSE']) {
-    addPresenceCheck(
-      report,
-      rootDir,
-      `${platformLabel} ripgrep license (${fileName})`,
-      join(licensesDir, fileName),
-    )
-  }
-}
+  const platform = { macos: 'darwin', windows: 'win32', linux: 'linux' }[report.platform] as NodeJS.Platform
+  const label = { macos: 'macOS', windows: 'Windows', linux: 'Linux' }[report.platform]
+  const suffix = platform === 'win32' ? '.exe' : ''
+  const armSidecar = `agentmates-sidecar-${resolveHostTriple(platform, 'arm64')}${suffix}`
+  const arch = report.arch ?? (existsSync(join(binaries, armSidecar)) ? 'arm64' : 'x64')
+  const targetTriple = resolveHostTriple(platform, arch)
+  const sidecar = `agentmates-sidecar-${targetTriple}${suffix}`
+  const rg = getBundledRipgrepName(targetTriple)
+  const connector = getBundledCloudflaredName(targetTriple)
+  const asset = (options.cloudflaredAsset ?? getCloudflaredAsset)(targetTriple)
+  const native = nativeAgentDesktopTarget(targetTriple)
+  // The worker owns its own dependency tree, including another copy of rg.
+  const expectedEntries = new Set(['harness'])
 
-function addNativeDesktopRuntimeChecks(
-  report: PackageSmokeReport,
-  rootDir: string,
-  sidecarDir: string,
-  platform: 'Windows' | 'Linux',
-) {
-  const binary = platform === 'Windows' ? 'agent-desktop.exe' : 'agent-desktop'
-  addPresenceCheck(report, rootDir, `${platform} native Computer Use binary`, join(sidecarDir, binary))
-  addPresenceCheck(report, rootDir, `${platform} native Computer Use manifest`, join(sidecarDir, 'agent-desktop-manifest.json'))
-  if (platform === 'Linux') {
-    addPresenceCheck(report, rootDir, 'Linux native Computer Use clipboard owner', join(sidecarDir, 'agent-desktop-linux-clipboard-owner'))
+  async function check(name: string, description: string, verify?: (file: string) => void | Promise<void>) {
+    expectedEntries.add(name.split('/')[0]!)
+    const file = join(binaries, name)
+    const record = { label: `${label} ${description}`, path: toRelative(rootDir, file) }
+    try {
+      assert(isNonEmptyFile(file), 'expected a non-empty regular file')
+      await verify?.(file)
+      report.passedChecks.push(record)
+    } catch (error) {
+      report.missingChecks.push(record)
+      report.notes.push(`${record.path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
-  for (const file of ['LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES', 'UPSTREAM.json', 'PATCHES.md']) {
-    addPresenceCheck(report, rootDir, `${platform} native Computer Use license (${file})`, join(sidecarDir, 'agent-desktop-licenses', file))
+
+  async function executable(file: string, cpu = arch) {
+    const header = await Bun.file(file).slice(0, 4096).bytes()
+    if (platform === 'win32') {
+      const pe = windowsPeHeader(header)
+      assert.equal(pe.getUint16(24, true), 0x20b, 'expected PE32+')
+      assert.equal(pe.getUint16(4, true), cpu === 'arm64' ? 0xaa64 : 0x8664, `expected PE ${cpu}`)
+      return
+    }
+    assert(lstatSync(file).mode & 0o111, 'missing executable permission')
+    if (platform === 'darwin') {
+      assert(parseMachOArchitectures(header).includes(cpu === 'arm64' ? 'arm64' : 'x86_64'), `expected Mach-O ${cpu}`)
+      return
+    }
+    assert(matchesLinuxExecutable(header, cpu), `expected ELF64 ${cpu}`)
   }
+
+  const targetLabel = report.arch && platform !== 'linux' ? `${arch} ` : ''
+  await check(sidecar, `${targetLabel}unpacked sidecar binary`, executable)
+  await check(rg, `${platform === 'win32' ? targetLabel : ''}bundled ripgrep binary`, executable)
+  await check('ripgrep-manifest.json', 'ripgrep build manifest', async file => {
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(manifest.targetTriple, targetTriple)
+    if (manifest.source === 'system-dev-fallback') {
+      assert(!releaseMode, 'release packages require prepare:ripgrep')
+      assert(typeof manifest.version === 'string' && manifest.version.trim(), 'missing system ripgrep version')
+    } else {
+      const pinned = getRipgrepAsset(targetTriple)
+      assert.equal(manifest.version, RIPGREP_VERSION)
+      assert.equal(manifest.archiveName, pinned.archiveName)
+      assert.equal(manifest.sha256, pinned.sha256)
+    }
+    // Older manifests lack the extracted digest. macOS signs Mach-O files after beforePack.
+    if (manifest.binarySha256 !== undefined) {
+      assert.match(manifest.binarySha256, /^[a-f0-9]{64}$/)
+      if (platform !== 'darwin' && isNonEmptyFile(join(binaries, rg))) {
+        assert.equal(manifest.binarySha256, await sha256File(join(binaries, rg)), 'rg SHA-256 mismatch')
+      }
+    }
+  })
+  for (const name of RIPGREP_LICENSE_FILES) {
+    await check(`ripgrep-licenses/${name}`, `ripgrep license (${name})`)
+  }
+
+  if (native) {
+    for (const name of native.binaries) {
+      const kind = name.endsWith('clipboard-owner') ? 'clipboard owner' : 'binary'
+      await check(name, `native Computer Use ${kind}`, executable)
+    }
+    await check('agent-desktop-manifest.json', 'native Computer Use manifest', file => {
+      const manifest = JSON.parse(readFileSync(file, 'utf8'))
+      assert.equal(manifest.targetTriple, targetTriple)
+      assert.equal(manifest.commit, AGENT_DESKTOP_UPSTREAM_COMMIT)
+      assert.deepEqual(manifest.binaries, native.binaries)
+      assert.equal(manifest.profile, 'release')
+    })
+    for (const name of AGENT_DESKTOP_LICENSE_FILES) {
+      await check(`agent-desktop-licenses/${name}`, `native Computer Use license (${name})`)
+    }
+  } else {
+    // The macOS inspector verifies the helper bundle, including its signing identity.
+    expectedEntries.add('agentmates-computer-use.app')
+  }
+
+  await check(connector, 'cloudflared binary', async file => {
+    // The pinned Windows ARM64 connector uses the system's x64 emulation.
+    await executable(file, asset.architecture === 'amd64' ? 'x64' : 'arm64')
+    if (!asset.archive) assert.equal(await sha256File(file), asset.sha256, 'cloudflared SHA-256 mismatch')
+  })
+  await check(`${connector}.json`, 'cloudflared manifest', file => {
+    const manifest = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(manifest.targetTriple, targetTriple)
+    assert.equal(manifest.version, CLOUDFLARED_VERSION)
+    assert.equal(manifest.asset, asset.name)
+    assert.equal(manifest.assetArchitecture, asset.architecture)
+    assert.equal(manifest.compatibility, asset.compatibility)
+    assert.equal(manifest.assetSha256, asset.sha256)
+    if (asset.archive) assert.match(manifest.binarySha256, /^[a-f0-9]{64}$/)
+    else assert.equal(manifest.binarySha256, asset.sha256)
+  })
+  for (const name of CLOUDFLARED_LICENSE_FILES) {
+    await check(`cloudflared-licenses/${name}`, `cloudflared license (${name})`)
+  }
+
+  for (const dir of [binaries, join(binaries, '../../resources/binaries')]) {
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue
+    for (const name of readdirSync(dir)) {
+      if (dir === binaries && expectedEntries.has(name)) continue
+      report.missingChecks.push({
+        label: `${label} ${arch} unexpected native resource`,
+        path: toRelative(rootDir, join(dir, name)),
+      })
+    }
+  }
+  return join(binaries, sidecar)
 }
 
 function walkPaths(rootDir: string, options?: { directoriesOnly?: boolean }) {
@@ -438,18 +539,6 @@ export function parseMachOMinimumMacosVersions(bytes: Uint8Array): string[] {
   return [...versions].sort()
 }
 
-const ELF_MACHINES: Record<number, PackageSmokeArch> = {
-  0x3e: 'x64',
-  0xb7: 'arm64',
-}
-
-function parseElfArchitecture(bytes: Uint8Array): PackageSmokeArch | null {
-  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  if (buffer.length < 20 || buffer.readUInt32BE(0) !== 0x7f454c46) return null
-  const machine = buffer[5] === 2 ? buffer.readUInt16BE(18) : buffer.readUInt16LE(18)
-  return ELF_MACHINES[machine] ?? null
-}
-
 const SHT_GNU_VERNEED = 0x6ffffffe
 
 function compareGlibcVersions(left: string, right: string) {
@@ -594,6 +683,7 @@ function addUpdateMetadataChecks(
   report: PackageSmokeReport,
   rootDir: string,
   metadataFiles: string[],
+  linuxArtifacts?: string[],
 ) {
   for (const metadataFile of metadataFiles) {
     report.optionalArtifacts.push({
@@ -602,7 +692,25 @@ function addUpdateMetadataChecks(
     })
 
     const metadataDir = dirname(metadataFile)
-    const references = parseUpdateMetadataReferences(readFileSync(metadataFile, 'utf8'))
+    const content = readFileSync(metadataFile, 'utf8')
+    let references = parseUpdateMetadataReferences(content)
+    if (linuxArtifacts) {
+      try {
+        const metadata = parseYaml(content)
+        // Keep the existing local references and include YAML list entries such as "- url:".
+        const urls = (metadata.files ?? []).map((file: { url: string }) => file.url)
+        if (metadata.path !== undefined) urls.push(metadata.path)
+        references = [...new Set<string>([...references, ...urls])]
+        const allowed = linuxArtifacts.map(file => relative(metadataDir, file))
+        if (!urls.length || references.some(url => typeof url !== 'string' || !allowed.includes(decodeURIComponent(url)))) {
+          throw new Error(`Expected references to Linux ${report.arch} artifacts in this output`)
+        }
+      } catch (error) {
+        report.missingChecks.push({ label: `Linux ${report.arch} update references`, path: toRelative(rootDir, metadataFile) })
+        report.notes.push(`${metadataFile}: ${String(error)}`)
+        continue
+      }
+    }
     for (const reference of references) {
       const decodedReference = decodeURIComponent(reference)
       addPresenceCheck(
@@ -631,7 +739,17 @@ function addBlockmapChecks(
   }
 }
 
-function findLinuxUnpackedDir(artifactsDir: string) {
+function findLinuxUnpackedDir(artifactsDir: string, arch?: PackageSmokeArch) {
+  if (arch) {
+    // The default search root also contains the per-architecture build script outputs.
+    for (const output of [artifactsDir, join(artifactsDir, `linux-${arch}`), join(artifactsDir, 'electron')]) {
+      for (const name of [`linux-${arch}-unpacked`, 'linux-unpacked']) {
+        const candidate = join(output, name)
+        if (lstatSync(candidate, { throwIfNoEntry: false })?.isDirectory()) return candidate
+      }
+    }
+    return undefined
+  }
   const unpackedDirs = findMatches(
     artifactsDir,
     (candidate) => /\/linux(?:-[a-z0-9_]+)?-unpacked$/.test(normalizePath(candidate)),
@@ -1072,25 +1190,12 @@ async function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport
   addPresenceCheck(report, rootDir, 'macOS cu-helper executable', helperExecutable)
   addMacosCursorResourceCheck(report, rootDir, helperApp, options)
   if (existsSync(helperInfoPlist)) addHelperMinimumSystemCheck(report, rootDir, helperInfoPlist)
-  addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'macOS')
-  addMatchCheck(
-    report,
-    rootDir,
-    'macOS bundled ripgrep binary',
-    findMatches(sidecarDir, candidate =>
-      normalizePath(candidate).endsWith(bundledRipgrepNeedle('macos'))),
-    sidecarDir,
-  )
+  const sidecar = await checkBundledPrograms(report, rootDir, sidecarDir, releaseMode, options)
   if (report.arch) {
     const expectedMachOArch: MachOArch = report.arch === 'arm64' ? 'arm64' : 'x86_64'
-    const targetTriple = report.arch === 'arm64'
-      ? 'aarch64-apple-darwin'
-      : 'x86_64-apple-darwin'
     const nodePtyArch = report.arch === 'arm64' ? 'darwin-arm64' : 'darwin-x64'
-    const sidecar = join(sidecarDir, `agentmates-sidecar-${targetTriple}`)
     const pty = join(prebuildsDir, nodePtyArch, 'pty.node')
     const spawnHelper = join(prebuildsDir, nodePtyArch, 'spawn-helper')
-    addPresenceCheck(report, rootDir, `macOS ${report.arch} unpacked sidecar binary`, sidecar)
     addPresenceCheck(report, rootDir, `macOS ${report.arch} node-pty native module`, pty)
     addPresenceCheck(report, rootDir, `macOS ${report.arch} node-pty spawn-helper`, spawnHelper)
     if (existsSync(helperExecutable)) {
@@ -1117,13 +1222,6 @@ async function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport
     addMatchCheck(
       report,
       rootDir,
-      'macOS unpacked sidecar binary',
-      findMatches(sidecarDir, (candidate) => normalizePath(candidate).includes('/agentmates-sidecar-')),
-      sidecarDir,
-    )
-    addMatchCheck(
-      report,
-      rootDir,
       'macOS node-pty native module',
       findMatches(prebuildsDir, (candidate) => normalizePath(candidate).includes('/darwin-') && normalizePath(candidate).endsWith('/pty.node')),
       prebuildsDir,
@@ -1140,14 +1238,11 @@ async function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport
   report.notes.push('No GUI launch was attempted. Matching macOS helper architectures also run an input-free resource probe from a disposable copy of the final package.')
   if (options.requireMacosGatekeeper) {
     if (report.arch) {
-      const targetTriple = report.arch === 'arm64'
-        ? 'aarch64-apple-darwin'
-        : 'x86_64-apple-darwin'
       addMacosComputerUseAttestationCheck(
         report,
         rootDir,
         appBundle,
-        join(sidecarDir, `agentmates-sidecar-${targetTriple}`),
+        sidecar,
         helperApp,
         options.commandRunner ?? defaultCommandRunner,
       )
@@ -1174,7 +1269,7 @@ async function inspectMacosArtifacts(rootDir: string, report: PackageSmokeReport
   }
 }
 
-function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
+async function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
   const installers = findMatches(report.artifactsDir, (candidate) => {
     const normalized = normalizePath(candidate)
     return normalized.endsWith('.exe') && !isInsideWindowsUnpackedDir(normalized)
@@ -1235,11 +1330,6 @@ function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, op
     const unpackedResourcesDir = join(resourcesDir, 'app.asar.unpacked')
     const nodePtyDir = join(unpackedResourcesDir, 'node_modules', 'node-pty')
     const sidecarDir = join(unpackedResourcesDir, 'src-tauri', 'binaries')
-    const sidecarNeedle = report.arch === 'arm64'
-      ? '/agentmates-sidecar-aarch64-pc-windows-msvc.exe'
-      : report.arch === 'x64'
-        ? '/agentmates-sidecar-x86_64-pc-windows-msvc.exe'
-        : '/agentmates-sidecar-'
     const nodePtyNeedle = report.arch === 'arm64'
       ? '/win32-arm64/'
       : report.arch === 'x64'
@@ -1254,25 +1344,7 @@ function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, op
       releaseMode,
     )
     addPresenceCheck(report, rootDir, 'Windows node-pty package.json', join(nodePtyDir, 'package.json'))
-    addMatchCheck(
-      report,
-      rootDir,
-      report.arch ? `Windows ${report.arch} unpacked sidecar binary` : 'Windows unpacked sidecar binary',
-      findMatches(sidecarDir, (candidate) => normalizePath(candidate).includes(sidecarNeedle)),
-      report.arch
-        ? join(sidecarDir, sidecarNeedle.slice(1))
-        : sidecarDir,
-    )
-    addMatchCheck(
-      report,
-      rootDir,
-      report.arch ? `Windows ${report.arch} bundled ripgrep binary` : 'Windows bundled ripgrep binary',
-      findMatches(sidecarDir, candidate =>
-        normalizePath(candidate).endsWith(bundledRipgrepNeedle('windows'))),
-      sidecarDir,
-    )
-    addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'Windows')
-    addNativeDesktopRuntimeChecks(report, rootDir, sidecarDir, 'Windows')
+    await checkBundledPrograms(report, rootDir, sidecarDir, releaseMode, options)
     addMatchCheck(
       report,
       rootDir,
@@ -1380,17 +1452,41 @@ function addLinuxGlibcCeilingCheck(
   report.passedChecks.push(check)
 }
 
-function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
-  const packagedArtifacts = findMatches(
-    report.artifactsDir,
-    (candidate) => candidate.endsWith('.AppImage')
-      || candidate.endsWith('.deb')
-      || candidate.endsWith('.rpm'),
-  )
-  const unpackedDir = findLinuxUnpackedDir(report.artifactsDir)
-  const updateMetadata = findMatches(report.artifactsDir, (candidate) => /latest-linux(?:-[a-z0-9]+)?\.yml$/.test(candidate))
-  const appImageBlockmaps = findMatches(report.artifactsDir, (candidate) => candidate.endsWith('.AppImage.blockmap'))
+function isNonEmptyFile(file: string) {
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  return stat?.isFile() && stat.size > 0
+}
+
+async function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport, options: InspectOptions) {
+  const unpackedDir = findLinuxUnpackedDir(report.artifactsDir, report.arch)
+  // Explicit targets only need the selected output directory.
+  const files = report.arch && report.packageKind !== 'auto' ? [] : walkPaths(report.artifactsDir).sort()
+  let packagedArtifacts = files.filter(file => /\.(AppImage|deb|rpm)$/.test(file))
+  let updateMetadata = files.filter(file => /latest-linux(?:-[a-z0-9]+)?\.yml$/.test(file))
+  let appImageBlockmaps = files.filter(file => file.endsWith('.AppImage.blockmap'))
+  // Detect a release before filtering so foreign-only artifacts cannot downgrade auto to dir.
   const releaseMode = report.packageKind === 'release' || (report.packageKind === 'auto' && (packagedArtifacts.length > 0 || updateMetadata.length > 0))
+  if (report.arch) {
+    const output = unpackedDir ? dirname(unpackedDir) : report.artifactsDir
+    const prefix = `${report.productName.replaceAll(' ', '-')}-${report.version}-linux-`
+    const suffixes = report.arch === 'x64'
+      ? ['x86_64.AppImage', 'amd64.deb', 'x86_64.rpm']
+      : ['arm64.AppImage', 'arm64.deb', 'aarch64.rpm']
+    const channel = report.arch === 'x64' ? 'latest-linux.yml' : 'latest-linux-arm64.yml'
+    let names = suffixes.map(suffix => prefix + suffix)
+    // build-linux.sh recreates a single-architecture output and accepts --config.artifactName.
+    // The shared Electron release directory still requires the exact versioned names.
+    if (releaseMode && unpackedDir && output === join(rootDir, 'desktop', 'build-artifacts', `linux-${report.arch}`)) {
+      const foreignArch = report.arch === 'x64'
+        ? /(?:^|[-_.])(arm64|aarch64)(?=[-_.]|$)/i
+        : /(?:^|[-_.])(x64|x86_64|amd64)(?=[-_.]|$)/i
+      names = readdirSync(output).filter(name => /\.(AppImage|deb|rpm)$/.test(name) && !foreignArch.test(name)).sort()
+    }
+    packagedArtifacts = names.map(name => join(output, name)).filter(isNonEmptyFile)
+    updateMetadata = [join(output, channel)].filter(isNonEmptyFile)
+    appImageBlockmaps = packagedArtifacts.filter(file => file.endsWith('.AppImage'))
+      .map(file => file + '.blockmap').filter(isNonEmptyFile)
+  }
 
   report.packagedArtifacts.push(...packagedArtifacts.map((candidate) => ({
     label: candidate.endsWith('.deb')
@@ -1405,7 +1501,7 @@ function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport, opti
     path: toRelative(rootDir, candidate),
   })))
   if (releaseMode) {
-    addUpdateMetadataChecks(report, rootDir, updateMetadata)
+    addUpdateMetadataChecks(report, rootDir, updateMetadata, report.arch ? packagedArtifacts : undefined)
     if (appImageBlockmaps.length === 0 && packagedArtifacts.some(candidate => candidate.endsWith('.AppImage'))) {
       report.notes.push('Linux AppImage blockmaps were not required because Electron Builder did not emit them for this artifact set.')
     }
@@ -1442,23 +1538,7 @@ function inspectLinuxArtifacts(rootDir: string, report: PackageSmokeReport, opti
       releaseMode,
     )
     addPresenceCheck(report, rootDir, 'Linux node-pty package.json', join(nodePtyDir, 'package.json'))
-    addMatchCheck(
-      report,
-      rootDir,
-      'Linux unpacked sidecar binary',
-      findMatches(sidecarDir, (candidate) => normalizePath(candidate).includes('/agentmates-sidecar-')),
-      sidecarDir,
-    )
-    addBundledRipgrepLicenseChecks(report, rootDir, sidecarDir, 'Linux')
-    addNativeDesktopRuntimeChecks(report, rootDir, sidecarDir, 'Linux')
-    addMatchCheck(
-      report,
-      rootDir,
-      'Linux bundled ripgrep binary',
-      findMatches(sidecarDir, candidate =>
-        normalizePath(candidate).endsWith(bundledRipgrepNeedle('linux'))),
-      sidecarDir,
-    )
+    await checkBundledPrograms(report, rootDir, sidecarDir, releaseMode, options)
     addLinuxNodePtyNativeModuleCheck(report, rootDir, nodePtyDir, options.maxLinuxGlibc)
   } else {
     if (releaseMode) {
@@ -1505,9 +1585,9 @@ export async function inspectPackagedArtifacts(rootDir: string, options: Inspect
   if (options.platform === 'macos') {
     await inspectMacosArtifacts(resolvedRootDir, report, options)
   } else if (options.platform === 'windows') {
-    inspectWindowsArtifacts(resolvedRootDir, report, options)
+    await inspectWindowsArtifacts(resolvedRootDir, report, options)
   } else {
-    inspectLinuxArtifacts(resolvedRootDir, report, options)
+    await inspectLinuxArtifacts(resolvedRootDir, report, options)
   }
 
   report.passed = report.missingChecks.length === 0

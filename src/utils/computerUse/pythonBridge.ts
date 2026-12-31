@@ -12,7 +12,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '../../..')
 
 // All runtime state lives in ~/.claude/.runtime — writable in both dev and
-// bundled (Tauri app) modes. The setup API (or ensureRuntimeFiles below)
+// bundled desktop modes. The setup API (or ensureRuntimeFiles below)
 // populates requirements-win.txt and win_helper.py here.
 //
 // This bridge is Windows-only. macOS routes every command to the signed native

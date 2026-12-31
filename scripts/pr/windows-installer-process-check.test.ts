@@ -134,8 +134,13 @@ describe('Windows installer storage recovery wiring', () => {
     const build = readFileSync('desktop/scripts/build-sidecars.ts', 'utf8')
     expect(build).toMatch(/if \(bunTarget\.startsWith\('bun-windows-'\)\) \{\s+await compileExecutable\(\{\s+entrypoint: path\.join\(desktopRoot, 'sidecars\/installerStorageRecoveryMain\.ts'\)/)
     const config = JSON.parse(readFileSync('desktop/package.json', 'utf8'))
-    expect(config.build.files).toContain('!src-tauri/binaries/installer-storage-recovery-*')
-    expect(config.build.win.extraResources).toContainEqual({ from: 'src-tauri/binaries', to: 'installer-recovery', filter: ['installer-storage-recovery-*.exe'] })
+    const hook = readFileSync('desktop/build/installer.nsh', 'utf8')
+    expect(config.build.files).toContainEqual({
+      from: 'resources/binaries', to: 'src-tauri/binaries', filter: ['**/*', '!installer-storage-recovery-*'],
+    })
+    expect(hook).toContain('..\\resources\\binaries\\installer-storage-recovery-aarch64-pc-windows-msvc.exe')
+    expect(hook).toContain('..\\resources\\binaries\\installer-storage-recovery-x86_64-pc-windows-msvc.exe')
+    expect(config.build.win.extraResources).toContainEqual({ from: 'resources/binaries', to: 'installer-recovery', filter: ['installer-storage-recovery-*.exe'] })
     const smoke = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
     expect(smoke).toContain('Packaged installer storage recovery runtime is missing')
     expect(smoke).toContain("'-RecoveryBridge'")

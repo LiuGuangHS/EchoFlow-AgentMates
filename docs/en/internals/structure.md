@@ -55,8 +55,7 @@ The repository contains the CLI/TUI, local Server, Electron desktop app, IM adap
 │   ├── sidecars/
 │   │   └── agentmates-sidecar.ts       # Unified server / cli / adapters entry
 │   ├── scripts/                    # Build, packaging, and resource preparation
-│   ├── resources/                  # App icons and generated preview script
-│   └── src-tauri/binaries/         # Native executables
+│   └── resources/                  # App icons, generated preview script, and native executables
 ├── adapters/
 │   ├── common/                     # Shared config, pairing, messaging, and WS bridge
 │   ├── telegram/

@@ -18,6 +18,7 @@ async function writeExecutable(pathname: string, source: string): Promise<void> 
 }
 
 async function runBuildFixture(options: {
+  failStep?: string
   signBuild?: string
   signIdentity?: string
   securityOutput?: string
@@ -33,9 +34,11 @@ async function runBuildFixture(options: {
   const scriptsDir = path.join(desktopDir, 'scripts')
   const fakeBinDir = path.join(fixtureRoot, 'fake-bin')
   const buildScript = path.join(scriptsDir, 'build-macos-arm64.sh')
+  const canonical = path.join(desktopDir, 'build-artifacts', 'macos-arm64')
 
   try {
     await Promise.all([
+      mkdir(canonical, { recursive: true }),
       mkdir(scriptsDir, { recursive: true }),
       mkdir(adaptersDir, { recursive: true }),
       mkdir(mobileDir, { recursive: true }),
@@ -46,6 +49,7 @@ async function runBuildFixture(options: {
       buildScript,
     )
     await chmod(buildScript, 0o755)
+    await writeFile(path.join(canonical, 'previous'), 'last good build')
 
     await writeFile(path.join(fixtureRoot, 'security-output.txt'), options.securityOutput ?? '')
     await writeExecutable(path.join(fakeBinDir, 'security'), `#!/bin/bash
@@ -63,13 +67,25 @@ fi
     await writeExecutable(path.join(fakeBinDir, 'bun'), `#!/bin/bash
 set -euo pipefail
 
+if [[ "$1" == "run" && "$2" == "$TEST_FAIL_STEP" ]]; then
+  exit 44
+fi
+if [[ "$2" == "./scripts/clean-electron-output.ts" ]]; then
+  touch "$TEST_REPO_ROOT/cleaned"
+fi
+
 if [[ "\${1:-}" == "install" ]]; then
   [[ "\${2:-}" == "--frozen-lockfile" ]] || exit 43
   mkdir -p "\${PWD}/node_modules"
   exit 0
 fi
 
+if [[ "\${*}" == "run prepare:ripgrep" ]]; then
+  echo "$SIDECAR_TARGET_TRIPLE" > "\${TEST_REPO_ROOT}/ripgrep-target"
+fi
+
 if [[ "\${*}" == *"build:sidecars"* ]]; then
+  [[ "$(cat "\${TEST_REPO_ROOT}/ripgrep-target")" == "aarch64-apple-darwin" ]] || exit 43
   for package_dir in "\${TEST_REPO_ROOT}" "\${TEST_REPO_ROOT}/desktop" "\${TEST_REPO_ROOT}/adapters" "\${TEST_REPO_ROOT}/mobile"; do
     [[ -d "\${package_dir}/node_modules" ]] || exit 42
   done
@@ -109,6 +125,7 @@ exit 0
         CI: options.ci ?? '',
         GITHUB_ACTIONS: options.githubActions ?? '',
         TEST_FAKE_BIN_DIR: fakeBinDir,
+        TEST_FAIL_STEP: options.failStep ?? '',
         MAC_TARGETS: 'zip',
         SIGN_BUILD: options.signBuild ?? '',
         ECHOFLOW_SIGN_IDENTITY: options.signIdentity ?? '',
@@ -132,6 +149,9 @@ exit 0
       installedBefore,
       installedAfter,
       sidecarEnv,
+      cleanedElectron: await exists(path.join(fixtureRoot, 'cleaned')),
+      previousOutput: await exists(path.join(canonical, 'previous')),
+      preparedRipgrep: await exists(path.join(fixtureRoot, 'ripgrep-target')),
       securityQueried: await exists(path.join(fixtureRoot, 'security-queried')),
     }
   } finally {
@@ -150,9 +170,22 @@ function expectSidecarReached(result: ReturnType<typeof spawnSync>) {
 }
 
 describe('macOS arm64 build dependency installation', () => {
+  it.each(['./scripts/assert-electron-output-idle.ts', 'prepare:ripgrep', 'prepare:cloudflared'])(
+    'preserves both outputs when %s fails', async failStep => {
+      const fixture = await runBuildFixture({ signBuild: '0', failStep })
+      expect(fixture.result.status, fixture.result.stderr).toBe(44)
+      expect(fixture.sidecarEnv).toBeNull()
+      expect(fixture.cleanedElectron).toBe(false)
+      expect(fixture.previousOutput).toBe(true)
+      if (failStep.endsWith('.ts')) expect(fixture.preparedRipgrep).toBe(false)
+    },
+  )
+
   it('installs every package needed by the compiled sidecar in a clean worktree', async () => {
     const fixture = await runBuildFixture({ signBuild: '0' })
     expectSidecarReached(fixture.result)
+    expect(fixture.cleanedElectron).toBe(true)
+    expect(fixture.previousOutput).toBe(false)
     expect(fixture.installedBefore).toEqual([false, false, false, false])
     expect(fixture.installedAfter).toEqual([true, true, true, true])
   })

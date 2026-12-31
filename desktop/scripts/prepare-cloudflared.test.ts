@@ -336,6 +336,7 @@ describe('verified connector preparation', () => {
     const f = await fixture()
     const binary = await prepareCloudflared(f.options, { asset: f.asset, download: f.download })
     expect(await readFile(binary)).toEqual(f.bytes)
+    expect(binary).toBe(path.join(f.desktopRoot, 'resources', 'binaries', getBundledCloudflaredName(f.options.targetTriple)))
     expect(f.download).toHaveBeenCalledExactlyOnceWith(getCloudflaredDownloadUrl(f.options.targetTriple))
     expect(JSON.parse(await readFile(`${binary}.json`, 'utf8'))).toMatchObject({
       version: CLOUDFLARED_VERSION, targetTriple: f.options.targetTriple,

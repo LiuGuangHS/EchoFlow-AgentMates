@@ -228,6 +228,8 @@ describe('this repository', () => {
   test('links the cross-package couplings that prefix routing cannot see', () => {
     expect(dependentsOf(['desktop/scripts/verify-desktop-upgrade.ts'], graph))
       .toContain('scripts/quality-gate/package-smoke/previous.ts')
+    expect(dependentsOf(['desktop/scripts/sidecar-target.ts'], graph))
+      .toContain('scripts/quality-gate/package-smoke/index.ts')
     expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
       .toContain('scripts/site-release-manifest.ts')
     // desktop/src/config/providerPresets.ts bundles the root server preset JSON.

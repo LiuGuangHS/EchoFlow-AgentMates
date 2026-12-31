@@ -596,7 +596,7 @@ const compiledSidecarSmokeStarts = Number.isInteger(configuredCompiledSidecarSta
   : 2
 
 it.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'win32')('emits a ready receipt for a default installer upgrade without a legacy source', async () => {
-  const bridge = path.resolve(import.meta.dirname, '../src-tauri/binaries', `installer-storage-recovery-${resolveHostTriple()}.exe`)
+  const bridge = path.resolve(import.meta.dirname, '../resources/binaries', `installer-storage-recovery-${resolveHostTriple()}.exe`)
   const fixture = await mkdtemp(joinPath(tmpdir(), 'echoflow-compiled-recovery-smoke-'))
   try {
     const env = createSandboxedTestEnvironment(joinPath(fixture, 'profile'))
@@ -820,7 +820,7 @@ describe('build-sidecars cu-helper macOS gating', () => {
 describe.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'darwin')('staged cu-helper resource smoke', () => {
   it('loads optional cursor resources from a relocated staged app instead of the build tree', async context => {
     const exec = promisify(execFile)
-    const sourceApp = path.resolve(import.meta.dirname, '../src-tauri/binaries/agentmates-computer-use.app')
+    const sourceApp = path.resolve(import.meta.dirname, '../resources/binaries/agentmates-computer-use.app')
     const inner = path.join('Contents', 'MacOS', 'agentmates-computer-use')
     const { stdout: architectures } = await exec('/usr/bin/lipo', ['-archs', path.join(sourceApp, inner)])
     const hostArch = process.arch === 'arm64' ? 'arm64' : 'x86_64'

@@ -31,7 +31,7 @@ Prepare the installed stable Rust toolchain, its target standard library, and Ca
 cargo +stable fetch --locked --manifest-path native/agent-desktop/Cargo.toml
 ```
 
-`desktop/scripts/native-agent-desktop.ts` builds with `cargo +stable build --locked --offline`. It sets an explicit target directory under this source tree and stages the Windows or Linux CLI into `desktop/src-tauri/binaries`. Linux also stages `agent-desktop-linux-clipboard-owner`, which must remain beside the CLI. The scripts stage license texts and upstream metadata into `agent-desktop-licenses` in the same directory. They do not download a prebuilt executable.
+`desktop/scripts/native-agent-desktop.ts` builds with `cargo +stable build --locked --offline`. It sets an explicit target directory under this source tree and stages the Windows or Linux CLI into `desktop/resources/binaries`. Linux also stages `agent-desktop-linux-clipboard-owner`, which must remain beside the CLI. The scripts stage license texts and upstream metadata into `agent-desktop-licenses` in the same directory. They do not download a prebuilt executable.
 
 For a focused development build, pass the platform target explicitly:
 
