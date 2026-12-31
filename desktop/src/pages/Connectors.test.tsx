@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ALL_CONNECTORS } from '../../../src/services/connectors/catalog'
@@ -333,6 +334,29 @@ it('requires every setup field before connecting a connector that has no stored 
   expect(screen.getByLabelText('API key')).toHaveAttribute('aria-invalid', 'true')
   expect(screen.getByLabelText('Workspace')).toHaveAttribute('aria-invalid', 'true')
   expect(screen.getAllByText('connectors.fieldRequired')).toHaveLength(2)
+})
+it('focuses the first missing setup field only on submission, even after a catalog refresh', async () => {
+  const user = userEvent.setup()
+  useConnectorStore.setState({ items: [remote] })
+  render(<Connectors />)
+  await user.click(screen.getByRole('button', { name: 'Remote Search' }))
+  const key = screen.getByLabelText('API key')
+  const workspace = screen.getByLabelText('Workspace')
+  await user.click(screen.getByRole('button', { name: 'connectors.connectService' }))
+  expect(screen.getAllByRole('alert')).toHaveLength(2)
+  expect(key).toHaveAccessibleDescription('connectors.fieldRequired')
+  expect(key).toHaveFocus()
+  await user.keyboard('fixture-key')
+  expect(key).toHaveFocus()
+  expect(workspace).toBeInvalid()
+  await user.click(screen.getByRole('button', { name: 'connectors.saveAndVerify' }))
+  expect(workspace).toHaveFocus()
+  await user.click(key)
+  act(() => useConnectorStore.setState({ items: [{ ...remote }] }))
+  expect(key).toHaveFocus()
+  expect(key).toHaveValue('fixture-key')
+  expect(screen.getByRole('dialog')).not.toHaveTextContent('fixture-key')
+  expect(perform).not.toHaveBeenCalled()
 })
 it('does not erase stored credentials when a verified connector is connected with an untouched form', () => {
   useConnectorStore.setState({ items: [{ ...remote, status: 'error', failedPhase: 'authorizing', connection: 'connected', verification: 'remote' }] })

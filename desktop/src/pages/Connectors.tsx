@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useId } from 'react'
+import { useEffect, useLayoutEffect, useState, useRef, useId } from 'react'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { SearchField } from '@/components/ui/SearchField'
 import { SelectField } from '@/components/ui/SelectField'
@@ -87,10 +87,18 @@ export function Connectors({
   const [authMode, setAuthMode] = useState<ConnectorAuthMode>()
   const [configuration, setConfiguration] = useState<Record<string, string>>({})
   const [invalidFields, setInvalidFields] = useState<string[]>([])
+  const configurationRef = useRef<HTMLDivElement>(null)
+  const focusMissingField = useRef(false)
   const [confirmation, setConfirmation] = useState<{ item: ConnectorDto, action: ConnectorAction, options: ConnectorActionOptions } | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const operating = !readOnly && (items.some(item => item.operation) || Object.values(pending).some(Boolean))
+  useLayoutEffect(() => {
+    // Typing also updates invalidFields. Only an explicit submission moves focus.
+    if (!focusMissingField.current) return
+    focusMissingField.current = false
+    configurationRef.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]:enabled')?.focus()
+  }, [invalidFields])
   useEffect(() => {
     if (localPhone) return
     const controller = new AbortController()
@@ -178,6 +186,7 @@ export function Connectors({
       const entered = Object.values(values).some(value => value.trim())
       const stored = authChanged ? item.hasStoredKey : hasStoredCredentials(item)
       const missing = entered || !stored ? fields.filter(field => !values[field.key]?.trim()).map(field => field.key) : []
+      focusMissingField.current = missing.length > 0
       setInvalidFields(missing)
       if (missing.length) return
     }
@@ -339,7 +348,7 @@ export function Connectors({
             setInvalidFields([])
           }} />
         )}
-        {!isTool(detail) && !!fields.length && <div className="space-y-3 rounded-[var(--radius-md)] border border-[var(--color-border)] p-3">
+        {!isTool(detail) && !!fields.length && <div ref={configurationRef} className="space-y-3 rounded-[var(--radius-md)] border border-[var(--color-border)] p-3">
           <div><p className="font-medium">{t('connectors.configuration')}</p>
           <p className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{t('connectors.configurationHint')}</p></div>
           {fields.map(field => <Input key={field.key} size="md" label={field.label} type={field.secret ? 'password' : 'text'} disabled={!!detail.operation || pending[detail.id]} autoComplete="off" spellCheck={false} placeholder={field.placeholder} value={configuration[field.key] || ''} error={invalidFields.includes(field.key) ? t('connectors.fieldRequired') : undefined} onChange={event => { setConfiguration(state => ({ ...state, [field.key]: event.target.value })); setInvalidFields(state => state.filter(key => key !== field.key)) }} />)}

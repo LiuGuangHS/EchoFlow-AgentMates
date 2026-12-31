@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   Bot,
@@ -657,6 +657,16 @@ function AgentFormModal({
   const [color, setColor] = useState(initialColor)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const fieldsRef = useRef<HTMLDivElement>(null)
+  const projectPickerRef = useRef<HTMLDivElement>(null)
+
+  useLayoutEffect(() => {
+    // Validation runs on Save. Focus after the descriptions have been attached.
+    if (!Object.keys(fieldErrors).length) return
+    const picker = fieldErrors.scope && projectPickerRef.current?.querySelector<HTMLButtonElement>('button:enabled')
+    const field = picker || fieldsRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]:enabled')
+    field?.focus()
+  }, [fieldErrors])
 
   const handleSubmit = async () => {
     if (mobileEditing) {
@@ -757,8 +767,8 @@ function AgentFormModal({
         </>
       )}
     >
-      <div className="grid min-w-0 grid-cols-1 gap-4">
-        <Field label={t('settings.agents.form.scope')} error={fieldErrors.scope} required>
+      <div ref={fieldsRef} className="grid min-w-0 grid-cols-1 gap-4">
+        <Field label={t('settings.agents.form.scope')} error={scope === 'project' && !projectPath ? fieldErrors.scope : undefined} required>
           <div
             className={cx('grid gap-2', (!mobileEditing || (mobileEditing.user && mobileEditing.project)) && 'grid-cols-2')}
             role="group"
@@ -805,7 +815,7 @@ function AgentFormModal({
             })}
           </div>
           {scope === 'project' && (
-            <div className="mt-2 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2.5">
+            <div ref={projectPickerRef} className="mt-2 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                   <p className="break-all text-[13px] text-[var(--color-text-secondary)]">

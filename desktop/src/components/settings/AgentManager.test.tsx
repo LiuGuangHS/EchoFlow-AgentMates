@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -762,6 +763,44 @@ describe('AgentManager', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Project' }))
 
     expect(screen.getByText('Target project: /workspace/source-project')).toBeInTheDocument()
+  })
+
+  it('focuses the first editable error on each save without moving focus while editing', async () => {
+    const user = userEvent.setup()
+    await renderManager()
+    await user.click(screen.getByRole('button', { name: 'Create Agent' }))
+    const save = screen.getByRole('button', { name: 'Save' })
+    const name = screen.getByRole('textbox', { name: 'Name' })
+    const description = screen.getByRole('textbox', { name: 'Description' })
+    const prompt = screen.getByRole('textbox', { name: 'System prompt' })
+
+    await user.click(save)
+    expect(screen.getAllByRole('alert')).toHaveLength(3)
+    expect(name).toBeInvalid()
+    expect(name).toHaveAccessibleDescription(/lowercase/)
+    expect(name).toHaveFocus()
+    await user.keyboard('reviewer')
+    expect(name).toHaveFocus()
+    await user.click(save)
+    expect(description).toHaveFocus()
+    await user.keyboard('Review code')
+    await user.click(save)
+    expect(prompt).toHaveFocus()
+    await user.keyboard('Review carefully.')
+    chooseAgentSelect('Tools', 'Custom list')
+    await user.click(save)
+    expect(screen.getByLabelText('Other tool names or permission patterns')).toHaveFocus()
+    expect(apiCreateMock).not.toHaveBeenCalled()
+  })
+
+  it('targets the project picker before the name when the project is missing', async () => {
+    setProjectSession()
+    await renderManager()
+    fireEvent.click(screen.getByRole('button', { name: 'Create Agent' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Project' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(screen.getByRole('button', { name: 'Select a project...' })).toHaveFocus()
+    expect(apiCreateMock).not.toHaveBeenCalled()
   })
 
   it('links the required system prompt to its label and validation message', async () => {
