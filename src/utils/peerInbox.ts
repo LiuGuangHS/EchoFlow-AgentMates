@@ -11,8 +11,15 @@ export class PeerInboxError extends Error {}
 
 // A parent can pass its socket in the environment. Only a successful bind
 // in this process owns SDK replay, queue wakeups and the init announcement.
-type Binding = { inbox: Inbox, path: string, requestedPath: string | undefined }
+type Binding = {
+  inbox: Inbox
+  path: string
+  requestedPath: string | undefined
+  stopped?: boolean
+  listener?: symbol
+}
 let binding: Binding | undefined
+let bindAttempt = 0
 
 function resolveInbox(source: Inbox | { __stubMissing: true }) {
   if ('__stubMissing' in source) return null
@@ -29,6 +36,10 @@ function validPath(path: unknown): path is string {
 }
 
 export async function startPeerInbox(requestedPath?: string) {
+  // Retire the previous listener before the first await. A late completion
+  // cannot claim a newer socket, even when both requests used the same path.
+  const attempt = ++bindAttempt
+  binding = undefined
   const isExplicit = requestedPath !== undefined
   const source = await import('./udsMessaging.js').catch(() => null)
   const inbox = source && resolveInbox(source)
@@ -39,11 +50,11 @@ export async function startPeerInbox(requestedPath?: string) {
 
   try {
     const path = requestedPath ?? inbox.getDefaultUdsSocketPath?.()
-    if (validPath(path)) {
+    if (validPath(path) && attempt === bindAttempt) {
       const target = resolve(path)
       await inbox.startUdsMessaging(path, { isExplicit })
       const bound = inbox.getUdsMessagingSocketPath()
-      if (validPath(bound) && resolve(bound) === target) {
+      if (attempt === bindAttempt && validPath(bound) && resolve(bound) === target) {
         binding = { inbox, path: bound, requestedPath }
         return
       }
@@ -55,32 +66,41 @@ export async function startPeerInbox(requestedPath?: string) {
 }
 
 function stillBound(owner: Binding) {
+  if (binding !== owner || owner.stopped) return false
   try {
-    return binding === owner && owner.inbox.getUdsMessagingSocketPath() === owner.path
+    if (owner.inbox.getUdsMessagingSocketPath() === owner.path) {
+      return binding === owner && !owner.stopped
+    }
   } catch {
-    return false
+    // A failed lookup also loses proof of ownership.
   }
+  // A subsequent listener may reuse this name. Only a fresh bind can own it.
+  owner.stopped = true
+  return false
 }
 
 export function getPeerInboxPath(requestedPath?: string) {
-  if (requestedPath !== undefined && binding?.requestedPath !== requestedPath) {
+  const owner = binding
+  if (requestedPath !== undefined && owner?.requestedPath !== requestedPath) {
     throw new PeerInboxError('UDS messaging did not bind the requested socket.')
   }
-  if (!binding) return
-  if (stillBound(binding)) return binding.path
-  if (binding.requestedPath !== undefined) throw new PeerInboxError('UDS messaging lost the requested socket.')
-  binding = undefined
+  if (!owner) return
+  if (stillBound(owner)) return owner.path
+  if (owner.requestedPath !== undefined) throw new PeerInboxError('UDS messaging lost the requested socket.')
+  if (binding === owner) binding = undefined
 }
 
 export function onPeerEnqueue(wake: () => void) {
   const owner = binding
   if (!owner || !getPeerInboxPath()) return
+  const listener = Symbol()
+  owner.listener = listener
   try {
     owner.inbox.setOnEnqueue(() => {
-      // Registration can synchronously flush queued notifications and then
-      // fail. Check ownership only after the setter has finished.
+      // Registration can flush pending notifications and then fail. Both
+      // the setter and the socket lookup can re-enter listener registration.
       queueMicrotask(() => {
-        if (stillBound(owner)) wake()
+        if (stillBound(owner) && owner.listener === listener) wake()
       })
     })
     // A listener can be installed while its socket is being replaced.
@@ -88,6 +108,6 @@ export function onPeerEnqueue(wake: () => void) {
   } catch {
     // A failed listener must never authorize a prompt on an explicit socket.
   }
-  binding = undefined
+  if (binding === owner && owner.listener === listener) binding = undefined
   if (owner.requestedPath !== undefined) throw new PeerInboxError('UDS messaging could not listen on the requested socket.')
 }
