@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { partPathFor } from '../download/index.js'
-import { bypassProxyForLoopback, makeContent } from '../download/httpFixture.testUtil.js'
+import { bypassProxyForLoopback, interruptAfterWrites, makeContent } from '../download/httpFixture.testUtil.js'
 import { VoiceServiceError } from '../errors.js'
 import { VOICE_LIMITS, type VoicePreparationState } from '../types.js'
 import { makeWav } from './__fixtures__/wav.js'
@@ -78,9 +78,16 @@ function make(
   return provider
 }
 
-async function prepareCollecting(provider: LocalModelProvider, signal = new AbortController().signal) {
+async function prepareCollecting(
+  provider: LocalModelProvider,
+  signal = new AbortController().signal,
+  onProgress?: (state: VoicePreparationState) => void,
+) {
   const states: VoicePreparationState[] = []
-  const error = await provider.preparation.prepare(signal, state => states.push(state)).then(() => undefined, e => e)
+  const error = await provider.preparation.prepare(signal, state => {
+    states.push(state)
+    onProgress?.(state)
+  }).then(() => undefined, e => e)
   return { states, error }
 }
 
@@ -353,9 +360,10 @@ describe('prepare', () => {
   })
 
   it('keeps progress across an interrupted download and resumes from the partial file', async () => {
-    const provider = await setup({ 'model.int8.onnx': { breakAfter: 50_000, chunkDelayMs: 2 } })
+    const interruption = interruptAfterWrites('model.int8.onnx', 50_000)
+    const provider = await setup(interruption.behaviors)
 
-    const first = await prepareCollecting(provider)
+    const first = await prepareCollecting(provider, undefined, interruption.onProgress)
 
     expect(first.states.at(-1)).toMatchObject({
       phase: 'failed', step: 'model', resource: 'model.int8.onnx', error: { reason: 'network' },
@@ -383,14 +391,18 @@ describe('prepare', () => {
   })
 
   it('retries interruptions on its own within one prepare', async () => {
+    const interruption = interruptAfterWrites('model.int8.onnx', 30_000, 2)
     const provider = await setup(
-      { 'model.int8.onnx': { breakAfter: 30_000, breakRequests: 2, chunkDelayMs: 2 } },
+      interruption.behaviors,
       { download: { maxRetries: 3, progressIntervalMs: 0, probeTimeoutMs: 100 } },
     )
-    const { states, error } = await prepareCollecting(provider)
+    const { states, error } = await prepareCollecting(provider, undefined, interruption.onProgress)
     expect(error).toBeUndefined()
     expect(states.at(-1)).toEqual({ phase: 'ready' })
     expect(states.some(state => (state.resumedFromBytes ?? 0) > 0)).toBe(true)
+    const ranges = assets?.byTarget['model.int8.onnx']?.fixture.gets().map(request => request.range)
+    const resumedRange = expect.stringMatching(/^bytes=[1-9]\d*-$/)
+    expect(ranges).toEqual([undefined, resumedRange, resumedRange])
   })
 
   it('cancels, keeps the partial download, and continues it next time', async () => {

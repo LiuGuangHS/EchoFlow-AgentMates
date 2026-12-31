@@ -126,8 +126,8 @@ test('fullscreen switches sticky prompts and clears suggestion and dialog overla
   }
   const data = { suggestions: [{ id: 'one', displayText: '/first' }], selectedSuggestion: 0 }
   const dialog = <Text>confirm choice</Text>
-  function layout(content: React.ReactNode, overlay?: React.ReactNode, hideSticky = false) {
-    return view.render(
+  async function layout(content: React.ReactNode, overlay?: React.ReactNode, hideSticky = false) {
+    const node = (
       <Box height={24} flexDirection="column">
         <FullscreenLayout
           scrollable={<Transcript />}
@@ -135,8 +135,18 @@ test('fullscreen switches sticky prompts and clears suggestion and dialog overla
           hideSticky={hideSticky}
           bottom={<><Text>input</Text>{content}</>}
         />
-      </Box>,
+      </Box>
     )
+    // The overlay effects update their provider in a second commit, which may yield.
+    const env: typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean } = globalThis
+    const previous = env.IS_REACT_ACT_ENVIRONMENT
+    env.IS_REACT_ACT_ENVIRONMENT = true
+    try {
+      await React.act(() => view.render(node))
+    } finally {
+      if (previous === undefined) delete env.IS_REACT_ACT_ENVIRONMENT
+      else env.IS_REACT_ACT_ENVIRONMENT = previous
+    }
   }
   await layout(<Overlays data={data} dialog={null} />)
   expect(view.frame()).toContain('/first')

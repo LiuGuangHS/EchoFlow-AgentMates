@@ -1,6 +1,7 @@
 /** Loopback HTTP fixture shared by downloader and runtime tests. Test-only. */
 import { createHash } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { VoicePreparationState } from '../types.js'
 import type { DownloadAsset } from './downloader.js'
 
 export interface RecordedRequest {
@@ -21,6 +22,8 @@ export interface FixtureBehavior {
   /** Destroy the socket after sending this many body bytes, for the first N GETs. */
   breakAfter?: number
   breakRequests?: number
+  /** Gate each interrupted write and the reset on the client's progress. */
+  waitForProgress?: (offset: number, resume: () => void) => void
   /** Pause between 16 KiB chunks. */
   chunkDelayMs?: number
   /** Stall forever after this many body bytes (never ends). */
@@ -35,6 +38,32 @@ export interface Fixture {
   gets(): RecordedRequest[]
   behavior: FixtureBehavior
   close(): Promise<void>
+}
+
+/** The downloader discards the last read on reset. Keep the preceding write
+ * separate even when a slow client would otherwise receive a single chunk. */
+export function interruptAfterWrites(resource: string, breakAfter: number, breakRequests?: number) {
+  let base: number | undefined
+  let pending: { offset: number; resume: () => void } | undefined
+  const behavior: FixtureBehavior = {
+    breakAfter,
+    breakRequests,
+    waitForProgress(offset, resume) {
+      pending = { offset, resume }
+    },
+  }
+  return {
+    behaviors: { [resource]: behavior },
+    onProgress(state: VoicePreparationState) {
+      if (state.resource !== resource || state.completedBytes === undefined) return
+      // Provider progress includes the runtime packages installed before this file.
+      base ??= state.completedBytes
+      if (!pending || state.completedBytes - base !== pending.offset) return
+      const { resume } = pending
+      pending = undefined
+      resume()
+    },
+  }
 }
 
 /**
@@ -117,7 +146,8 @@ export async function startFixture(content: Buffer, behavior: FixtureBehavior = 
     const breaking = breakAfter !== undefined && attempt <= (fixture.behavior.breakRequests ?? Infinity)
     const stallAfter = fixture.behavior.stallAfter
     const limit = breaking ? breakAfter : stallAfter !== undefined ? stallAfter : body.length
-    const chunkSize = 16 * 1024
+    const waitForProgress = breaking ? fixture.behavior.waitForProgress : undefined
+    const chunkSize = waitForProgress ? Math.ceil(limit / 2) : 16 * 1024
     let sent = 0
     const pump = (): void => {
       if (response.destroyed) return
@@ -131,6 +161,11 @@ export async function startFixture(content: Buffer, behavior: FixtureBehavior = 
       }
       const chunk = body.subarray(sent, Math.min(sent + chunkSize, limit))
       sent += chunk.length
+      if (waitForProgress) {
+        waitForProgress(start + sent, sent === limit ? () => response.destroy() : pump)
+        response.write(chunk)
+        return
+      }
       response.write(chunk, () => {
         const delay = fixture.behavior.chunkDelayMs ?? 0
         if (delay > 0) setTimeout(pump, delay)
