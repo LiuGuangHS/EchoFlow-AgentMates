@@ -553,6 +553,7 @@ test('release preparation pins a unique draft ID and never recreates a missing d
   const root = mkdtempSync(join(tmpdir(), 'release-prepare-'))
   const output = join(root, 'output')
   const writes = join(root, 'writes')
+  const delays = join(root, 'delays')
   try {
     writeFileSync(join(root, 'git'), `#!/bin/bash
 case "$*" in
@@ -565,26 +566,39 @@ case "$*" in
   *) exit 88 ;;
 esac
 `, { mode: 0o700 })
+    writeFileSync(join(root, 'sleep'), `#!/bin/bash
+echo "$1" >> "$HOME/delays"
+`, { mode: 0o700 })
     writeFileSync(join(root, 'gh'), `#!/bin/bash
 case "$1 $2" in
   'api --method') echo tag >> "$HOME/writes"; echo "$EXPECTED_SHA" ;;
   'release create') echo draft >> "$HOME/writes" ;;
   'api repos/fixture/release/releases?per_page=100')
-    if [[ -s "$HOME/writes" ]]; then echo "$CREATED"; else echo "$DRAFTS"; fi ;;
+    if ! grep -qx draft "$HOME/writes"; then echo "$DRAFTS"
+    elif [[ "$DELAY_INDEX" == true && ! -s "$HOME/delays" ]]; then echo '[[]]'
+    else echo "$CREATED"; fi ;;
   *) exit 88 ;;
 esac
 `, { mode: 0o700 })
-    const pages = '[[{"tag_name":"v1.2.3","id":42,"draft":true}]]'
-    const run = (attempt: string, initial: string, created = pages, tagExists = true, files: { MANIFEST?: string; NOTES?: string } = {}) => {
+    const draft = { tag_name: 'v1.2.3', id: 42, draft: true }
+    const pages = JSON.stringify([[draft]])
+    const run = (
+      attempt: string,
+      initial: string,
+      created = pages,
+      tagExists = true,
+      overrides: { MANIFEST?: string; NOTES?: string; DELAY_INDEX?: string } = {},
+    ) => {
       writeFileSync(writes, '')
       writeFileSync(output, '')
+      writeFileSync(delays, '')
       return Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', script], {
         cwd: root, env: {
           HOME: root, RUNNER_TEMP: root, CLAUDE_CONFIG_DIR: root, PATH: root + ':' + process.env.PATH, GITHUB_OUTPUT: output,
           GITHUB_REPOSITORY: 'fixture/release', GITHUB_RUN_ATTEMPT: attempt, PREPARE_DRAFT: 'true', RELEASE_TAG: 'v1.2.3',
           EXPECTED_SHA: '1'.repeat(40), EVENT_NAME: 'workflow_dispatch', WORKFLOW_REF: 'refs/heads/main', STAGED_ARTIFACT_ID: '',
           DRAFTS: initial, CREATED: created, TAG_EXISTS: String(tagExists),
-          MANIFEST: '{"desktop":"1.2.3"}', NOTES: '# EchoFlow AgentMates v1.2.3\r\n\r\nFixture notes', ...files,
+          MANIFEST: '{"desktop":"1.2.3"}', NOTES: '# EchoFlow AgentMates v1.2.3\r\n\r\nFixture notes', ...overrides,
         },
       })
     }
@@ -610,8 +624,21 @@ esac
       expect(result.exitCode, result.stderr.toString()).toBe(0)
       expect(readFileSync(writes, 'utf8')).toBe(initial === pages ? '' : 'draft\n')
       expect(readFileSync(output, 'utf8')).toContain('release_id=42\n')
+      expect(readFileSync(delays, 'utf8')).toBe('')
+    }
+    const lagged = run('1', '[[]]', pages, false, { DELAY_INDEX: 'true' })
+    expect(lagged.exitCode, lagged.stderr.toString()).toBe(0)
+    expect(readFileSync(writes, 'utf8')).toBe('tag\ndraft\n')
+    expect(readFileSync(delays, 'utf8')).toBe('1\n')
+    expect(readFileSync(output, 'utf8')).toContain('release_id=42\n')
+    for (const invalid of ['invalid json', JSON.stringify([[{ ...draft, draft: false }]]), JSON.stringify([[draft], [draft]])]) {
+      expect(run('1', '[[]]', invalid).exitCode).not.toBe(0)
+      expect(readFileSync(delays, 'utf8')).toBe('')
+      expect(readFileSync(output, 'utf8')).toBe('')
     }
     expect(run('1', '[[]]', '[[]]').exitCode).not.toBe(0)
+    expect(readFileSync(delays, 'utf8')).toBe('1\n2\n4\n8\n')
+    expect(readFileSync(writes, 'utf8')).toBe('draft\n')
     expect(readFileSync(output, 'utf8')).toBe('')
   } finally {
     rmSync(root, { recursive: true, force: true })

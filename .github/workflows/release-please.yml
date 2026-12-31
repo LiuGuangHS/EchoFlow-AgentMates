@@ -126,7 +126,16 @@ jobs:
             [[ "$current" == absent ]]
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --notes-file "$notes"
             release_id=$(read_draft_id)
-            [[ "$release_id" != absent ]]
+            # The release list can lag a successful create. Retry only an empty lookup.
+            for delay in 1 2 4 8; do
+              [[ "$release_id" == absent ]] || break
+              sleep "$delay"
+              release_id=$(read_draft_id)
+            done
+            if [[ "$release_id" == absent ]]; then
+              echo "::error::Created $RELEASE_TAG but could not confirm its draft ID. Check the existing draft before staging."
+              exit 1
+            fi
           fi
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_sha=${release_sha}" >> "$GITHUB_OUTPUT"
