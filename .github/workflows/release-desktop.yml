@@ -464,6 +464,15 @@ jobs:
         working-directory: desktop
         run: bun install --frozen-lockfile
 
+      # The root-only policy lane may skip this sample. The release lane must run it.
+      - name: Rebuild and verify a sample update blockmap
+        run: |
+          if [ ! -s desktop/node_modules/electron-builder/package.json ]; then
+            echo "::error::Missing electron-builder after desktop install. The blockmap sample would be skipped."
+            exit 1
+          fi
+          bun --no-env-file --no-install test ./scripts/refresh-windows-update-metadata.test.ts -t 'refreshes a real app-builder map'
+
       - name: Install adapter dependencies
         working-directory: adapters
         run: bun install --frozen-lockfile
@@ -475,10 +484,6 @@ jobs:
       - name: Install mobile dependencies
         working-directory: mobile
         run: bun install --frozen-lockfile
-
-      # The root-only policy lane has no electron-builder installation.
-      - name: Rebuild and verify a sample update blockmap
-        run: bun --no-env-file test ./scripts/refresh-windows-update-metadata.test.ts -t 'refreshes a real app-builder map'
 
       - name: Desktop lint, tests, and build
         run: bun run check:desktop

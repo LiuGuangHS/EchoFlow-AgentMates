@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parse } from 'yaml'
 
 type Step = {
@@ -106,6 +108,40 @@ describe('quality CI dependency preparation', () => {
     const steps = workflow('pr-quality').jobs['scope-plan'].steps
     expect(steps.some(step => /\b(?:bun|npm) (?:install|ci)\b/.test(step.run ?? ''))).toBe(false)
     expect(steps.some(step => step.uses?.startsWith('actions/cache@'))).toBe(false)
+  })
+
+  test('the release blockmap sample fails closed before adapter and mobile setup', () => {
+    const steps = workflow('release-desktop').jobs['verify-desktop'].steps
+    const samples = steps.filter(step => step.run?.includes('scripts/refresh-windows-update-metadata.test.ts'))
+    expect(samples).toHaveLength(1)
+    const [sample] = samples
+    expect(sample.if).toBeUndefined()
+    expect(sample['continue-on-error']).toBeUndefined()
+    const root = mkdtempSync(join(tmpdir(), 'release-blockmap-'))
+    try {
+      // Bun exits zero for an all-skipped selection. Model that without installing desktop packages.
+      const command = 'bun() { echo "$@"; return "$BUN_STATUS"; }\n' + sample.run
+      const run = (status = '0') => Bun.spawnSync(['bash', '-e', '-c', command], {
+        cwd: root, env: { PATH: process.env.PATH, HOME: root, CLAUDE_CONFIG_DIR: root, BUN_STATUS: status },
+      })
+      const missing = run()
+      expect(missing.exitCode).toBe(1)
+      expect(missing.stdout.toString()).toContain('::error::Missing electron-builder')
+      const builder = join(root, 'desktop/node_modules/electron-builder')
+      mkdirSync(builder, { recursive: true })
+      writeFileSync(join(builder, 'package.json'), '{}')
+      const ready = run()
+      expect(ready.exitCode).toBe(0)
+      expect(ready.stdout.toString()).toContain('-t refreshes a real app-builder map')
+      expect(run('17').exitCode).toBe(17)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+
+    const index = requirePreparation(steps, sample.run!, ['.', 'desktop'])
+    for (const workspace of ['adapters', 'mobile']) {
+      expect(index).toBeLessThan(steps.findIndex(step => step['working-directory'] === workspace && frozenInstall(step)))
+    }
   })
 
   test('installs both dependency sets before standalone adapter checks', () => {
