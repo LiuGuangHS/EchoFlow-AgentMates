@@ -302,22 +302,27 @@ describe('local index file benchmark', () => {
         '--mode',
         'file',
       ])
-      const startedAt = performance.now()
+      const watchdogMs = 500
+      let startedAt: number | undefined
+      let watchdog: ReturnType<typeof setTimeout> | undefined
       let caught: unknown
       try {
-        await Promise.race([
-          benchmark.runBenchmark(options, {
-            executeSessionList: async (_execute, context) => {
-              contexts.push(context)
-              return new Promise<never>(() => {})
-            },
-          }),
-          Bun.sleep(500).then(() => {
-            throw new Error('benchmark invocation did not exit after sample deadline')
-          }),
-        ])
+        await benchmark.runBenchmark(options, {
+          executeSessionList: (_execute, context) => {
+            contexts.push(context)
+            // The sample deadline starts after corpus creation and module loading.
+            startedAt = performance.now()
+            return new Promise<never>((_, reject) => {
+              watchdog = setTimeout(() => {
+                reject(new Error('benchmark invocation did not exit after sample deadline'))
+              }, watchdogMs)
+            })
+          },
+        })
       } catch (error) {
         caught = error
+      } finally {
+        clearTimeout(watchdog)
       }
 
       expect(caught).toBeInstanceOf(Error)
@@ -332,7 +337,8 @@ describe('local index file benchmark', () => {
         timeoutMs: 5,
         timeoutCount: 1,
       })
-      expect(performance.now() - startedAt).toBeLessThan(500)
+      expect(startedAt).toBeDefined()
+      expect(performance.now() - startedAt!).toBeLessThan(watchdogMs)
       expect(contexts).toHaveLength(1)
       expect(contexts[0]).toMatchObject({ phase: expectedPhase, index: 0 })
       expect(await stat(contexts[0]!.rootDir).then(() => true, () => false)).toBe(false)
