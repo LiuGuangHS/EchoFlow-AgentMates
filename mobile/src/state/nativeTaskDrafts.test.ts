@@ -133,6 +133,85 @@ test('a native receipt preserves nested extensions on disk without projecting th
   expect(next.native.get(key)?.draft).toBe('修订稿')
 })
 
+test('numeric composer extensions stay with the draft across host switches, handoff and cold edits', async () => {
+  const { records, restart } = fixture()
+  const origin = host + ':new:/work'
+  const composer = `{
+    "origin":"${origin}","path":"/work","project":"","draft":"原稿","team":false,"attachmentCount":0,
+    "futureDraft":9007199254740993,
+    "creation":{"requestId":"${creation.requestId}","permissionMode":"default","futureRequest":9007199254740995,
+      "repository":{"worktree":true,"branch":"topic","futureBranch":0.1234567890123456789},
+      "received":{"sessionId":"created","workDir":"/work","futureReceipt":9007199254740997}},
+    "references":[{"kind":"session","hostId":"${host}","id":"source","name":"source",
+      "displayName":"来源","description":"","modelText":"",
+      "futureReference":9007199254740999,"nested":{"values":[-0,1e400]}}]
+  }`
+  records.set(host, JSON.stringify({ ...current, nativeDrafts: { [origin]: { composer } } }))
+  function checkExtensions(key: string) {
+    const saved = JSON.parse(records.get(host)!).nativeDrafts[key].composer
+    expect(saved).toContain('"futureDraft":9007199254740993')
+    expect(saved).toContain('"futureRequest":9007199254740995')
+    expect(saved).toContain('"futureBranch":0.1234567890123456789')
+    expect(saved).toContain('"futureReceipt":9007199254740997')
+    expect(saved).toContain('"futureReference":9007199254740999')
+    expect(saved).toContain('"values":[-0,1e400]')
+  }
+  const { drafts, store, native } = await restart()
+  const restored = store.load('/work')
+  expect(native.needsReview(native.get(origin))).toBe(true)
+  expect(JSON.stringify(native.get(origin))).not.toMatch(/future|nested/)
+  store.save({ ...restored, draft: '改稿' })
+  expect(await native.flush(origin)).toBe(true)
+
+  const other = 'second-desk'
+  try {
+    const secondary = taskDraftStore(drafts, other)
+    await secondary.native!.load()
+    const otherDraft = secondary.load('/work')
+    expect(otherDraft.draft).toBe('')
+    secondary.save({ ...otherDraft, draft: '另一台电脑' })
+    expect(await secondary.native!.flush()).toBe(true)
+    expect(records.get(other)).not.toMatch(/future|改稿/)
+  } finally {
+    clearHostComposers(other)
+  }
+  checkExtensions(origin)
+  const returned = taskDraftStore(drafts, host)
+  expect(await returned.transfer(returned.load('/work'), 'created', '/work', false)).toBe('stored')
+  const key = host + ':created'
+  checkExtensions(key)
+  const cold = await restart()
+  const record = cold.native.get(key)!
+  expect(record.draft).toBe('改稿')
+  expect(cold.native.needsReview(record)).toBe(true)
+  expect(JSON.stringify(record)).not.toMatch(/future|nested/)
+  cold.native.editSession(key, record, { ...record, draft: '重启后编辑' })
+  expect(await cold.native.flush(key)).toBe(true)
+  checkExtensions(key)
+  expect((await restart()).native.get(key)?.draft).toBe('重启后编辑')
+})
+
+test('numeric attachment extensions follow the retained file when replacing a sibling after restart', async () => {
+  const { records, restart } = fixture()
+  const { store, native } = await restart()
+  const sibling = { ...image, id: 'sibling' }
+  const draft = store.save({ ...store.load('/work'), draft: '原稿', attachments: [image, sibling] })
+  expect(await native.flush()).toBe(true)
+  const fileKey = () => host + '.' + JSON.parse(records.get(host)!).nativeDrafts[draft.key].file
+  records.set(fileKey(), JSON.stringify([{ ...image, futureId: 'keep' }, { ...sibling, futureId: 'remove' }])
+    .replace('"keep"', '9007199254740993').replace('"remove"', '9007199254740992'))
+  const cold = await restart()
+  const restored = cold.store.load('/work')
+  expect(restored.attachments).toEqual([image, sibling])
+  cold.store.save({ ...restored, attachments: [sibling, restored.attachments[0]] })
+  expect(await cold.native.flush()).toBe(true)
+  const saved = records.get(fileKey())!
+  expect(saved).toContain('"futureId":9007199254740993')
+  expect(saved).not.toContain('9007199254740992')
+  expect(JSON.parse(saved)[0]).toEqual(sibling)
+  expect((await restart()).store.load('/work').attachments).toEqual([sibling, image])
+})
+
 test.each(['missing', 'unreadable', 'invalid', 'bad padding', 'truncated', 'failed write'])('native material failure (%s) preserves the text and warns after restart', async failure => {
   const { storage, records, restart } = fixture()
   const { store, native } = await restart()

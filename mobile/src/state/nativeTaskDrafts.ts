@@ -5,7 +5,7 @@ import { peekPendingTask } from '../core/pendingTask'
 import type { CreateSessionInput } from '../core/types'
 import { parkedComposer, saveComposerDraft, saveNewTaskDraft } from '../ui/chat/queue'
 import type { Drafts } from './storage'
-import type { WorkspaceStorage } from './workspaceStorage'
+import { parseStoredJson, stringifyStoredJson, updateStoredRecord, type WorkspaceStorage } from './workspaceStorage'
 
 type DraftFile = NonNullable<Awaited<ReturnType<WorkspaceStorage['loadNative']>>>
 export type Creation = Pick<CreateSessionInput, 'workDir' | 'repository' | 'permissionMode' | 'agentProfile'> & {
@@ -92,7 +92,7 @@ function validReplayUuid(value: unknown): value is string {
 }
 
 function decode(host: string, key: string, data: { composer: string; attachments?: string }, parts: WeakMap<object, object>) {
-  const saved: StoredTask = JSON.parse(data.composer)
+  const saved: StoredTask = parseStoredJson(data.composer)
   if (!saved || typeof saved.draft !== 'string' || typeof saved.project !== 'string' ||
       typeof saved.path !== 'string' || typeof saved.team !== 'boolean' ||
       saved.origin !== newTaskDraftKey(host, saved.path) ||
@@ -112,7 +112,7 @@ function decode(host: string, key: string, data: { composer: string; attachments
   let attachments: ComposerAttachment[] = []
   if (data.attachments) {
     try {
-      const files: ComposerAttachment[] = JSON.parse(data.attachments)
+      const files: ComposerAttachment[] = parseStoredJson(data.attachments)
       if (Array.isArray(files)) attachments = files.filter(usableAttachment).map(file => project(file, storedAttachment(file)))
     } catch { /* Keep the text and the creation receipt, even if the file is damaged. */ }
   }
@@ -133,13 +133,12 @@ function decode(host: string, key: string, data: { composer: string; attachments
 function storedCreation(creation: Creation, previous?: Creation) {
   const original = previous?.requestId === creation.requestId ? previous : undefined
   const { received, repository } = creation
-  return {
-    ...original, ...creation,
-    repository: repository && { ...original?.repository, ...repository },
-    received: received && {
-      ...(original?.received?.sessionId === received.sessionId && original.received), ...received,
-    },
-  }
+  const receipt = original?.received?.sessionId === received?.sessionId ? original?.received : undefined
+  return updateStoredRecord(original ?? {}, {
+    ...creation,
+    repository: repository && updateStoredRecord(original?.repository ?? {}, repository),
+    received: received && updateStoredRecord(receipt ?? {}, received),
+  })
 }
 
 /** The durable copy is always manual. Only the live creator can issue a one-shot pending task. */
@@ -211,17 +210,17 @@ export class NativeTaskDrafts {
     const previous = this.records.get(from ?? key)
     const original = previous && this.originals.get(previous)
     const { attachments, references, creation, ...metadata } = value
-    const saved = {
-      ...original, ...metadata,
+    const saved = updateStoredRecord(original ?? {}, {
+      ...metadata,
       creation: creation && storedCreation(creation, original?.creation),
-      references: references.map(ref => ({ ...this.parts.get(ref), ...storedReference(ref) })),
+      references: references.map(ref => updateStoredRecord(this.parts.get(ref) ?? {}, storedReference(ref))),
       attachmentCount: attachments.length,
-    }
-    const composer = JSON.stringify(saved)
+    })
+    const composer = stringifyStoredJson(saved)
     const unchanged = previous && previous.attachments.length === attachments.length &&
       attachments.every((file, index) => file === previous.attachments[index])
-    const files = unchanged ? undefined : JSON.stringify(attachments.map(file =>
-      ({ ...this.parts.get(file), ...storedAttachment(file) })))
+    const files = unchanged ? undefined : stringifyStoredJson(attachments.map(file =>
+      updateStoredRecord(this.parts.get(file) ?? {}, storedAttachment(file))))
     if (from) this.records.delete(from)
     this.originals.set(value, saved)
     this.records.set(key, value)
