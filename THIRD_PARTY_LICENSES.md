@@ -98,13 +98,15 @@ of the derived portions. This file records provenance; it is not that review.
 
 Copyright 2018 Google LLC. Gaxios is distributed under Apache-2.0 and
 includes the license in `gaxios/LICENSE`. The root Bun installation applies
-`patches/gaxios-types-7.1.4.patch` to the ESM and CommonJS declarations in
-7.1.4. It backports the private `FetchCompliance` call signature from 8.4.0
+`patches/gaxios-types-7.1.4.patch` to 7.1.4. The independent Harness npm
+installation runs `harness/scripts/patch-gaxios.mjs` for 7.3.1. Both changes
+apply only to the ESM and CommonJS `gaxios.d.ts` declarations. They backport
+the private `FetchCompliance` call signature from 8.4.0
 so the transport checks Fetch parameters and return values independently of
 Bun's static `fetch.preconnect` extension. The public method retains its
-generic request overload. Remove the patch when the Google authentication
+generic request overload. Remove each patch when its Google authentication
 dependencies accept the upstream fix.
-[Installed release](https://www.npmjs.com/package/gaxios/v/7.1.4) · [Upstream fix](https://www.npmjs.com/package/gaxios/v/8.4.0) · [License](https://www.apache.org/licenses/LICENSE-2.0)
+[Root release](https://www.npmjs.com/package/gaxios/v/7.1.4) · [Harness release](https://www.npmjs.com/package/gaxios/v/7.3.1) · [Upstream fix](https://www.npmjs.com/package/gaxios/v/8.4.0) · [License](https://www.apache.org/licenses/LICENSE-2.0)
 
 ## React reconciler type declarations
 
