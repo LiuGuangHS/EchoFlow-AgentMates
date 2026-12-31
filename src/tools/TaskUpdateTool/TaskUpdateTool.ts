@@ -315,7 +315,7 @@ export const TaskUpdateTool = buildTool({
         }
         updates.metadata = merged
       }
-      if (status !== undefined && status !== 'deleted' && status !== current.status) {
+      if (status !== undefined && status !== current.status) {
         updates.status = status
       }
       return updates

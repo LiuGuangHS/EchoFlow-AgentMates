@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolUseContext } from '../../Tool.js'
 import { teamPlanRecordSchema } from '../../shared/teamPlan.js'
+import * as hooks from '../../utils/hooks.js'
 import { getTeamDir, writeTeamFileAsync } from '../../utils/swarm/teamHelpers.js'
 import { clearLeaderTeamName, createTask, getTask, updateTask } from '../../utils/tasks.js'
 import { readMailbox } from '../../utils/teammateMailbox.js'
@@ -46,6 +47,43 @@ afterEach(async () => {
   }
   clearLeaderTeamName()
   await rm(root, { recursive: true, force: true })
+})
+
+test('metadata updates preserve task status and deletion sends a separate mutation receipt', async () => {
+  const edited = await TaskUpdateTool.call({ taskId, metadata: { note: 'review' } }, context)
+  expect(edited.data).toMatchObject({ success: true, updatedFields: ['metadata'] })
+  expect(edited.data.statusChange).toBeUndefined()
+  expect(await getTask(teamName, taskId)).toMatchObject({ status: 'pending', metadata: { note: 'review' } })
+  const removed = await TaskUpdateTool.call({ taskId, status: 'deleted' }, context)
+  expect(removed.data).toMatchObject({
+    success: true, updatedFields: ['deleted'], statusChange: { from: 'pending', to: 'deleted' },
+  })
+  expect(removed.data.taskListMutationRevision).toBeGreaterThan(edited.data.taskListMutationRevision!)
+  expect(await getTask(teamName, taskId)).toBeNull()
+})
+
+test('completion honors a hook refusal and reports only fields committed after an owner change', async () => {
+  const completion = spyOn(hooks, 'executeTaskCompletedHooks')
+  try {
+    completion.mockImplementationOnce(async function* () {
+      yield { blockingError: { command: 'fixture', blockingError: 'missing review' } }
+    })
+    const refused = await TaskUpdateTool.call({ taskId, status: 'completed' }, context)
+    expect(refused.data).toMatchObject({ success: false, updatedFields: [] })
+    expect(refused.data.error).toContain('missing review')
+    expect(await getTask(teamName, taskId)).toMatchObject({ owner: 'builder', status: 'pending' })
+    completion.mockImplementationOnce(async function* () {
+      await updateTask(teamName, taskId, { owner: 'reviewer', status: 'in_progress' })
+      yield {}
+    })
+    const result = await TaskUpdateTool.call({ taskId, status: 'completed' }, context)
+    expect(result.data).toMatchObject({
+      success: true, updatedFields: ['status'], statusChange: { from: 'in_progress', to: 'completed' },
+    })
+    expect(await getTask(teamName, taskId)).toMatchObject({ owner: 'reviewer', status: 'completed' })
+  } finally {
+    completion.mockRestore()
+  }
 })
 
 test('rejects an unknown unfinished-task owner without mutating the task or creating an orphan inbox', async () => {
