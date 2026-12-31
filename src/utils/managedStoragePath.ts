@@ -62,11 +62,9 @@ export function relocateManagedStoragePath(value: string, setting: string, root 
 export function resolveManagedStoragePath(value: string, setting: string): string {
   const root = getEchoFlowConfigDir()
   const candidate = relocateManagedStoragePath(value, setting, root)
-  const paths: Array<[string, string]> = [[root, candidate], [physicalPath(root), physicalPath(candidate)]]
-  for (const [parent, child] of paths) {
-    if (!isWithin(parent, child)) {
-      throw new Error(`${setting} is outside the selected storage root; migrate it through storage migration before startup`)
-    }
+  // Reject unclaimed overrides before probing their filesystem entries.
+  if (!isWithin(root, candidate) || !isWithin(physicalPath(root), physicalPath(candidate))) {
+    throw new Error(`${setting} is outside the selected storage root; migrate it through storage migration before startup`)
   }
   return candidate
 }

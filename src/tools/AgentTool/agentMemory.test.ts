@@ -8,6 +8,7 @@ import {
   getOriginalCwd, getProjectRoot, setOriginalCwd, setProjectRoot,
 } from '../../bootstrap/state.js'
 import { getAutoMemPath } from '../../memdir/paths.js'
+import { projectMemoryIdentity } from '../../memdir/projectMemory.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { sanitizePath } from '../../utils/path.js'
@@ -66,12 +67,12 @@ function localFile() {
   return getAgentMemoryEntrypoint('reviewer', 'local')
 }
 
-function prompt() {
+function prompt(memory: 'local' | 'user' = 'local') {
   // The prompt reads the real index synchronously but schedules an unawaited mkdir.
   const mkdirSpy = spyOn(getFsImplementation(), 'mkdir').mockResolvedValue(undefined)
   try {
     const agent = parseAgentFromJson('reviewer', {
-      description: 'Review changes', prompt: 'Check the patch.', memory: 'local',
+      description: 'Review changes', prompt: 'Check the patch.', memory,
     })
     if (!agent) throw new Error('Missing test agent')
     return agent.getSystemPrompt()
@@ -176,6 +177,65 @@ test('only an active project-local recovery selects the matching old remote agen
   expect(localFile()).toBe(current)
   expect(isAgentMemoryPath(old)).toBe(false)
   expect(await readFile(old, 'utf8')).toBe('ONLY_LEGACY')
+})
+
+test('a local auto-memory override with a mismatched project label cannot also select remote agent notes', async () => {
+  const current = await project('current')
+  const other = await project('other')
+  const { prefix } = projectMemoryIdentity(current)
+  const directory = join(remote, 'projects', prefix + '~' + Buffer.from(other).toString('base64url'))
+  const foreign = join(directory, 'agent-memory-local', 'reviewer', 'MEMORY.md')
+  await put(foreign, 'OTHER_PROJECT')
+  restart(current)
+  const own = localFile()
+  await put(own, 'CURRENT_PROJECT')
+  const memory = join(directory, 'memory')
+  await put(join(current, '.claude', 'settings.local.json'), JSON.stringify({ autoMemoryDirectory: memory }))
+  restart(current)
+  expect(getAutoMemPath()).toBe(memory + sep)
+  expect(localFile()).toBe(own)
+  expect(prompt()).toContain('CURRENT_PROJECT')
+  expect(isAgentMemoryPath(foreign)).toBe(false)
+  expect(await writePermission(foreign)).not.toBe('allow')
+  expect(await readFile(foreign, 'utf8')).toBe('OTHER_PROJECT')
+})
+
+test.each(['agent-memory', 'reviewer', 'topics'])('remote user memory cannot follow %s into another project', async part => {
+  restart(await project('other'))
+  const foreign = localFile()
+  await put(foreign, 'OTHER_PROJECT')
+  restart(await project('current'))
+  const user = getAgentMemoryEntrypoint('reviewer', 'user')
+  const link = part === 'agent-memory' ? dirname(dirname(user))
+    : part === 'reviewer' ? dirname(user) : join(dirname(user), 'topics')
+  const target = part === 'agent-memory' ? dirname(dirname(foreign)) : dirname(foreign)
+  await mkdir(dirname(link), { recursive: true })
+  await symlink(target, link, process.platform === 'win32' ? 'junction' : 'dir')
+  const file = part === 'topics' ? join(link, 'MEMORY.md') : user
+  expect(isAgentMemoryPath(file)).toBe(false)
+  expect(await writePermission(file)).not.toBe('allow')
+  if (part !== 'topics') expect(() => prompt('user')).toThrow()
+  expect(() => getAgentMemoryDir('../projects', 'user')).toThrow()
+  expect(await readFile(foreign, 'utf8')).toBe('OTHER_PROJECT')
+})
+
+test.skipIf(process.platform === 'win32')('a user agent checks its index before building a prompt, including after restart', async () => {
+  const current = await project('current')
+  restart(current)
+  const user = getAgentMemoryEntrypoint('reviewer', 'user')
+  const notes = join(dirname(user), 'notes.md')
+  await put(notes, 'USER_NOTES')
+  await symlink(notes, user)
+  expect(prompt('user')).toContain('USER_NOTES')
+  expect(isAgentMemoryPath(user)).toBe(true)
+  await unlink(user)
+  const outside = join(home, 'independent', 'MEMORY.md')
+  await put(outside, 'OUTSIDE_NOTES')
+  await symlink(outside, user)
+  restart(current)
+  expect(() => prompt('user')).toThrow()
+  expect(isAgentMemoryPath(user)).toBe(false)
+  expect(await readFile(outside, 'utf8')).toBe('OUTSIDE_NOTES')
 })
 
 test('remote local agents share a verified worktree until its checkout changes', async () => {

@@ -43,6 +43,13 @@ test('rejects a physical escape without changing outside data', async () => {
   expect(await readFile(join(outside, 'state'), 'utf8')).toBe('foreign')
 })
 
+test('rejects an unclaimed remote base before resolving its filesystem entries', async () => {
+  const outside = join(directory, 'external-memory')
+  await symlink(join(directory, 'missing'), outside, process.platform === 'win32' ? 'junction' : 'dir')
+  expect(() => resolveManagedStoragePath(outside, 'CLAUDE_CODE_REMOTE_MEMORY_DIR'))
+    .toThrow('outside the selected storage root')
+})
+
 test('rejects dangling symlinks, including before a missing final component', async () => {
   await symlink(join(directory, 'missing'), join(root, 'dangling'), process.platform === 'win32' ? 'junction' : 'dir')
   for (const path of [join(root, 'dangling'), join(root, 'dangling', 'state')]) {
