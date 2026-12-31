@@ -71,12 +71,22 @@ describe('workflow YAML', () => {
     const renderer = steps.findIndex(step => step['working-directory'] === 'desktop' &&
       step.run === 'bun --no-env-file --no-install run vite build --mode phone-workspace --outDir "$RUNNER_TEMP/desktop" --emptyOutDir')
     const smoke = steps.findIndex(step => step.run?.includes('mobileRuntimeSmoke.ts'))
+    const duty = steps.findIndex(step => step.id === 'duty-tests')
     const runtime = steps.findIndex(step => step.run?.includes('scripts/build-mobile-runtime.ts'))
     const prebuild = steps.findIndex(step => step.run?.includes('expo prebuild'))
     const build = steps.findIndex(step => step.run?.includes(':app:assembleRelease'))
     const workspaceCheck = steps.findIndex(step => step.id === 'verify-workspace')
     const verify = steps.findIndex(step => step.run?.includes('apksigner'))
     expect(smoke).toBeGreaterThanOrEqual(0)
+    expect(duty).toBeGreaterThanOrEqual(0)
+    expect(duty).toBeLessThan(build)
+    expect(steps[duty]['working-directory']).toBe('mobile/modules/agentmates-duty/android')
+    expect(steps[duty].run).toContain('set -euo pipefail')
+    expect(steps[duty].run).toContain('kotlinc ')
+    for (const suite of ['DutyHostTest', 'DutyResultTest']) {
+      expect(steps[duty].run).toContain(`/${suite}.kt`)
+      expect(steps[duty].run?.split('\n')).toContain(`java -cp "$jar" app.agentmates.duty.${suite}Kt`)
+    }
     expect(steps[smoke].run).toContain('./mobile/src/core/workspaceBridge.test.ts')
     expect(steps[smoke].run).toContain('./mobile/src/ui/home/WorkspaceHome.test.ts')
     expect(steps[smoke].run).toContain('./scripts/quality-gate/mock-llm/mobileScenario.test.ts')
@@ -96,7 +106,7 @@ describe('workflow YAML', () => {
     expect(verify).toBeGreaterThan(workspaceCheck)
     expect(steps[verify].run).toContain('"$APK_PATH"')
     expect(steps[verify].run).toContain("grep -aqF 'workspaceAvailable'")
-    for (const index of [install, smoke, renderer, runtime, prebuild, build, workspaceCheck, verify]) {
+    for (const index of [install, smoke, duty, renderer, runtime, prebuild, build, workspaceCheck, verify]) {
       expect(steps[index].if).toBeUndefined()
       expect(steps[index]['continue-on-error']).toBeUndefined()
     }

@@ -141,9 +141,11 @@ internal object DutyStore {
     context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE).getString(CONFIG, null)
 
   private fun save(context: Context, hosts: List<DutyHost>, snapshot: DutyRecords<Any>) {
-    val rows = snapshot.rewrite(hosts) { host ->
-      JSONObject().put("hostId", host.hostId).put("hostName", host.hostName).put("origin", host.origin)
-        .put("headers", JSONObject(host.headers)).put("token", host.token)
+    val rows = snapshot.rewrite(hosts) { host, original ->
+      val fields = (original as? JSONObject)?.let { row ->
+        row.keys().asSequence().associateWith { row.get(it) }
+      }
+      JSONObject(host.toRecord(fields))
     }
     // Keep the legacy ciphertext intact. An encrypted [] prevents re-import after the last removal.
     val changed = snapshot.changedBindings(hosts)

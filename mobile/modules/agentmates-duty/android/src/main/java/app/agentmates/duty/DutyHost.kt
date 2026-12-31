@@ -22,6 +22,11 @@ internal data class DutyHost(
   fun sameBinding(previous: DutyHost?): Boolean =
     previous != null && hostId == previous.hostId && token == previous.token &&
       headers - "Origin" == previous.headers - "Origin"
+
+  fun toRecord(previous: Map<String, Any>?): Map<String, Any> {
+    val fields = previous ?: mapOf("hostId" to hostId, "token" to token)
+    return fields + mapOf("hostName" to hostName, "origin" to origin, "headers" to headers)
+  }
 }
 
 /** Keep the original rows, including unreadable records and fields owned by newer clients. */
@@ -38,15 +43,19 @@ internal class DutyRecords<T>(private val rows: List<T>, parse: (T) -> DutyHost?
     }
   }
 
-  fun rewrite(next: List<DutyHost>, encode: (DutyHost) -> T): List<T> {
+  fun rewrite(next: List<DutyHost>, encode: (DutyHost, T?) -> T): List<T> {
     // An opaque row could own the same ID as a new registration. Only prune known bindings.
-    val added = next.filterNot { it in hosts }
-    check(complete || added.isEmpty())
+    val changed = next.filterNot { it in hosts }
+    check(complete || changed.isEmpty())
     val kept = rows.filterIndexed { index, _ ->
       val host = parsed[index]
       host == null || host in next
     }
-    return kept + added.map(encode)
+    return kept + changed.map { host ->
+      val index = parsed.indices.singleOrNull { parsed[it]?.hostId == host.hostId }
+      val original = if (index != null && host.sameBinding(parsed[index])) rows[index] else null
+      encode(host, original)
+    }
   }
 }
 
