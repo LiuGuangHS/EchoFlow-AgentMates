@@ -1684,7 +1684,10 @@ test.each(['stop', 'migration'] as const)('%s cancels queued standalone preparat
   const gate = deferred()
   let entered = false
   const original = DesktopUiPreferencesService.prototype.getProjectDirectories
-  const preferences = spyOn(DesktopUiPreferencesService.prototype, 'getProjectDirectories').mockImplementation(async function(workDir) {
+  const preferences = spyOn(
+    DesktopUiPreferencesService.prototype,
+    'getProjectDirectories',
+  ).mockImplementation(async function (this: DesktopUiPreferencesService, workDir) {
     entered = true
     await gate.promise
     return original.call(this, workDir)

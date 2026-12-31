@@ -188,6 +188,35 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     await expect(connectTcp(port)).rejects.toThrow()
   })
 
+  test('at capacity evicts finished attempts before closing the oldest pending listener', async () => {
+    service = new EchoFlowDesktopAuthService(accountService, { main: 'https://example.test' })
+    const oldest = await service.startDesktopAuth()
+    const port = (JSON.parse(String(calls[0]?.init?.body)) as { callback_port: number }).callback_port
+    const finished = await service.startDesktopAuth()
+    service.cancelDesktopAuth(finished.attemptId)
+    for (let i = 2; i < 20; i++) await service.startDesktopAuth()
+
+    const next = await service.startDesktopAuth()
+    expect(service.getDesktopAuthStatus(finished.attemptId).status).toBe('expired')
+    expect(service.getDesktopAuthStatus(oldest.attemptId).status).toBe('pending')
+    await connectTcp(port)
+
+    const latest = await service.startDesktopAuth()
+    expect(service.getDesktopAuthStatus(oldest.attemptId).status).toBe('expired')
+    await expect(connectTcp(port)).rejects.toThrow()
+    expect(service.getDesktopAuthStatus(next.attemptId).status).toBe('pending')
+    expect(service.getDesktopAuthStatus(latest.attemptId).status).toBe('pending')
+    expect(calls.some(call => call.url.endsWith('/api/desktop-auth/exchange'))).toBe(false)
+  })
+
+  test('keeps at most 20 pending attempts when starts complete concurrently', async () => {
+    service = new EchoFlowDesktopAuthService(accountService, { main: 'https://example.test' })
+    const attempts = await Promise.all(Array.from({ length: 21 }, () => service.startDesktopAuth()))
+    const statuses = attempts.map(({ attemptId }) => service.getDesktopAuthStatus(attemptId).status)
+    expect(statuses.filter(status => status === 'pending')).toHaveLength(20)
+    expect(statuses.filter(status => status === 'expired')).toHaveLength(1)
+  })
+
   test('ignores an exchange that completes after cancellation', async () => {
     service = new EchoFlowDesktopAuthService(accountService, { main: 'https://api.echoflowai.cc' })
     const baseFetch = globalThis.fetch

@@ -448,15 +448,17 @@ test('keeps list results and settings on the captured root across an asynchronou
   const second = join(config, 'second')
   process.env.ECHOFLOW_TRACE_DIR = first
   await record('first')
-  const readFile = fs.readFile.bind(fs)
-  const spy = spyOn(fs, 'readFile').mockImplementation(async (...args) => {
-    const result = await readFile(...args)
-    if (args[0] === join(config, 'echoflow-code', 'settings.json')) process.env.ECHOFLOW_TRACE_DIR = second
-    return result
+  const readFile = new Proxy(fs.readFile, {
+    async apply(target, receiver: unknown, args: unknown[]) {
+      const result = await Reflect.apply(target, receiver, args)
+      if (args[0] === join(config, 'echoflow-code', 'settings.json')) process.env.ECHOFLOW_TRACE_DIR = second
+      return result
+    },
   })
-  await updateTraceCaptureSettings({ enabled: true })
-  process.env.ECHOFLOW_TRACE_DIR = first
+  const spy = spyOn(fs, 'readFile').mockImplementation(readFile)
   try {
+    await updateTraceCaptureSettings({ enabled: true })
+    process.env.ECHOFLOW_TRACE_DIR = first
     const list = await traceCaptureService.listSessionTraces()
     expect(readLegacyProductEnv('TRACE_DIR')).toBe(second)
     expect(list.storageDir).toBe(first)

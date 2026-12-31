@@ -241,7 +241,10 @@ test('an oversized response chunk is sliced before decoding and stops trace capt
   }))
   const originalDecode = TextDecoder.prototype.decode
   let largestDecoded = 0
-  const decodeSpy = spyOn(TextDecoder.prototype, 'decode').mockImplementation(function (input, options) {
+  const decodeSpy = spyOn(
+    TextDecoder.prototype,
+    'decode',
+  ).mockImplementation(function (this: TextDecoder, input, options) {
     largestDecoded = Math.max(largestDecoded, input?.byteLength ?? 0)
     return originalDecode.call(this, input, options)
   })

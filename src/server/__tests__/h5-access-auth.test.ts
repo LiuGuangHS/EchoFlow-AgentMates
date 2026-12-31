@@ -718,7 +718,10 @@ describe('remote H5 auth and CORS integration', () => {
       const gate = new Promise<void>(resolve => { release = resolve })
       const started = new Promise<void>(resolve => { entered = resolve })
       const validate = H5AccessService.prototype.validateToken
-      const validation = spyOn(H5AccessService.prototype, 'validateToken').mockImplementationOnce(async function (value) {
+      const validation = spyOn(
+        H5AccessService.prototype,
+        'validateToken',
+      ).mockImplementationOnce(async function (this: H5AccessService, value) {
         const result = await validate.call(this, value)
         entered()
         await gate
@@ -749,7 +752,10 @@ describe('remote H5 auth and CORS integration', () => {
     await stopRemoteServer()
     const active = new Set<object>()
     const watch = H5AccessService.prototype.watchRevocations
-    const subscription = spyOn(H5AccessService.prototype, 'watchRevocations').mockImplementation(function (listener) {
+    const subscription = spyOn(
+      H5AccessService.prototype,
+      'watchRevocations',
+    ).mockImplementation(function (this: H5AccessService, listener) {
       const current = watch.call(this, listener)
       const dispose = current.dispose
       active.add(current)

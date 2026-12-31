@@ -58,12 +58,7 @@ export class EchoFlowDesktopAuthService {
 
   async startDesktopAuth(): Promise<{ attemptId: string; authUrl: string; expiresAt: number }> {
     this.sweep()
-    while (this.attempts.size >= MAX_ATTEMPTS) {
-      const oldest = [...this.attempts.values()].find(entry => entry.done) ?? this.attempts.keys().next().value
-      if (!oldest) break
-      this.finish(oldest, { status: 'cancelled' })
-      this.attempts.delete(oldest.id)
-    }
+    this.makeRoomForAttempt()
     const baseUrl = this.baseUrls.main.replace(/\/+$/, '')
     const id = randomUUID()
     let expectedRequestId: string | undefined
@@ -155,6 +150,8 @@ export class EchoFlowDesktopAuthService {
     }).catch(() => {
       if (!attempt.done) this.finish(attempt, { status: 'failed', message: 'desktop authorization failed' })
     })
+    // Other starts can finish while the listener and upstream request are pending.
+    this.makeRoomForAttempt()
     this.attempts.set(id, attempt)
     const authUrl = `${baseUrl}/desktop-login?request=${encodeURIComponent(requestId)}`
     return { attemptId: id, authUrl, expiresAt }
@@ -316,6 +313,15 @@ export class EchoFlowDesktopAuthService {
     attempt.abortController.abort()
     attempt.closeServer()
     attempt.secret = ''
+  }
+
+  private makeRoomForAttempt(): void {
+    while (this.attempts.size >= MAX_ATTEMPTS) {
+      const oldest = [...this.attempts.values()].find(entry => entry.done) ?? this.attempts.values().next().value
+      if (!oldest) break
+      if (!oldest.done) this.finish(oldest, { status: 'cancelled' })
+      this.attempts.delete(oldest.id)
+    }
   }
 
   private sweep(): void {

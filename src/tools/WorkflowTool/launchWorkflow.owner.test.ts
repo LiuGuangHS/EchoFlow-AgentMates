@@ -485,13 +485,15 @@ describe('launchWorkflow lifecycle ownership', () => {
         await fs.rename(journal, saved)
         await fs.mkdir(journal)
       }
-      const readFile = fs.readFile.bind(fs)
-      const read = spyOn(fs, 'readFile').mockImplementation(async (...args) => {
-        if (args[0] === journal && code !== 'EISDIR') {
-          throw Object.assign(new Error(code + ': fixture read failure'), { code })
-        }
-        return readFile(...args)
+      const readFile = new Proxy(fs.readFile, {
+        async apply(target, receiver: unknown, args: unknown[]) {
+          if (args[0] === journal && code !== 'EISDIR') {
+            throw Object.assign(new Error(code + ': fixture read failure'), { code })
+          }
+          return Reflect.apply(target, receiver, args)
+        },
       })
+      const read = spyOn(fs, 'readFile').mockImplementation(readFile)
       let failed: LocalWorkflowTaskState
       try {
         failed = await resumeRun(run, first, { script: first.script + '\n// attempted edit' })

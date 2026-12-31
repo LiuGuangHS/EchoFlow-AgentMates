@@ -297,18 +297,18 @@ describe('trace capture service', () => {
     process.env.ECHOFLOW_LOCAL_INDEX = 'off'
 
     const traceDirA = path.join(scopeA, ECHOFLOW_INTERNAL_DIR, 'traces')
-    const originalReaddir = mutableFs.readdir.bind(mutableFs)
     let switched = false
-    const readdirSpy = spyOn(mutableFs, 'readdir').mockImplementation(
-      async (...args) => {
-        const result = await originalReaddir(...args)
+    const readdir = new Proxy(mutableFs.readdir, {
+      async apply(target, receiver: unknown, args: unknown[]) {
+        const result = await Reflect.apply(target, receiver, args)
         if (!switched && args[0] === traceDirA) {
           switched = true
           process.env.CLAUDE_CONFIG_DIR = scopeB
         }
         return result
       },
-    )
+    })
+    const readdirSpy = spyOn(mutableFs, 'readdir').mockImplementation(readdir)
     try {
       const list = await traceCaptureService.listSessionTraces()
       expect(switched).toBe(true)

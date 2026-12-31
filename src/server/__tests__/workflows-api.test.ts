@@ -533,11 +533,13 @@ describe('Workflows API', () => {
           workflow: { runId: run, agentIndex: index + 1, phaseIndex: 0 },
         }))
       }
-      const readFile = fs.readFile.bind(fs)
-      const reads = spyOn(fs, 'readFile').mockImplementation(async (...args) => {
-        if (args[0] === journal) throw new Error('journal must be streamed')
-        return readFile(...args)
+      const readFile = new Proxy(fs.readFile, {
+        async apply(target, receiver: unknown, args: unknown[]) {
+          if (args[0] === journal) throw new Error('journal must be streamed')
+          return Reflect.apply(target, receiver, args)
+        },
       })
+      const reads = spyOn(fs, 'readFile').mockImplementation(readFile)
       try {
         const expected = phase === 'current receipt' ? ['A2', 'B2', 'S2'] : ['A2', 'B2']
         const list = await (await call('/api/workflows/runs')).json()

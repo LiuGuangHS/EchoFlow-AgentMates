@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
@@ -887,11 +887,9 @@ describe('proxy network settings', () => {
     })
 
     const originalFetch = globalThis.fetch
-    const originalTimeout = AbortSignal.timeout
-    const originalSetTimeout = globalThis.setTimeout
-    const originalClearTimeout = globalThis.clearTimeout
-    const timeoutCalls: number[] = []
-    const timers: Array<{ ms: number | undefined; cleared: boolean }> = []
+    using timeout = spyOn(AbortSignal, 'timeout')
+    using scheduled = spyOn(globalThis, 'setTimeout')
+    using cleared = spyOn(globalThis, 'clearTimeout')
     globalThis.fetch = offlineFetch(mock(async (_url: string | URL | Request, init?: RequestInit) => {
       expect(init?.signal).toBeInstanceOf(AbortSignal)
       return new Response(
@@ -907,19 +905,6 @@ describe('proxy network settings', () => {
         },
       )
     }))
-    AbortSignal.timeout = ((ms: number) => {
-      timeoutCalls.push(ms)
-      return originalTimeout(ms)
-    }) as typeof AbortSignal.timeout
-    globalThis.setTimeout = ((handler: TimerHandler, ms?: number, ...args: unknown[]) => {
-      const timer = { ms, cleared: false }
-      timers.push(timer)
-      return timer as unknown as ReturnType<typeof setTimeout>
-    }) as typeof setTimeout
-    globalThis.clearTimeout = (timer?: unknown) => {
-      const found = timers.find((entry) => entry === timer)
-      if (found) found.cleared = true
-    }
 
     try {
       const body = {
@@ -940,17 +925,24 @@ describe('proxy network settings', () => {
       await res.text()
 
       expect(res.status).toBe(200)
-      expect(timeoutCalls).toEqual([])
+      expect(timeout.mock.calls).toEqual([])
+      const timers = scheduled.mock.calls.map(([, ms], index) => {
+        const result = scheduled.mock.results[index]
+        return {
+          ms,
+          cleared: result?.type === 'return' && cleared.mock.calls.some(([timer]) => timer === result.value),
+        }
+      })
       expect(timers).toEqual([
         { ms: 180_000, cleared: true },
         { ms: 180_000, cleared: true },
         { ms: 180_000, cleared: true },
       ])
     } finally {
-      globalThis.clearTimeout = originalClearTimeout
-      globalThis.setTimeout = originalSetTimeout
-      AbortSignal.timeout = originalTimeout
       globalThis.fetch = originalFetch
+      for (const result of scheduled.mock.results) {
+        if (result.type === 'return') clearTimeout(result.value)
+      }
     }
   })
 
