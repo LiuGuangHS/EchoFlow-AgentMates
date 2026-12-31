@@ -323,6 +323,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   const forceAuth =
     SERVER_OPTIONS.authRequired ||
     process.env.SERVER_AUTH_REQUIRED === '1'
+  const requireLocalSdkAuth =
+    !mobile && process.env.SERVER_AUTH_REQUIRED === '1' && hasConfiguredLocalAccessToken()
   const h5AccessService = new H5AccessService()
 
   // One stream registry for both listeners: a client reattaches on whichever
@@ -687,10 +689,13 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
 
         // Internal SDK WebSocket used by the spawned Claude CLI.
         if (url.pathname.startsWith('/sdk/')) {
-          if (mobile && !h5RequestContext.internalSdkAuthorized) {
+          const localSdk = requireLocalSdkAuth && clientAddress !== null && isLoopbackHost(clientAddress)
+          if ((mobile || localSdk) && !h5RequestContext.internalSdkAuthorized) {
             return Response.json({ error: 'Unauthorized' }, { status: 401 })
           }
-          if (classifyH5Request(req, url, h5RequestContext) !== 'internal-sdk') {
+          // A session assignment alone cannot establish a direct loopback connection.
+          const routeContext = localSdk ? { clientAddress } : h5RequestContext
+          if (classifyH5Request(req, url, routeContext) !== 'internal-sdk') {
             return h5AccessControlRejectedResponse()
           }
 
@@ -698,24 +703,32 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
             return corsRejectedResponse(cors)
           }
 
-          if (forceAuth) {
+          if (localSdk) {
+            // The query token belongs to the session. Authenticate the standalone
+            // process separately, using only the bearer on its assigned SDK route.
+            if (url.origin !== `http://${localConnectHost}:${serverPort}` ||
+                url.pathname !== `/sdk/${sdkSessionId}` || url.searchParams.size !== 1 ||
+                !/^Bearer [^\s,]+$/.test(req.headers.get('Authorization') ?? '') ||
+                !isLocalAccessAuthorized(req)) {
+              return withCors(Response.json({ error: 'Unauthorized' }, { status: 401 }), cors)
+            }
+          } else if (forceAuth) {
             const authError = mobile ? await requireAuth(req) : await requireAuth(req, sdkToken)
             if (authError) {
               return withCors(authError, cors)
             }
           }
 
-          const sessionId = url.pathname.split('/').pop() || ''
-          if (!sessionId || !/^[0-9a-zA-Z_-]{1,64}$/.test(sessionId)) {
+          if (!/^[0-9a-zA-Z_-]{1,64}$/.test(sdkSessionId)) {
             return new Response('Invalid session ID', { status: 400 })
           }
           const upgraded = server.upgrade(req, {
             data: {
-              sessionId,
+              sessionId: sdkSessionId,
               connectedAt: Date.now(),
               channel: 'sdk',
               clientKind: 'full',
-              sdkToken: url.searchParams.get('token'),
+              sdkToken,
               serverPort,
               serverHost: localConnectHost,
             },
