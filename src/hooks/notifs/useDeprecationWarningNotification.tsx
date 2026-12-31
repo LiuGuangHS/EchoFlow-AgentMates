@@ -3,15 +3,17 @@ import { useEffect, useRef } from 'react';
 import { useNotifications } from 'src/context/notifications.js';
 import { getModelDeprecationWarning } from 'src/utils/model/deprecation.js';
 import { getIsRemoteMode } from '../../bootstrap/state.js';
+const WARNING_KEY = 'model-deprecation-warning';
 export function useDeprecationWarningNotification(model) {
-  const $ = _c(4);
+  const $ = _c(5);
   const {
-    addNotification
+    addNotification,
+    removeNotification
   } = useNotifications();
-  const lastWarningRef = useRef(null);
+  const lastWarningRef = useRef<string | null>(null);
   let t0;
   let t1;
-  if ($[0] !== addNotification || $[1] !== model) {
+  if ($[0] !== addNotification || $[1] !== model || $[4] !== removeNotification) {
     t0 = () => {
       if (getIsRemoteMode()) {
         return;
@@ -20,21 +22,24 @@ export function useDeprecationWarningNotification(model) {
       if (deprecationWarning && deprecationWarning !== lastWarningRef.current) {
         lastWarningRef.current = deprecationWarning;
         addNotification({
-          key: "model-deprecation-warning",
+          key: WARNING_KEY,
+          fold: (_, incoming) => incoming,
           text: deprecationWarning,
           color: "warning",
           priority: "high"
         });
       }
-      if (!deprecationWarning) {
+      if (!deprecationWarning && lastWarningRef.current !== null) {
         lastWarningRef.current = null;
+        removeNotification(WARNING_KEY);
       }
     };
-    t1 = [model, addNotification];
+    t1 = [model, addNotification, removeNotification];
     $[0] = addNotification;
     $[1] = model;
     $[2] = t0;
     $[3] = t1;
+    $[4] = removeNotification;
   } else {
     t0 = $[2];
     t1 = $[3];
