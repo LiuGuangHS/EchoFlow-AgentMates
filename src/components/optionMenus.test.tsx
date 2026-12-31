@@ -316,7 +316,7 @@ test('agent SSE authentication only prepares access for the next agent run', asy
 test.each(['agent', 'project'])('a cancelled %s authentication cannot complete or reconnect when its reply arrives late', async kind => {
   const pending = Promise.withResolvers<void>()
   const authFlow = spyOn(auth, 'performMCPOAuthFlow').mockReturnValue(pending.promise)
-  const reconnect = mock(async () => ({ client: remote.client, tools: [], commands: [] }))
+  const reconnect = mock(async (_name: string) => ({ client: remote.client, tools: [], commands: [] }))
   spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
   spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
   const done = mock()
@@ -346,7 +346,7 @@ test('a cancelled callback cannot overwrite a new authentication attempt', async
   const authFlow = spyOn(auth, 'performMCPOAuthFlow')
     .mockReturnValue(retry.promise)
     .mockReturnValueOnce(first.promise)
-  const reconnect = mock(async () => ({ client: remote.client, tools: [], commands: [] }))
+  const reconnect = mock(async (_name: string) => ({ client: remote.client, tools: [], commands: [] }))
   spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
   spyOn(connections, 'useMcpToggleEnabled').mockReturnValue(mock())
   const done = mock()
@@ -388,7 +388,7 @@ test('named reconnect reports a missing server without invoking the connection m
 
 test('a named reconnect clears an earlier error before reporting the connected server', async () => {
   const pending = Promise.withResolvers<MCPServerConnection>()
-  const reconnect = mock(async () => ({ client: await pending.promise, tools: [], commands: [] }))
+  const reconnect = mock(async (_name: string) => ({ client: await pending.promise, tools: [], commands: [] }))
   spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
   const done = mock()
   await using view = menu(await openMcp(done, {}, 'reconnect missing'), [remote.client])
@@ -405,7 +405,7 @@ test('a named reconnect clears an earlier error before reporting the connected s
 })
 
 test.each(['disabled', 'failed', 'pending'] as const)('named reconnect reports a %s connection as failed', async type => {
-  const reconnect = mock(async () => ({
+  const reconnect = mock(async (_name: string) => ({
     client: { ...remote.client, type }, tools: [], commands: [],
   }))
   spyOn(connections, 'useMcpReconnect').mockReturnValue(reconnect)
