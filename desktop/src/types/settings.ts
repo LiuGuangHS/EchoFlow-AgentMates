@@ -101,7 +101,7 @@ export type H5AccessSettings = {
   tokenPreview: string | null
   allowedOrigins: string[]
   publicBaseUrl: string | null
-  /** Preferred fixed server port. Applied by the Tauri launcher on next app start. */
+  /** Preferred fixed server port. Applied by the desktop host on next app start. */
   fixedPort: number | null
   /** Idle grace period (seconds) before a disconnected, idle session's CLI is stopped. null = built-in 30s default. */
   disconnectGraceSeconds: number | null

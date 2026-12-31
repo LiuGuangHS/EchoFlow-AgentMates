@@ -22,10 +22,9 @@ export type H5AccessSettings = {
   allowedOrigins: string[]
   publicBaseUrl: string | null
   /**
-   * Preferred fixed TCP port for the desktop server. The desktop launchers
-   * (Electron and Tauri) read this before spawning the sidecar so reverse
-   * proxies and phone bookmarks keep working across app restarts. Applied on
-   * next launch.
+   * Preferred fixed TCP port for the desktop server. Electron reads this
+   * before spawning the sidecar on the next launch so reverse proxies and
+   * phone bookmarks keep working across restarts.
    */
   fixedPort: number | null
   /**

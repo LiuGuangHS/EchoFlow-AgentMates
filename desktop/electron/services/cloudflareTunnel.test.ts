@@ -99,9 +99,9 @@ describe('bundled Cloudflare connector', () => {
   })
 
   it('resolves the same target-specific packaged binary on every supported platform', () => {
-    expect(resolveBundledCloudflared('/desktop', 'darwin', 'arm64')).toBe('/desktop/src-tauri/binaries/cloudflared-aarch64-apple-darwin')
-    expect(resolveBundledCloudflared('/desktop', 'linux', 'x64')).toBe('/desktop/src-tauri/binaries/cloudflared-x86_64-unknown-linux-gnu')
-    expect(resolveBundledCloudflared('/desktop', 'win32', 'x64')).toBe('/desktop/src-tauri/binaries/cloudflared-x86_64-pc-windows-msvc.exe')
+    expect(resolveBundledCloudflared('/desktop', 'darwin', 'arm64')).toBe('/desktop/resources/binaries/cloudflared-aarch64-apple-darwin')
+    expect(resolveBundledCloudflared('/desktop', 'linux', 'x64')).toBe('/desktop/resources/binaries/cloudflared-x86_64-unknown-linux-gnu')
+    expect(resolveBundledCloudflared('/desktop', 'win32', 'x64')).toBe('/desktop/resources/binaries/cloudflared-x86_64-pc-windows-msvc.exe')
     expect(resolveBundledCloudflared('/Resources/app.asar', 'darwin', 'x64')).toBe('/Resources/app.asar.unpacked/src-tauri/binaries/cloudflared-x86_64-apple-darwin')
   })
 

@@ -5,19 +5,13 @@ import '@testing-library/jest-dom'
 const {
   copyTextToClipboardMock,
   logoutMock,
-  shellOpenMock,
   startMock,
   statusMock,
 } = vi.hoisted(() => ({
   copyTextToClipboardMock: vi.fn(),
   logoutMock: vi.fn(),
-  shellOpenMock: vi.fn(),
   startMock: vi.fn(),
   statusMock: vi.fn(),
-}))
-
-vi.mock('@tauri-apps/plugin-shell', () => ({
-  open: shellOpenMock,
 }))
 
 vi.mock('../../api/hahaOpenAIOAuth', () => ({
@@ -45,7 +39,6 @@ describe('ChatGPTOfficialLogin', () => {
     startMock.mockReset()
     statusMock.mockReset()
     logoutMock.mockReset()
-    shellOpenMock.mockReset()
     copyTextToClipboardMock.mockReset()
     Reflect.deleteProperty(window, 'desktopHost')
     useSettingsStore.setState({ locale: 'en' })
@@ -99,8 +92,7 @@ describe('ChatGPTOfficialLogin', () => {
       fireEvent.click(screen.getByRole('button', { name: 'I understand, continue' }))
     })
 
-    expect(hostOpen).toHaveBeenCalledWith(authorizeUrl)
-    expect(shellOpenMock).not.toHaveBeenCalled()
+    expect(hostOpen).toHaveBeenCalledExactlyOnceWith(authorizeUrl)
     expect(consoleErrorSpy).toHaveBeenCalledWith('[ChatGPTOfficialLogin] shellOpen failed:', expect.any(Error))
     expect(screen.getByText(/Unable to open browser/)).toBeInTheDocument()
 
@@ -132,7 +124,6 @@ describe('ChatGPTOfficialLogin', () => {
     }
     statusMock.mockResolvedValue({ loggedIn: false })
     startMock.mockResolvedValue({ authorizeUrl, state: 'openai-state' })
-    shellOpenMock.mockRejectedValue(new Error('shell unavailable'))
     copyTextToClipboardMock.mockResolvedValue(false)
     vi.spyOn(console, 'error').mockImplementation(() => {})
 

@@ -150,7 +150,7 @@ export function applyTheme(
 /**
  * Tell the Electron main process which theme ended up applied, so the native
  * window background matches it on the next launch. Best effort: the browser
- * host and the Tauri shell have no such channel and simply no-op.
+ * host skips this step.
  *
  * `lightBackground` travels along because a cache written at night would
  * otherwise have no way to know which light theme to repaint in the morning.

@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { Arch } from 'electron-builder'
+import { beforePack as selectPackageBinaries } from './package-binaries.mjs'
 
 // The compiled sidecar locates the Node worker relative to its real executable.
 const destination = 'app.asar.unpacked/src-tauri/binaries/harness'
@@ -14,7 +15,9 @@ const workerFiles = [
   'profile/native/package.json', 'profile/native/cordis.patch.yml', `${guard}/src/verify.js`,
 ]
 
-export function beforePack({ packager, electronPlatformName: platform, arch }) {
+export function beforePack(context) {
+  selectPackageBinaries(context)
+  const { packager, electronPlatformName: platform, arch } = context
   const root = path.resolve(packager.projectDir, '../harness')
   const read = file => JSON.parse(readFileSync(path.join(root, file), 'utf8'))
   const { lockfileVersion, packages } = read('package-lock.json')

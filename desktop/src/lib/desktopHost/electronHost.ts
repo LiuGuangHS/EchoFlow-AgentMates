@@ -131,9 +131,6 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       getPreferredSystemLanguages: () => invoke(ELECTRON_IPC_CHANNELS.appGetPreferredSystemLanguages),
       onLocaleChanged: handler => subscribe(ELECTRON_EVENT_CHANNELS.appLocaleChanged, handler),
     },
-    commands: {
-      invoke: (command, args) => invoke(ELECTRON_IPC_CHANNELS.commandInvoke, { command, args }),
-    },
     power: {
       getIdleActionState: () => invoke(ELECTRON_IPC_CHANNELS.powerGetIdleActionState),
       configureIdleAction: settings => invoke(ELECTRON_IPC_CHANNELS.powerConfigureIdleAction, settings),
@@ -152,9 +149,6 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
         const legacyPath = (file as File & { path?: unknown }).path
         return typeof legacyPath === 'string' ? legacyPath : ''
       },
-    },
-    events: {
-      listen: (_eventName, handler) => subscribe(ELECTRON_EVENT_CHANNELS.event, handler),
     },
     webview: {
       onDragDropEvent: handler => subscribe(ELECTRON_EVENT_CHANNELS.webviewDragDrop, handler),
@@ -222,6 +216,7 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       setBadgeCount: count => invoke(ELECTRON_IPC_CHANNELS.notificationSetBadgeCount, count),
       permissionState: () => invoke(ELECTRON_IPC_CHANNELS.notificationPermissionState),
       requestPermission: () => invoke(ELECTRON_IPC_CHANNELS.notificationRequestPermission),
+      openSettings: () => invoke(ELECTRON_IPC_CHANNELS.notificationOpenSettings),
       send: options => invoke(ELECTRON_IPC_CHANNELS.notificationSend, options),
       onAction: handler => subscribe(ELECTRON_EVENT_CHANNELS.notificationAction, handler),
       ackAction: payload => invoke(ELECTRON_IPC_CHANNELS.notificationActionAck, payload),

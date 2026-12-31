@@ -54,8 +54,8 @@ export type TrayController = {
 
 export function resolveTrayIconPath(desktopRoot: string): string {
   const candidates = [
-    path.join(desktopRoot, 'src-tauri', 'icons', 'tray', 'tray.png'),
-    path.join(desktopRoot, 'src-tauri', 'icons', 'icon.png'),
+    path.join(desktopRoot, 'resources', 'icons', 'tray', 'tray.png'),
+    path.join(desktopRoot, 'resources', 'icons', 'icon.png'),
     path.join(desktopRoot, 'public', 'app-icon.png'),
     path.join(desktopRoot, 'dist', 'app-icon.png'),
   ]

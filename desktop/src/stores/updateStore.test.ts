@@ -17,18 +17,6 @@ const check = vi.fn()
 const relaunch = vi.fn()
 const invoke = vi.fn()
 
-vi.mock('@tauri-apps/plugin-updater', () => ({
-  check,
-}))
-
-vi.mock('@tauri-apps/plugin-process', () => ({
-  relaunch,
-}))
-
-vi.mock('@tauri-apps/api/core', () => ({
-  invoke,
-}))
-
 function installElectronUpdateHost() {
   window.desktopHost = {
     ...browserHost,
@@ -41,8 +29,8 @@ function installElectronUpdateHost() {
     updates: {
       ...browserHost.updates,
       check,
-      prepareInstall: () => invoke('prepare_for_update_install'),
-      cancelInstall: () => invoke('cancel_update_install'),
+      prepareInstall: () => invoke(ELECTRON_IPC_CHANNELS.updatePrepareInstall),
+      cancelInstall: () => invoke(ELECTRON_IPC_CHANNELS.updateCancelInstall),
       relaunch,
     },
   }
@@ -55,8 +43,6 @@ describe('updateStore', () => {
     invoke.mockReset()
     window.localStorage.clear()
     installElectronUpdateHost()
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
-    Reflect.deleteProperty(window, '__TAURI__')
   })
 
   it('stores available update metadata after a successful check', async () => {
@@ -183,7 +169,6 @@ describe('updateStore', () => {
   })
 
   it('checks, installs, and relaunches through an injected desktop host', async () => {
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
     const download = vi.fn(async (onEvent?: (event: unknown) => void) => {
       onEvent?.({ event: 'Started', data: { contentLength: 100 } })
       onEvent?.({ event: 'Progress', data: { chunkLength: 100 } })
@@ -1124,7 +1109,7 @@ describe('updateStore', () => {
     await useUpdateStore.getState().installUpdate()
 
     expect(download).toHaveBeenCalledTimes(1)
-    expect(invoke).toHaveBeenCalledWith('prepare_for_update_install')
+    expect(invoke).toHaveBeenCalledWith(ELECTRON_IPC_CHANNELS.updatePrepareInstall)
     expect(install).toHaveBeenCalledTimes(1)
     const prepareCallOrder = invoke.mock.invocationCallOrder[0]
     const installCallOrder = install.mock.invocationCallOrder[0]
@@ -1694,8 +1679,8 @@ describe('updateStore', () => {
     await useUpdateStore.getState().checkForUpdates()
     await useUpdateStore.getState().installUpdate()
 
-    expect(invoke).toHaveBeenNthCalledWith(1, 'prepare_for_update_install')
-    expect(invoke).toHaveBeenNthCalledWith(2, 'cancel_update_install')
+    expect(invoke).toHaveBeenNthCalledWith(1, ELECTRON_IPC_CHANNELS.updatePrepareInstall)
+    expect(invoke).toHaveBeenNthCalledWith(2, ELECTRON_IPC_CHANNELS.updateCancelInstall)
     expect(useUpdateStore.getState().status).toBe('downloaded')
     expect(useUpdateStore.getState().error).toContain('installer failed')
     expect(useUpdateStore.getState().shouldPrompt).toBe(true)

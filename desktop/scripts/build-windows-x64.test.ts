@@ -30,6 +30,21 @@ describe('Windows x64 package-smoke installer contract', () => {
     expect(setup).toMatch(/finally\s*\{\s*Pop-Location/)
   })
 
+  it('checks both outputs and prepares the pinned tools before removing previous artifacts', () => {
+    const steps = buildScript.slice(buildScript.indexOf('if ($env:SKIP_INSTALL'))
+    const cleanup = steps.indexOf('Remove-Item')
+    const setup = steps.slice(0, cleanup)
+    expect(cleanup).toBeGreaterThan(0)
+    expect(setup).toContain('$env:SIDECAR_TARGET_TRIPLE = $targetTriple')
+    const commands = [...setup.matchAll(/& bun run (.+?)\s+if \(\$LASTEXITCODE -ne 0\)\s*\{\s*throw/g)]
+    expect(commands.map(match => match[1])).toEqual([
+      './scripts/assert-electron-output-idle.ts $electronOutputDir $canonicalOutputDir',
+      'prepare:ripgrep',
+      'prepare:cloudflared',
+    ])
+    expect(steps.indexOf('& bun run build:sidecars')).toBeGreaterThan(cleanup)
+  })
+
   it('passes the current electron-builder installer name to metadata verification', () => {
     const artifactName = desktopPackage.build?.artifactName
     expect(artifactName).toBe('EchoFlow-AgentMates-${version}-${os}-${arch}.${ext}')

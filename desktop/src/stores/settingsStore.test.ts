@@ -1156,9 +1156,7 @@ describe('settingsStore app mode', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
-    delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__
     Reflect.deleteProperty(window, 'desktopHost')
-    Reflect.deleteProperty(window, '__TAURI__')
   })
 
   it('hydrates app mode from the Electron desktop host', async () => {

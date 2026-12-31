@@ -26,9 +26,9 @@ const sourceText = source.toString('utf8')
 
 const svgCopies = [
   'desktop/public/app-icon.svg',
-  'desktop/src-tauri/app-icon.svg',
-  'desktop/src-tauri/app-icon-macos.svg',
-  'desktop/src-tauri/icons/tray/tray.svg',
+  'desktop/resources/app-icon.svg',
+  'desktop/resources/app-icon-macos.svg',
+  'desktop/resources/icons/tray/tray.svg',
   'docs/images/app-icon.svg',
   'docs/images/app-icon-dark.svg',
 ]
@@ -44,17 +44,17 @@ const rasterAssets: Array<[string, number, string?]> = [
   ['desktop/public/favicon-32x32.png', 32],
   ['desktop/public/icon-192x192.png', 192],
   ['desktop/public/icon-512x512.png', 512],
-  ['desktop/src-tauri/app-icon.png', 1024],
-  ['desktop/src-tauri/icons/icon.png', 512],
-  ['desktop/src-tauri/icons/32x32.png', 32],
-  ['desktop/src-tauri/icons/64x64.png', 64],
-  ['desktop/src-tauri/icons/128x128.png', 128],
-  ['desktop/src-tauri/icons/128x128@2x.png', 256],
-  ['desktop/src-tauri/icons/256x256.png', 256],
-  ['desktop/src-tauri/icons/512x512.png', 512],
-  ['desktop/src-tauri/icons/StoreLogo.png', 50],
-  ['desktop/src-tauri/icons/tray/tray.png', 16],
-  ['desktop/src-tauri/icons/tray/tray@2x.png', 32],
+  ['desktop/resources/app-icon.png', 1024],
+  ['desktop/resources/icons/icon.png', 512],
+  ['desktop/resources/icons/32x32.png', 32],
+  ['desktop/resources/icons/64x64.png', 64],
+  ['desktop/resources/icons/128x128.png', 128],
+  ['desktop/resources/icons/128x128@2x.png', 256],
+  ['desktop/resources/icons/256x256.png', 256],
+  ['desktop/resources/icons/512x512.png', 512],
+  ['desktop/resources/icons/StoreLogo.png', 50],
+  ['desktop/resources/icons/tray/tray.png', 16],
+  ['desktop/resources/icons/tray/tray@2x.png', 32],
   ['mobile/assets/icon.png', 1024],
   ['mobile/assets/icon-ios.png', 1024, '#FFFFFF'],
   ['docs/images/app-icon.png', 1024],
@@ -63,11 +63,11 @@ const rasterAssets: Array<[string, number, string?]> = [
 ]
 
 for (const size of [32, 64, 128, 256, 512]) {
-  rasterAssets.push(['desktop/src-tauri/icons/' + size + 'x' + size + '.png', size])
+  rasterAssets.push(['desktop/resources/icons/' + size + 'x' + size + '.png', size])
 }
 
 for (const size of [30, 44, 71, 89, 107, 142, 150, 284, 310]) {
-  rasterAssets.push(['desktop/src-tauri/icons/Square' + size + 'x' + size + 'Logo.png', size])
+  rasterAssets.push(['desktop/resources/icons/Square' + size + 'x' + size + 'Logo.png', size])
 }
 
 for (const [name, size] of [
@@ -90,7 +90,7 @@ for (const [name, size] of [
   ['AppIcon-83.5x83.5@2x.png', 167],
   ['AppIcon-512@2x.png', 1024],
 ] as const) {
-  rasterAssets.push(['desktop/src-tauri/icons/ios/' + name, size, '#FFFFFF'])
+  rasterAssets.push(['desktop/resources/icons/ios/' + name, size, '#FFFFFF'])
 }
 
 for (const [directory, size] of [
@@ -101,7 +101,7 @@ for (const [directory, size] of [
   ['mipmap-xxxhdpi', 192],
 ] as const) {
   for (const name of ['ic_launcher.png', 'ic_launcher_foreground.png', 'ic_launcher_round.png']) {
-    rasterAssets.push(['desktop/src-tauri/icons/android/' + directory + '/' + name, size])
+    rasterAssets.push(['desktop/resources/icons/android/' + directory + '/' + name, size])
   }
 }
 
@@ -142,12 +142,12 @@ for (const relative of ['docs/images/logo-horizontal.svg', 'docs/images/logo-hor
 const bannerSvg = await readFile(path.join(root, 'docs', 'public', 'images', 'banner.svg'), 'utf8')
 assert.ok(bannerSvg.includes('>EchoFlow AgentMates</text>'), 'banner.svg does not use the canonical product name')
 
-const windowsIcon = await readFile(path.join(root, 'desktop/src-tauri/icons/icon.ico'))
+const windowsIcon = await readFile(path.join(root, 'desktop/resources/icons/icon.ico'))
 assert.equal(windowsIcon.readUInt16LE(0), 0, 'The Windows icon has an invalid reserved field')
 assert.equal(windowsIcon.readUInt16LE(2), 1, 'The Windows icon has an invalid resource type')
 assert.ok(windowsIcon.readUInt16LE(4) >= 5, 'The Windows icon is missing common display sizes')
 
-const macIcon = await readFile(path.join(root, 'desktop/src-tauri/icons/icon.icns'))
+const macIcon = await readFile(path.join(root, 'desktop/resources/icons/icon.icns'))
 assert.equal(macIcon.toString('ascii', 0, 4), 'icns', 'The macOS icon has an invalid file header')
 assert.equal(macIcon.readUInt32BE(4), macIcon.byteLength, 'The macOS icon length field is out of sync')
 

@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
  * The rules below were each learned by breaking them.
  */
 const desktopRoot = __dirname
-const icons = path.join(desktopRoot, 'src-tauri', 'icons')
+const icons = path.join(desktopRoot, 'resources', 'icons')
 const brandSvg = path.resolve(desktopRoot, '..', 'brand', 'echoflow-logo.svg')
 
 const sha = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex')
@@ -59,9 +59,9 @@ describe('icon assets', () => {
     const source = readFileSync(brandSvg)
     for (const file of [
       'public/app-icon.svg',
-      'src-tauri/app-icon.svg',
-      'src-tauri/app-icon-macos.svg',
-      'src-tauri/icons/tray/tray.svg',
+      'resources/app-icon.svg',
+      'resources/app-icon-macos.svg',
+      'resources/icons/tray/tray.svg',
     ]) {
       expect(readFileSync(path.join(desktopRoot, file))).toEqual(source)
     }
@@ -72,12 +72,12 @@ describe('icon assets', () => {
     expect(readFileSync(path.join(desktopRoot, 'public/app-icon.png'))).toEqual(expected)
   })
 
-  it('keeps src-tauri/app-icon.png byte-identical to public/app-icon.png', () => {
-    // src-tauri/app-icon.png is the canonical 1024 RGBA source the platform
+  it('keeps resources/app-icon.png byte-identical to public/app-icon.png', () => {
+    // resources/app-icon.png is the canonical 1024 RGBA source the platform
     // icon set gets regenerated from — a directive that lived only in a commit
     // body, which is exactly why a later rebrand replaced everything except
     // this file and left a stale source primed to overwrite the new set.
-    const source = path.join(desktopRoot, 'src-tauri', 'app-icon.png')
+    const source = path.join(desktopRoot, 'resources', 'app-icon.png')
     const runtime = path.join(desktopRoot, 'public', 'app-icon.png')
     expect(sha(source)).toBe(sha(runtime))
   })

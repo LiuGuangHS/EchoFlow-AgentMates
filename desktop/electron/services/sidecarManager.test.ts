@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
+import { LEGACY_SIDECAR_PREFIX } from '../../../src/shared/brandCompatibility'
 import { getDefaultEchoFlowConfigDir } from '../../../src/utils/echoFlowConfigRoot'
 import {
   appendHostDiagnostic,
@@ -143,6 +144,8 @@ describe('Electron sidecar manager', () => {
     expect(resolveHostTriple('win32', 'arm64')).toBe('aarch64-pc-windows-msvc')
     expect(resolveHostTriple('linux', 'x64')).toBe('x86_64-unknown-linux-gnu')
     expect(resolveHostTriple('linux', 'arm64')).toBe('aarch64-unknown-linux-gnu')
+    expect(() => resolveHostTriple('linux', 'ia32')).toThrow('Unsupported Electron sidecar platform')
+    expect(() => resolveHostTriple('win32', 'ia32')).toThrow('Unsupported Electron sidecar platform')
   })
 
   it('builds server sidecar args without changing the REST/WebSocket boundary', () => {
@@ -162,6 +165,7 @@ describe('Electron sidecar manager', () => {
       '--port',
       '49321',
     ])
+    expect(plan.command).toContain(path.join('/app/desktop', 'resources', 'binaries', 'agentmates-sidecar-'))
     expect(plan.env.CLAUDE_H5_AUTO_PUBLIC_URL).toBe('1')
     expect(plan.env.CLAUDE_H5_DIST_DIR).toBe(path.join('/app/desktop', 'dist'))
   })
@@ -180,6 +184,8 @@ describe('Electron sidecar manager', () => {
     })
 
     expect(plan.command).toContain(path.join(desktopRoot, 'src-tauri', 'binaries', 'agentmates-sidecar-'))
+    expect(resolveBundledRipgrepExecutable(desktopRoot, 'x86_64-unknown-linux-gnu'))
+      .toBe(path.join(desktopRoot, 'src-tauri', 'binaries', 'rg'))
     expect(plan.args).toContain(appRoot)
     expect(plan.env.CLAUDE_H5_DIST_DIR).toBe(h5DistDir)
   })
@@ -678,7 +684,7 @@ describe('Electron sidecar manager', () => {
     const spawnFn = vi.fn(() => spawned)
     const existsSyncFn = vi.fn(() => true)
     const plan = {
-      command: '/app/desktop/src-tauri/binaries/agentmates-sidecar-x86_64-pc-windows-msvc.exe',
+      command: '/app/desktop/resources/binaries/agentmates-sidecar-x86_64-pc-windows-msvc.exe',
       args: ['server', '--port', '49321'],
       env: { CLAUDE_H5_AUTO_PUBLIC_URL: '1' },
     }
@@ -931,36 +937,47 @@ describe('Electron sidecar manager', () => {
   })
 })
 
-/**
- * The launcher and Tauri shell maintain separate flag tables. Electron consumes
- * ADAPTER_FLAGS directly. serverRuntime.test.ts checks the arguments passed to
- * spawnSidecar for each platform with only that platform configured.
- */
-describe('adapter flag parity across the launch path', () => {
-  const repoRoot = path.resolve(import.meta.dirname, '../../..')
-
-  /** TypeScript quotes with `'`, Rust with `"`. */
-  const quoted = (source: string, flag: string) =>
-    source.includes(`'${flag}'`) || source.includes(`"${flag}"`)
-
-  it.each([
-    ['the sidecar launcher table', 'desktop/sidecars/agentmates-sidecar.ts'],
-    ['the Tauri shell spawn list', 'desktop/src-tauri/src/lib.rs'],
-  ])('lists every adapter flag in %s', (_label, relativePath) => {
-    const source = readFileSync(path.join(repoRoot, relativePath), 'utf8')
-
-    const missing = ADAPTER_FLAGS.filter((flag) => !quoted(source, flag))
-    expect(missing).toEqual([])
-  })
+// Exercise actual launches separately in serverRuntime.test.ts. Match the flag
+// declarations here so a mention in the launcher's usage comment cannot mask drift.
+it('keeps Electron and the sidecar launcher in sync for every IM adapter', () => {
+  const launcher = readFileSync(path.resolve(import.meta.dirname, '../../sidecars/agentmates-sidecar.ts'), 'utf8')
+  const flags = Array.from(launcher.matchAll(/^\s*flag:\s*['"](--[\w-]+)['"]/gm), match => match[1])
+  expect(flags.sort()).toEqual([...ADAPTER_FLAGS].sort())
 })
 
 describe('orphan sidecar cleanup', () => {
+  it.each(['x64', 'arm64'] as const)('matches both executable names in both directories of the same %s checkout', arch => {
+    const root = 'C:\\工作 树\\O\'Brien\\desktop'
+    const excluded = process.pid + 1
+    const orphan = process.pid + 2
+    const spawnSyncFn = vi.fn((_command: string, _args: string[], _options: { env: NodeJS.ProcessEnv }) => ({
+      status: 0,
+      stdout: [0, -5, process.pid, excluded, orphan, orphan].join('\n'),
+    }))
+    const pids = listOrphanSidecarPids(root, {
+      platform: 'win32', arch, env: {}, exclude: [excluded], spawnSyncFn: spawnSyncFn as never,
+    })
+    expect(pids).toEqual([orphan])
+    const [, args, options] = spawnSyncFn.mock.calls[0]!
+    const script = args.at(-1)!
+    const targets = Array.from(script.matchAll(/\$env:(\w+)/g), match => options.env[match[1]!])
+    const triple = resolveHostTriple('win32', arch)
+    const names = [`agentmates-sidecar-${triple}.exe`, `${LEGACY_SIDECAR_PREFIX}-${triple}.exe`]
+    const expected = ['resources', 'src-tauri'].flatMap(directory =>
+      names.map(name => path.win32.join(root, directory, 'binaries', name)),
+    )
+    expect(targets.sort()).toEqual(expected.sort())
+    expect(script).not.toContain(root)
+    expect(script).toContain('-not $alive.ContainsKey([int]$_.ParentProcessId)')
+    expect(script).toContain('[int]$_.ParentProcessId -eq $self')
+  })
+
   it('matches only this installation path and parent-dead or self-parented PIDs without splicing the path into the script', () => {
     const spawnSyncFn = vi.fn(() => ({
       status: 0,
       stdout: `4321\r\n4321\r\njunk\n4321abc\n${process.pid}\n9999\n`,
     }))
-    const pids = listOrphanSidecarPids('C:\\Apps\\O\'Brien “Echo”', {
+    const pids = listOrphanSidecarPids('C:\\Apps\\O\'Brien “Echo”\\resources\\app.asar.unpacked', {
       platform: 'win32',
       arch: 'x64',
       spawnSyncFn: spawnSyncFn as never,
@@ -973,8 +990,12 @@ describe('orphan sidecar cleanup', () => {
     expect(command.toLowerCase()).toContain('powershell.exe')
     expect(args.join(' ')).toContain('Win32_Process')
     expect(args.join(' ')).not.toContain('agentmates-sidecar')
+    expect(args.join(' ').match(/\$env:\w+/g)).toHaveLength(2)
     expect(options.env.ECHOFLOW_ORPHAN_SIDECAR_EXE).toBe(
-      'C:\\Apps\\O\'Brien “Echo”\\src-tauri\\binaries\\agentmates-sidecar-x86_64-pc-windows-msvc.exe',
+      'C:\\Apps\\O\'Brien “Echo”\\resources\\app.asar.unpacked\\src-tauri\\binaries\\agentmates-sidecar-x86_64-pc-windows-msvc.exe',
+    )
+    expect(options.env.ECHOFLOW_ORPHAN_SIDECAR_LEGACY_EXE).toBe(
+      `C:\\Apps\\O'Brien “Echo”\\resources\\app.asar.unpacked\\src-tauri\\binaries\\${LEGACY_SIDECAR_PREFIX}-x86_64-pc-windows-msvc.exe`,
     )
     expect(options.timeout).toBeGreaterThan(0)
   })

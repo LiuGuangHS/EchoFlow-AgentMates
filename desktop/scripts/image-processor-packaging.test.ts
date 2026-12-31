@@ -92,11 +92,18 @@ console.log(JSON.stringify({ width: metadata.width, height: metadata.height, for
     }
 
     const packageJson = JSON.parse(await readFile(path.join(desktopRoot, 'package.json'), 'utf8')) as {
-      build: { asarUnpack: string[] }
+      build: { asarUnpack: string[], files: (string | { from: string, to: string })[] }
     }
+    // This fixture passes the final archive layout to @electron/asar directly.
+    // Apply the same source-to-destination mapping as electron-builder.
+    const unpackDirs = packageJson.build.asarUnpack.map(pattern => {
+      const directory = pattern.replace(/\/\*\*$/, '')
+      const mapping = packageJson.build.files.find(entry => typeof entry !== 'string' && entry.from === directory)
+      return typeof mapping === 'object' ? mapping.to : directory
+    })
     const archive = path.join(resources, 'app.asar')
     await createPackageWithOptions(appDirectory, archive, {
-      unpackDir: `{${packageJson.build.asarUnpack.map(pattern => pattern.replace(/\/\*\*$/, '')).join(',')}}`,
+      unpackDir: `{${unpackDirs.join(',')}}`,
     })
     // Remove staging so a missing packaged dependency cannot fall back to it.
     await rm(appDirectory, { recursive: true, force: true })

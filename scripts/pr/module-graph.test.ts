@@ -280,6 +280,8 @@ describe('this repository', () => {
     expect(toolFixtures).toContain('src/screens/REPL.terminal.test.tsx')
     expect(dependentsOf(['desktop/scripts/verify-desktop-upgrade.ts'], graph))
       .toContain('scripts/quality-gate/package-smoke/previous.ts')
+    expect(dependentsOf(['desktop/scripts/sidecar-target.ts'], graph))
+      .toContain('scripts/quality-gate/package-smoke/index.ts')
     expect(dependentsOf(['site/src/lib/androidRelease.js'], graph))
       .toContain('scripts/site-release-manifest.ts')
     // desktop/src/config/providerPresets.ts bundles the root server preset JSON.
@@ -315,8 +317,7 @@ describe('this repository', () => {
       !/(^|\/)__tests__\//.test(file) &&
       !/\.(test|spec)\.[cm]?[jt]sx?$/.test(file) &&
       !ASSET_SPECIFIER.test(specifier) &&
-      !specifier.includes('?raw') &&
-      !specifier.includes('src-tauri')
+      !specifier.includes('?raw')
     ))
 
     expect(graph.fileCount).toBeGreaterThan(1_000)

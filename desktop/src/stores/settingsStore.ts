@@ -908,7 +908,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     try {
       const result: AppModeConfig = await host.appMode.get()
       set({ appMode: result })
-    } catch { /* silently ignore - not in Tauri or command unavailable */ }
+    } catch { /* The host may not provide app mode. */ }
   },
 
   setAppMode: async (mode, portableDir) => {

@@ -692,7 +692,9 @@ export function evaluateChangePolicy(
     file.startsWith('desktop/electron/') ||
     file.startsWith('desktop/scripts/') ||
     file.startsWith('desktop/sidecars/') ||
-    file.startsWith('desktop/src-tauri/') ||
+    file.startsWith('desktop/src-tauri/') || // Include standalone deletions and rollbacks.
+    file.startsWith('desktop/resources/') ||
+    file.startsWith('desktop/src/preview-agent/') ||
     desktopNativeExactPaths.has(file)
   ))
   const touchesProviderContract = selectionFiles.some(file =>

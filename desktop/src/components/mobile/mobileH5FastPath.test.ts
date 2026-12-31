@@ -32,6 +32,8 @@ type Setup = {
   stored?: Record<string, string>
   session?: Record<string, string>
   desktopHost?: boolean
+  retiredHostMarker?: boolean
+  mode?: string
   now?: number
 }
 
@@ -44,6 +46,7 @@ function run(setup: Setup = {}) {
   const replaced: string[] = []
   const width = setup.width ?? 390
   const fakeWindow = {
+    ...(setup.retiredHostMarker ? { __TAURI_INTERNALS__: {} } : {}),
     desktopHost: setup.desktopHost ? {} : undefined,
     location: {
       origin: ORIGIN,
@@ -67,7 +70,7 @@ function run(setup: Setup = {}) {
   Date.now = () => setup.now ?? 1_000_000
   try {
     // eslint-disable-next-line no-new-func -- running the shipped script verbatim is the point
-    new Function('window', 'navigator', script)(fakeWindow, { maxTouchPoints: setup.touchPoints ?? 0 })
+    new Function('window', 'navigator', script.replaceAll('%MODE%', setup.mode ?? 'production'))(fakeWindow, { maxTouchPoints: setup.touchPoints ?? 0 })
   } finally {
     Date.now = realNow
   }
@@ -108,6 +111,12 @@ describe('index.html phone fast path', () => {
     ]) {
       expect(run({ stored }).replaced).toEqual([])
     }
+  })
+
+  it('uses the current host and workspace mode when a retired shell marker is present', () => {
+    expect(run({ retiredHostMarker: true }).replaced).toEqual([MOBILE_H5_PATH])
+    expect(run({ desktopHost: true, retiredHostMarker: true }).replaced).toEqual([])
+    expect(run({ mode: 'phone-workspace' }).replaced).toEqual([])
   })
 
   it('also sends a tablet, whose primary pointer is touch', () => {

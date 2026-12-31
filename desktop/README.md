@@ -26,9 +26,17 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-`bun run dev` 启动 renderer 开发服务器；需要真实 Electron 窗口时使用仓库提供的隔离预览脚本或：
+首次使用真实 Electron 窗口、切换架构或从旧检出升级时，先准备本机 Electron 发行包和原生依赖。Windows 和 Linux 还需在仓库根目录执行 `cargo +stable fetch --locked --manifest-path native/agent-desktop/Cargo.toml`，供后续离线编译使用。在 `desktop/` 准备两个工具，已有匹配缓存时可复用。
 
 ```bash
+bun run prepare:cloudflared
+bun run prepare:ripgrep
+```
+
+使用仓库隔离预览环境，在 `desktop/` 编译 sidecar 后启动窗口。旧检出的 `src-tauri/binaries/` 缓存需重建到 `resources/binaries/`。本机离线开发也可用 `PATH` 中可运行的 `rg`，发布构建使用固定版本。
+
+```bash
+bun run build:sidecars
 bun run electron:dev
 ```
 
@@ -38,11 +46,17 @@ bun run electron:dev
 bun run dev:browser
 ```
 
-该命令会先启动 `127.0.0.1:3456` 本地服务并等待 `/health` 成功，再启动 `127.0.0.1:1420` 的 renderer；退出时会同时关闭两个进程。
+该命令会先启动 `127.0.0.1:3456` 本地服务并等待 `/health` 成功，再启动 `127.0.0.1:1420` 的 renderer。退出时会同时关闭两个进程。浏览器可通过 `ECHOFLOW_BROWSER_RENDERER_HOST` 指定 renderer 主机，HMR 端口为 `1421`。Electron 开发入口只使用回环地址。
 
 真实 Electron 预览必须使用临时 HOME、配置目录和 provider fixture；不能读取或写入开发者真实用户状态，也不能通过关闭 Chromium sandbox 绕过问题。
 
 ## 构建与打包
+
+构建会导出手机 H5，需预先准备 `mobile/` 的锁定依赖。安装移动依赖须先获授权。目录包还需 Node ≥ 24.9.0 和独立的 harness 依赖。联网准备阶段在仓库根目录运行 `npm --prefix harness ci` 和 `node desktop/node_modules/electron/install.js`，再使用下方离线目录打包入口。[依赖准备](../docs/internals/contributing.md)
+
+`electron:dev` 和 `build` 均从 `src/preview-agent/index.ts` 生成 `resources/preview-agent.js`。原生程序的构建输入在 `resources/binaries/`，打包后使用 `app.asar.unpacked/src-tauri/binaries/`，兼容已有 CLI 脚本和 macOS helper 的进程校验。
+
+构建目标按 `SIDECAR_TARGET_TRIPLE`、`CARGO_BUILD_TARGET`、本机架构的顺序选择。旧构建脚本请将 `TAURI_ENV_TARGET_TRIPLE` 改为 `SIDECAR_TARGET_TRIPLE`。本地 `electron:package` 和 `electron:package:dir` 仅支持本机目标。目录包使用已有缓存，完整打包先准备固定版本的 ripgrep 和 cloudflared。跨架构使用对应平台的构建脚本。
 
 ```bash
 # renderer、TypeScript 和 H5

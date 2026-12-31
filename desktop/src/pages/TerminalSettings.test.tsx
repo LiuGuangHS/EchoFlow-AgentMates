@@ -584,7 +584,7 @@ describe('TerminalSettings', () => {
     destroyTerminalRuntime('font-runtime')
   })
 
-  it('shows a desktop-runtime empty state outside Tauri', () => {
+  it('shows a desktop-runtime empty state when terminal access is unavailable', () => {
     render(<TerminalSettings />)
 
     expect(screen.getByTestId('settings-terminal-toolbar')).toHaveTextContent('Terminal')
@@ -592,7 +592,7 @@ describe('TerminalSettings', () => {
     expect(terminalMocks.spawn).not.toHaveBeenCalled()
   })
 
-  it('starts a host terminal session when Tauri is available', async () => {
+  it('starts a host terminal session when terminal access is available', async () => {
     terminalMocks.available = true
 
     render(<TerminalSettings />)

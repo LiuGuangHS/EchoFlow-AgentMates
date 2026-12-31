@@ -520,8 +520,8 @@ jobs:
       - name: Cache Cloudflare connector build dependency
         uses: actions/cache@v5
         with:
-          path: desktop/src-tauri/binaries/cloudflared-*
-          key: cloudflared-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/scripts/prepare-cloudflared.ts', 'desktop/scripts/cloudflared-licenses/*') }}
+          path: desktop/resources/binaries/cloudflared-*
+          key: cloudflared-resources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/scripts/prepare-cloudflared.ts', 'desktop/scripts/cloudflared-licenses/*') }}
       - name: Prepare bundled Cloudflare connector build dependency
         working-directory: desktop
         run: bun run prepare:cloudflared

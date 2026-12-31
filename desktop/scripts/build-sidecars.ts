@@ -1,5 +1,6 @@
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
+import { resolveSidecarTarget } from './sidecar-target'
 import { assertPreparedCloudflared } from './prepare-cloudflared'
 import { LEGACY_COMPUTER_USE_EXECUTABLE_NAMES } from '../../src/shared/brandCompatibility'
 import { PRODUCT_NAME } from '../../src/shared/brandIdentity.generated'
@@ -7,7 +8,7 @@ import { assertWindowsConsoleSubsystem } from './assert-windows-console-subsyste
 import { buildNativeAgentDesktop } from './native-agent-desktop'
 import { whatsAppRuntimeAssets } from '../../scripts/whatsapp-runtime'
 import {
-  getBundledRipgrepName,
+  stageOfflineRipgrep,
   stageRipgrepLicenses,
 } from './prepare-ripgrep'
 import {
@@ -23,7 +24,7 @@ import {
 
 const desktopRoot = path.resolve(import.meta.dir, '..')
 const repoRoot = path.resolve(desktopRoot, '..')
-const binariesDir = path.join(desktopRoot, 'src-tauri', 'binaries')
+const binariesDir = path.join(desktopRoot, 'resources', 'binaries')
 
 // The SwiftPM resource bundle the cu-helper binary loads at runtime via
 // `Bundle.module`. It MUST travel next to the binary or the LensSequence
@@ -34,12 +35,7 @@ const binariesDir = path.join(desktopRoot, 'src-tauri', 'binaries')
 // Package stays `cu-helper`; the executable target is agentmates-computer-use.
 const CU_HELPER_RESOURCE_BUNDLE = 'cu-helper_agentmates-computer-use.bundle'
 
-const targetTriple =
-  process.env.SIDECAR_TARGET_TRIPLE ||
-  process.env.TAURI_ENV_TARGET_TRIPLE ||
-  process.env.CARGO_BUILD_TARGET ||
-  (await detectHostTriple())
-
+const targetTriple = resolveSidecarTarget(process.platform, process.arch)
 const bunTarget = mapTargetTripleToBun(targetTriple)
 
 // Dependency preparation is explicit in release/local packaging entry points.
@@ -59,11 +55,11 @@ if (scanExit !== 0) {
 
 await mkdir(binariesDir, { recursive: true })
 await stageRipgrepLicenses(binariesDir)
-await stageHostRipgrepForOfflineBuild()
+await stageOfflineRipgrep(binariesDir, targetTriple)
 await buildNativeAgentDesktop({ repoRoot, binariesDir, targetTriple })
 
 // 单一合并 sidecar：server / cli 共享一份 bun runtime + 共享依赖代码。
-// 调用方（Electron sidecar manager / legacy Tauri host / conversationService）
+// 调用方（Electron sidecar manager / conversationService）
 // 通过第一个 positional 参数选择 'server' 或 'cli' 模式，详见 desktop/sidecars/agentmates-sidecar.ts。
 await compileExecutable({
   entrypoint: path.join(desktopRoot, 'sidecars/agentmates-sidecar.ts'),
@@ -91,93 +87,6 @@ console.log(`[build-sidecars] Built desktop sidecar for ${targetTriple} (${bunTa
 const cuHelperArch = resolveCuHelperArch(targetTriple)
 if (process.platform === 'darwin' && cuHelperArch) {
   await buildCuHelper(cuHelperArch)
-}
-
-async function stageHostRipgrepForOfflineBuild() {
-  const destination = path.join(binariesDir, getBundledRipgrepName(targetTriple))
-  const manifestPath = path.join(binariesDir, 'ripgrep-manifest.json')
-  if (
-    await Bun.file(destination).exists() &&
-    await hasMatchingRipgrepManifest(manifestPath, targetTriple)
-  ) {
-    return
-  }
-
-  const hostTriple = await detectHostTriple()
-  if (hostTriple !== targetTriple) {
-    throw new Error(
-      `[build-sidecars] bundled ripgrep missing for cross target ${targetTriple}; run prepare:ripgrep first`,
-    )
-  }
-
-  const systemRipgrep = Bun.which('rg')
-  if (!systemRipgrep) {
-    console.warn(
-      '[build-sidecars] system ripgrep unavailable for offline build; release builds must run prepare:ripgrep',
-    )
-    return
-  }
-
-  const versionCheck = Bun.spawn([systemRipgrep, '--version'], {
-    stdout: 'pipe',
-    stderr: 'ignore',
-  })
-  const [versionOutput, versionExit] = await Promise.all([
-    new Response(versionCheck.stdout).text(),
-    versionCheck.exited,
-  ])
-  if (versionExit !== 0 || !versionOutput.startsWith('ripgrep ')) {
-    console.warn(`[build-sidecars] refusing unusable system ripgrep at ${systemRipgrep}`)
-    return
-  }
-
-  await copyFile(systemRipgrep, destination)
-  await chmod(destination, 0o755)
-  await writeFile(
-    manifestPath,
-    `${JSON.stringify({
-      version: versionOutput.split(/\r?\n/, 1)[0]?.replace(/^ripgrep\s+/, ''),
-      targetTriple,
-      source: 'system-dev-fallback',
-    }, null, 2)}\n`,
-  )
-  console.log(`[build-sidecars] staged host ripgrep for offline build: ${destination}`)
-}
-
-async function hasMatchingRipgrepManifest(
-  manifestPath: string,
-  expectedTargetTriple: string,
-): Promise<boolean> {
-  try {
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
-      targetTriple?: string
-    }
-    return manifest.targetTriple === expectedTargetTriple
-  } catch {
-    return false
-  }
-}
-
-async function detectHostTriple() {
-  const platform = process.platform
-  const arch = process.arch
-
-  if (platform === 'darwin') {
-    if (arch === 'arm64') return 'aarch64-apple-darwin'
-    if (arch === 'x64') return 'x86_64-apple-darwin'
-  }
-
-  if (platform === 'win32') {
-    if (arch === 'x64') return 'x86_64-pc-windows-msvc'
-    if (arch === 'arm64') return 'aarch64-pc-windows-msvc'
-  }
-
-  if (platform === 'linux') {
-    if (arch === 'x64') return 'x86_64-unknown-linux-gnu'
-    if (arch === 'arm64') return 'aarch64-unknown-linux-gnu'
-  }
-
-  throw new Error(`[build-sidecars] Unsupported host platform/arch: ${platform}/${arch}`)
 }
 
 function mapTargetTripleToBun(triple: string) {
@@ -356,8 +265,8 @@ async function signMacBinary(outputPath: string) {
 /**
  * macOS-only: run `native/cu-helper/build.sh`, then copy the produced (already
  * signed) `cu-helper` binary AND its sibling SwiftPM resource bundle into
- * `desktop/src-tauri/binaries/` so electron-builder packs them (the existing
- * `src-tauri/binaries/**` glob already covers both).
+ * `desktop/resources/binaries/` so electron-builder packs them (the existing
+ * `resources/binaries/**` glob already covers both).
  *
  * The copy is byte-preserving (`cp -R`) so cu-helper's stable `frozen TCC bundle id`
  * Mach-O signature is left intact — we never strip or re-sign it here.

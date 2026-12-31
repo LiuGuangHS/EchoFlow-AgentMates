@@ -471,11 +471,11 @@ Function AgentMatesRecoverLegacy
     !ifdef APP_ARM64
       ${If} ${IsNativeARM64}
         StrCpy $R3 "arm64"
-        File /oname=$PLUGINSDIR\installer-storage-recovery.exe "${BUILD_RESOURCES_DIR}\..\src-tauri\binaries\installer-storage-recovery-aarch64-pc-windows-msvc.exe"
+        File /oname=$PLUGINSDIR\installer-storage-recovery.exe "${BUILD_RESOURCES_DIR}\..\resources\binaries\installer-storage-recovery-aarch64-pc-windows-msvc.exe"
       ${Else}
     !endif
     !ifdef APP_64
-      File /oname=$PLUGINSDIR\installer-storage-recovery.exe "${BUILD_RESOURCES_DIR}\..\src-tauri\binaries\installer-storage-recovery-x86_64-pc-windows-msvc.exe"
+      File /oname=$PLUGINSDIR\installer-storage-recovery.exe "${BUILD_RESOURCES_DIR}\..\resources\binaries\installer-storage-recovery-x86_64-pc-windows-msvc.exe"
     !endif
     !ifdef APP_ARM64
       ${EndIf}

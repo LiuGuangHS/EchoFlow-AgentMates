@@ -14,7 +14,7 @@ import '@testing-library/jest-dom'
 
 const viewportMocks = vi.hoisted(() => ({
   isMobile: false,
-  isTauri: false,
+  isDesktop: false,
 }))
 
 const apiMocks = vi.hoisted(() => ({
@@ -32,8 +32,7 @@ vi.mock('../../hooks/useMobileViewport', () => ({
 }))
 
 vi.mock('../../lib/desktopRuntime', () => ({
-  isTauriRuntime: () => viewportMocks.isTauri,
-  isDesktopRuntime: () => viewportMocks.isTauri,
+  isDesktopRuntime: () => viewportMocks.isDesktop,
 }))
 
 vi.mock('../../api/sessions', () => ({
@@ -267,7 +266,7 @@ describe('RepositoryLaunchControls', () => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })
     viewportMocks.isMobile = false
-    viewportMocks.isTauri = false
+    viewportMocks.isDesktop = false
     apiMocks.getRepositoryContext.mockReset()
     apiMocks.getRepositoryContext.mockResolvedValue(okRepositoryContext)
     apiMocks.createRepositoryBranch.mockReset()
@@ -722,7 +721,7 @@ describe('RepositoryLaunchControls', () => {
 
   it('fits the desktop dropdown between both gutters when resized in a subview', async () => {
     viewportMocks.isMobile = true
-    viewportMocks.isTauri = true
+    viewportMocks.isDesktop = true
     const originalWidth = window.innerWidth
     const resize = (width: number) => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: width })
@@ -778,7 +777,7 @@ describe('RepositoryLaunchControls', () => {
 
   it('uses the full-width mobile bottom sheet in H5 mobile browser mode', async () => {
     viewportMocks.isMobile = true
-    viewportMocks.isTauri = false
+    viewportMocks.isDesktop = false
 
     renderControls()
     await openPill()
@@ -789,9 +788,9 @@ describe('RepositoryLaunchControls', () => {
     expect(within(dialog).getByRole('menu', { name: 'Location' })).toBeInTheDocument()
   })
 
-  it('does not use the H5 mobile sheet inside Tauri even on a narrow viewport', async () => {
+  it('does not use the H5 mobile sheet inside Electron even on a narrow viewport', async () => {
     viewportMocks.isMobile = true
-    viewportMocks.isTauri = true
+    viewportMocks.isDesktop = true
 
     renderControls()
     await openPill()
@@ -820,7 +819,7 @@ describe('RepositoryLaunchControls', () => {
 
   it('sizes the pill for touch when it stands on its own line in the H5 browser', async () => {
     viewportMocks.isMobile = true
-    viewportMocks.isTauri = false
+    viewportMocks.isDesktop = false
     // A toolbar placement still falls back to the standalone line on H5.
     renderControls({ placement: 'toolbar' })
 

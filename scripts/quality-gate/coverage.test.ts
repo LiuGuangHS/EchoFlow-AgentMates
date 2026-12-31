@@ -101,7 +101,7 @@ describe('coverage gate helpers', () => {
       'FNF:2',
       'FNH:2',
       'end_of_record',
-      'SF:/repo/desktop/src-tauri/target/generated.js',
+      'SF:/repo/desktop/resources/preview-agent.js',
       'LF:100',
       'LH:0',
       'FNF:10',

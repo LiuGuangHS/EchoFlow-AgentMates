@@ -2,7 +2,7 @@ import { execFileSync, type ExecFileSyncOptions } from 'node:child_process'
 import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import semver from 'semver'
-import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { assertHostPackagingTarget } from './sidecar-target'
 
 const executablePaths = {
   linux: 'electron',
@@ -31,12 +31,7 @@ export function packageElectronDirectory({
   if (!(platform in executablePaths) || (arch !== 'x64' && arch !== 'arm64')) {
     throw new Error(`[package-electron-directory] Unsupported host: ${platform}/${arch}`)
   }
-  const hostTriple = resolveHostTriple(platform, arch)
-  // Match build-sidecars' precedence; lower-priority overrides may be intentionally masked.
-  const targetTriple = process.env.SIDECAR_TARGET_TRIPLE || process.env.TAURI_ENV_TARGET_TRIPLE || process.env.CARGO_BUILD_TARGET || hostTriple
-  if (targetTriple !== hostTriple) {
-    throw new Error(`[package-electron-directory] Effective sidecar target ${targetTriple} does not match host ${hostTriple}; use release entrypoints for cross-platform packaging`)
-  }
+  assertHostPackagingTarget(platform, arch)
   if (platform === 'darwin' && (process.env.CI === 'true' || process.env.CI === '1' || process.env.GITHUB_ACTIONS === 'true')) {
     throw new Error('[package-electron-directory] Offline macOS directory packaging is local unsigned only; CI must use a signed release entrypoint')
   }
@@ -111,8 +106,9 @@ export function packageElectronDirectory({
     console.warn('[package-electron-directory] Local ad-hoc package: Computer Use is unavailable without a shared signing certificate; attestation remains enforced.')
   }
   const options = { cwd: desktopRoot, stdio: 'inherit' as const, env }
-  run('bun', ['run', 'clean:electron-output'], options)
+  run('bun', ['run', 'clean:electron-output', '--check-only'], options)
   run('bun', ['run', 'electron:build'], options)
+  run('bun', ['run', 'clean:electron-output'], options)
   run('node', [
     './node_modules/electron-builder/out/cli/cli.js',
     '--dir', '--publish', 'never',

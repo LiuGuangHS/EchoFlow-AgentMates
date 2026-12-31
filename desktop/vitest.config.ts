@@ -32,6 +32,7 @@ export default defineConfig({
       'electron-dist/**',
       'coverage/**',
       'src-tauri/{binaries,gen,target}/**',
+      'resources/binaries/**',
       'resources/deepseek-harness/**',
       // Bun-native installer contracts run in check:persistence-upgrade.
       'sidecars/installerStorageRecovery.test.ts',

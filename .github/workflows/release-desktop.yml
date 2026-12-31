@@ -976,7 +976,7 @@ jobs:
         if: matrix.smoke_platform == 'windows'
         shell: pwsh
         run: |
-          ./desktop/scripts/windows-installer-artifacts.ps1 -Arch ${{ matrix.arch }} -ApplicationDir "desktop/build-artifacts/electron/${{ matrix.unpacked_dir }}" -BinariesDir desktop/src-tauri/binaries
+          ./desktop/scripts/windows-installer-artifacts.ps1 -Arch ${{ matrix.arch }} -ApplicationDir "desktop/build-artifacts/electron/${{ matrix.unpacked_dir }}" -BinariesDir desktop/resources/binaries
 
       - name: Stage project-owned Windows application executables
         if: matrix.smoke_platform == 'windows' && needs.signing-preflight.outputs.windows_signed == 'true'
@@ -1037,7 +1037,7 @@ jobs:
           $sidecarName = "${{ steps.stage-signpath-application.outputs.sidecar_name }}"
           $recoveryName = "${{ steps.stage-signpath-application.outputs.recovery_name }}"
           $signedRecovery = Join-Path $signedDir $recoveryName
-          $recoverySource = Join-Path $PWD "desktop/src-tauri/binaries/$recoveryName"
+          $recoverySource = Join-Path $PWD "desktop/resources/binaries/$recoveryName"
           $recoveryExecutable = Join-Path $unpackedDir "resources/installer-recovery/$recoveryName"
           $mainExecutable = Join-Path $unpackedDir "EchoFlow AgentMates.exe"
           $sidecarExecutable = Join-Path $unpackedDir "resources/app.asar.unpacked/src-tauri/binaries/$sidecarName"
@@ -1072,7 +1072,7 @@ jobs:
             }
             Assert-SignPathSignature $destination
           }
-          ./desktop/scripts/windows-installer-artifacts.ps1 -Arch ${{ matrix.arch }} -ApplicationDir $unpackedDir -BinariesDir desktop/src-tauri/binaries -ExpectedRecoverySha256 $recoveryHash
+          ./desktop/scripts/windows-installer-artifacts.ps1 -Arch ${{ matrix.arch }} -ApplicationDir $unpackedDir -BinariesDir desktop/resources/binaries -ExpectedRecoverySha256 $recoveryHash
           "recovery_sha256=$recoveryHash" >> $env:GITHUB_OUTPUT
 
       - name: Package NSIS installer from signed Windows application

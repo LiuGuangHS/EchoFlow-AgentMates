@@ -88,8 +88,6 @@ export const NON_TEST_COMPAT_ALLOWLIST: Readonly<Record<string, string>> = {
     'PowerShell recovery helper checks legacy profile directories, staging prefixes and CC_HAHA_APP_PORTABLE_DIR.',
   'desktop/scripts/windows-installer-smoke.ps1':
     'Installer smoke isolates legacy CC_HAHA_APP_PORTABLE_DIR so legacy state does not leak into fixtures.',
-  'desktop/src-tauri/src/lib.rs': 'Rust launcher falls back to CC_HAHA_APP_PORTABLE_DIR.',
-  'desktop/src-tauri/src/main.rs': 'Rust portable check falls back to legacy macOS bundle id container.',
   'mobile/modules/agentmates-duty/android/src/main/java/app/agentmates/duty/DutyStore.kt':
     'Android Keystore EncryptedSharedPreferences names cannot change without losing saved host credentials.',
   'mobile/modules/agentmates-duty/android/src/main/java/app/agentmates/duty/DutyService.kt':
@@ -142,7 +140,8 @@ const EXCLUDED_DIRS = new Set([
 
 const EXCLUDED_PREFIXES = [
   'native/agent-desktop/',
-  'desktop/src-tauri/binaries/',
+  'desktop/resources/binaries/',
+  'desktop/src-tauri/binaries/', // Ignored build output from an earlier checkout.
   'site/src/generated/',
   'docs/_internal/',
   'docs/en/_internal/',

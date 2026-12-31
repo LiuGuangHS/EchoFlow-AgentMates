@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFileNoThrow } from '../execFileNoThrow.js'
 import { prepareInstalledHelper, isNestedInHostApp, type CuHelperUnavailableReason } from './cuHelperInstall.js'
 import { getRuntimePaths } from './pythonBridge.js'
-import { currentEnvName, readEnvWithLegacy, LEGACY_COMPUTER_USE_APP_NAMES } from '../../shared/brandCompatibility.js'
+import { currentEnvName, desktopBinariesSubpath, readEnvWithLegacy, LEGACY_COMPUTER_USE_APP_NAMES } from '../../shared/brandCompatibility.js'
 
 /**
  * Native macOS Computer Use helper (`cu-helper`) bridge.
@@ -61,31 +61,19 @@ function resolveUncached(exists: (p: string) => boolean): string | null {
     if (developmentBinary) candidates.push(developmentBinary)
   }
 
-  // bundled: in a packaged Electron app this resolver runs inside the spawned
-  // `agentmates-sidecar` bun binary, which receives `--app-root <appRoot>` and
-  // exports it as CLAUDE_APP_ROOT (see desktop/sidecars/agentmates-sidecar.ts).
-  // On packaged macOS that path is `.../Contents/Resources/app.asar`, while the
-  // unpacked native binaries live under `.../app.asar.unpacked/src-tauri/binaries`
-  // (build-sidecars.ts drops `cu-helper` there and electron-builder asarUnpacks
-  // `src-tauri/binaries/**`). Mirror src/server/staticH5.ts's `.asar` → `.asar.unpacked`
-  // transform exactly to reach it.
-  if (appRoot) {
-    const unpacked = appRoot.includes('.asar')
-      ? appRoot.replace(/\.asar(?=$|[/\\])/, '.asar.unpacked')
-      : appRoot
+  // Electron passes app.asar and the installed CLI passes its sidecar directory.
+  const unpacked = appRoot?.replace(/\.asar(?=$|[/\\])/, '.asar.unpacked')
+  const binaries = unpacked && path.join(unpacked, desktopBinariesSubpath(unpacked))
+  if (binaries) {
     candidates.push(path.join(
-      unpacked, 'src-tauri', 'binaries',
-      'agentmates-computer-use.app', 'Contents', 'MacOS', 'agentmates-computer-use',
+      binaries, 'agentmates-computer-use.app', 'Contents', 'MacOS', 'agentmates-computer-use',
     ))
   }
 
   for (const appName of LEGACY_COMPUTER_USE_APP_NAMES) {
     const exeName = appName.slice(0, -4)
     candidates.push(path.join(projectRoot, 'native', 'cu-helper', '.build', swiftArchDir(process.arch), `${swiftArchDir(process.arch)}-apple-macosx`, 'release', appName, 'Contents', 'MacOS', exeName))
-    if (appRoot) {
-      const unpacked = appRoot.includes('.asar') ? appRoot.replace(/\.asar(?=$|[/\\])/, '.asar.unpacked') : appRoot
-      candidates.push(path.join(unpacked, 'src-tauri', 'binaries', appName, 'Contents', 'MacOS', exeName))
-    }
+    if (binaries) candidates.push(path.join(binaries, appName, 'Contents', 'MacOS', exeName))
   }
   for (const candidate of candidates) {
     if (exists(candidate)) return candidate

@@ -9,7 +9,7 @@ import { assertWindowsExecutableIcon } from './assert-windows-icon'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
 
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const applicationIcon = readFileSync(path.join(desktopRoot, 'src-tauri', 'icons', 'icon.ico'))
+const applicationIcon = readFileSync(path.join(desktopRoot, 'resources', 'icons', 'icon.ico'))
 
 function executableWithIcons(icon?: Uint8Array): Buffer {
   const executable = NtExecutable.createEmpty(false, false)

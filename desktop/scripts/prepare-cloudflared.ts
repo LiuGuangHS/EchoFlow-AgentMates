@@ -4,7 +4,7 @@ import { constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { resolvePreparationTarget } from './sidecar-target'
 import { extractArchive, getArchiveExtractCommands } from './prepare-ripgrep'
 
 export const CLOUDFLARED_VERSION = '2026.10.6'
@@ -62,7 +62,7 @@ type PreparationDependencies = {
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex')
 const paths = ({ desktopRoot = path.resolve(scriptDirectory, '..'), targetTriple }: Preparation) => {
-  const binariesDir = path.join(desktopRoot, 'src-tauri', 'binaries')
+  const binariesDir = path.join(desktopRoot, 'resources', 'binaries')
   const binary = path.join(binariesDir, getBundledCloudflaredName(targetTriple))
   return { binariesDir, binary, manifest: `${binary}.json` }
 }
@@ -227,10 +227,6 @@ export async function prepareCloudflared(
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2)
-  const targetIndex = args.indexOf('--target-triple')
-  const targetTriple = targetIndex >= 0 ? args[targetIndex + 1] :
-    process.env.SIDECAR_TARGET_TRIPLE ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? process.env.CARGO_BUILD_TARGET ?? resolveHostTriple()
-  if (!targetTriple) throw new Error('[prepare-cloudflared] --target-triple needs a value')
+  const targetTriple = resolvePreparationTarget(process.argv.slice(2))
   await prepareCloudflared({ targetTriple, archivePath: process.env.ECHOFLOW_CLOUDFLARED_ARCHIVE })
 }

@@ -50,9 +50,6 @@ vi.mock('../../lib/systemFileOpen', async (orig) => ({
   reportOpenFailure,
 }))
 
-const shellOpen = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-vi.mock('@tauri-apps/plugin-shell', () => ({ open: shellOpen }))
-
 // Mock i18n — return the key (plus interpolation) so we can assert on keys
 vi.mock('../../i18n', () => ({
   useTranslation: () => (k: string, v?: Record<string, string>) => (v?.target ? `${k}:${v.target}` : k),
@@ -114,7 +111,6 @@ afterEach(() => {
   ensureTargets.mockReset().mockResolvedValue(undefined)
   openTargetFn.mockReset()
   openPreviewFn.mockReset().mockResolvedValue(undefined)
-  shellOpen.mockReset().mockResolvedValue(undefined)
 })
 
 describe('AssistantOutputTargetCard', () => {

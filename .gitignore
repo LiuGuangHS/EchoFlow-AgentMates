@@ -47,6 +47,10 @@ desktop/dist/
 desktop/electron-dist/
 desktop/coverage/
 desktop/build-artifacts/
+desktop/resources/binaries/
+desktop/resources/preview-agent.js
+desktop/resources/preview-agent.js.*.tmp
+# Local caches left by earlier checkouts
 desktop/src-tauri/binaries/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/

@@ -3,6 +3,7 @@ import { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 import { isPublicAccessConfiguration } from '../../src/lib/desktopHost/publicAccessConfiguration'
 import { isRemoteHostRequest } from '../../src/lib/desktopHost/remoteHosts'
 import { isImPlatform } from '../../../src/server/services/remoteHostProtocol'
+import { validateNotificationOptions } from '../services/notifications'
 import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from './channels'
 
 type Validator = (payload: unknown) => boolean
@@ -157,12 +158,6 @@ const petWindowDrag: Validator = value => {
     && Number.isFinite(value[key])
     && Math.abs(value[key]) <= 1_000_000)
 }
-
-const commandInvoke: Validator = value =>
-  isRecord(value)
-  && typeof value.command === 'string'
-  && value.command.length > 0
-  && (value.args === undefined || isRecord(value.args))
 
 const terminalWrite: Validator = value =>
   isRecord(value)
@@ -435,7 +430,6 @@ export const ELECTRON_IPC_VALIDATORS = {
     && typeof value.hidden === 'boolean',
   [ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeGetPetAccessToken]: noPayload,
-  [ELECTRON_IPC_CHANNELS.commandInvoke]: commandInvoke,
   [ELECTRON_IPC_CHANNELS.clipboardReadText]: noPayload,
   [ELECTRON_IPC_CHANNELS.clipboardWriteText]: stringPayload,
   [ELECTRON_IPC_CHANNELS.shellOpen]: stringPayload,
@@ -464,7 +458,8 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.updateRelaunch]: updateSelection,
   [ELECTRON_IPC_CHANNELS.notificationPermissionState]: noPayload,
   [ELECTRON_IPC_CHANNELS.notificationRequestPermission]: noPayload,
-  [ELECTRON_IPC_CHANNELS.notificationSend]: optionalRecord,
+  [ELECTRON_IPC_CHANNELS.notificationOpenSettings]: noPayload,
+  [ELECTRON_IPC_CHANNELS.notificationSend]: validateNotificationOptions,
   [ELECTRON_IPC_CHANNELS.notificationSetBadgeCount]: value =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0,
   [ELECTRON_IPC_CHANNELS.notificationActionAck]: optionalRecord,

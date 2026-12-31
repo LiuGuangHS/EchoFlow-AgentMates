@@ -195,11 +195,6 @@ export function check(root: string, outDir = root): string[] {
     'site/package.json': {
       name: identity.packages.site,
     },
-    'desktop/src-tauri/tauri.conf.json': {
-      productName: identity.name,
-      identifier: identity.appId,
-      'app.windows.0.title': identity.name,
-    },
     'mobile/app.json': {
       'expo.name': identity.name,
       'expo.slug': identity.mobileExpoSlug,
@@ -220,13 +215,6 @@ export function check(root: string, outDir = root): string[] {
     } catch (error) {
       errors.push(`${file}: ${error instanceof Error ? error.message : String(error)}`)
     }
-  }
-  try {
-    const cargo = Bun.TOML.parse(readFileSync(path.join(root, 'desktop/src-tauri/Cargo.toml'), 'utf8')) as { package: { name: string }, lib: { name: string } }
-    if (cargo.package.name !== identity.slug) errors.push(`desktop/src-tauri/Cargo.toml: package.name does not match ${PRODUCT_SOURCE}`)
-    if (cargo.lib.name !== `${identity.slug.replaceAll('-', '_')}_lib`) errors.push(`desktop/src-tauri/Cargo.toml: lib.name does not match ${PRODUCT_SOURCE}`)
-  } catch (error) {
-    errors.push(`desktop/src-tauri/Cargo.toml: ${error instanceof Error ? error.message : String(error)}`)
   }
   return errors
 }

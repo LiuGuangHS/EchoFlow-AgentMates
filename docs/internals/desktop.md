@@ -34,7 +34,9 @@ Electron main
 - **CLI 子进程** 执行模型请求、工具调用和 Agent 编排。
 - **Adapter Sidecar** 把 IM 平台消息桥接到同一套 Server/CLI 会话。
 
-`desktop/src-tauri/` 目前只是保留打包资源和历史代码的位置，不是桌面运行时。当前桌面 Host 是 Electron。
+图标源文件位于 `desktop/resources/`。开发启动和打包都会把 `desktop/src/preview-agent/index.ts` 编译为 `resources/preview-agent.js`。Electron 从 `app.asar` 读取图标和预览脚本。
+
+开发时，原生程序从 `desktop/resources/binaries/` 启动。打包时，electron-builder 把这些文件映射到 `app.asar.unpacked/src-tauri/binaries/`。已安装的 CLI 脚本记录此处的绝对路径，macOS helper 也会校验该路径。手动原地升级需要保留这项约定。
 
 ## 当前技术栈
 

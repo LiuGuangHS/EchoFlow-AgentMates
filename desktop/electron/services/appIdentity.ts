@@ -36,7 +36,7 @@ export function resolveWindowsWindowIcon(
   if (platform !== 'win32') return undefined
   return [
     path.join(paths.resourcesPath, 'app-icon.ico'),
-    path.join(paths.desktopRoot, 'src-tauri', 'icons', 'icon.ico'),
+    path.join(paths.desktopRoot, 'resources', 'icons', 'icon.ico'),
   ].find(candidate => existsSync(candidate))
 }
 

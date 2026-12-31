@@ -50,7 +50,7 @@ describe('Windows installer recovery prerequisites', () => {
     expect(stage.run).toContain('Copy-Item -LiteralPath $recoveryExecutable')
     expect(restore.if).toContain("windows_signed == 'true'")
     expect(restore.run).toContain('resources/installer-recovery/$recoveryName')
-    expect(restore.run).toContain('desktop/src-tauri/binaries/$recoveryName')
+    expect(restore.run).toContain('desktop/resources/binaries/$recoveryName')
     expect(restore.run).toMatch(/Get-FileHash -LiteralPath \$signedRecovery -Algorithm SHA256[\s\S]*foreach \(\$destination in @\(\$recoverySource, \$recoveryExecutable\)\)[\s\S]*Copy-Item -LiteralPath \$signedRecovery[\s\S]*Get-FileHash -LiteralPath \$destination -Algorithm SHA256[\s\S]*Assert-SignPathSignature \$destination/)
     expect(steps.indexOf(restore)).toBeLessThan(steps.indexOf(step('Package NSIS installer from signed Windows application')))
     expect(step('Restore and verify signed Windows installer').run).toContain('Get-FileHash -LiteralPath $signedInstaller -Algorithm SHA256')

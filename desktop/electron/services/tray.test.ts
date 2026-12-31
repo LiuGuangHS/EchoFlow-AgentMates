@@ -42,7 +42,7 @@ function asset(root: string, relativePath: string) {
 
 async function installFixture(options: Partial<Parameters<typeof installTray>[0]> = {}) {
   const root = fixtureRoot()
-  const iconPath = asset(root, 'src-tauri/icons/icon.png')
+  const iconPath = asset(root, 'resources/icons/icon.png')
   const mocks = createElectronTrayMocks()
   const show = vi.fn()
   const quit = vi.fn()
@@ -75,22 +75,22 @@ afterEach(() => {
 describe('Electron tray service', () => {
   it('prefers the dedicated small tray icon over the full application icon', () => {
     const root = fixtureRoot()
-    asset(root, 'src-tauri/icons/icon.png')
-    const trayPath = asset(root, 'src-tauri/icons/tray/tray.png')
+    asset(root, 'resources/icons/icon.png')
+    const trayPath = asset(root, 'resources/icons/tray/tray.png')
     expect(resolveTrayIconPath(root)).toBe(trayPath)
   })
 
   it('ships a pixel-sized tray icon and a high-DPI companion in the packaged icon directory', () => {
     const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
     for (const [filename, size] of [['tray.png', 16], ['tray@2x.png', 32]] as const) {
-      const png = readFileSync(path.join(desktopRoot, 'src-tauri/icons/tray', filename))
+      const png = readFileSync(path.join(desktopRoot, 'resources/icons/tray', filename))
       expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
       expect(png.readUInt32BE(16)).toBe(size)
       expect(png.readUInt32BE(20)).toBe(size)
     }
   })
 
-  it.each(['src-tauri/icons/icon.png', 'public/app-icon.png', 'dist/app-icon.png'])(
+  it.each(['resources/icons/icon.png', 'public/app-icon.png', 'dist/app-icon.png'])(
     'preserves the existing %s fallback', relativePath => {
       const root = fixtureRoot()
       const iconPath = asset(root, relativePath)

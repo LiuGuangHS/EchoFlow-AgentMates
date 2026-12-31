@@ -24,11 +24,8 @@ const mocks = vi.hoisted(() => ({
   wsOnMessage: vi.fn(),
   wsSend: vi.fn(),
   wsDisconnect: vi.fn(),
-  dialogOpen: vi.fn(),
-  webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
-  webviewUnlisten: vi.fn(),
   isMobile: false,
-  isTauriRuntime: false,
+  isDesktopRuntime: false,
   voiceSupported: vi.fn(() => false),
   voiceStartRecording: vi.fn(),
   voiceTranscribe: vi.fn(),
@@ -132,21 +129,7 @@ vi.mock('../hooks/useMobileViewport', () => ({
 }))
 
 vi.mock('../lib/desktopRuntime', () => ({
-  isTauriRuntime: () => mocks.isTauriRuntime,
-  isDesktopRuntime: () => mocks.isTauriRuntime,
-}))
-
-vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: mocks.dialogOpen,
-}))
-
-vi.mock('@tauri-apps/api/webview', () => ({
-  getCurrentWebview: () => ({
-    onDragDropEvent: vi.fn(async (handler: (event: { payload: unknown }) => void) => {
-      mocks.webviewDragHandlers.push(handler)
-      return mocks.webviewUnlisten
-    }),
-  }),
+  isDesktopRuntime: () => mocks.isDesktopRuntime,
 }))
 
 vi.mock('@/components/composite/DirectoryPicker', () => ({

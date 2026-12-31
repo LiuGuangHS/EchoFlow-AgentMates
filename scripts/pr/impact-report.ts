@@ -55,7 +55,12 @@ function coverageWarnings(files: string[]) {
 function riskNotes(files: string[]) {
   const notes: string[] = []
 
-  if (files.some((file) => file.startsWith('desktop/src-tauri/') || file.startsWith('desktop/electron/'))) {
+  if (files.some((file) => (
+    file.startsWith('desktop/src-tauri/') ||
+    file.startsWith('desktop/resources/') ||
+    file.startsWith('desktop/src/preview-agent/') ||
+    file.startsWith('desktop/electron/')
+  ))) {
     notes.push('Desktop native host code changed: check sidecar build, Electron IPC, packaging config, and runtime smoke output closely.')
   }
   if (files.some((file) => file.startsWith('desktop/src/stores/') || file.startsWith('desktop/src/api/'))) {

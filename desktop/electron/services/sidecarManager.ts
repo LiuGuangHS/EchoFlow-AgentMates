@@ -33,7 +33,7 @@ import { RemoteImHost } from './remoteHostIm'
 import { formatSidecarStartupTimeout } from '../../src/lib/sidecarStartupError'
 import { redactDiagnosticText } from '../../../src/server/services/diagnosticRedaction'
 import { getEchoFlowInternalDir, resolveStorageBinding, ECHOFLOW_INTERNAL_DIR } from '../../../src/utils/echoFlowConfigRoot'
-import { currentEnvName, readEnvWithLegacy, LEGACY_SIDECAR_PREFIX } from '../../../src/shared/brandCompatibility'
+import { currentEnvName, desktopBinariesSubpath, readEnvWithLegacy, LEGACY_SIDECAR_PREFIX } from '../../../src/shared/brandCompatibility'
 
 export const SERVER_BIND_HOST = '0.0.0.0'
 export const SERVER_CONTROL_HOST = '127.0.0.1'
@@ -44,8 +44,7 @@ export const HOST_DIAGNOSTICS_BYTE_LIMIT = 256 * 1024
 export const ELECTRON_DIAGNOSTICS_FILE_ENV = currentEnvName('ELECTRON_DIAGNOSTICS_FILE')
 export const RIPGREP_PATH_ENV = currentEnvName('RIPGREP_PATH')
 const HOST_DIAGNOSTICS_LINE_BYTE_LIMIT = 4096
-// Shared with the Tauri shell (src-tauri/src/lib.rs) so both desktop builds
-// reuse the same sticky port across restarts (issue #767).
+// Reuse the stored port across desktop upgrades and restarts (issue #767).
 export const SERVER_STATE_FILE = 'desktop-server-state.json'
 // Mirrors the server-side fixedPort range (h5AccessService MIN/MAX_FIXED_PORT).
 const MIN_FIXED_PORT = 1024
@@ -107,14 +106,14 @@ export function resolveHostTriple(platform = process.platform, arch = process.ar
   if (platform === 'darwin' && arch === 'arm64') return 'aarch64-apple-darwin'
   if (platform === 'darwin' && arch === 'x64') return 'x86_64-apple-darwin'
   if (platform === 'win32' && arch === 'arm64') return 'aarch64-pc-windows-msvc'
-  if (platform === 'win32') return 'x86_64-pc-windows-msvc'
+  if (platform === 'win32' && arch === 'x64') return 'x86_64-pc-windows-msvc'
   if (platform === 'linux' && arch === 'arm64') return 'aarch64-unknown-linux-gnu'
-  if (platform === 'linux') return 'x86_64-unknown-linux-gnu'
+  if (platform === 'linux' && arch === 'x64') return 'x86_64-unknown-linux-gnu'
   throw new Error(`Unsupported Electron sidecar platform: ${platform}/${arch}`)
 }
 
 export function resolveSidecarExecutable(desktopRoot: string, triple = resolveHostTriple()): string {
-  const binaries = path.join(desktopRoot, 'src-tauri', 'binaries')
+  const binaries = path.join(desktopRoot, desktopBinariesSubpath(desktopRoot))
   const extension = triple.includes('windows') || process.platform === 'win32' ? '.exe' : ''
   const current = path.join(binaries, `agentmates-sidecar-${triple}${extension}`)
   if (existsSync(current)) return current
@@ -130,7 +129,7 @@ export function resolveBundledRipgrepExecutable(
   triple = resolveHostTriple(),
 ): string {
   const extension = triple.includes('windows') ? '.exe' : ''
-  return path.join(desktopRoot, 'src-tauri', 'binaries', `rg${extension}`)
+  return path.join(desktopRoot, desktopBinariesSubpath(desktopRoot), `rg${extension}`)
 }
 
 function withBundledRipgrepPath(
@@ -270,12 +269,25 @@ export function listOrphanSidecarPids(
     .filter(pid => Number.isSafeInteger(pid) && pid > 0 && !exclude.has(pid))
   if (deps.listPids) return filter(deps.listPids(desktopRoot))
   if ((deps.platform ?? process.platform) !== 'win32') return []
-  const binaries = path.win32.join(desktopRoot, 'src-tauri', 'binaries')
+  const subpath = desktopBinariesSubpath(desktopRoot)
+  const binaries = path.win32.join(desktopRoot, subpath)
   const triple = resolveHostTriple('win32', deps.arch ?? process.arch)
-  const executable = `${path.win32.join(binaries, `agentmates-sidecar-${triple}`)}.exe`
-  const legacyExecutable = `${path.win32.join(binaries, `${LEGACY_SIDECAR_PREFIX}-${triple}`)}.exe`
+  const executable = `agentmates-sidecar-${triple}.exe`
+  const legacyExecutable = `${LEGACY_SIDECAR_PREFIX}-${triple}.exe`
+  const targets: Record<string, string> = {
+    [ORPHAN_SIDECAR_EXE_ENV]: path.win32.join(binaries, executable),
+    [ORPHAN_SIDECAR_LEGACY_EXE_ENV]: path.win32.join(binaries, legacyExecutable),
+  }
+  if (subpath === 'resources/binaries') {
+    // A previous development host may have exited before this checkout moved
+    // its binaries. Match those processes without using that cache for launches.
+    const oldBinaries = path.win32.join(desktopRoot, 'src-tauri', 'binaries')
+    targets.ECHOFLOW_ORPHAN_OLD_DEV_EXE = path.win32.join(oldBinaries, executable)
+    targets.ECHOFLOW_ORPHAN_OLD_DEV_LEGACY_EXE = path.win32.join(oldBinaries, legacyExecutable)
+  }
+  const targetVariables = Object.keys(targets).map(name => `$env:${name}`)
   const script = [
-    `$targets = @($env:${ORPHAN_SIDECAR_EXE_ENV}, $env:${ORPHAN_SIDECAR_LEGACY_EXE_ENV})`,
+    `$targets = @(${targetVariables.join(', ')})`,
     `$self = ${process.pid}`,
     '$procs = Get-CimInstance Win32_Process -ErrorAction Stop',
     '$alive = @{}; foreach ($p in $procs) { $alive[[int]$p.ProcessId] = $true }',
@@ -290,7 +302,7 @@ export function listOrphanSidecarPids(
         windowsHide: true,
         timeout: ORPHAN_SIDECAR_QUERY_TIMEOUT_MS,
         stdio: ['ignore', 'pipe', 'ignore'],
-        env: { ...(deps.env ?? process.env), [ORPHAN_SIDECAR_EXE_ENV]: executable, [ORPHAN_SIDECAR_LEGACY_EXE_ENV]: legacyExecutable },
+        env: { ...(deps.env ?? process.env), ...targets },
       },
     )
     if (result.error || result.status !== 0 || typeof result.stdout !== 'string') return []

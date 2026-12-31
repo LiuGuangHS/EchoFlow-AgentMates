@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
+import { desktopBinariesSubpath } from '../../../src/shared/brandCompatibility'
 import { getEchoFlowInternalDir, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import path from 'node:path'
 import { resolveHostTriple } from './sidecarManager'
@@ -80,7 +81,7 @@ export function resolveBundledCloudflared(
 ): string {
   const root = desktopRoot.replace(/\.asar$/, '.asar.unpacked')
   const suffix = platform === 'win32' ? '.exe' : ''
-  return path.join(root, 'src-tauri', 'binaries', `cloudflared-${resolveHostTriple(platform, arch)}${suffix}`)
+  return path.join(root, desktopBinariesSubpath(root), `cloudflared-${resolveHostTriple(platform, arch)}${suffix}`)
 }
 
 /** A desktop-owned connector never adopts another cloudflared installation's settings or token. */

@@ -5,6 +5,11 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
+import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { getBundledCloudflaredName } from './prepare-cloudflared'
+import { getBundledRipgrepName } from './prepare-ripgrep'
+import { nativeAgentDesktopTarget } from './native-agent-desktop'
 import { packageElectronDirectory } from './package-electron-directory'
 import { createCuHelperBuildEnv } from './cu-helper-build-target'
 import { codesignTimestampArgument, resolveStableSigningIdentity } from './sign-identity'
@@ -65,8 +70,9 @@ describe('offline current-platform Electron directory packaging', () => {
     packageElectronDirectory(f.options)
     expect(f.run.mock.calls.map(([command, args]) => [command, args])).toEqual([
       [f.executable, ['-p', 'JSON.stringify({version:process.versions.electron,platform:process.platform,arch:process.arch})']],
-      ['bun', ['run', 'clean:electron-output']],
+      ['bun', ['run', 'clean:electron-output', '--check-only']],
       ['bun', ['run', 'electron:build']],
+      ['bun', ['run', 'clean:electron-output']],
       ['node', [
         './node_modules/electron-builder/out/cli/cli.js', '--dir', '--publish', 'never', `--${builderPlatform}`, `--${arch}`,
         '--config.beforePack=./scripts/directory-harness.mjs',
@@ -80,6 +86,27 @@ describe('offline current-platform Electron directory packaging', () => {
       env: { ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' },
     })
     for (const call of f.run.mock.calls.slice(1)) expect(call[2]).toMatchObject({ cwd: f.desktopRoot, stdio: 'inherit' })
+  })
+
+  it('builds a missing preview agent and preserves the last valid file on failure', () => {
+    const { desktopRoot, write } = fixture()
+    const resources = path.join(desktopRoot, 'resources')
+    const script = path.join(import.meta.dirname, 'build-preview-agent.ts')
+    const env = createSandboxedTestEnvironment(path.join(desktopRoot, '..', 'home'))
+    const build = () => spawnSync('bun', ['--no-env-file', script], { cwd: desktopRoot, env, encoding: 'utf8' })
+
+    mkdirSync(resources)
+    write('src/preview-agent/index.ts', 'window.previewMarker = "ready"')
+    const first = build()
+    expect(first.status, first.stderr).toBe(0)
+    const output = path.join(resources, 'preview-agent.js')
+    const original = readFileSync(output, 'utf8')
+    expect(original).toContain('ready')
+
+    write('src/preview-agent/index.ts', 'window.previewMarker = ')
+    expect(build().status).toBe(1)
+    expect(readFileSync(output, 'utf8')).toBe(original)
+    expect(readdirSync(resources)).toEqual(['preview-agent.js'])
   })
 
   it.each(targets)('copies the native worker beside the sidecar for %s/%s', async (platform, arch) => {
@@ -126,8 +153,21 @@ describe('offline current-platform Electron directory packaging', () => {
     const args = f.run.mock.calls.at(-1)![1].slice(1)
     const options = normalizeOptions(configureBuildCommand(createYargs()).parse(args))
     const [[os, archs]] = options.targets
-    const config = options.config
+    const { doMergeConfigs } = require('app-builder-lib/out/util/config/config')
+    const config = doMergeConfigs([structuredClone(require('../package.json').build), options.config])
     const [builderArch] = archs.keys()
+    const targetTriple = resolveHostTriple(platform, arch)
+    const connector = getBundledCloudflaredName(targetTriple)
+    const helpers = nativeAgentDesktopTarget(targetTriple)?.binaries ??
+      ['agentmates-computer-use.app/Contents/MacOS/agentmates-computer-use']
+    const sidecar = `agentmates-sidecar-${targetTriple}${platform === 'win32' ? '.exe' : ''}`
+    for (const file of [connector, getBundledRipgrepName(targetTriple), sidecar, ...helpers]) {
+      f.write(`resources/binaries/${file}`, 'fixture')
+    }
+    if (platform === 'win32') f.write(`resources/binaries/installer-storage-recovery-${targetTriple}.exe`, 'fixture')
+    for (const name of ['ripgrep-manifest.json', `${connector}.json`, 'agent-desktop-manifest.json']) {
+      f.write(`resources/binaries/${name}`, JSON.stringify({ targetTriple }))
+    }
     const context = {
       packager: { projectDir: f.desktopRoot, config },
       arch: builderArch,
@@ -136,6 +176,9 @@ describe('offline current-platform Electron directory packaging', () => {
     const hook = path.resolve(import.meta.dirname, '..', config.beforePack)
     const beforePack = await resolveFunction('module', hook, 'beforePack')
     await beforePack(context)
+    const nativeFiles = config.files.find((item: { from?: string }) => item.from === 'resources/binaries')
+    expect(nativeFiles.filter).toContain(connector)
+    expect(nativeFiles.filter).not.toContain('**/*')
     const resources = path.join(f.desktopRoot, 'resources')
     await copyFiles(getFileMatchers(config, 'extraResources', resources, {
       defaultSrc: f.desktopRoot, globalOutDir: resources, customBuildOptions: {}, macroExpander: (p: string) => p,
@@ -194,8 +237,8 @@ describe('offline current-platform Electron directory packaging', () => {
     f.write('.env', 'CSC_LINK=ordinary-dotenv-fixture\n')
     vi.spyOn(process, 'cwd').mockReturnValue(caller.desktopRoot)
     packageElectronDirectory(f.options)
-    expect(f.run).toHaveBeenCalledTimes(4)
-    expect(f.run.mock.calls[3][2].cwd).toBe(f.desktopRoot)
+    expect(f.run).toHaveBeenCalledTimes(5)
+    expect(f.run.mock.calls[4][2].cwd).toBe(f.desktopRoot)
   })
 
   it.each([
@@ -244,7 +287,14 @@ describe('offline current-platform Electron directory packaging', () => {
     })
   })
 
-  it.each(['SIDECAR_TARGET_TRIPLE', 'TAURI_ENV_TARGET_TRIPLE', 'CARGO_BUILD_TARGET'])('rejects an effective cross-target %s before probing or cleaning', key => {
+  it.each(['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu'])('rejects a retired target override %s before probing or cleaning', target => {
+    const f = fixture()
+    vi.stubEnv('TAURI_ENV_TARGET_TRIPLE', target)
+    expect(() => packageElectronDirectory(f.options)).toThrow('SIDECAR_TARGET_TRIPLE')
+    expect(f.run).not.toHaveBeenCalled()
+  })
+
+  it.each(['SIDECAR_TARGET_TRIPLE', 'CARGO_BUILD_TARGET'])('rejects an effective cross-target %s before probing or cleaning', key => {
     const f = fixture()
     vi.stubEnv(key, 'aarch64-apple-darwin')
     expect(() => packageElectronDirectory(f.options)).toThrow('does not match host x86_64-unknown-linux-gnu')
@@ -259,24 +309,26 @@ describe('offline current-platform Electron directory packaging', () => {
     const f = fixture(platform, arch)
     vi.stubEnv('SIDECAR_TARGET_TRIPLE', triple)
     packageElectronDirectory(f.options)
-    expect(f.run).toHaveBeenCalledTimes(4)
+    expect(f.run).toHaveBeenCalledTimes(5)
   })
 
   it.each([
     ['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu', false],
     ['x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', 'aarch64-apple-darwin', true],
-    ['', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', true],
-    ['', 'aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', false],
+    ['', 'x86_64-unknown-linux-gnu', 'aarch64-apple-darwin', false],
+    ['', 'aarch64-apple-darwin', 'x86_64-unknown-linux-gnu', true],
     ['', '', 'aarch64-apple-darwin', false],
     ['', '', 'x86_64-unknown-linux-gnu', true],
-  ])('uses build-sidecars target precedence (%s, %s, %s)', (sidecar, tauri, cargo, allowed) => {
+    ['  ', '  ', '  ', true],
+    [' x86_64-unknown-linux-gnu ', '', 'aarch64-apple-darwin', true],
+  ])('uses build-sidecars target precedence (%s, %s, %s)', (sidecar, retired, cargo, allowed) => {
     const f = fixture()
     vi.stubEnv('SIDECAR_TARGET_TRIPLE', sidecar)
-    vi.stubEnv('TAURI_ENV_TARGET_TRIPLE', tauri)
+    vi.stubEnv('TAURI_ENV_TARGET_TRIPLE', retired)
     vi.stubEnv('CARGO_BUILD_TARGET', cargo)
     if (allowed) {
       packageElectronDirectory(f.options)
-      expect(f.run).toHaveBeenCalledTimes(4)
+      expect(f.run).toHaveBeenCalledTimes(5)
     } else {
       expect(() => packageElectronDirectory(f.options)).toThrow('does not match host')
       expect(f.run).not.toHaveBeenCalled()
@@ -361,7 +413,7 @@ describe('offline current-platform Electron directory packaging', () => {
     const f = fixture()
     f.write('node_modules/electron/dist/version', `v${version}\n`)
     packageElectronDirectory(f.options)
-    expect(f.run).toHaveBeenCalledTimes(4)
+    expect(f.run).toHaveBeenCalledTimes(5)
   })
 
   it.each([
@@ -430,15 +482,20 @@ describe('offline current-platform Electron directory packaging', () => {
     expect(run).not.toHaveBeenCalled()
   })
 
-  it.each(['clean:electron-output', 'electron:build'])('stops after %s failure instead of packaging stale output', script => {
+  it.each([
+    ['--check-only', 2], ['electron:build', 3], ['clean:electron-output', 4],
+  ] as const)('stops after %s failure instead of packaging stale output', (script, count) => {
     const f = fixture()
     f.run.mockImplementation((command, args) => {
-      if (args.includes(script)) throw new Error(`${script} failed`)
+      if (args.at(-1) === script) throw new Error(`${script} failed`)
       return command === f.executable ? JSON.stringify({ version, platform: 'linux', arch: 'x64' }) : Buffer.alloc(0)
     })
     expect(() => packageElectronDirectory(f.options)).toThrow(`${script} failed`)
     expect(f.run.mock.calls.some(([command]) => command === 'node')).toBe(false)
-    if (script === 'clean:electron-output') expect(f.run.mock.calls).toHaveLength(2)
+    expect(f.run.mock.calls).toHaveLength(count)
+    if (script === 'electron:build') {
+      expect(f.run.mock.calls.some(([, args]) => args.at(-1) === 'clean:electron-output')).toBe(false)
+    }
   })
 
   it('propagates builder failure without retrying a download', () => {
@@ -448,13 +505,32 @@ describe('offline current-platform Electron directory packaging', () => {
       return command === f.executable ? JSON.stringify({ version, platform: 'linux', arch: 'x64' }) : Buffer.alloc(0)
     })
     expect(() => packageElectronDirectory(f.options)).toThrow('builder failed')
-    expect(f.run).toHaveBeenCalledTimes(4)
+    expect(f.run).toHaveBeenCalledTimes(5)
+  })
+
+  it('rejects a mismatched target before the normal package command can prepare or clean', () => {
+    const { scripts } = JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8'))
+    const steps = scripts['electron:package'].split(' && ')
+    expect(steps[0]).toBe('bun ./scripts/sidecar-target.ts')
+    expect(steps).toContain('bun run prepare:ripgrep')
+    expect(steps.indexOf('bun run electron:build')).toBeLessThan(steps.indexOf('bun run clean:electron-output'))
+    const f = fixture()
+    const env = createSandboxedTestEnvironment(path.join(f.desktopRoot, '..', 'home'), {
+      CARGO_BUILD_TARGET: process.platform === 'linux' ? 'aarch64-apple-darwin' : 'x86_64-unknown-linux-gnu',
+    })
+    const result = spawnSync('bun', ['--no-env-file', './scripts/sidecar-target.ts'], {
+      cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', env,
+    })
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('does not match host')
   })
 
   it('exposes the offline entrypoint and includes its regression in the native lane, without changing release signing', () => {
     const manifest = JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8'))
     expect(manifest.scripts['electron:package:dir']).toBe('bun run ./scripts/package-electron-directory.ts')
-    expect(manifest.scripts['test:package:dir']).toBe('vitest run scripts/package-electron-directory.test.ts')
+    expect(manifest.scripts['test:package:dir'].split(' ')).toEqual([
+      'vitest', 'run', 'scripts/package-electron-directory.test.ts', 'scripts/package-binaries.test.ts', 'scripts/prepare-ripgrep.test.ts',
+    ])
     expect(manifest.scripts['check:electron']).toContain('bun run test:package:dir &&')
     expect(manifest.scripts['electron:package']).toContain('prepare:cloudflared')
     expect(manifest.scripts['electron:package']).not.toContain('package-electron-directory')

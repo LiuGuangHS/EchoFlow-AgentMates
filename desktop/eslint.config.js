@@ -17,7 +17,7 @@ import reactHooks from 'eslint-plugin-react-hooks'
  * reads. Turn it on only alongside the work to get it to zero.
  */
 export default [
-  { ignores: ['dist/**', 'electron-dist/**', 'build-artifacts/**', 'sidecars/**', 'src-tauri/**'] },
+  { ignores: ['dist/**', 'electron-dist/**', 'build-artifacts/**', 'sidecars/**', 'resources/binaries/**', 'resources/preview-agent.js', 'src-tauri/**'] },
   {
     // The 13 `eslint-disable` comments in the tree name rules this config does not
     // enable, so ESLint 9 would flag every one of them as unused. They are not wrong,

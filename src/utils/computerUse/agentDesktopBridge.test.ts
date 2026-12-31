@@ -123,6 +123,22 @@ describe('native desktop binary resolution', () => {
     expect(resolveAgentDesktopBinary({ platform: 'linux', appRoot: '/app/app.asar', exists: () => false })).toBeNull()
   })
 
+  test.each([
+    ['win32', '/app/resources/app.asar.unpacked/src-tauri/binaries', 'agent-desktop.exe'],
+    ['linux', '/source/desktop/resources/binaries', 'agent-desktop'],
+  ] as const)('finds the adjacent native helper when the %s CLI passes its own directory', (platform, appRoot, name) => {
+    const expected = path.join(appRoot, name)
+    expect(resolveAgentDesktopBinary({ platform, appRoot, exists: file => file === expected })).toBe(expected)
+  })
+
+  test('loads current development assets and ignores a stale build from the retired workspace', () => {
+    const expected = path.join('/source', 'desktop', 'resources', 'binaries', 'agent-desktop')
+    const stale = path.join('/source', 'desktop', 'src-tauri', 'binaries', 'agent-desktop')
+    const options = { platform: 'linux' as const, projectRoot: '/source', appRoot: '' }
+    expect(resolveAgentDesktopBinary({ ...options, exists: file => file === stale })).toBeNull()
+    expect(resolveAgentDesktopBinary({ ...options, exists: file => file === expected })).toBe(expected)
+  })
+
   test('finds explicit-target and host development builds with native names', () => {
     const expected = path.join('/source', 'native', 'agent-desktop', 'target', 'aarch64-unknown-linux-gnu', 'release', 'agent-desktop')
     expect(resolveAgentDesktopBinary({ platform: 'linux', arch: 'arm64', projectRoot: '/source', appRoot: '', exists: value => value === expected })).toBe(expected)

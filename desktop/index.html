@@ -118,7 +118,7 @@
       */
       (function () {
         try {
-          if ('%MODE%' === 'phone-workspace' || window.desktopHost || window.__TAURI_INTERNALS__) return
+          if ('%MODE%' === 'phone-workspace' || window.desktopHost) return
           if (window.location.pathname !== '/' || window.location.search || window.location.hash) return
           var narrow = window.matchMedia('(max-width: 767px)').matches
           var coarse = window.matchMedia('(pointer: coarse)').matches

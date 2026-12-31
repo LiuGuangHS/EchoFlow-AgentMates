@@ -1,9 +1,23 @@
 import { expect, test } from 'bun:test'
 import {
+  desktopBinariesSubpath,
   getLegacyDesktopStorageKeys,
   INTERMEDIATE_DESKTOP_STORAGE_KEYS,
   LEGACY_STORAGE_KEY_MAP,
 } from './brandCompatibility'
+
+test.each([
+  ['/opt/App/resources/app.asar.unpacked', 'src-tauri/binaries'],
+  ['C:\\中文 安装\\resources\\app.asar.unpacked\\', 'src-tauri/binaries'],
+  ['/opt/App/resources/app.asar.unpacked/src-tauri/binaries', '.'],
+  ['C:\\中文 安装\\resources\\app.asar.unpacked\\src-tauri\\binaries\\', '.'],
+  ['/source/desktop/resources/binaries', '.'],
+  ['/source/app.asar.unpacked/desktop', 'resources/binaries'],
+  ['/source/desktop/src-tauri/binaries', 'resources/binaries'],
+  ['/source/desktop', 'resources/binaries'],
+])('selects the native program directory for %s', (root, expected) => {
+  expect(desktopBinariesSubpath(root)).toBe(expected)
+})
 
 test.each([
   ['agentmates-open-tabs', 'openTabs'],

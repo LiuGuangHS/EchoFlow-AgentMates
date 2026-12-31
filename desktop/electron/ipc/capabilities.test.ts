@@ -9,6 +9,32 @@ import {
 } from './capabilities'
 
 describe('Electron IPC capabilities', () => {
+  it('keeps notification permission and settings destinations out of renderer payloads', () => {
+    for (const channel of [
+      ELECTRON_IPC_CHANNELS.notificationPermissionState,
+      ELECTRON_IPC_CHANNELS.notificationRequestPermission,
+      ELECTRON_IPC_CHANNELS.notificationOpenSettings,
+    ]) {
+      expect(isElectronIpcChannel(channel)).toBe(true)
+      expect(validateElectronIpcPayload(channel, undefined)).toBe(true)
+      for (const payload of [null, {}, 'win32', { platform: 'darwin' }, { url: 'https://example.test' }, { command: 'open' }]) {
+        expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+      }
+      expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+    }
+  })
+
+  it('requires a valid notification before forwarding a send', () => {
+    const channel = ELECTRON_IPC_CHANNELS.notificationSend
+    expect(validateElectronIpcPayload(channel, {
+      title: 'Done', id: 1, body: 'Result', target: { type: 'scheduled' },
+    })).toBe(true)
+    for (const payload of [undefined, null, {}, { title: ' ' }, { title: 'Done', extra: [] }, { title: 'Done', body: 0 }]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+    expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+  })
+
   it('limits config import to the receipt opt-in, positive receipt ids and legacy calls', () => {
     const { configImportTake: take, configImportAck: ack } = ELECTRON_IPC_CHANNELS
     for (const channel of [take, ack]) {
@@ -408,7 +434,7 @@ describe('Electron IPC capabilities', () => {
     )).toBe(true)
 
     for (const forbidden of [
-      ELECTRON_IPC_CHANNELS.commandInvoke,
+      ELECTRON_IPC_CHANNELS.notificationOpenSettings,
       ELECTRON_IPC_CHANNELS.runtimeGetLocalAccessToken,
       ELECTRON_IPC_CHANNELS.shellOpen,
       ELECTRON_IPC_CHANNELS.shellOpenPath,

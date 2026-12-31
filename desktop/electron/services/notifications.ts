@@ -40,6 +40,17 @@ export function requestNotificationPermission(
   return notificationPermissionState(NotificationClass)
 }
 
+export function notificationSettingsUrl(platform: NodeJS.Platform): string | null {
+  switch (platform) {
+    case 'darwin':
+      return 'x-apple.systempreferences:com.apple.preference.notifications'
+    case 'win32':
+      return 'ms-settings:notifications'
+    default:
+      return null
+  }
+}
+
 export function sendDesktopNotification({
   NotificationClass,
   options,

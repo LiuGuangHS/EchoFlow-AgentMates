@@ -85,7 +85,7 @@ describe('product identity generator', () => {
     const root = makeOutDir()
     mkdirSync(path.join(root, 'brand'), { recursive: true })
     writeFileSync(path.join(root, 'brand', 'product.json'), JSON.stringify(identity))
-    for (const file of ['package.json', 'desktop/package.json', 'mobile/package.json', 'mobile/app.json', 'adapters/package.json', 'site/package.json', 'desktop/src-tauri/tauri.conf.json', 'desktop/src-tauri/Cargo.toml']) {
+    for (const file of ['package.json', 'desktop/package.json', 'mobile/package.json', 'mobile/app.json', 'adapters/package.json', 'site/package.json']) {
       mkdirSync(path.dirname(path.join(root, file)), { recursive: true })
       writeFileSync(path.join(root, file), readFileSync(path.join(ROOT, file)))
     }
@@ -95,7 +95,6 @@ describe('product identity generator', () => {
     for (const [file, fields] of [
       ['desktop/package.json', ['name', 'productName', 'build.productName', 'build.appId', 'build.protocols.schemes', 'build.artifactName']],
       ['mobile/app.json', ['expo.name', 'expo.slug', 'expo.scheme', 'expo.ios.bundleIdentifier', 'expo.android.package']],
-      ['desktop/src-tauri/tauri.conf.json', ['productName', 'identifier', 'app.windows.0.title']],
     ] as const) {
       const original = readFileSync(path.join(root, file), 'utf8')
       for (const field of fields) {

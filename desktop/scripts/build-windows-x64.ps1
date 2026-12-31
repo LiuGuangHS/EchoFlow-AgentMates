@@ -102,16 +102,14 @@ if ($env:SKIP_INSTALL -ne '1') {
   }
 }
 
-Write-Step 'Cleaning stale Electron outputs...'
-Remove-Item -LiteralPath (Join-Path $desktopDir 'dist') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $desktopDir 'electron-dist') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $electronOutputDir -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path (Join-Path $desktopDir 'src-tauri\binaries\agentmates-sidecar-*') -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath (Join-Path $desktopDir 'tsconfig.tsbuildinfo') -Force -ErrorAction SilentlyContinue
-
-Write-Step "Building sidecars for $targetTriple..."
 Push-Location $desktopDir
 try {
+  & bun run ./scripts/assert-electron-output-idle.ts $electronOutputDir $canonicalOutputDir
+  if ($LASTEXITCODE -ne 0) {
+    throw "[build-windows-x64] Electron output check failed (exit $LASTEXITCODE)"
+  }
+
+  Write-Step "Preparing tools for $targetTriple..."
   $env:SIDECAR_TARGET_TRIPLE = $targetTriple
   & bun run prepare:ripgrep
   if ($LASTEXITCODE -ne 0) {
@@ -121,6 +119,15 @@ try {
   if ($LASTEXITCODE -ne 0) {
     throw "[build-windows-x64] prepare:cloudflared failed (exit $LASTEXITCODE)"
   }
+
+  Write-Step 'Cleaning stale Electron outputs...'
+  Remove-Item -LiteralPath (Join-Path $desktopDir 'dist') -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $desktopDir 'electron-dist') -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $electronOutputDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -Path (Join-Path $desktopDir 'resources\binaries\agentmates-sidecar-*') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $desktopDir 'tsconfig.tsbuildinfo') -Force -ErrorAction SilentlyContinue
+
+  Write-Step "Building sidecars for $targetTriple..."
   & bun run build:sidecars
   if ($LASTEXITCODE -ne 0) {
     throw "[build-windows-x64] build:sidecars failed (exit $LASTEXITCODE)"
@@ -189,7 +196,7 @@ if ($env:SKIP_PACKAGE_SMOKE -eq '1') {
   Write-Step 'Running package-smoke against canonical Windows artifacts...'
   Push-Location $repoRoot
   try {
-    & (Join-Path $scriptDir 'windows-installer-artifacts.ps1') -ApplicationDir (Join-Path $canonicalOutputDir 'win-unpacked') -Arch x64 -BinariesDir (Join-Path $desktopDir 'src-tauri\binaries')
+    & (Join-Path $scriptDir 'windows-installer-artifacts.ps1') -ApplicationDir (Join-Path $canonicalOutputDir 'win-unpacked') -Arch x64 -BinariesDir (Join-Path $desktopDir 'resources\binaries')
     $version = (Get-Content -LiteralPath (Join-Path $desktopDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
     $installer = Join-Path $canonicalOutputDir "EchoFlow-AgentMates-$version-win-x64.exe"
     & bun run scripts/refresh-windows-update-metadata.ts --verify-only --installer $installer --metadata (Join-Path $canonicalOutputDir 'latest.yml') --app-update (Join-Path $winUnpackedDir 'resources\app-update.yml')

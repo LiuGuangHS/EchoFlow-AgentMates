@@ -33,8 +33,6 @@ vi.mock('../../stores/openTargetStore', () => {
   }
 })
 
-vi.mock('@tauri-apps/plugin-shell', () => ({ open: shellOpen }))
-
 vi.mock('../../i18n', () => ({
   useTranslation: () => (k: string, v?: Record<string, string>) =>
     v?.target ? `${k}:${v.target}` : k,
@@ -67,6 +65,7 @@ describe('WorkspaceFileOpenWith', () => {
       },
       shell: {
         ...browserHost.shell,
+        open: shellOpen,
         openPath: hostOpenPath,
       },
     }

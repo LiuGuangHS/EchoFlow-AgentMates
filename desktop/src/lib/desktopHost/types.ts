@@ -81,7 +81,7 @@ export type AppliedAppearance = {
   followSystem: boolean
 }
 
-export type NotificationPermissionState = 'granted' | 'denied' | 'default'
+export type NotificationPermissionState = 'granted' | 'denied' | 'default' | 'unsupported'
 
 export type DesktopNotificationOptions = {
   title: string
@@ -561,9 +561,6 @@ export type DesktopHost = {
     getPreferredSystemLanguages(): Promise<string[]>
     onLocaleChanged(handler: (locale: Locale) => void): Promise<DesktopHostUnlisten>
   }
-  commands: {
-    invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>
-  }
   power: {
     setPreventSleepWhileRunning(enabled: boolean): Promise<void>
     getIdleActionState(): Promise<IdlePowerState>
@@ -577,9 +574,6 @@ export type DesktopHost = {
   }
   files: {
     getPathForFile(file: File): string
-  }
-  events: {
-    listen<T>(eventName: string, handler: (payload: T) => void): Promise<DesktopHostUnlisten>
   }
   webview: {
     onDragDropEvent(handler: (event: unknown) => void): Promise<DesktopHostUnlisten>
@@ -646,6 +640,8 @@ export type DesktopHost = {
     setBadgeCount?(count: number): Promise<void>
     permissionState(): Promise<NotificationPermissionState>
     requestPermission(): Promise<NotificationPermissionState>
+    openSettings(): Promise<boolean>
+    // Web Notifications complete without a result. Electron can explicitly decline a send.
     send(options: DesktopNotificationOptions): Promise<boolean | void>
     onAction(handler: (payload: unknown) => void): Promise<DesktopHostUnlisten>
     ackAction(payload: unknown): Promise<boolean>

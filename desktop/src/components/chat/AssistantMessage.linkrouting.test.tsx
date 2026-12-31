@@ -32,10 +32,6 @@ vi.mock('../../stores/openTargetStore', () => ({
 // workDir is undefined (no active workspace) so relative paths resolve as-is.
 const openPreviewFn = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 
-// Mock tauri shell (used by openSystem inside the card's open-with)
-const shellOpen = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-vi.mock('@tauri-apps/plugin-shell', () => ({ open: shellOpen }))
-
 // Mock i18n — return the key as the label so we can assert on keys
 vi.mock('../../i18n', () => ({
   useTranslation: () => (k: string, v?: Record<string, string>) => (v?.target ? `${k}:${v.target}` : k),

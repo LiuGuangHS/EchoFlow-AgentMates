@@ -1,17 +1,25 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
 import {
+  access,
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
-  readdir,
+  rename,
   rm,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveHostTriple } from '../electron/services/sidecarManager'
+import { matchesLinuxExecutable } from './native-architecture'
+import { resolvePreparationTarget } from './sidecar-target'
 
 export const RIPGREP_VERSION = '15.1.0'
 export const RIPGREP_LICENSE_FILES = ['COPYING', 'LICENSE-MIT', 'UNLICENSE'] as const
@@ -156,14 +164,22 @@ export async function extractArchive(
 
 export async function prepareRipgrep({
   targetTriple,
+  desktopRoot = path.resolve(scriptDirectory, '..'),
   archivePath = process.env.ECHOFLOW_RIPGREP_ARCHIVE,
 }: {
   targetTriple: string
+  desktopRoot?: string
   archivePath?: string
 }): Promise<string> {
   const asset = getRipgrepAsset(targetTriple)
-  const desktopRoot = path.resolve(scriptDirectory, '..')
-  const binariesDir = path.join(desktopRoot, 'src-tauri', 'binaries')
+  const binariesDir = path.join(desktopRoot, 'resources', 'binaries')
+  const binary = path.join(binariesDir, asset.executableName)
+  if (!archivePath && await hasPreparedRipgrep(binary, targetTriple, 'release')) {
+    await stageRipgrepLicenses(binariesDir)
+    console.log(`[prepare-ripgrep] Reusing verified ripgrep ${RIPGREP_VERSION} for ${targetTriple}`)
+    return binary
+  }
+
   const temporaryDir = await mkdtemp(path.join(tmpdir(), 'agentmates-ripgrep-'))
 
   try {
@@ -182,9 +198,7 @@ export async function prepareRipgrep({
       await writeFile(downloadedArchive, Buffer.from(await response.arrayBuffer()))
     }
 
-    const archiveHash = createHash('sha256')
-      .update(await readFile(downloadedArchive))
-      .digest('hex')
+    const archiveHash = await fileDigest(downloadedArchive)
     if (archiveHash !== asset.sha256) {
       throw new Error(
         `[prepare-ripgrep] SHA256 mismatch for ${asset.archiveName}: expected ${asset.sha256}, got ${archiveHash}`,
@@ -200,32 +214,10 @@ export async function prepareRipgrep({
       `ripgrep-${RIPGREP_VERSION}-${asset.assetTriple}`,
     )
     const extractedExecutable = path.join(archiveRoot, asset.executableName)
-    const destination = path.join(binariesDir, getBundledRipgrepName(targetTriple))
-    await mkdir(binariesDir, { recursive: true })
-
-    for (const entry of await readdir(binariesDir)) {
-      if (
-        (entry === 'rg' || entry === 'rg.exe' || entry.startsWith('rg-')) &&
-        entry !== path.basename(destination)
-      ) {
-        await rm(path.join(binariesDir, entry), { force: true })
-      }
-    }
-
-    await copyFile(extractedExecutable, destination)
-    await chmod(destination, 0o755)
-    await writeFile(
-      path.join(binariesDir, 'ripgrep-manifest.json'),
-      `${JSON.stringify({
-        version: RIPGREP_VERSION,
-        targetTriple,
-        archiveName: asset.archiveName,
-        sha256: asset.sha256,
-      }, null, 2)}\n`,
-    )
-
     await stageRipgrepLicenses(binariesDir)
-
+    const destination = await stageRipgrepBinary(binariesDir, extractedExecutable, targetTriple, {
+      version: RIPGREP_VERSION, archiveName: asset.archiveName, sha256: asset.sha256,
+    })
     console.log(`[prepare-ripgrep] ${destination}`)
     return destination
   } finally {
@@ -233,16 +225,103 @@ export async function prepareRipgrep({
   }
 }
 
-function parseTargetTriple(argv: string[]): string | null {
-  const index = argv.indexOf('--target-triple')
-  if (index >= 0) return argv[index + 1] ?? null
-  return process.env.SIDECAR_TARGET_TRIPLE ?? null
+async function fileDigest(file: string): Promise<string> {
+  return createHash('sha256').update(await readFile(file)).digest('hex')
+}
+
+async function assertLinuxRipgrep(file: string, targetTriple: string) {
+  if (!targetTriple.includes('-linux-')) return
+  const arch = targetTriple.startsWith('aarch64-') ? 'arm64' : 'x64'
+  const handle = await open(file, 'r')
+  try {
+    const header = Buffer.alloc(64)
+    const { bytesRead } = await handle.read(header)
+    if (!matchesLinuxExecutable(header.subarray(0, bytesRead), arch)) {
+      throw new Error(`Expected an ELF64 ${arch} ripgrep executable: ${file}`)
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+async function stageRipgrepBinary(
+  binariesDir: string,
+  source: string,
+  targetTriple: string,
+  metadata: { version: string, archiveName: string, sha256: string } | { version: string, source: 'system-dev-fallback' },
+) {
+  // Replace complete files. A retry detects interruptions between renames by digest.
+  const staging = await mkdtemp(path.join(binariesDir, '.ripgrep-'))
+  try {
+    const name = getBundledRipgrepName(targetTriple)
+    const binary = path.join(staging, name)
+    const manifest = path.join(staging, 'ripgrep-manifest.json')
+    await copyFile(source, binary)
+    await assertLinuxRipgrep(binary, targetTriple)
+    await chmod(binary, 0o755)
+    const record = { ...metadata, targetTriple, binarySha256: await fileDigest(binary) }
+    await writeFile(manifest, `${JSON.stringify(record, null, 2)}\n`)
+    const destination = path.join(binariesDir, name)
+    await rename(binary, destination)
+    await rename(manifest, path.join(binariesDir, 'ripgrep-manifest.json'))
+    return destination
+  } finally {
+    await rm(staging, { recursive: true, force: true })
+  }
+}
+
+async function hasPreparedRipgrep(binary: string, target: string, mode: 'release' | 'offline') {
+  try {
+    const manifestPath = path.join(path.dirname(binary), 'ripgrep-manifest.json')
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+    if (manifest.targetTriple !== target) return false
+    if (manifest.source === 'system-dev-fallback') {
+      if (mode !== 'offline' || target !== resolveHostTriple() ||
+        typeof manifest.version !== 'string' || !manifest.version.trim()) return false
+    } else {
+      const asset = getRipgrepAsset(target)
+      if (manifest.source !== undefined || manifest.version !== RIPGREP_VERSION ||
+        manifest.archiveName !== asset.archiveName || manifest.sha256 !== asset.sha256) return false
+    }
+    const info = await lstat(binary)
+    if (!info.isFile() || !info.size) return false
+    await access(binary, constants.X_OK)
+    await assertLinuxRipgrep(binary, target)
+    return manifest.binarySha256 === await fileDigest(binary)
+  } catch {
+    return false
+  }
+}
+
+/** Offline native checks can reuse a system tool only for their own host. */
+export async function stageOfflineRipgrep(
+  binariesDir: string,
+  targetTriple: string,
+  systemRipgrep: string | null = Bun.which('rg'),
+) {
+  const binary = path.join(binariesDir, getBundledRipgrepName(targetTriple))
+  if (await hasPreparedRipgrep(binary, targetTriple, 'offline')) return
+
+  const instruction = `Run bun run prepare:ripgrep --target-triple ${targetTriple} before the offline build.`
+  if (!systemRipgrep || path.resolve(systemRipgrep) === path.resolve(binary) || targetTriple !== resolveHostTriple()) {
+    throw new Error(`[build-sidecars] Missing or stale ripgrep for ${targetTriple}. ${instruction}`)
+  }
+  let version: string | undefined
+  try {
+    await assertLinuxRipgrep(systemRipgrep, targetTriple)
+    const output = execFileSync(systemRipgrep, ['--version'], {
+      encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    version = /^ripgrep ([^\r\n]+)/.exec(output)?.[1]
+  } catch (cause) {
+    throw new Error(`[build-sidecars] Failed to validate system ripgrep for ${targetTriple}. ${instruction}`, { cause })
+  }
+  if (!version) throw new Error(`[build-sidecars] Invalid system ripgrep. ${instruction}`)
+
+  await stageRipgrepBinary(binariesDir, systemRipgrep, targetTriple, { version, source: 'system-dev-fallback' })
+  console.log(`[build-sidecars] staged host ripgrep for offline build: ${binary}`)
 }
 
 if (import.meta.main) {
-  const targetTriple = parseTargetTriple(process.argv.slice(2))
-  if (!targetTriple) {
-    throw new Error('[prepare-ripgrep] Pass --target-triple or set SIDECAR_TARGET_TRIPLE')
-  }
-  await prepareRipgrep({ targetTriple })
+  await prepareRipgrep({ targetTriple: resolvePreparationTarget(process.argv.slice(2)) })
 }

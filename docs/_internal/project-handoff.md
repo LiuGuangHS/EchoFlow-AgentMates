@@ -59,7 +59,7 @@ order: 17
 | 固定本批输入 · 治理 G36、G39、G54 | 集成 | 已对账 | 核对[质量计划](quality-gate-plan.md)和[升级计划](v077-change-governance-plan.md)的基线、在途工作区及候选。按行为划定交付范围 | 每个差异块都有接手人和固定版本。用主线、分支和未提交清单三方核对新增文件，单列来源未明的样本 | B01 |
 | QQ 独立作业 | 门禁 | 已入主线 | `cec2e48dd` 修正了[工作流](../../.github/workflows/pr-quality.yml)。[回归](../../scripts/pr/pr-quality-workflow.test.ts)核对适配器作业依次安装根和 `adapters/` 的冻结依赖。缺根依赖时 QQ 入口找不到 `lodash-es/memoize.js` | 旧工作流触发回归，修复后 `check:policy`、`check:adapters` 与干净 CI 通过。保留 [ready 和退出次数断言](../../adapters/qq/__tests__/connection-state.test.ts) | I06 |
 | Swift 与汇总 | 集成 | 逐候选验收 | 按实际提交核对 Swift、[汇总门禁](../../.github/workflows/pr-quality.yml)和覆盖报告。遇托管容量不足时保留首轮记录，由当前候选负责人重试受影响的作业和汇总 | 记录实际执行的提交、平台、步骤和结论。逐项核对缺失的任务与汇总，复核覆盖报告 | G06 |
-| 依赖自动更新 | 依赖 | 已复现 | [失败作业](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52361844072)使用 npm 更新器处理了 Bun 锁。核对[依赖配置](../../.github/dependabot.yml)，按根、adapters、desktop、mobile 的 Bun 和 harness、site 的 npm 分组，保留 Cargo | 确认实际更新机制，逐组试更，核对锁文件范围、冻结安装和消费端回归。按依赖路径区分运行与开发影响 | G01、G02 |
+| 依赖自动更新 | 依赖 | 已复现 | [失败作业](https://github.com/LiuGuangHS/EchoFlow-AgentMates/actions/runs/52361844072)使用 npm 更新器处理了 Bun 锁。按根、adapters、desktop、mobile 的 Bun 锁和 harness、site 的 npm 锁分组。旧桌面宿主的 Cargo 更新任务随工程退役，单独核对 [agent-desktop 的 Cargo 锁](../../native/agent-desktop/Cargo.lock)及其更新范围 | 确认实际更新机制，逐组试更，核对锁文件范围、冻结安装和消费端回归。按依赖路径区分运行与开发影响 | G01、G02 |
 | 交叉修改 · G47 | 集成 | 已集成 | 按实际交接版本复核 19 个同改文件。`NotificationBridge.test.ts` 保留两边断言，`EmptySession.tsx` 合并升级和手机入口。下一步在 Android 上重现进程退出、换址和冷启动 | 合成候选的服务端与协议 401 项、桌面 962 项、手机 1,910 项及 H5 导出通过。核对真实通知到达、重试与最终确认次数 | M07、F15 |
 
 ### 两批故障与跨端回归

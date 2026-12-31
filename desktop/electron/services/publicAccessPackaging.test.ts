@@ -10,8 +10,10 @@ const repositoryRoot = path.resolve(path.dirname(require.resolve('../../package.
 describe('remote access packaging', () => {
   it('bundles the verified Cloudflare connector and notices in executable ASAR resources', () => {
     expect(manifest.scripts['prepare:cloudflared']).toContain('scripts/prepare-cloudflared.ts')
-    expect(manifest.build.files).toContain('src-tauri/binaries/**')
-    expect(manifest.build.asarUnpack).toContain('src-tauri/binaries/**')
+    expect(manifest.build.files).toContainEqual({
+      from: 'resources/binaries', to: 'src-tauri/binaries', filter: ['**/*', '!installer-storage-recovery-*'],
+    })
+    expect(manifest.build.asarUnpack).toContain('resources/binaries/**')
     const sidecars = readFileSync(path.join(repositoryRoot, 'desktop/scripts/build-sidecars.ts'), 'utf8')
     expect(sidecars).toContain('await assertPreparedCloudflared({ desktopRoot, targetTriple })')
     expect(sidecars).not.toContain('await prepareCloudflared(')

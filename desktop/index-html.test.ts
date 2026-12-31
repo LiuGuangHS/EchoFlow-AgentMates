@@ -37,13 +37,17 @@ describe('desktop index startup diagnostics', () => {
     expect(page.querySelector('pre')?.textContent).toContain('Uncaught TypeError: d is not a function')
   })
 
-  it('lets the renderer play blob: audio, for the voice settings recording playback', () => {
+  it('allows sidecar icons and recorded audio without widening the default policy', () => {
     const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)?.[1] ?? ''
     const directives = new Map(csp.split(';').map(part => part.trim()).filter(Boolean).map((part) => {
       const [name, ...sources] = part.split(/\s+/)
       return [name, sources] as const
     }))
 
+    // File opener icons are served by the loopback sidecar on a dynamic port.
+    expect(directives.get('img-src')).toEqual(expect.arrayContaining([
+      'http://127.0.0.1:*', 'http://localhost:*',
+    ]))
     // Without media-src, <audio src="blob:..."> falls back to default-src 'self' and is blocked.
     expect(directives.get('media-src')).toEqual(["'self'", 'blob:'])
     // Only media playback was opened up: the restrictive directives stay as they were.
