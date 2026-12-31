@@ -351,9 +351,12 @@ async function main(args: string[]) {
   const previousSha256 = await sha256File(previous)
   const installerSha256 = await sha256File(candidate)
   assert.notEqual(previousSha256, installerSha256, 'Expected distinct installer digests')
+  const runId = Number(GITHUB_RUN_ID)
+  const runAttempt = Number(GITHUB_RUN_ATTEMPT)
   if (UPGRADE_REPORT) {
     assert(RELEASE_SHA && /^[0-9a-f]{40}$/.test(RELEASE_SHA), 'Missing upgrade candidate SHA')
     assert([GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT].every(value => value && /^[1-9]\d*$/.test(value)), 'Missing upgrade run')
+    assert(Number.isSafeInteger(runId) && Number.isSafeInteger(runAttempt), 'Invalid upgrade run')
   }
 
   const profiles = process.platform === 'darwin'
@@ -403,7 +406,7 @@ async function main(args: string[]) {
     assert(restarted.history, 'Missing reopened session evidence')
     report = JSON.stringify({
       schemaVersion: 1, status: 'passed', target: `${process.platform === 'darwin' ? 'macos' : 'linux'}-${arch}`,
-      nativeArch: process.arch, releaseSha: RELEASE_SHA, runId: Number(GITHUB_RUN_ID), runAttempt: Number(GITHUB_RUN_ATTEMPT),
+      nativeArch: process.arch, releaseSha: RELEASE_SHA, runId, runAttempt,
       previousVersion, previousReportedVersion: original.version, previousSha256, installerSha256,
       upgradedVersion: installed.version, relaunchVersion: restarted.version, ...restarted.history,
     })

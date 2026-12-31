@@ -25,7 +25,8 @@ const previousRelease = z.object({
 const frozenRelease = previousRelease.extend({
   id: positive, previous_release_sha: sha, candidate_sha: sha, candidate_version: version, run_id: positive,
   candidate_draft_id: positive.optional(), android_manifest_sha256: digest.optional(),
-})
+}).refine(frozen => frozen.candidate_draft_id !== frozen.id,
+  { path: ['candidate_draft_id'], message: 'Candidate draft cannot be the previous release' })
 const comparison = z.strictObject({
   coverage_base_sha: sha, previous_release_sha: sha, candidate_sha: sha,
 })
@@ -37,6 +38,8 @@ const options = z.object({
 export const releaseIdentity = z.object({
   tag: z.string(), release_sha: sha, workflow_sha: sha, release_id: positive, run_id: positive, run_attempt: positive,
 })
+// Matrix staging supplies the run before the desktop receipt is issued.
+const smokeCandidate = releaseIdentity.partial({ tag: true, workflow_sha: true, release_id: true })
 export const desktopReleaseReceipt = releaseIdentity.extend({
   schema_version: z.literal(1).optional(), comparison: comparison.optional(),
   metadata: z.object({ name: z.string(), body: z.string().min(1), prerelease: z.literal(false) }),
@@ -218,16 +221,26 @@ export function freezeUpgradeRelease(input: unknown, candidate: string, candidat
   return frozen
 }
 
-export function validateFrozenRelease(input: unknown, candidate: string, candidateSha: string, runId: number) {
+// Historical GitHub records can include a release ID, but none of the freeze fields.
+function hasFrozenIdentity(original: object) {
+  return ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id', 'candidate_draft_id', 'android_manifest_sha256']
+    .some(field => Object.hasOwn(original, field))
+}
+
+function validateFrozenIdentity(input: unknown, candidate: string, candidateSha: string, runId: number,
+  matrix: ReturnType<typeof targets>) {
   const frozen = frozenRelease.parse(input)
   check(frozen.candidate_sha === candidateSha && frozen.candidate_version === candidate && frozen.run_id === runId,
     'Frozen previous release candidate or run mismatch')
-  check(frozen.candidate_draft_id !== frozen.id, 'Candidate draft cannot be the previous release')
-  const previous = frozen.tag_name.slice(1)
-  check(isSupportedPrevious(previous, candidate), 'Invalid frozen previous version')
-  const matrix = targets(false)
+  check(isSupportedPrevious(frozen.tag_name.slice(1), candidate), 'Invalid frozen previous version')
   check(frozen.assets.length === matrix.length, 'Expected six frozen installers')
-  previousInstallers(frozen, previous, matrix)
+  return frozen
+}
+
+export function validateFrozenRelease(input: unknown, candidate: string, candidateSha: string, runId: number) {
+  const matrix = targets(false)
+  const frozen = validateFrozenIdentity(input, candidate, candidateSha, runId, matrix)
+  previousInstallers(frozen, frozen.tag_name.slice(1), matrix)
   return frozen
 }
 
@@ -301,9 +314,26 @@ async function verifyReleaseAssets(bundle: string, version: string, signed: bool
   return { matrix, prefix, channels, payloads, manifests }
 }
 
-export function verifySmokeReports(root: string, candidate: { release_sha: string; run_id: number; run_attempt: number },
+function verifyDraftIdentity(candidate: z.infer<typeof smokeCandidate>, frozen: z.infer<typeof frozenRelease>) {
+  if (candidate.release_id !== undefined) {
+    check(candidate.release_id !== frozen.id, 'Candidate cannot be the previous release')
+    check(frozen.candidate_draft_id === undefined || frozen.candidate_draft_id === candidate.release_id,
+      'Release receipt does not match the frozen candidate draft')
+  }
+  if (frozen.android_manifest_sha256 !== undefined && candidate.workflow_sha !== undefined) {
+    check(candidate.workflow_sha === candidate.release_sha, 'Joint release workflow SHA mismatch')
+  }
+}
+
+export function verifySmokeReports(root: string, input: z.infer<typeof smokeCandidate>,
   appVersion: string, hashes: Map<string, string>, previous: string, original: z.infer<typeof previousRelease>, requireProvenance = false) {
+  const candidate = smokeCandidate.parse(input)
+  check(candidate.tag === undefined || candidate.tag === 'v' + appVersion, 'Candidate release tag mismatch')
   const matrix = targets(false)
+  if (hasFrozenIdentity(original)) {
+    const frozen = validateFrozenIdentity(original, appVersion, candidate.release_sha, candidate.run_id, matrix)
+    verifyDraftIdentity(candidate, frozen)
+  }
   const { older, oldPrefix } = previousInstallers(original, previous, matrix)
   const prefix = 'EchoFlow-AgentMates-' + appVersion + '-'
   const reports = readdirSync(root).filter(name => name.startsWith('upgrade-') && name.endsWith('.json'))
@@ -350,6 +380,7 @@ function verifyComparison(root: string, candidateSha: string, previousSha: strin
 
 export function verifyReceiptComparison(root: string, candidate: z.infer<typeof desktopReleaseReceipt>,
   frozen: z.infer<typeof frozenRelease>) {
+  verifyDraftIdentity(candidate, frozen)
   if (candidate.comparison || frozen.candidate_draft_id !== undefined || frozen.android_manifest_sha256 !== undefined) {
     check(candidate.comparison && frozen.candidate_draft_id === candidate.release_id,
       'Release receipt does not match the frozen candidate draft')
@@ -376,7 +407,6 @@ export function verifyDesktopReceiptEvidence(root: string, input: unknown, andro
   const receipt = validateDesktopReceipt(input)
   const appVersion = receipt.tag.slice(1)
   const previous = validateFrozenRelease(read(root, 'previous.json', frozenRelease), appVersion, receipt.release_sha, receipt.run_id)
-  check(previous.id !== receipt.release_id, 'Candidate cannot be the previous release')
   check(previous.android_manifest_sha256 === androidManifestSha256, 'Frozen Android manifest mismatch')
   verifyReceiptComparison(root, receipt, previous)
   verifySmokeReports(root, receipt, appVersion, indexAssets(receipt.assets), previous.tag_name.slice(1), previous, true)
@@ -429,10 +459,7 @@ export async function verifyDesktopUpgrade(input: unknown) {
     'Expected a supported previous version older than the candidate')
   const root = join(bundle, 'evidence')
   const original = read(root, 'previous.json', previousRelease.passthrough())
-  // Legacy GitHub release records may include an id, but none of the
-  // workflow-specific fields. A partial freeze must never select legacy rules.
-  const frozen = ['candidate_sha', 'previous_release_sha', 'candidate_version', 'run_id', 'candidate_draft_id', 'android_manifest_sha256']
-    .some(field => Object.hasOwn(original, field))
+  const frozen = hasFrozenIdentity(original)
   const validated = frozen ? validateFrozenRelease(original, version, sha, candidate.run_id) : undefined
   if (validated || candidate.comparison || lstatSync(join(root, 'comparison.json'), { throwIfNoEntry: false })) {
     check(validated, 'comparison.json requires a frozen previous.json')

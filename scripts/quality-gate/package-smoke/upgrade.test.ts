@@ -95,6 +95,9 @@ test('freezes only the latest eligible release and refuses an incomplete set ins
     expect(() => freeze({ ...prior, assets })).toThrow()
   }
   expect(() => freezeUpgradeRelease([prior, prior], '1.10.0', candidateSha, 19, () => priorSha)).toThrow('Duplicate')
+  const draft = { ...stable('1.10.0'), id: prior.id, draft: true, assets: [] }
+  expect(() => freezeUpgradeRelease([prior, draft], '1.10.0', candidateSha, 123, () => priorSha, draft.id))
+    .toThrow('Candidate draft cannot be the previous release')
   const legacy = historicalRelease()
   expect(freeze(legacy, '0.8.0').assets).toEqual(legacy.assets)
   legacy.assets[0].digest = prior.assets[0].digest
@@ -133,25 +136,50 @@ test('0.8.1 freezes the current 0.8.0 installers, not the pre-repair backups or 
 test('smoke aggregation allows a single retry but rejects missing, duplicated or unrelated reports', () => {
   const dir = mkdtempSync(join(tmpdir(), 'upgrade-reports-'))
   const candidate = { release_sha: candidateSha, run_id: 19, run_attempt: 2 }
-  const frozen = freezeUpgradeRelease([stable('1.9.0')], '1.10.0', candidateSha, 19, () => priorSha)
+  const prior = stable('1.9.0')
+  const hash = (name: string) => new Bun.CryptoHasher('sha256').update(name).digest('hex')
+  for (const file of prior.assets) file.digest = 'sha256:' + hash(file.name)
+  const frozen = freezeUpgradeRelease([prior], '1.10.0', candidateSha, 19, () => priorSha)
   const hashes = new Map<string, string>()
   const verify = () => verifySmokeReports(dir, candidate, '1.10.0', hashes, '1.9.0', frozen)
   try {
     for (const [platform, arch, suffix] of installers) {
       const target = platform + '-' + arch
-      const installerSha256 = new Bun.CryptoHasher('sha256').update(suffix).digest('hex')
+      const installerSha256 = hash('EchoFlow-AgentMates-1.10.0-' + suffix)
       hashes.set('EchoFlow-AgentMates-1.10.0-' + suffix, installerSha256)
       writeFileSync(join(dir, 'upgrade-' + target + '.json'), JSON.stringify({
         schemaVersion: 1, status: 'passed', nativeArch: arch, releaseSha: candidateSha, target, installerSha256,
         runId: 19, runAttempt: target === 'windows-x64' ? 2 : 1, upgradedVersion: '1.10.0', relaunchVersion: '1.10.0',
-        previousVersion: '1.9.0', previousSha256: frozen.assets[0].digest.slice(7),
+        previousVersion: '1.9.0', previousSha256: hash('EchoFlow-AgentMates-1.9.0-' + suffix),
         sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
       }))
     }
     verify()
+    for (const [change, reason] of [
+      [{ run_id: 18 }, 'run mismatch'], [{ candidate_version: '1.10.1' }, 'run mismatch'],
+      [{ candidate_sha: priorSha }, 'run mismatch'], [{ candidate_sha: undefined }, 'candidate_sha'],
+    ] as const) {
+      expect(() => verifySmokeReports(dir, candidate, '1.10.0', hashes, '1.9.0', { ...frozen, ...change })).toThrow(reason)
+    }
+    const bound = { ...frozen, candidate_draft_id: 42 }
+    const receipt = { ...candidate, tag: 'v1.10.0', release_id: 42, workflow_sha: 'c'.repeat(40) }
+    verifySmokeReports(dir, receipt, '1.10.0', hashes, '1.9.0', bound)
+    for (const [change, reason] of [
+      [{ release_id: 43 }, 'candidate draft'], [{ tag: 'v1.10.1' }, 'tag'],
+      [{ workflow_sha: 'short' }, 'workflow_sha'], [{ run_attempt: Number.MAX_SAFE_INTEGER + 1 }, 'run_attempt'],
+    ] as const) {
+      expect(() => verifySmokeReports(dir, { ...receipt, ...change }, '1.10.0', hashes, '1.9.0', bound)).toThrow(reason)
+    }
     const path = join(dir, 'upgrade-windows-x64.json')
     const valid = JSON.parse(readFileSync(path, 'utf8'))
+    const duplicate = join(dir, 'upgrade-windows-x64-copy.json')
+    writeFileSync(duplicate, JSON.stringify(valid))
+    expect(verify).toThrow('Unexpected upgrade reports')
+    rmSync(duplicate)
     for (const change of [{ target: 'windows-arm64' }, { runId: 18 }, { runAttempt: 3 }, { releaseSha: priorSha },
+      { runAttempt: 1, installerSha256: hash('EchoFlow-AgentMates-1.10.0-win-arm64.exe') },
+      { runAttempt: 1, previousSha256: hash('EchoFlow-AgentMates-1.9.0-win-arm64.exe') },
+      { nativeArch: 'arm64' }, { upgradedVersion: '1.10.1' }, { relaunchVersion: '1.9.0' },
       { previousVersion: '1.8.0' }, { previousSha256: 'a'.repeat(64) }, { installerSha256: 'b'.repeat(64) },
       { contentVerified: false }, { sessionReopened: false }]) {
       writeFileSync(path, JSON.stringify({ ...valid, ...change }))
@@ -235,6 +263,32 @@ test('rejects non-CI execution before inspecting packages', () => {
   const result = Bun.spawnSync([process.execPath, 'run', script], { env: { CI: 'false' } })
   expect(result.exitCode).not.toBe(0)
   expect(result.stderr.toString()).toContain('requires CI')
+})
+
+test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('rejects lossy run identities before launching an upgrade', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'upgrade-identity-'))
+  try {
+    const extension = process.platform === 'linux' ? '.AppImage' : '.dmg'
+    const previous = join(dir, 'previous' + extension)
+    const candidate = join(dir, 'candidate' + extension)
+    const report = join(dir, 'upgrade.json')
+    writeFileSync(previous, 'old')
+    writeFileSync(candidate, 'new')
+    for (const field of ['GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']) {
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', script, previous, candidate, process.arch, '1.9.0', '1.10.0'], {
+        env: {
+          CI: 'true', HOME: dir, CLAUDE_CONFIG_DIR: dir, TMPDIR: join(dir, 'absent'), PATH: process.env.PATH,
+          UPGRADE_REPORT: report, RELEASE_SHA: candidateSha, GITHUB_RUN_ID: '19', GITHUB_RUN_ATTEMPT: '2',
+          [field]: '9007199254740993',
+        },
+      })
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr.toString()).toContain('Invalid upgrade run')
+      expect(existsSync(report)).toBe(false)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('requires a visible window, healthy sidecar and HTML from the recorded port', async () => {

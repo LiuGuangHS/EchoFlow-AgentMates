@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parse, stringify } from 'yaml'
-import { selectUpgradePackages, verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
+import {
+  desktopReleaseReceipt, freezeUpgradeRelease, selectUpgradePackages, stagingAssets, verifyDesktopReceiptEvidence, verifyDesktopUpgrade,
+} from '../../desktop/scripts/verify-desktop-upgrade'
 import { DIRECT_GITHUB_RELEASE_FEED_URL } from '../../desktop/electron/services/updateFeed'
 import { PRODUCT_IDENTITY } from '../../desktop/src/lib/productIdentity.generated'
 import { mergeUpdateMetadataArtifacts } from '../release-update-metadata'
@@ -619,6 +621,9 @@ test('cross-checks the comparison report with the frozen release and keeps the c
   writeFileSync(path, JSON.stringify(frozen))
   writeFileSync(report, JSON.stringify(comparison))
   await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ previous: '0.8.0' })
+  writeFileSync(path, JSON.stringify({ ...frozen, id: 3 }))
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('Candidate cannot be the previous release')
+  writeFileSync(path, JSON.stringify(frozen))
   rmSync(report)
   await expect(verifyDesktopUpgrade(config)).rejects.toThrow('comparison.json')
   for (const change of [{ candidate_sha: 'e'.repeat(40) }, { previous_release_sha: 'e'.repeat(40) }, { coverage_base_sha: null }]) {
@@ -628,6 +633,64 @@ test('cross-checks the comparison report with the frozen release and keeps the c
   writeFileSync(report, JSON.stringify(comparison))
   writeFileSync(path, JSON.stringify(legacy))
   await expect(verifyDesktopUpgrade(config)).rejects.toThrow('previous.json')
+})
+
+test('binds the frozen draft and six upgrade reports to the staged desktop receipt after a single retry', async () => {
+  const config = { ...fixture('unsigned', '1.9.0'), phase: 'smoke' }
+  const path = join(evidence, 'previous.json')
+  const prior = { ...JSON.parse(readFileSync(path, 'utf8')), id: 41 }
+  const draft = { id: 42, tag_name: 'v' + version, draft: true, prerelease: false, assets: [] }
+  const previous = freezeUpgradeRelease([prior, draft], version, sha, 123, () => 'c'.repeat(40), draft.id)
+  const comparison = { previous_release_sha: 'c'.repeat(40), coverage_base_sha: 'd'.repeat(40), candidate_sha: sha }
+  writeFileSync(path, JSON.stringify(previous))
+  writeFileSync(join(evidence, 'comparison.json'), JSON.stringify(comparison))
+  for (const [target, installer] of targets) {
+    const name = 'EchoFlow-AgentMates-1.9.0-' + installer
+    const source = { name, version: '1.9.0', sha256: hash(name) }
+    const windows = target.startsWith('windows-')
+    const report = {
+      schemaVersion: 1, status: 'passed', target, nativeArch: target.split('-')[1], releaseSha: sha,
+      runId: 123, runAttempt: target === 'linux-arm64' ? 2 : 1, previousVersion: '1.9.0', previousReportedVersion: '1.9.0',
+      previousSha256: source.sha256, installerSha256: hash(readFileSync(join(payloads, prefix + installer))),
+      upgradedVersion: version, relaunchVersion: version, ...(windows && { source }),
+      sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
+    }
+    writeFileSync(join(evidence, 'upgrade-' + target + '.json'), (windows ? '\uFEFF' : '') + JSON.stringify(report))
+  }
+  const env = {
+    MACOS_SIGNED: 'false', APP_VERSION: version, RELEASE_SHA: sha, GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
+    OFFICIAL_RELEASE: 'true', RELEASE_ID: '42', PREVIOUS_RELEASE: JSON.stringify(previous), COVERAGE_BASE_SHA: comparison.coverage_base_sha,
+  }
+  const assets = await stagingAssets(bundle, env)
+  const receiptPath = join(bundle, 'desktop-release-receipt.json')
+  const original = desktopReleaseReceipt.parse(JSON.parse(readFileSync(receiptPath, 'utf8')))
+  expect(assets).toEqual(original.assets.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+  const candidate = {
+    ...original, assets, schema_version: 1, comparison, release_id: 42, run_id: 123, run_attempt: 2, workflow_sha: 'b'.repeat(40),
+  }
+  expect(verifyDesktopReceiptEvidence(evidence, candidate)).toEqual(previous)
+  writeFileSync(receiptPath, JSON.stringify(candidate))
+  await expect(verifyDesktopUpgrade(config)).resolves.toMatchObject({ nativeRuns: 'reports-only', previous: '1.9.0' })
+  await expect(stagingAssets(bundle, { ...env, RELEASE_ID: '43' })).rejects.toThrow('candidate draft')
+  const replaced = assets.map(file => file.name === prefix + 'win-x64.exe' ? asset(file.name, 'replacement') : file)
+  for (const [change, reason] of [
+    [{ release_id: 43 }, 'candidate draft'], [{ run_id: 124 }, 'run mismatch'], [{ run_attempt: 1 }, 'linux-arm64'],
+    [{ workflow_sha: 'invalid' }, 'workflow_sha'], [{ release_sha: candidate.workflow_sha }, 'comparison'],
+    [{ assets: replaced }, 'windows-x64: installerSha256'], [{ assets: [...assets, assets[0]] }, 'desktop receipt assets'],
+    [{ comparison: { ...comparison, coverage_base_sha: sha } }, 'coverage base'],
+  ] as const) {
+    expect(() => verifyDesktopReceiptEvidence(evidence, { ...candidate, ...change })).toThrow(reason)
+  }
+  const swapped = previous.assets.map(file => file.name.endsWith('-mac-arm64.dmg') ? asset(file.name, 'replacement') : file)
+  writeFileSync(path, JSON.stringify({ ...previous, assets: swapped }))
+  expect(() => verifyDesktopReceiptEvidence(evidence, candidate)).toThrow('macos-arm64: previousSha256')
+  await expect(stagingAssets(bundle, env)).rejects.toThrow('Frozen previous.json changed')
+
+  const manifest = hash('paired manifest')
+  writeFileSync(path, JSON.stringify({ ...previous, android_manifest_sha256: manifest }))
+  expect(() => verifyDesktopReceiptEvidence(evidence, candidate, manifest)).toThrow('workflow SHA')
+  await expect(verifyDesktopUpgrade(config)).rejects.toThrow('workflow SHA')
+  expect(verifyDesktopReceiptEvidence(evidence, { ...candidate, workflow_sha: sha }, manifest)).toMatchObject(previous)
 })
 
 test('binds the Windows target, installed version and reopened session to the candidate receipt', async () => {
