@@ -220,66 +220,57 @@ export const TaskUpdateTool = buildTool({
     }
 
     const updatedFields: string[] = []
-    if (status !== undefined) {
-      // Handle deletion - delete the task file and return early
-      if (status === 'deleted') {
-        const deletion = await deleteTaskWithCommit(taskListId, taskId)
-        const deleted = deletion.deleted
-        return {
-          data: {
-            success: deleted,
-            taskId,
-            updatedFields: deleted ? ['deleted'] : [],
-            error: deleted ? undefined : 'Failed to delete task',
-            statusChange: deleted
-              ? { from: existingTask.status, to: 'deleted' }
-              : undefined,
-            taskListMutationAt: deletion.committedAt,
-            taskListMutationRevision: deletion.revision,
-          },
+    if (status === 'deleted') {
+      const deletion = await deleteTaskWithCommit(taskListId, taskId)
+      const deleted = deletion.deleted
+      return {
+        data: {
+          success: deleted,
+          taskId,
+          updatedFields: deleted ? ['deleted'] : [],
+          error: deleted ? undefined : 'Failed to delete task',
+          statusChange: deleted
+            ? { from: existingTask.status, to: 'deleted' }
+            : undefined,
+          taskListMutationAt: deletion.committedAt,
+          taskListMutationRevision: deletion.revision,
+        },
+      }
+    }
+
+    // The atomic commit re-reads ownership after completion hooks have run.
+    if (status === 'completed' && status !== existingTask.status) {
+      const blockingErrors: string[] = []
+
+      const generator = executeTaskCompletedHooks(
+        taskId,
+        existingTask.subject,
+        existingTask.description,
+        getAgentName(),
+        getTeamName(),
+        undefined,
+        context?.abortController?.signal,
+        undefined,
+        context,
+      )
+
+      for await (const result of generator) {
+        if (result.blockingError) {
+          blockingErrors.push(
+            getTaskCompletedHookMessage(result.blockingError),
+          )
         }
       }
 
-      // For regular status updates, run completion hooks before the atomic
-      // commit. The commit re-reads the task so stale ownership decisions are
-      // never carried across this asynchronous hook boundary.
-      if (status !== existingTask.status) {
-        // Run TaskCompleted hooks when marking a task as completed
-        if (status === 'completed') {
-          const blockingErrors: string[] = []
-
-          const generator = executeTaskCompletedHooks(
+      if (blockingErrors.length > 0) {
+        return {
+          data: {
+            success: false,
             taskId,
-            existingTask.subject,
-            existingTask.description,
-            getAgentName(),
-            getTeamName(),
-            undefined,
-            context?.abortController?.signal,
-            undefined,
-            context,
-          )
-
-          for await (const result of generator) {
-            if (result.blockingError) {
-              blockingErrors.push(
-                getTaskCompletedHookMessage(result.blockingError),
-              )
-            }
-          }
-
-          if (blockingErrors.length > 0) {
-            return {
-              data: {
-                success: false,
-                taskId,
-                updatedFields: [],
-                error: blockingErrors.join('\n'),
-              },
-            }
-          }
+            updatedFields: [],
+            error: blockingErrors.join('\n'),
+          },
         }
-
       }
     }
 

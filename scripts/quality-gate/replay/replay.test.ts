@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 
 import { listCassetteIds, loadCassette, queueKey, serializeCassette, sha, type Cassette, type Interaction } from './cassette'
 import { expandEvents, expandString, learnVolatileValues, normalizeEvents, normalizeFragments, pathVariants, type PlaceholderTable } from './normalize'
@@ -8,7 +9,7 @@ import { readReplayTeamPlan } from './scenarios'
 import { fingerprintRequest, parseSse, responseFeatures, responseToolUseIds, serializeSseEvent, type SseEvent } from './wire'
 
 test('team replay can only approve the current session with a complete plan identity', () => {
-  const plan = {
+  const plan: TeamPlanRecord = {
     schemaVersion: 1, planId: 'plan-1', sessionId: 'lead', incarnationId: 'generation-2',
     revision: 3, state: 'review_pending', teamName: 'inventory', workDir: '/fixture',
     leaderRuntime: { providerId: 'mock', modelId: 'mock-model' }, members: [], tasks: [],
