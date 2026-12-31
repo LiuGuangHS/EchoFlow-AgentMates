@@ -10,7 +10,7 @@ import { CLAUDE_IN_CHROME_SKILL_HINT } from './prompt.js'
 async function start({
   args = [], env, config, installed = true, rollout = true, subscriber = true, recheck = false,
 }: {
-  args?: string[]
+  args?: readonly string[]
   env?: string
   config?: boolean
   installed?: boolean

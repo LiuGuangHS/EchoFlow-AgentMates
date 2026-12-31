@@ -213,8 +213,8 @@ function captureMenu() {
 test('/tag keeps the tag on cancel and clears it only after confirmation, then allows re-adding it', async () => {
   using view = panel()
   const choose = captureMenu()
-  const id = asSessionId('12345678-1111-4222-8333-123456789abc')
-  spyOn(state, 'getSessionId').mockReturnValue(id)
+  const id = '12345678-1111-4222-8333-123456789abc'
+  spyOn(state, 'getSessionId').mockReturnValue(asSessionId(id))
   spyOn(storage, 'getTranscriptPath').mockReturnValue('/fixture/session.jsonl')
   const current = spyOn(storage, 'getCurrentSessionTag').mockReturnValue('release')
   const save = spyOn(storage, 'saveTag').mockResolvedValue(undefined)

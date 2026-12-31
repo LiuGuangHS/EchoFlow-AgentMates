@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment, removeTestSandbox } from '../../scripts/pr/test-environment.js'
+import type { BuiltInAgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { validateUuid } from '../utils/uuid.js'
 
 const forkPath = process.env.COORDINATOR_RESUME_TEST_PATH
@@ -342,7 +343,7 @@ if (!forkPath) {
       const worker = {
         agentType: 'worker', source: 'built-in', baseDir: 'built-in',
         whenToUse: 'fixture', getSystemPrompt: () => 'worker fixture',
-      }
+      } satisfies BuiltInAgentDefinition
       const factory = mock(() => [worker])
       try {
         mock.module('./workerAgent.js', () => ({ __stubMissing: true, getCoordinatorAgents: factory }))
