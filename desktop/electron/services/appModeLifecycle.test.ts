@@ -212,24 +212,35 @@ describe('staged update relaunch', () => {
     if (started) expect(context.nativeAutoUpdater.emit).toHaveBeenCalledWith('before-quit-for-update')
   })
 
-  it.each(['pending', 'stale', 'appimage', 'relaunch failed'] as const)('handles a bound %s handoff without a fallback restart', outcome => {
+  it.each([
+    ['pending', 'previous'],
+    ['stale', 'previous'],
+    ['appimage', 'previous'],
+    ['relaunch failed', 'previous'],
+    ['appimage', undefined],
+    ['relaunch failed', undefined],
+  ] as const)('handles a bound %s handoff without a fallback restart (silent=%s)', (outcome, previous) => {
     const desktopDir = path.basename(process.cwd()) === 'desktop' ? process.cwd() : path.join(process.cwd(), 'desktop')
     const source = readFileSync(path.join(desktopDir, 'electron/main.ts'), 'utf8')
     const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch,')
     const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState,', start)
     const callback = source.match(/relaunchAppImage\(execPath\) \{[\s\S]*?\n    \},/)![0]
     const selectionId = 'a'.repeat(64)
-    const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: 'managed', APPIMAGE_SILENT_INSTALL: 'previous' }
+    const env: NodeJS.ProcessEnv = { CLAUDE_CONFIG_DIR: 'managed' }
+    if (previous !== undefined) env.APPIMAGE_SILENT_INSTALL = previous
+    const originalEnv = { ...env }
     const app = {
       getPath: () => 'managed',
-      relaunch: vi.fn(() => {
-        expect(env).toEqual({ APPIMAGE_SILENT_INSTALL: 'true' })
-        if (outcome === 'relaunch failed') throw new Error(outcome)
-      }),
-      quit: vi.fn(() => { expect(env.CLAUDE_CONFIG_DIR).toBe('managed') }),
+      relaunch: vi.fn(),
+      quit: vi.fn(() => { expect(env).toStrictEqual(originalEnv) }),
     }
+    const scheduleAppImageRelaunch = vi.fn(() => {
+      expect(app.quit).not.toHaveBeenCalled()
+      expect(env).toEqual({ APPIMAGE_SILENT_INSTALL: 'true' })
+      if (outcome === 'relaunch failed') throw new Error(outcome)
+    })
     const { relaunchAppImage } = runInNewContext('({' + callback + '})', {
-      app, process: { env }, desktopRelaunchArgs: [LOGIN_SWITCH, '--other'], withoutLoginSwitch,
+      app, scheduleAppImageRelaunch, process: { env }, desktopRelaunchArgs: [LOGIN_SWITCH, '--other'], withoutLoginSwitch,
     })
     const quitAndInstallDownloadedUpdate = vi.fn((_env, id) => {
       expect(id).toBe(selectionId)
@@ -253,14 +264,15 @@ describe('staged update relaunch', () => {
     else if (outcome === 'relaunch failed') expect(run).toThrow('relaunch failed')
     else run()
     expect(quitAndInstallDownloadedUpdate).toHaveBeenCalledOnce()
-    expect(env).toEqual({ CLAUDE_CONFIG_DIR: 'managed', APPIMAGE_SILENT_INSTALL: 'previous' })
+    expect(env).toStrictEqual(originalEnv)
     expect(context.restartDesktop).not.toHaveBeenCalled()
+    expect(app.relaunch).not.toHaveBeenCalled()
     expect(context.isQuitting).toBe(outcome === 'appimage')
     expect(app.quit).toHaveBeenCalledTimes(outcome === 'appimage' ? 1 : 0)
     if (outcome === 'appimage' || outcome === 'relaunch failed') {
-      expect(app.relaunch).toHaveBeenCalledTimes(1)
-      expect(app.relaunch).toHaveBeenCalledWith({ execPath: '/fixture/new.AppImage', args: ['--other'] })
-    } else expect(app.relaunch).not.toHaveBeenCalled()
+      expect(scheduleAppImageRelaunch).toHaveBeenCalledTimes(1)
+      expect(scheduleAppImageRelaunch).toHaveBeenCalledWith('/fixture/new.AppImage', ['--other'])
+    } else expect(scheduleAppImageRelaunch).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('passes genuine launch controls to the installer (external=%s)', external => {

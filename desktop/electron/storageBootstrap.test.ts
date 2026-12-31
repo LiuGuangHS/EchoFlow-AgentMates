@@ -32,7 +32,13 @@ function fixture(options: { error?: string, missingWorker?: boolean, timeout?: b
   const env: NodeJS.ProcessEnv = {}
   const switches: Record<string, string> = {}
   const events: string[] = []
+  const descriptors = new Map<string, string>()
+  const image = path.join(home, 'installed 0.9.1.AppImage')
+  const mount = path.join(home, '.mount_fixture')
+  const previousMount = path.join(home, '.mount_Old app')
+  const relaunchAppImage = vi.fn()
   const app = {
+    isPackaged: true,
     setPath: vi.fn((name: string, _directory: string) => { events.push(name) }),
     setAppLogsPath: vi.fn(() => { events.push('logs') }),
     exit: vi.fn(),
@@ -68,10 +74,23 @@ function fixture(options: { error?: string, missingWorker?: boolean, timeout?: b
     switch (name) {
       case 'electron': return { app, dialog }
       case 'node:path': return path
-      case 'node:fs': return { mkdirSync: mkdir }
+      case 'node:fs': return {
+        mkdirSync: mkdir,
+        readdirSync: () => ['9', ...descriptors.keys()],
+        readlinkSync(file: string) {
+          const target = descriptors.get(path.basename(file))
+          if (!target) throw Object.assign(new Error('descriptor closed'), { code: 'ENOENT' })
+          return target
+        },
+      }
+      case './services/appImageUpdate': return {
+        runningAppImage: () => env.APPIMAGE === image ? { current: image } : undefined,
+        relaunchAppImage,
+      }
       case 'node:worker_threads': return { Worker }
       case '../../src/utils/echoFlowConfigRoot': return { bindStorageRoot: bind }
-      case './services/desktopStorageStartup': return { discoverDesktopStorage: () => ({ binding, sources: [], issues: [], controls: {
+      case './services/desktopStorageStartup': return { discoverDesktopStorage: () => ({ binding, sources: [], issues: [],
+        discovery: { profileDirectories: [root, path.join(home, 'old profile')] }, controls: {
         roots: env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [], runtimeConfig: env.ECHOFLOW_CLAUDE_CODE_RUNTIME_CONFIG, webView: env.WEBVIEW2_USER_DATA_FOLDER,
         diskCache: switches['disk-cache-dir'], mediaCache: switches['media-cache-dir'],
       } }), desktopStorageIdentity, assertDesktopStorageControls, desktopStorageRelaunchArgs }
@@ -85,14 +104,67 @@ function fixture(options: { error?: string, missingWorker?: boolean, timeout?: b
   const run = () => runInNewContext(source, {
     require: Object.assign(requireMock, { resolve: createRequire(path.join(bundleDir, 'main.cjs')).resolve }),
     exports, __dirname: path.join(home, 'source'),
-    process: { env, argv: ['electron', 'main.cjs', '--unrelated'], exit() { throw new Error('fixture process exited') } },
-    SharedArrayBuffer, TextDecoder,
+    process: { env, platform: 'linux', execPath: path.join(mount, 'desktop'),
+      argv: ['electron', 'main.cjs', '--unrelated'], exit() { throw new Error('fixture process exited') } },
+    Error, SharedArrayBuffer, TextDecoder,
     Atomics: { wait: () => { events.push('barrier'); return options.timeout ? 'timed-out' : 'not-equal' }, load: Atomics.load },
   })
-  return { run, root, binding, finalRoot, finalBinding, env, switches, events, app, dialog, writeWindowSmokeSnapshot, bind, mkdir, makeWorker, workerPath, unref, exports }
+  function appImageUpdate() {
+    Object.assign(env, { APPIMAGE: image, ARGV0: image, APPDIR: mount, APPIMAGE_SILENT_INSTALL: 'true', CLAUDE_CONFIG_DIR: root })
+    descriptors.set('71', path.join(home, 'old profile', 'Local Storage', 'leveldb', 'LOCK'))
+    descriptors.set('1023', mount)
+    descriptors.set('4', path.join(previousMount, 'icudtl.dat'))
+    descriptors.set('11', path.join(mount, 'icudtl.dat'))
+  }
+  return { run, root, binding, finalRoot, finalBinding, env, switches, events, app, dialog, writeWindowSmokeSnapshot, bind, mkdir, makeWorker, workerPath, unref, exports, appImageUpdate, relaunchAppImage, descriptors, image, previousMount }
 }
 
 describe('pre-Chromium desktop bootstrap entry', () => {
+  it('restarts the installed AppImage once before migration if the 0.7.7 updater passed old profile handles', () => {
+    const f = fixture({ error: 'Another writer is still active' })
+    f.appImageUpdate()
+    expect(f.run).toThrow('fixture process exited')
+    expect(f.relaunchAppImage).toHaveBeenCalledWith(f.image, ['main.cjs', '--unrelated'], f.previousMount)
+    expect(f.app.exit).toHaveBeenCalledWith(0)
+    expect(f.env.CLAUDE_CONFIG_DIR).toBe(f.root)
+    expect(f.env.APPIMAGE_SILENT_INSTALL).toBeUndefined()
+    expect(f.makeWorker).not.toHaveBeenCalled()
+    expect(f.bind).not.toHaveBeenCalled()
+    expect(f.dialog.showErrorBox).not.toHaveBeenCalled()
+
+    // Another real holder must still block the next bootstrap.
+    expect(f.run).toThrow('fixture process exited')
+    expect(f.relaunchAppImage).toHaveBeenCalledTimes(1)
+    expect(f.makeWorker).toHaveBeenCalledOnce()
+    expect(f.dialog.showErrorBox).toHaveBeenCalledWith(expect.any(String), 'Another writer is still active')
+    expect(f.app.exit).toHaveBeenLastCalledWith(1)
+  })
+
+  it.each(['manual', 'other mount', 'unpacked', 'other profile', 'invalid image', 'different executable', 'no mount handle'])('runs normal storage admission for %s', mode => {
+    const f = fixture()
+    f.appImageUpdate()
+    if (mode === 'manual') delete f.env.APPIMAGE_SILENT_INSTALL
+    if (mode === 'other mount') f.env.APPDIR = f.root
+    if (mode === 'unpacked') f.app.isPackaged = false
+    if (mode === 'other profile') f.descriptors.set('71', f.root + '-other/LOCK')
+    if (mode === 'invalid image') f.env.APPIMAGE = 'relative.AppImage'
+    if (mode === 'different executable') f.env.ARGV0 = f.image + '.other'
+    if (mode === 'no mount handle') f.descriptors.delete('1023')
+    f.run()
+    expect(f.relaunchAppImage).not.toHaveBeenCalled()
+    expect(f.bind).toHaveBeenCalledWith(f.binding)
+  })
+
+  it('keeps storage unopened if the clean AppImage restart cannot be scheduled', () => {
+    const f = fixture()
+    f.appImageUpdate()
+    f.relaunchAppImage.mockImplementation(() => { throw new Error('Relaunch failed') })
+    expect(f.run).toThrow('fixture process exited')
+    expect(f.makeWorker).not.toHaveBeenCalled()
+    expect(f.dialog.showErrorBox).toHaveBeenCalledWith(expect.any(String), 'Relaunch failed')
+    expect(f.app.exit).toHaveBeenCalledWith(1)
+  })
+
   it('records the failure before the blocking dialog and still exits if diagnostics fail', () => {
     const f = fixture({ error: 'migration blocked' })
     const events: string[] = []

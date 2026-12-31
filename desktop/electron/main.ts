@@ -80,6 +80,7 @@ import { DeepLinkHandler, extractDeepLinkFromArgs } from './services/deepLinkHan
 import { acquireSingleInstanceLock } from './services/singleInstance'
 import { installTray, shouldInstallTray, type TrayController } from './services/tray'
 import { DesktopDebUpdater, DesktopNsisUpdater, ElectronUpdaterService, updaterSessionProxyConfig } from './services/updater'
+import { relaunchAppImage as scheduleAppImageRelaunch } from './services/appImageUpdate'
 import { wrapDifferentialHttpExecutor } from './services/differentialHttpExecutor'
 import { resolveDifferentialDownloadRequest, resolveDownloadFeedUrls, resolveUpdateFeedConfig } from './services/updateFeed'
 import { createUpdateSmokeUpdaterFromEnv } from './services/updateSmoke'
@@ -973,7 +974,7 @@ function getUpdaterService() {
       const previous = process.env.APPIMAGE_SILENT_INSTALL
       process.env.APPIMAGE_SILENT_INSTALL = 'true'
       try {
-        app.relaunch({ execPath, args: withoutLoginSwitch(desktopRelaunchArgs) })
+        scheduleAppImageRelaunch(execPath, withoutLoginSwitch(desktopRelaunchArgs))
       } finally {
         if (previous === undefined) delete process.env.APPIMAGE_SILENT_INSTALL
         else process.env.APPIMAGE_SILENT_INSTALL = previous

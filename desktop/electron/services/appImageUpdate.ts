@@ -1,5 +1,7 @@
-import { constants, linkSync, lstatSync, renameSync, rmdirSync, unlinkSync, type Stats } from 'node:fs'
+import childProcess from 'node:child_process'
+import { accessSync, closeSync, constants, fstatSync, linkSync, lstatSync, openSync, renameSync, rmdirSync, unlinkSync, type Stats } from 'node:fs'
 import { copyFile, mkdtemp, open } from 'node:fs/promises'
+import { Socket } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 
 function isSameFile(path: string, original: Stats) {
@@ -23,6 +25,64 @@ export function runningAppImage() {
   const original = lstatSync(current)
   if (!original.isFile()) throw new Error('Expected a regular running AppImage')
   return { current, original }
+}
+
+// Chromium's relauncher cannot remount an AppImage on systems using fusermount.
+// Use the same shell as AppRun, with fixed code and separate argv. Drop inherited
+// Chromium and mount handles in this child only. EOF signals desktop shutdown.
+// Wait for both FUSE mounts, then execute the pinned file with its real argv[0].
+const waitForDesktop = `
+for file in /proc/self/fd/*; do
+  fd=\${file##*/}
+  if (( fd > 3 )); then exec {fd}>&-; fi
+done
+IFS= read -r -t 180 && exit 1
+[[ $? == 1 ]] || exit 1
+for mount in "$APPDIR" "$3"; do
+  [[ "$mount" == /*/.mount_* ]] || continue
+  for attempt in {1..100}; do
+    [[ -e "$mount/AppRun" ]] || break
+    /bin/sleep 0.05
+  done
+done
+[[ ! -L "$1" && "$1" -ef /proc/self/fd/3 ]] || exit 1
+[[ "$(LC_ALL=C TZ=UTC0 /usr/bin/stat -Lc '%s:%y' /proc/self/fd/3)" == "$2" ]] || exit 1
+exec -a "$1" /proc/self/fd/3 "\${@:4}" </dev/null
+`
+
+export function relaunchAppImage(execPath: string, args: string[], previousMount = '') {
+  if (!isAbsolute(execPath)) throw new Error('Expected an absolute AppImage path')
+  accessSync(execPath, constants.X_OK)
+  const image = openSync(execPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const installed = fstatSync(image, { bigint: true })
+    const current = lstatSync(execPath, { bigint: true })
+    if (!installed.isFile() || current.dev !== installed.dev || current.ino !== installed.ino) {
+      throw new Error('Installed AppImage changed before relaunch')
+    }
+    // %y retains nanoseconds on both GNU and uutils stat. %.9Y can round up.
+    const seconds = installed.mtime.toISOString().slice(0, 19).replace('T', ' ')
+    const nanos = (installed.mtimeNs % 1_000_000_000n).toString().padStart(9, '0')
+    const stamp = `${installed.size}:${seconds}.${nanos} +0000`
+    const env = { ...process.env }
+    delete env.BASH_ENV
+    delete env.ENV
+    delete env.SHELLOPTS
+    delete env.BASHOPTS
+    delete env.GLOBIGNORE
+    const command = ['--noprofile', '--norc', '-c', waitForDesktop, 'AppRun', execPath, stamp, previousMount, ...args]
+    const child = childProcess.spawn('/bin/bash', command, {
+      env, detached: true, stdio: ['pipe', 'ignore', 'ignore', image],
+    })
+    if (!child.pid) {
+      child.once('error', () => {}) // spawn reports the same failure asynchronously
+      throw new Error('Could not start the AppImage relauncher')
+    }
+    if (child.stdin instanceof Socket) child.stdin.unref()
+    child.unref()
+  } finally {
+    closeSync(image)
+  }
 }
 
 // The upstream AppImage installer unlinks the original before moving the cache
