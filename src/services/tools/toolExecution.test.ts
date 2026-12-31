@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'bun:test'
+import { expect, mock, spyOn, test } from 'bun:test'
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,9 +6,11 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { createToolUseContext, permissionTool } from '../../../tests/fixtures/toolUseContext.js'
-import { buildTool, type ValidationResult } from '../../Tool.js'
+import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
+import { buildTool, type Tool, type ValidationResult } from '../../Tool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 import { asAgentId, type AgentId } from '../../types/ids.js'
+import type { UserMessage } from '../../types/message.js'
 import type { MessageUpdateLazy } from './toolExecution.js'
 
 const childScenario = readLegacyProductEnv('TOOL_INPUT_GUARD_SCENARIO')
@@ -71,7 +73,7 @@ async function runFailedTool(error: Error, agentId?: AgentId) {
   const updates = runToolUse(block, assistant, async () => ({ behavior: 'allow', updatedInput: {} }), {
     ...context, agentId,
   })
-  const results = []
+  const results: UserMessage[] = []
   for await (const { message } of updates) {
     if (message.type === 'user') results.push(message)
   }
@@ -79,6 +81,91 @@ async function runFailedTool(error: Error, agentId?: AgentId) {
 }
 
 if (!childScenario) {
+  test.each(['legacy', 'identified'])('%s messages with a reused tool ID keep separate permission decisions and receipts', kind => withToolSandbox(async () => {
+    const { createAssistantMessage } = await import('../../utils/messages.js')
+    const { createPermissionContext } = await import('../../hooks/toolPermission/PermissionContext.js')
+    const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+    const { runToolUse } = await import('./toolExecution.js')
+    const hooks = await import('./toolHooks.js')
+    using pre = spyOn(hooks, 'runPreToolUseHooks')
+    using post = spyOn(hooks, 'runPostToolUseHooks')
+    using events = spyOn(await import('../analytics/index.js'), 'logEvent').mockImplementation(() => {})
+    using telemetry = spyOn(await import('../../utils/telemetry/events.js'), 'logOTelEvent').mockResolvedValue(undefined)
+    const call = mock<Tool['call']>(async () => ({ data: 'ok' }))
+    const tool: Tool = {
+      ...permissionTool({ permissionDecision: { behavior: 'passthrough', message: 'ask' } }),
+      call,
+      mapToolResultToToolResultBlockParam: (data, id) => ({
+        type: 'tool_result', tool_use_id: id, content: String(data),
+      }),
+    }
+    const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+    const block: ToolUseBlock = {
+      type: 'tool_use', name: tool.name, id: 'reused-call', input: {}, caller: { type: 'direct' },
+    }
+    const denied = createAssistantMessage({ content: [block] })
+    const allowed = createAssistantMessage({ content: [block] })
+    if (kind === 'legacy') {
+      delete denied.message.id
+      delete allowed.message.id
+    }
+    const deniedId = denied.message.id
+    const allowedId = allowed.message.id
+    denied.requestId = 'request-denied'
+    allowed.requestId = 'request-allowed'
+    const check = mock<CanUseToolFn>(async (tool, input, ctx, owner, id) => {
+      if (owner === allowed) return { behavior: 'allow' as const, updatedInput: input }
+      const permission = createPermissionContext(tool, input, ctx, owner, id, () => {})
+      permission.logDecision({
+        decision: 'reject', source: { type: 'user_reject', hasFeedback: false },
+      })
+      return permission.buildDeny('blocked', { type: 'other', reason: 'user rejected' })
+    })
+
+    const first = await Array.fromAsync(runToolUse(block, denied, check, context))
+    expect(call).not.toHaveBeenCalled()
+    expect(first).toHaveLength(1)
+    expect(first[0]?.message).toMatchObject({
+      sourceToolAssistantUUID: denied.uuid,
+      message: { content: [{ tool_use_id: block.id, is_error: true, content: 'blocked' }] },
+    })
+    const second = await Array.fromAsync(runToolUse(block, allowed, check, context))
+    expect(second).toHaveLength(1)
+    expect(second[0]?.message).toMatchObject({
+      sourceToolAssistantUUID: allowed.uuid,
+      message: { content: [{ tool_use_id: block.id, content: 'ok' }] },
+    })
+    expect(check).toHaveBeenCalledTimes(2)
+    expect(check.mock.calls[0]?.[3]).toBe(denied)
+    expect(check.mock.calls[1]?.[3]).toBe(allowed)
+    expect(check.mock.calls.map(args => args[4])).toEqual([block.id, block.id])
+    expect(call).toHaveBeenCalledTimes(1)
+    expect(call.mock.calls[0]?.[3]).toBe(allowed)
+    expect(denied.message.id).toBe(deniedId)
+    expect(allowed.message.id).toBe(allowedId)
+    expect(pre.mock.calls.map(args => args.slice(3, 6))).toEqual([
+      [block.id, deniedId, denied.requestId],
+      [block.id, allowedId, allowed.requestId],
+    ])
+    expect(post.mock.calls.map(args => [args[2], args[3], args[6]])).toEqual([
+      [block.id, allowedId, allowed.requestId],
+    ])
+    expect(events.mock.calls.filter(([name]) => name.startsWith('tengu_tool_use_'))
+      .map(([name, data]) => [name, data.messageID, data.requestId])).toEqual([
+      ['tengu_tool_use_rejected_in_prompt', deniedId, undefined],
+      ['tengu_tool_use_can_use_tool_rejected', deniedId, denied.requestId],
+      ['tengu_tool_use_can_use_tool_allowed', allowedId, allowed.requestId],
+      ['tengu_tool_use_success', allowedId, allowed.requestId],
+    ])
+    expect(telemetry.mock.calls.map(([name, data]) => name === 'tool_result'
+      ? [name, data?.success, data?.decision_type, data?.decision_source]
+      : [name, data?.decision, data?.source])).toEqual([
+      ['tool_decision', 'reject', 'user_reject'],
+      ['tool_decision', 'accept', 'config'],
+      ['tool_result', 'true', undefined, undefined],
+    ])
+  }), 20_000)
+
   test('MCP failures retain bounded diagnostics and expose metadata only to the main caller', () => withToolSandbox(async () => {
     const { McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS: McpError } = await import('../mcp/client.js')
     const meta = { _meta: { traceId: 'private-trace' } }

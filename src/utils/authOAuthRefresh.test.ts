@@ -8,7 +8,7 @@ import { StructuredIO } from '../cli/structuredIO.js'
 import { CLAUDE_AI_OAUTH_SCOPES } from '../constants/oauth.js'
 import { fetchBootstrapData } from '../services/api/bootstrap.js'
 import { queryModelWithStreaming } from '../services/api/claude.js'
-import { getAnthropicClient } from '../services/api/client.js'
+import { getAnthropicClient, type MessageClient } from '../services/api/client.js'
 import { type ApiAttemptBudget, withRetry } from '../services/api/withRetry.js'
 import { createClaudeAiProxyFetch } from '../services/mcp/client.js'
 import {
@@ -134,7 +134,7 @@ function sdkClient() {
 }
 
 function messageAttempts(
-  getClient: () => Anthropic | Promise<Anthropic> = messageClient,
+  getClient: () => MessageClient | Promise<MessageClient> = messageClient,
   options: { signal?: AbortSignal; apiAttemptBudget?: ApiAttemptBudget } = {},
 ) {
   const model = 'claude-opus-4-7'
@@ -154,7 +154,7 @@ function sendMessage(getClient: () => Anthropic = messageClient) {
 function sendWithDisconnect(
   code: 'ECONNRESET' | 'EPIPE',
   onDisconnect?: () => void,
-  getClient: () => Anthropic | Promise<Anthropic> = messageClient,
+  getClient: () => MessageClient | Promise<MessageClient> = messageClient,
 ) {
   restore.push(_resetKeepAliveForTesting)
   return returnValue(messageAttempts(async () => {

@@ -376,7 +376,6 @@ export async function* runToolUse(
       tool = fallbackTool
     }
   }
-  const messageId = assistantMessage.message.id
   const requestId = assistantMessage.requestId
   const mcpServerType = getMcpServerType(
     toolName,
@@ -478,11 +477,10 @@ export async function* runToolUse(
       tool,
       toolUse.id,
       toolInput,
-      toolUseContext,
+      // A later message can reuse a tool ID. Keep decision logging local to this invocation.
+      { ...toolUseContext, toolDecisions: undefined },
       canUseTool,
       assistantMessage,
-      messageId,
-      requestId,
       mcpServerType,
       mcpServerBaseUrl,
     )) {
@@ -518,8 +516,6 @@ function streamedCheckPermissionsAndCallTool(
   toolUseContext: ToolUseContext,
   canUseTool: CanUseToolFn,
   assistantMessage: AssistantMessage,
-  messageId: string,
-  requestId: string | undefined,
   mcpServerType: McpServerType,
   mcpServerBaseUrl: ReturnType<typeof getLoggingSafeMcpBaseUrl>,
 ): AsyncIterable<MessageUpdateLazy> {
@@ -529,6 +525,7 @@ function streamedCheckPermissionsAndCallTool(
   // Ideally the progress reporting and tool call reporting would
   // be via separate mechanisms.
   const stream = new Stream<MessageUpdateLazy>()
+  const { message: { id: messageId }, requestId } = assistantMessage
   checkPermissionsAndCallTool(
     tool,
     toolUseID,
@@ -536,8 +533,6 @@ function streamedCheckPermissionsAndCallTool(
     toolUseContext,
     canUseTool,
     assistantMessage,
-    messageId,
-    requestId,
     mcpServerType,
     mcpServerBaseUrl,
     progress => {
@@ -625,14 +620,13 @@ async function checkPermissionsAndCallTool(
   toolUseContext: ToolUseContext,
   canUseTool: CanUseToolFn,
   assistantMessage: AssistantMessage,
-  messageId: string,
-  requestId: string | undefined,
   mcpServerType: McpServerType,
   mcpServerBaseUrl: ReturnType<typeof getLoggingSafeMcpBaseUrl>,
   onToolProgress: (
     progress: ToolProgress<ToolProgressData> | ProgressMessage<HookProgress>,
   ) => void,
 ): Promise<MessageUpdateLazy[]> {
+  const { message: { id: messageId }, requestId } = assistantMessage
   // Validate input types with zod (surprisingly, the model is not great at generating valid input)
   const parsedInput = tool.inputSchema.safeParse(input)
   if (!parsedInput.success) {
@@ -773,7 +767,7 @@ async function checkPermissionsAndCallTool(
     )
   }
 
-  const resultingMessages = []
+  const resultingMessages: MessageUpdateLazy[] = []
 
   // Defense-in-depth: strip _simulatedSedEdit from model-provided Bash input.
   // This field is internal-only — it must only be injected by the permission
@@ -824,7 +818,7 @@ async function checkPermissionsAndCallTool(
     tool,
     processedInput,
     toolUseID,
-    assistantMessage.message.id,
+    messageId,
     requestId,
     mcpServerType,
     mcpServerBaseUrl,
@@ -1418,7 +1412,9 @@ async function checkPermissionsAndCallTool(
 
     // Run PostToolUse hooks
     let toolOutput = result.data
-    const hookResults = []
+    const hookResults: MessageUpdateLazy<
+      AttachmentMessage | ProgressMessage<HookProgress>
+    >[] = []
     const toolContextModifier = result.contextModifier
     const mcpMeta = result.mcpMeta
 
@@ -1506,7 +1502,7 @@ async function checkPermissionsAndCallTool(
       toolUseContext,
       tool,
       toolUseID,
-      assistantMessage.message.id,
+      messageId,
       processedInput,
       toolOutput,
       requestId,
