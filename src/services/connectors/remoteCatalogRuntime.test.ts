@@ -10,7 +10,11 @@ import type { ScopedMcpServerConfig } from '../mcp/types.js'
 import { REMOTE_RECIPES } from './remoteCatalog.js'
 import { buildRemotePlugin, createRemoteConnectorBridge, saveRemoteApiKey, type RemoteConnectorDependencies, type RemoteConnectorRecipe } from './remoteConnector.js'
 
-type Call = { kind: string, name: string, config?: unknown }
+type Call = {
+  kind: string
+  name: string
+  config: ScopedMcpServerConfig | Parameters<RemoteConnectorDependencies['oauth']>[1]
+}
 const signal = () => new AbortController().signal
 let root: string
 let previousHome: string | undefined
@@ -74,6 +78,22 @@ async function loadedPlugin(recipe: RemoteConnectorRecipe): Promise<LoadedPlugin
   }
 }
 
+test('a missing plugin directory or .mcp.json exposes no servers or credential lookups', async () => {
+  const recipe = REMOTE_RECIPES.find(entry => entry.auth.type === 'api-key')
+  if (!recipe) throw new Error('Expected an API key connector in the catalog')
+  fixture()
+  const plugin = await loadedPlugin(recipe)
+  await rm(join(root, '.mcp.json'))
+  const errors: PluginError[] = []
+  for (const candidate of [plugin, { ...plugin, path: join(root, 'missing-plugin') }]) {
+    expect(await getPluginMcpServers(candidate, errors)).toBeUndefined()
+    expect(await extractMcpServersFromPlugins([candidate], errors)).toEqual({})
+    expect(candidate.mcpServers).toBeUndefined()
+  }
+  expect(optionStorage.loadPluginOptions).not.toHaveBeenCalled()
+  expect(errors).toEqual([])
+})
+
 // Catalog-driven: newly added services automatically inherit the contract.
 // No live OAuth, network discovery, or business-tool execution is performed.
 function runtimeContract(recipe: RemoteConnectorRecipe) {
@@ -97,6 +117,7 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
 
     const config = (await getPluginMcpServers(plugin, errors))?.[bridge.serverName]
     expect(config).toBeDefined()
+    if (!config) throw new Error(`Missing plugin server configuration for ${bridge.serverName}`)
     expect(config).toMatchObject({ type: recipe.transport, scope: 'dynamic', pluginSource: recipe.pluginId })
     expect(await extractMcpServersFromPlugins([plugin], errors)).toEqual({ [bridge.serverName]: config })
     expect(errors).toEqual([])
@@ -110,8 +131,9 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
     for (const call of f.calls) {
       expect(call.name).toBe(bridge.serverName)
       expect(call.config).toEqual(config)
-      expect(getServerCacheKey(call.name, call.config as ScopedMcpServerConfig))
-        .toBe(getServerCacheKey(bridge.serverName, config!))
+      if (!('scope' in call.config)) throw new Error(`Missing server scope for ${call.name}`)
+      expect(getServerCacheKey(call.name, call.config))
+        .toBe(getServerCacheKey(bridge.serverName, config))
     }
 
     if (recipe.auth.type === 'api-key') {
@@ -126,12 +148,13 @@ function runtimeContract(recipe: RemoteConnectorRecipe) {
       await bridge.check(signal())
       expect(f.calls.at(-1)?.config).toEqual(next)
       expect(JSON.stringify(plugin.mcpServers)).not.toContain(replacement)
-      if (next?.type === 'http' || next?.type === 'sse') {
-        if (recipe.auth.in === 'query') {
-          expect(new URL(next.url).searchParams.get(recipe.auth.name)).toBe(replacement)
-          expect(new URL(next.url).hash).toBe('')
-        } else expect(next.headers?.[recipe.auth.name]).toBe(`${recipe.auth.prefix ?? ''}${replacement}`)
+      if (next?.type !== 'http' && next?.type !== 'sse') {
+        throw new Error(`Missing remote configuration for ${bridge.serverName} after key replacement`)
       }
+      if (recipe.auth.in === 'query') {
+        expect(new URL(next.url).searchParams.get(recipe.auth.name)).toBe(replacement)
+        expect(new URL(next.url).hash).toBe('')
+      } else expect(next.headers?.[recipe.auth.name]).toBe(`${recipe.auth.prefix ?? ''}${replacement}`)
     }
     await bridge.removeCredentials()
     expect(f.options[recipe.pluginId]).toBeUndefined()

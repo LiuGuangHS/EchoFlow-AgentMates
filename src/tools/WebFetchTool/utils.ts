@@ -446,7 +446,7 @@ export async function getURLMarkdownContent(
   // builds its DOM tree (which can be 3-5x the HTML size).
   ;(response as { data: unknown }).data = null
   // Interceptors can return plain headers. Keep the raw value until it is checked.
-  const header = Object.entries<AxiosHeaderValue>(response.headers)
+  const header = Object.entries<AxiosHeaderValue | undefined>(response.headers)
     .find(([name]) => name.toLowerCase() === 'content-type')?.[1]
   // Like Axios's HTTP parser, use the first Content-Type when repeated.
   const first = Array.isArray(header) ? header[0] : header

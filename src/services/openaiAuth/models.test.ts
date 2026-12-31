@@ -46,6 +46,7 @@ describe('openai auth model resolution', () => {
 
   test('forwards future upstream model ids without silently selecting an older default', () => {
     expect(resolveOpenAICodexModel('  codex-next-preview  ')).toBe('codex-next-preview')
+    expect(getOpenAICodexContextWindowForModel('codex-next-preview')).toBeNull()
     expect(resolveOpenAICodexModel('codex-sonnet-preview')).toBe('codex-sonnet-preview')
     expect(resolveOpenAICodexModel('default')).toBe(OPENAI_DEFAULT_MAIN_MODEL)
     expect(resolveOpenAICodexModel('claude-sonnet-5-5')).toBe(OPENAI_DEFAULT_SONNET_MODEL)
@@ -139,6 +140,7 @@ describe('openai auth model resolution', () => {
 
   test('keeps bundled catalog windows aligned with runtime resolution', () => {
     for (const model of OPENAI_CODEX_MODEL_CATALOG) {
+      if (model.contextWindow === undefined) throw new Error(`Missing context window for ${model.value}`)
       expect(getOpenAICodexContextWindowForModel(model.value)).toBe(
         model.contextWindow,
       )

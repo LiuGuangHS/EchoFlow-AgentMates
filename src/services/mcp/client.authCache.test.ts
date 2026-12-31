@@ -55,13 +55,10 @@ const authenticationModes = ['oauth', 'authorization-header', 'api-key-header', 
 for (const transport of transports) {
   for (const authentication of authenticationModes) {
     test(`${transport}/${authentication}: successful explicit connection replaces old failure evidence for subsequent chats`, async () => {
-      const serverConfig = {
-        ...config,
-        type: transport,
-        ...(authentication === 'authorization-header' && { headers: { Authorization: 'Bearer fixture-key' } }),
-        ...(authentication === 'api-key-header' && { headers: { 'X-Api-Key': 'fixture-key' } }),
-        ...(authentication === 'api-key-query' && { url: `${config.url}?api_key=fixture-key` }),
-      }
+      const serverConfig: Extract<ScopedMcpServerConfig, { type: typeof transport }> = { ...config, type: transport }
+      if (authentication === 'authorization-header') serverConfig.headers = { Authorization: 'Bearer fixture-key' }
+      if (authentication === 'api-key-header') serverConfig.headers = { 'X-Api-Key': 'fixture-key' }
+      if (authentication === 'api-key-query') serverConfig.url = `${config.url}?api_key=fixture-key`
       const serverKey = getServerKey(name, serverConfig)
       // OAuth discovery can remain from a previous 401 even when the service
       // now accepts an API key or anonymous requests without OAuth tokens.
