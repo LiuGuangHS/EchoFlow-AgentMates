@@ -1,6 +1,20 @@
 import { c as _c } from "react/compiler-runtime";
 import React, { type ReactNode } from 'react';
+import type { Theme } from '../../utils/theme.js'
 import { ListItem } from '../design-system/ListItem.js';
+import type { OptionWithDescription } from './select.js'
+
+export function getDescriptionStyle(option: OptionWithDescription<unknown>, fallback?: keyof Theme) {
+  const color = option.description && !option.disabled && option.dimDescription !== true
+    ? option.descriptionColor
+    : undefined
+  // ThemedText resolves dimColor to inactive even when a color is supplied.
+  return {
+    color: option.disabled ? undefined : color ?? fallback,
+    dimColor: option.disabled || (option.dimDescription ?? !color),
+  }
+}
+
 export type SelectOptionProps = {
   /**
    * Determines if option is focused.
@@ -21,6 +35,7 @@ export type SelectOptionProps = {
    * Optional description to display below the label.
    */
   readonly description?: string;
+  readonly descriptionColor?: keyof Theme
 
   /**
    * Determines if the down arrow should be shown.
@@ -38,20 +53,21 @@ export type SelectOptionProps = {
    */
   readonly declareCursor?: boolean;
 };
-export function SelectOption(t0) {
-  const $ = _c(8);
+export function SelectOption(t0: SelectOptionProps) {
+  const $ = _c(9);
   const {
     isFocused,
     isSelected,
     children,
     description,
+    descriptionColor,
     shouldShowDownArrow,
     shouldShowUpArrow,
     declareCursor
   } = t0;
   let t1;
-  if ($[0] !== children || $[1] !== declareCursor || $[2] !== description || $[3] !== isFocused || $[4] !== isSelected || $[5] !== shouldShowDownArrow || $[6] !== shouldShowUpArrow) {
-    t1 = <ListItem isFocused={isFocused} isSelected={isSelected} description={description} showScrollDown={shouldShowDownArrow} showScrollUp={shouldShowUpArrow} styled={false} declareCursor={declareCursor}>{children}</ListItem>;
+  if ($[0] !== children || $[1] !== declareCursor || $[2] !== description || $[3] !== isFocused || $[4] !== isSelected || $[5] !== shouldShowDownArrow || $[6] !== shouldShowUpArrow || $[8] !== descriptionColor) {
+    t1 = <ListItem isFocused={isFocused} isSelected={isSelected} description={description} descriptionColor={descriptionColor} showScrollDown={shouldShowDownArrow} showScrollUp={shouldShowUpArrow} styled={false} declareCursor={declareCursor}>{children}</ListItem>;
     $[0] = children;
     $[1] = declareCursor;
     $[2] = description;
@@ -60,6 +76,7 @@ export function SelectOption(t0) {
     $[5] = shouldShowDownArrow;
     $[6] = shouldShowUpArrow;
     $[7] = t1;
+    $[8] = descriptionColor
   } else {
     t1 = $[7];
   }

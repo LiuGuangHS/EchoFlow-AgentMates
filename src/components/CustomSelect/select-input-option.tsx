@@ -11,7 +11,7 @@ import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import { Byline } from '../design-system/Byline.js';
 import TextInput from '../TextInput.js';
 import type { OptionWithDescription } from './select.js';
-import { SelectOption } from './select-option.js';
+import { getDescriptionStyle, SelectOption } from './select-option.js'
 type Props<T> = {
   option: Extract<OptionWithDescription<T>, {
     type: 'input';
@@ -437,14 +437,14 @@ export function SelectInputOption(t0) {
   } else {
     t34 = $[80];
   }
+  const descriptionStyle = getDescriptionStyle(option, isSelected ? 'success' : isFocused ? 'suggestion' : undefined)
   let t35;
-  if ($[81] !== descriptionPaddingLeft || $[82] !== isFocused || $[83] !== isSelected || $[84] !== option.description || $[85] !== option.dimDescription) {
-    t35 = option.description && <Box paddingLeft={descriptionPaddingLeft}><Text dimColor={option.dimDescription !== false} color={isSelected ? "success" : isFocused ? "suggestion" : undefined}>{option.description}</Text></Box>;
+  if ($[81] !== descriptionPaddingLeft || $[82] !== descriptionStyle.color || $[83] !== descriptionStyle.dimColor || $[84] !== option.description) {
+    t35 = option.description && <Box paddingLeft={descriptionPaddingLeft}><Text {...descriptionStyle}>{option.description}</Text></Box>;
     $[81] = descriptionPaddingLeft;
-    $[82] = isFocused;
-    $[83] = isSelected;
+    $[82] = descriptionStyle.color
+    $[83] = descriptionStyle.dimColor
     $[84] = option.description;
-    $[85] = option.dimDescription;
     $[86] = t35;
   } else {
     t35 = $[86];

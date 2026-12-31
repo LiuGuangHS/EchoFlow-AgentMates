@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import React from 'react';
 import { useDeclaredCursor } from '../../ink/hooks/use-declared-cursor.js';
 import { Box, Text } from '../../ink.js';
+import type { Theme } from '../../utils/theme.js'
 type ListItemProps = {
   /**
    * Whether this item is currently focused (keyboard selection).
@@ -27,6 +28,7 @@ type ListItemProps = {
    * Optional description text displayed below the main content.
    */
   description?: string;
+  descriptionColor?: keyof Theme
 
   /**
    * Show a down arrow indicator instead of pointer (for scroll hints).
@@ -101,13 +103,14 @@ type ListItemProps = {
  *   <Text color="claude">Custom styled content</Text>
  * </ListItem>
  */
-export function ListItem(t0) {
-  const $ = _c(32);
+export function ListItem(t0: ListItemProps) {
+  const $ = _c(33);
   const {
     isFocused,
     isSelected: t1,
     children,
     description,
+    descriptionColor,
     showScrollDown,
     showScrollUp,
     styled: t2,
@@ -221,11 +224,13 @@ export function ListItem(t0) {
   } else {
     t11 = $[25];
   }
+  const detailColor = disabled ? 'inactive' : descriptionColor ?? 'inactive'
   let t12;
-  if ($[26] !== description) {
-    t12 = description && <Box paddingLeft={2}><Text color="inactive">{description}</Text></Box>;
+  if ($[26] !== description || $[32] !== detailColor) {
+    t12 = description && <Box paddingLeft={2}><Text color={detailColor}>{description}</Text></Box>;
     $[26] = description;
     $[27] = t12;
+    $[32] = detailColor
   } else {
     t12 = $[27];
   }

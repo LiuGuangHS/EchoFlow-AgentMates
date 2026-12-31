@@ -7,8 +7,9 @@ import { Ansi, Box, Text } from '../../ink.js';
 import { count } from '../../utils/array.js';
 import type { PastedContent } from '../../utils/config.js';
 import type { ImageDimensions } from '../../utils/imageResizer.js';
+import type { Theme } from '../../utils/theme.js'
 import { SelectInputOption } from './select-input-option.js';
-import { SelectOption } from './select-option.js';
+import { getDescriptionStyle, SelectOption } from './select-option.js'
 import { useSelectInput } from './use-select-input.js';
 import { useSelectState } from './use-select-state.js';
 
@@ -27,6 +28,8 @@ function getTextContent(node: ReactNode): string {
 }
 type BaseOption<T> = {
   description?: string;
+  /** Semantic color for an enabled description. Explicit dimming takes priority. */
+  descriptionColor?: keyof Theme | null
   dimDescription?: boolean;
   label: ReactNode;
   value: T;
@@ -400,7 +403,21 @@ export function Select<T>(t0: SelectProps<T>) {
             }
             const isOptionDisabled = option_1.disabled === true;
             const optionColor = isOptionDisabled ? undefined : isSelected ? "success" : isFocused ? "suggestion" : undefined;
-            return <Box key={String(option_1.value)} flexDirection="column" flexShrink={0}><SelectOption isFocused={isFocused} isSelected={isSelected} shouldShowDownArrow={areMoreOptionsBelow && isLastVisibleOption} shouldShowUpArrow={areMoreOptionsAbove && isFirstVisibleOption}><Text dimColor={isOptionDisabled} color={optionColor}>{label}</Text></SelectOption>{option_1.description && <Box paddingLeft={2}><Text dimColor={isOptionDisabled || option_1.dimDescription !== false} color={optionColor}><Ansi>{option_1.description}</Ansi></Text></Box>}<Text> </Text></Box>;
+            return (
+              <Box key={String(option_1.value)} flexDirection="column" flexShrink={0}>
+                <SelectOption isFocused={isFocused} isSelected={isSelected}
+                  shouldShowDownArrow={areMoreOptionsBelow && isLastVisibleOption}
+                  shouldShowUpArrow={areMoreOptionsAbove && isFirstVisibleOption}>
+                  <Text dimColor={isOptionDisabled} color={optionColor}>{label}</Text>
+                </SelectOption>
+                {option_1.description && (
+                  <Box paddingLeft={2}>
+                    <Text {...getDescriptionStyle(option_1, optionColor)}><Ansi>{option_1.description}</Ansi></Text>
+                  </Box>
+                )}
+                <Text> </Text>
+              </Box>
+            )
           })}</Box>;
         break bb0;
       }
@@ -447,7 +464,24 @@ export function Select<T>(t0: SelectProps<T>) {
               label_0 = <>{labelText_0.slice(0, index_2)}<Text {...styles.highlightedText()}>{highlightText}</Text>{labelText_0.slice(index_2 + highlightText.length)}</>;
             }
             const isOptionDisabled_0 = option_2.disabled === true;
-            return <Box key={String(option_2.value)} flexDirection="column" flexShrink={0}><SelectOption isFocused={isFocused_0} isSelected={isSelected_0} shouldShowDownArrow={areMoreOptionsBelow_0 && isLastVisibleOption_0} shouldShowUpArrow={areMoreOptionsAbove_0 && isFirstVisibleOption_0}><>{!hideIndexes && <Text dimColor={true}>{`${i_0}.`.padEnd(maxIndexWidth_0 + 1)}</Text>}<Text dimColor={isOptionDisabled_0} color={isOptionDisabled_0 ? undefined : isSelected_0 ? "success" : isFocused_0 ? "suggestion" : undefined}>{label_0}</Text></></SelectOption>{option_2.description && <Box paddingLeft={hideIndexes ? 4 : maxIndexWidth_0 + 4}><Text dimColor={isOptionDisabled_0 || option_2.dimDescription !== false} color={isOptionDisabled_0 ? undefined : isSelected_0 ? "success" : isFocused_0 ? "suggestion" : undefined}><Ansi>{option_2.description}</Ansi></Text></Box>}</Box>;
+            const optionColor = isOptionDisabled_0 ? undefined : isSelected_0 ? 'success' : isFocused_0 ? 'suggestion' : undefined
+            return (
+              <Box key={String(option_2.value)} flexDirection="column" flexShrink={0}>
+                <SelectOption isFocused={isFocused_0} isSelected={isSelected_0}
+                  shouldShowDownArrow={areMoreOptionsBelow_0 && isLastVisibleOption_0}
+                  shouldShowUpArrow={areMoreOptionsAbove_0 && isFirstVisibleOption_0}>
+                  <>
+                    {!hideIndexes && <Text dimColor>{`${i_0}.`.padEnd(maxIndexWidth_0 + 1)}</Text>}
+                    <Text dimColor={isOptionDisabled_0} color={optionColor}>{label_0}</Text>
+                  </>
+                </SelectOption>
+                {option_2.description && (
+                  <Box paddingLeft={hideIndexes ? 4 : maxIndexWidth_0 + 4}>
+                    <Text {...getDescriptionStyle(option_2, optionColor)}><Ansi>{option_2.description}</Ansi></Text>
+                  </Box>
+                )}
+              </Box>
+            )
           })}</Box>;
         break bb0;
       }
@@ -514,7 +548,7 @@ export function Select<T>(t0: SelectProps<T>) {
                 {padding > 0 && <Text>{" ".repeat(padding)}</Text>}
               </Box>
               <Box flexGrow={1} marginLeft={2}>
-                <Text wrap="wrap" dimColor={data.isOptionDisabled || data.option.dimDescription !== false} color={color}>
+                <Text wrap="wrap" {...getDescriptionStyle(data.option, color)}>
                   <Ansi>{data.option.description || " "}</Ansi>
                 </Text>
               </Box>
@@ -565,7 +599,29 @@ export function Select<T>(t0: SelectProps<T>) {
         const isFocused_3 = !isDisabled && state.focusedValue === option_4.value;
         const isSelected_3 = state.value === option_4.value;
         const isOptionDisabled_2 = option_4.disabled === true;
-        return <SelectOption key={String(option_4.value)} isFocused={isFocused_3} isSelected={isSelected_3} shouldShowDownArrow={areMoreOptionsBelow_3 && isLastVisibleOption_3} shouldShowUpArrow={areMoreOptionsAbove_3 && isFirstVisibleOption_3}><Box flexDirection="row" flexShrink={0}>{!hideIndexes && <Text dimColor={true}>{`${i_3}.`.padEnd(maxIndexWidth_1 + 2)}</Text>}<Text dimColor={isOptionDisabled_2} color={isOptionDisabled_2 ? undefined : isSelected_3 ? "success" : isFocused_3 ? "suggestion" : undefined}>{label_2}{inlineDescriptions && option_4.description && <Text dimColor={isOptionDisabled_2 || option_4.dimDescription !== false}>{" "}{option_4.description}</Text>}</Text></Box>{!inlineDescriptions && option_4.description && <Box flexShrink={99} marginLeft={2}><Text wrap="wrap-trim" dimColor={isOptionDisabled_2 || option_4.dimDescription !== false} color={isOptionDisabled_2 ? undefined : isSelected_3 ? "success" : isFocused_3 ? "suggestion" : undefined}><Ansi>{option_4.description}</Ansi></Text></Box>}</SelectOption>;
+        const optionColor = isOptionDisabled_2 ? undefined : isSelected_3 ? 'success' : isFocused_3 ? 'suggestion' : undefined
+        return (
+          <SelectOption key={String(option_4.value)} isFocused={isFocused_3} isSelected={isSelected_3}
+            shouldShowDownArrow={areMoreOptionsBelow_3 && isLastVisibleOption_3}
+            shouldShowUpArrow={areMoreOptionsAbove_3 && isFirstVisibleOption_3}>
+            <Box flexDirection="row" flexShrink={0}>
+              {!hideIndexes && <Text dimColor>{`${i_3}.`.padEnd(maxIndexWidth_1 + 2)}</Text>}
+              <Text dimColor={isOptionDisabled_2} color={optionColor}>
+                {label_2}
+                {inlineDescriptions && option_4.description && (
+                  <Text {...getDescriptionStyle(option_4)}> {option_4.description}</Text>
+                )}
+              </Text>
+            </Box>
+            {!inlineDescriptions && option_4.description && (
+              <Box flexShrink={99} marginLeft={2}>
+                <Text wrap="wrap-trim" {...getDescriptionStyle(option_4, optionColor)}>
+                  <Ansi>{option_4.description}</Ansi>
+                </Text>
+              </Box>
+            )}
+          </SelectOption>
+        )
       });
     }
     $[28] = hideIndexes;
