@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { getEchoFlowConfigDir } from '../../src/utils/echoFlowConfigRoot.js'
+import { parseStoredJson, stringifyJsonUpdate } from '../../src/utils/jsonRead.js'
 import { lockSync } from '../../src/utils/lockfile.js'
 import type { ImPlatform } from './pairing.js'
 
@@ -133,7 +134,7 @@ export class SessionStore {
 
   get(chatId: string, options?: { forRestore: boolean }): SessionEntry | null {
     const key = this.key(chatId)
-    const data = this.load()
+    const { data } = this.load()
     const stored = data.get(key)
     // An unscoped row cannot prove ownership, even if only one bot is paired
     // today. Explicit history selection and /new can write a separate binding.
@@ -198,18 +199,19 @@ export class SessionStore {
 
   listAll(): Array<{ chatId: string } & SessionEntry> {
     const prefix = this.prefix()
-    return [...this.load()].filter(([key]) => key.startsWith(prefix))
+    const { data } = this.load()
+    return [...data].filter(([key]) => key.startsWith(prefix))
       .map(([key, entry]) => ({ ...entry, chatId: chatIdFromKey(key) }))
   }
 
-  private load(): StoreData {
+  private load(): { data: StoreData; raw?: Buffer } {
     try {
-      const bytes = fs.readFileSync(this.filePath)
-      const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes))
-      return validateStoredSessionMap(value)
+      const raw = fs.readFileSync(this.filePath)
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw)
+      return { data: validateStoredSessionMap(parseStoredJson(text)), raw }
     } catch (error) {
       // A dangling symlink also raises ENOENT. Never replace an existing entry.
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && isMissingFile(this.filePath)) return new Map()
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && isMissingFile(this.filePath)) return { data: new Map() }
       throw new SessionStoreError('无法读取会话绑定，请检查存储后重试。', { cause: error })
     }
   }
@@ -220,8 +222,8 @@ export class SessionStore {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 })
       writer = acquireWriter(this.filePath)
       const before = fileVersion(this.filePath)
-      const data = this.load()
-      if (change(data)) this.save(data, before, writer.isHeld)
+      const { data, raw } = this.load()
+      if (change(data)) this.save(stringifyJsonUpdate(Object.fromEntries(data), raw), before, writer.isHeld)
     } catch (error) {
       if (error instanceof SessionStoreError) throw error
       throw new SessionStoreError('无法保存会话绑定，请检查存储后重试。', { cause: error })
@@ -230,12 +232,12 @@ export class SessionStore {
     }
   }
 
-  private save(data: StoreData, before: fs.BigIntStats | undefined, isHeld: () => boolean): void {
+  private save(contents: string, before: fs.BigIntStats | undefined, isHeld: () => boolean): void {
     const tmp = `${this.filePath}.tmp.${randomUUID()}`
     const fd = fs.openSync(tmp, 'wx', 0o600)
     try {
       try {
-        fs.writeFileSync(fd, JSON.stringify(Object.fromEntries(data), null, 2) + '\n')
+        fs.writeFileSync(fd, contents + '\n')
       } finally {
         fs.closeSync(fd)
       }

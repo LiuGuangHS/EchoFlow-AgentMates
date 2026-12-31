@@ -127,6 +127,66 @@ describe('voice vocabulary file (persistence)', () => {
     expect(file.dismissed).toEqual(['ignored-uppercase'])
   })
 
+  test('keeps exact extension numbers with their terms through removal, rename and reload', async () => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.writeFile(filePath, `{
+      "futureId":9007199254740995,
+      "terms":[
+        {"term":"Remove","extension":{"id":9007199254740992}},
+        {"term":"Keep","extension":{"id":9007199254740993,"weight":1.0000000000000001}}
+      ],
+      "history":{"lastRunAt":"before","addedCount":3.7500000000000001,"future":[0.1234567890123456789]}
+    }`)
+    await store().add([{ term: 'New' }], { source: 'history' })
+    const migrated = await fs.readFile(filePath, 'utf8')
+    expect(migrated).toMatch(/"futureId":\s*9007199254740995\b/)
+    expect(migrated).toMatch(/"weight":\s*1\.0000000000000001\b/)
+    await store().remove('Remove')
+    await store().update('Keep', { term: 'Renamed', aliases: [] })
+    const reloaded = await store().read()
+    expect(reloaded.terms.map(entry => entry.term)).toEqual(['Renamed', 'New'])
+    expect(reloaded.history?.addedCount).toBe(4)
+    const raw = await fs.readFile(filePath, 'utf8')
+    expect(raw).toMatch(/"id":\s*9007199254740993\b/)
+    expect(raw).not.toContain('9007199254740992')
+    expect(raw).toMatch(/"weight":\s*1\.0000000000000001\b/)
+    expect(raw).toMatch(/"future":\s*\[\s*0\.1234567890123456789\b/)
+  })
+
+  test('keeps exact extension numbers on reordered suggestions while normalizing known counts', async () => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    const others = Array.from({ length: 98 }, (_, index) => ({ term: `Other${index}`, lastSeenAt: '2024' }))
+    await fs.writeFile(filePath, `{"version":1,"suggestions":[
+      {"term":"Keep","lastSeenAt":"2025","count":2.7500000000000001,"score":1.0000000000000001},
+      {"term":"Drop","lastSeenAt":"2023","score":1.00000000000000001},
+      ${others.map(item => JSON.stringify(item)).join(',')}
+    ]}`)
+    await store().recordSuggestions([{ from: 'knew', to: 'New' }])
+    const saved = await readFile()
+    expect(saved.suggestions.slice(0, 2).map((item: { term: string }) => item.term)).toEqual(['New', 'Keep'])
+    expect((await store().read()).suggestions[0]).toMatchObject({ term: 'Keep', count: 2 })
+    const raw = await fs.readFile(filePath, 'utf8')
+    expect(raw).toMatch(/"score":\s*1\.0000000000000001\b/)
+    expect(raw).not.toContain('1.00000000000000001')
+  })
+
+  test('does not round a newer schema into the supported vocabulary version or quarantine it', async () => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    const raw = '{"version":1.0000000000000001,"terms":[]}'
+    await fs.writeFile(filePath, raw)
+    await rejectsWith(store().add([{ term: 'New' }]), 409)
+    expect(await fs.readFile(filePath, 'utf8')).toBe(raw)
+    expect(await fs.readdir(path.dirname(filePath))).toEqual([path.basename(filePath)])
+  })
+
+  test('a high-precision number at the root is still a corrupt vocabulary scalar', async () => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.writeFile(filePath, '9007199254740993')
+    await store().add([{ term: 'New' }])
+    const backup = (await fs.readdir(path.dirname(filePath))).find(name => name.includes('.corrupt-'))
+    expect(await fs.readFile(path.join(path.dirname(filePath), backup!), 'utf8')).toBe('9007199254740993')
+  })
+
   test('an unparsable file reads as empty and is kept aside, not overwritten, on the next write', async () => {
     const corrupt = '{ "version": 1, "terms": [ { "term": "Claude Code", "aliases": [\n'
     await fs.mkdir(path.dirname(filePath), { recursive: true })

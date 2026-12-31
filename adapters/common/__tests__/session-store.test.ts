@@ -306,6 +306,28 @@ describe('SessionStore', () => {
     expect(restarted.get('two')).toEqual(two)
   })
 
+  it('keeps exact extension numbers across rebinding, removal and reload of a flat map', () => {
+    const file = path.join(tmpDir, 'sessions.json')
+    fs.writeFileSync(file, `{
+      "other": {"sessionId":"old","workDir":"/first","updatedAt":1,"futureId":9007199254740992},
+      "keep": {"sessionId":"saved","workDir":"/repo","updatedAt":2.7500000000000001,
+        "futureId":9007199254740993,"extension":{"weight":1.0000000000000001}}
+    }`)
+    store.set('other', 'retired', '/next')
+    expect(fs.readFileSync(file, 'utf8')).toMatch(/"futureId":\s*9007199254740993\b/)
+
+    const restarted = new SessionStore(file)
+    expect(restarted.get('keep')?.updatedAt).toBe(2.75)
+    expect(restarted.deleteBySessionId('retired', { strict: true })).toEqual(['other'])
+    restarted.set('other', 'new', '/other')
+    restarted.set('keep', 'changed', '/updated', restarted.get('keep'))
+    expect(store.listAll().map(entry => entry.chatId)).toEqual(['keep', 'other'])
+    const raw = fs.readFileSync(file, 'utf8')
+    expect(raw).toMatch(/"futureId":\s*9007199254740993\b/)
+    expect(raw).toMatch(/"weight":\s*1\.0000000000000001\b/)
+    expect(raw).not.toContain('9007199254740992')
+  })
+
   it('validates both legacy and scoped rows with the same rules for migration and restore', () => {
     const file = path.join(tmpDir, 'sessions.json')
     store.set('chat', 'old', '/repo')

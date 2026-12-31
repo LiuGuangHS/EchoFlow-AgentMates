@@ -62,6 +62,32 @@ describe('connector persistence upgrades', () => {
       })
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+  test('keeps exact extension numbers when migrating, refreshing and editing connectors by ID', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const file = join(root, 'state.json')
+      const kept = '{"enabled":false,"extension":{"futureId":9007199254740993,"weight":1.0000000000000001}}'
+      writeFileSync(file, `{"counter":9007199254740995,"connectors":{"old":{},"keep":${kept}}}`)
+      const store = new ConnectorsPersistence(root)
+      store.set('other', { installed: true })
+      const migrated = readFileSync(file, 'utf8')
+      expect(migrated).toMatch(/"counter":\s*9007199254740995\b/)
+      expect(migrated).toMatch(/"futureId":\s*9007199254740993\b/)
+      expect(migrated).toMatch(/"weight":\s*1\.0000000000000001\b/)
+
+      // Another writer drops the old record and moves the retained one.
+      writeFileSync(file, `{"schemaVersion":1,"connectors":{"keep":${kept},"other":{"installed":true}}}`)
+      expect(store.refresh('old')).toBe(true)
+      store.set('keep', { enabled: true })
+      const restarted = new ConnectorsPersistence(root)
+      expect(restarted.get('keep').enabled).toBe(true)
+      restarted.set('other', { enabled: false })
+      const raw = readFileSync(file, 'utf8')
+      expect(Object.keys(JSON.parse(raw).connectors)).toEqual(['keep', 'other'])
+      expect(raw).toMatch(/"futureId":\s*9007199254740993\b/)
+      expect(raw).toMatch(/"weight":\s*1\.0000000000000001\b/)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
   test('a stale writer cannot restore a changed connector, a future version or a broken file', () => {
     const root = mkdtempSync(join(tmpdir(), 'connectors-'))
     try {
@@ -103,6 +129,16 @@ describe('connector persistence upgrades', () => {
       expect(saved.schemaVersion).toBe(1)
       expect(saved.custom).toBe('keep')
       expect(saved.connectors.feishu.custom).toBe(42)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('does not round a newer schema into the supported connector version', () => {
+    const root = mkdtempSync(join(tmpdir(), 'connectors-'))
+    try {
+      const store = new ConnectorsPersistence(root)
+      const raw = '{"schemaVersion":1.0000000000000001,"connectors":{}}'
+      writeFileSync(store.path, raw)
+      expect(() => store.set('other', { enabled: false })).toThrow()
+      expect(readFileSync(store.path, 'utf8')).toBe(raw)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   test('refuses future schemas without overwriting them', () => {

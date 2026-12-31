@@ -16,7 +16,7 @@ import * as path from 'node:path'
 import { ApiError } from '../../../middleware/errorHandler.js'
 import { assertJsonFileUnchanged, withJsonFileLease } from '../../recoverableJsonFile.js'
 import { getInternalStorageDir } from '../../../../utils/envUtils.js'
-import { decodeJsonText } from '../../../../utils/jsonRead.js'
+import { AmbiguousJsonError, decodeJsonText, isRawJsonValue, parseStoredJson, preserveStoredNumber } from '../../../../utils/jsonRead.js'
 import {
   VOICE_VOCABULARY_MAX_TERMS,
   type VoiceVocabulary,
@@ -120,7 +120,18 @@ export function isSuggestibleTerm(term: string): boolean {
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !isRawJsonValue(value)
+}
+
+// Only known numeric fields use JS arithmetic. Keep extension tokens attached
+// to their own terms and suggestions when the arrays are filtered or sorted.
+function knownNumber(value: unknown) {
+  return isRawJsonValue(value) ? Number(JSON.stringify(value)) : value
+}
+
+function normalizeCount(value: unknown, minimum: number): number {
+  const count = knownNumber(value)
+  return typeof count === 'number' && Number.isFinite(count) ? Math.max(minimum, Math.floor(count)) : minimum
 }
 
 function errnoCode(error: unknown): string | undefined {
@@ -132,7 +143,8 @@ function emptyVocabulary(corrupt = false): StoredVocabulary {
 }
 
 function normalizeStored(record: Record<string, unknown>): StoredVocabulary {
-  const { version, terms, suggestions, dismissed, history, ...extra } = record
+  const { version: storedVersion, terms, suggestions, dismissed, history, ...extra } = record
+  const version = knownNumber(storedVersion)
   if (version !== undefined && version !== 0 && version !== VOICE_VOCABULARY_VERSION) {
     throw ApiError.conflict('Unsupported voice vocabulary version. Update the application before editing it.')
   }
@@ -164,7 +176,7 @@ function normalizeStored(record: Record<string, unknown>): StoredVocabulary {
       ...item,
       term,
       heardAs: normalizeAliases(item.heardAs, term).slice(0, MAX_SUGGESTION_HEARD_AS),
-      count: typeof item.count === 'number' && Number.isFinite(item.count) && item.count >= 1 ? Math.floor(item.count) : 1,
+      count: normalizeCount(item.count, 1),
       lastSeenAt: typeof item.lastSeenAt === 'string' ? item.lastSeenAt : '',
     })
   }
@@ -180,9 +192,7 @@ function normalizeStored(record: Record<string, unknown>): StoredVocabulary {
     ? {
       ...history,
       lastRunAt: history.lastRunAt,
-      addedCount: typeof history.addedCount === 'number' && Number.isFinite(history.addedCount)
-        ? Math.max(0, Math.floor(history.addedCount))
-        : 0,
+      addedCount: normalizeCount(history.addedCount, 0),
     }
     : null
 
@@ -276,7 +286,13 @@ export class FileVoiceVocabularyStore implements VoiceVocabularyStore {
       throw ApiError.internal(`Failed to read the voice vocabulary: ${error instanceof Error ? error.message : String(error)}`)
     }
     let parsed: unknown
-    try { parsed = JSON.parse(decodeJsonText(original)) } catch { /* preserve the corrupt original on the next write */ }
+    try {
+      parsed = parseStoredJson(decodeJsonText(original), { reviver: preserveStoredNumber })
+    } catch (error) {
+      if (error instanceof AmbiguousJsonError) throw ApiError.conflict(error.message)
+      // Only malformed JSON or undecodable bytes qualify for corrupt-file recovery.
+      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
+    }
     const state = isRecord(parsed) ? normalizeStored(parsed) : emptyVocabulary(true)
     state.original = original
     return state

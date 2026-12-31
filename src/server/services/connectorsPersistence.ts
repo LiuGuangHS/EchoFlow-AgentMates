@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from '
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { lockDirectoryGuard, lockSync } from '../../utils/lockfile.js'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from '../../utils/jsonRead.js'
 import type { ConnectorDto, ConnectorInstallation } from '../../services/connectors/types.js'
 
 export type ConnectorRecord = Partial<ConnectorDto> & { installation?: ConnectorInstallation, sharedCredentialsAcknowledged?: boolean }
@@ -105,16 +105,16 @@ export class ConnectorsPersistence {
     }
   }
 
-  private readContents(): string | undefined {
-    try { return decodeJsonText(readFileSync(this.path)) }
+  private readContents(): Buffer | undefined {
+    try { return readFileSync(this.path) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Cannot read connector state; existing state was preserved')
     }
   }
 
-  private parseStore(contents: string | undefined): Store {
+  private parseStore(contents: Buffer | undefined): Store {
     let raw: unknown
-    try { raw = contents === undefined ? { schemaVersion: 1, connectors: {} } : JSON.parse(contents) }
+    try { raw = contents === undefined ? { schemaVersion: 1, connectors: {} } : parseStoredJson(decodeJsonText(contents)) }
     catch { throw new Error('Cannot read connector state; existing state was preserved') }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid connector state')
     const value = raw as Store
@@ -155,8 +155,11 @@ export class ConnectorsPersistence {
       }
       const temporary = `${this.path}.${randomUUID()}.tmp`
       try {
-        writeFileSync(temporary, JSON.stringify(current, null, 2), { mode: 0o600, flag: 'wx' })
-        if (this.readContents() !== contents) throw new Error('Connector state changed. Reload before retrying.')
+        writeFileSync(temporary, stringifyJsonUpdate(current, contents), { mode: 0o600, flag: 'wx' })
+        const latest = this.readContents()
+        if (contents === undefined ? latest !== undefined : !latest?.equals(contents)) {
+          throw new Error('Connector state changed. Reload before retrying.')
+        }
         lease?.assertHeld()
         renameSync(temporary, this.path)
       } catch (error) {
