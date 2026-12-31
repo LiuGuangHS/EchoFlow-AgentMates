@@ -262,6 +262,14 @@ final class AppTargetResolverTests: XCTestCase {
             ),
             installedCalculator
         )
+        XCTAssertEqual(
+            try AppTargetResolver.resolveWithoutLaunching(
+                selector: .app(otherCopy.bundleURL.path),
+                runningCandidates: [],
+                installedCandidates: [installedCalculator, otherCopy]
+            ),
+            .installed(otherCopy)
+        )
         XCTAssertThrowsError(
             try AppTargetResolver.matchInstalled(
                 identifier: installedCalculator.displayName,

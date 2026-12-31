@@ -684,11 +684,8 @@ public final class CommandRouter {
             guard case .installed(let installed) = installedOutcome else {
                 throw CUError("target_not_running", "The requested target app is not running")
             }
-            let identifier = installed.bundleURL.standardizedFileURL.path
-            guard let launched = await AppTargetResolver.launch(
-                identifier: identifier,
-                activate: false
-            ) else {
+            guard let launched = await AppTargetResolver.launch(installed, activate: false) else {
+                let identifier = installed.bundleURL.standardizedFileURL.path
                 throw CUError("no_target", "get_app_state: couldn't find or launch '\(identifier)' — pass an app name, bundle id, or .app path")
             }
             resolved = launched

@@ -336,24 +336,9 @@ enum AppTargetResolver {
         try resolve(selector: selector, candidates: candidates())
     }
 
-    static func launch(identifier raw: String, activate: Bool) async -> ResolvedAppTarget? {
-        let identifier = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !identifier.isEmpty else { return nil }
-
-        let workspace = NSWorkspace.shared
-        let appURL: URL?
-        if identifier.hasPrefix("/") || identifier.hasSuffix(".app") {
-            appURL = URL(fileURLWithPath: identifier)
-        } else if let url = workspace.urlForApplication(withBundleIdentifier: identifier) {
-            appURL = url
-        } else if let path = workspace.fullPath(forApplication: identifier) {
-            appURL = URL(fileURLWithPath: path)
-        } else {
-            appURL = nil
-        }
-
-        guard let appURL,
-              let app = try? await workspace.openApplication(
+    static func launch(_ installed: InstalledAppTarget, activate: Bool) async -> ResolvedAppTarget? {
+        let appURL = installed.bundleURL.standardizedFileURL
+        guard let app = try? await NSWorkspace.shared.openApplication(
                   at: appURL,
                   configuration: openConfiguration(activate: activate)
               ),
@@ -372,7 +357,7 @@ enum AppTargetResolver {
         return ResolvedAppTarget(
             pid: app.processIdentifier,
             bundleIdentifier: bundleIdentifier,
-            bundleURL: app.bundleURL?.standardizedFileURL ?? appURL.standardizedFileURL
+            bundleURL: app.bundleURL?.standardizedFileURL ?? appURL
         )
     }
 
