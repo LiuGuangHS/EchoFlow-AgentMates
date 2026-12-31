@@ -5,7 +5,7 @@ import { DEFAULT_OUTPUT_STYLE_NAME } from 'src/constants/outputStyles.js'
 import type {
   ApiKeySource,
   PermissionMode,
-  SDKMessage,
+  SDKSystemMessage,
 } from 'src/entrypoints/agentSdkTypes.js'
 import {
   AGENT_TOOL_NAME,
@@ -56,11 +56,11 @@ export type SystemInitInputs = {
  *     bridge connect, since REPL uses query() directly and never hits the
  *     QueryEngine SDKMessage layer
  */
-export function buildSystemInitMessage(inputs: SystemInitInputs): SDKMessage {
+export function buildSystemInitMessage(inputs: SystemInitInputs): SDKSystemMessage {
   const settings = getSettings_DEPRECATED()
   const outputStyle = settings?.outputStyle ?? DEFAULT_OUTPUT_STYLE_NAME
 
-  const initMessage: SDKMessage = {
+  const initMessage: SDKSystemMessage = {
     type: 'system',
     subtype: 'init',
     cwd: getCwd(),
@@ -96,6 +96,7 @@ export function buildSystemInitMessage(inputs: SystemInitInputs): SDKMessage {
       source: plugin.source,
     })),
     uuid: randomUUID(),
+    fast_mode_state: getFastModeState(inputs.model, inputs.fastMode),
   }
   // Hidden from public SDK types — ant-only UDS messaging socket path
   if (feature('UDS_INBOX')) {
@@ -105,6 +106,5 @@ export function buildSystemInitMessage(inputs: SystemInitInputs): SDKMessage {
     const socket = getPeerInboxPath()
     if (socket) Object.assign(initMessage, { messaging_socket_path: socket })
   }
-  initMessage.fast_mode_state = getFastModeState(inputs.model, inputs.fastMode)
   return initMessage
 }

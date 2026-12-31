@@ -88,6 +88,12 @@ test('system/init only advertises the current process binding in a UDS build', a
     await startPeerInbox()
     socket = 'parent.sock'
     expect(withInbox(inputs)).not.toHaveProperty('messaging_socket_path')
+    await startPeerInbox()
+    fast.mockImplementationOnce(() => {
+      socket = 'other.sock'
+      return 'off'
+    })
+    expect(withInbox(inputs)).not.toHaveProperty('messaging_socket_path')
   } finally {
     if (inherited === undefined) delete process.env.CLAUDE_CODE_MESSAGING_SOCKET
     else process.env.CLAUDE_CODE_MESSAGING_SOCKET = inherited
