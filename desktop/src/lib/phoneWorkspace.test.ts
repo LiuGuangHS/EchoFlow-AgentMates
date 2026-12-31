@@ -1361,13 +1361,37 @@ describe('phone workspace bootstrap', () => {
     expect(outbound.at(-1)).toEqual({ type: 'draft', composer: null })
   })
 
+  it.each([
+    { durableDrafts: true, transcriptMessageId: 'peer', picture: true },
+    { durableDrafts: true, transcriptMessageId: undefined, picture: false },
+    { durableDrafts: false, transcriptMessageId: 'peer', picture: false },
+    { durableDrafts: false, transcriptMessageId: undefined, picture: true },
+  ])('keeps an unidentified first draft after restart despite a same-text row %o', async ({ durableDrafts, transcriptMessageId, picture }) => {
+    const composer = JSON.stringify({ input: 'run', pendingFirstSend: true })
+    const files = picture ? [{ type: 'image', id: 'image', name: 'photo.png', data: 'data:image/png;base64,YQ==' }] : []
+    const phone = await start({
+      ...localDevice, durableDrafts,
+      sessionDrafts: { [sessionId]: { composer, attachments: JSON.stringify(files) } },
+    })
+    const messages = [{ id: 'other', type: 'user_text' as const, content: 'run', timestamp: 1, transcriptMessageId }]
+    const state = { historyStatus: 'ready' as const, connectionSnapshotReady: true, chatState: 'idle' as const, messages }
+    const historyPage = { nextCursor: 'older', hasMore: true, historyComplete: false, sourceVersion: 'page', scannedBytes: 1, omittedOversizedEntries: 0 }
+    expect(reconcileFirstDraft(phone, sessionId, { ...state, historyPage })).toBeUndefined()
+    expect(phone.getPendingFirstDraft(sessionId)?.attachments).toEqual(files)
+    expect(outbound).toEqual([])
+    expect(reconcileFirstDraft(phone, sessionId, state)).toMatchObject({ input: 'run', retryFirstSend: true, attachments: files })
+    expect(reconcileFirstDraft(phone, sessionId, state)).toBeUndefined()
+    expect(outbound).toEqual([expect.objectContaining({ type: 'sessionDraft', sessionId, composer: expect.any(String) })])
+    expect(phone.getSessionDraft(sessionId)?.attachments).toEqual(files)
+  })
+
   it('checks the original session on restart and never reopens or sends a confirmed first draft', async () => {
     const started = renderer.initializePhoneWorkspace()
-    const composer = JSON.stringify({ input: 'run', pendingFirstSend: true })
+    const composer = JSON.stringify({ input: 'run', pendingFirstSend: true, pendingFirstUuid: 'confirmed' })
     receive({ type: 'welcome', ...localDevice, sessionDrafts: { [sessionId]: { composer } } })
     await started
     const phone = renderer.getPhoneWorkspace()!
-    const row = { id: 'msg', timestamp: 1, type: 'user_text' as const, content: 'run' }
+    const row = { id: 'msg', timestamp: 1, type: 'user_text' as const, content: 'run', transcriptMessageId: 'confirmed' }
     const state = { historyStatus: 'ready' as const, connectionSnapshotReady: true, chatState: 'idle' as const }
     expect(phone.getSessionDraft(sessionId)).toBeUndefined()
     expect(phone.hasSessionDraft(sessionId)).toBe(true)

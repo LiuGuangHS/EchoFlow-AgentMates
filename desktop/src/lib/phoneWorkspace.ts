@@ -197,6 +197,7 @@ export class PhoneWorkspace {
   private projectDrafts = new Map<string, NewDraft>()
   private legacyDraftKey?: string
   private sessionDrafts = new Map<string, SessionDraft>()
+  private readonly recoveredDrafts = new WeakSet<SessionDraft>()
   private followupDrafts = new Map<string, SessionDraft>()
   private queues = new Map<string, QueuedUserMessage[]>()
   private readonly preparingFirstDrafts = new Set<string>()
@@ -264,6 +265,7 @@ export class PhoneWorkspace {
             }
             this.projectDrafts = drafts
             this.sessionDrafts = sessions
+            for (const draft of sessions.values()) this.recoveredDrafts.add(draft)
             this.followupDrafts = followups
             this.queues = queues
             this.preferences = event.preferences ?? {}
@@ -614,6 +616,10 @@ export class PhoneWorkspace {
   getPendingFirstDraft(sessionId: string) {
     const draft = this.sessionDrafts.get(sessionId)
     return draft?.pendingFirstSend === undefined ? undefined : draft
+  }
+
+  isRecoveredDraft(draft: SessionDraft) {
+    return this.recoveredDrafts.has(draft)
   }
 
   restoreFirstDraft(sessionId: string) {

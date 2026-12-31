@@ -4937,7 +4937,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (runtime && !sendRuntimeFrame(sessionId, frame, onUnknown, beforeWrite)) return false
     const writeBeforeCommit = !isDirectAgentSession && !runtime && !native && Boolean(queued || workspace)
     const firstDraft = !queued && frame.clientMessageId ? workspace?.getPendingFirstDraft(sessionId) : undefined
-    const firstSend = firstDraft && !firstDraft.pendingFirstUuid && !phoneInputIds.has(firstDraft) &&
+    const firstSend = firstDraft && !firstDraft.pendingFirstUuid && !workspace?.isRecoveredDraft(firstDraft) && !phoneInputIds.has(firstDraft) &&
       (typeof firstDraft.pendingFirstSend === 'string' ? firstDraft.pendingFirstSend : firstDraft.input.trim()) === content
     let unconfirmed: { error: unknown } | undefined
     if (writeBeforeCommit) {
@@ -10563,6 +10563,7 @@ export function reconcileFirstDraft(
 ) {
   const draft = workspace.getPendingFirstDraft(sessionId)
   if (!draft || session.isPreparingTurn) return
+  const recovered = workspace.isRecoveredDraft(draft)
   const submitted = typeof draft.pendingFirstSend === 'string' ? draft.pendingFirstSend : draft.input
   const { payload, displayAttachments } = composerMessageAttachments(
     draft.attachments, draft.workspaceReferences, draft.selectedCommand,
@@ -10583,6 +10584,9 @@ export function reconcileFirstDraft(
       if (row.transcriptMessageId === draft.pendingFirstUuid) return workspace.finishFirstDraft(sessionId)
       continue
     }
+    // Durable and restored drafts need a server UUID. A peer's same-text
+    // replay can reuse the local optimistic bubble before history loads.
+    if (recovered || workspace.durableDrafts) continue
     // Live receipts keep the optimistic bubble. Only history turns mentions into attachments.
     const originalDisplay = row.content.trim() === draft.input.trim() &&
       (row.attachments?.length ?? 0) === visible.length &&

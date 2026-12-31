@@ -3272,6 +3272,45 @@ describe('chatStore session CLI runtime', () => {
       }
     })
 
+    it('does not give an unidentified first draft to a later same-text input after a restart', async () => {
+      const id = TEST_SESSION_ID
+      const post = vi.fn()
+      const workspace = new phone.PhoneWorkspace({ postMessage: post })
+      const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const files = [{ id: 'upload', type: 'image', name: 'a.png', data: 'data:image/png;base64,QQ==' }]
+      try {
+        const ready = workspace.start()
+        window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+          type: 'welcome', name: 'Phone', durableDrafts: true,
+          sessionDrafts: { [id]: {
+            composer: JSON.stringify({ input: 'same', pendingFirstSend: true }),
+            attachments: JSON.stringify(files),
+          } },
+          followupDrafts: { [id]: { composer: JSON.stringify({ input: 'later' }) } },
+        }) }))
+        await ready
+        expect(frames()).toHaveLength(0)
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('new-input')
+        useChatStore.getState().sendMessage(id, 'same')
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'new-input', stopTurnId: 'new-turn' })
+        receive({ type: 'user_message_replay', content: 'same', messageUuid: 'new-turn' })
+        expect(workspace.getPendingFirstDraft(id)?.attachments).toEqual(files)
+        expect(workspace.getPendingFirstDraft(id)?.pendingFirstUuid).toBeUndefined()
+        reconcileFirstDraft(workspace, id, {
+          ...session(), historyStatus: 'ready', connectionSnapshotReady: true, chatState: 'idle',
+        })
+        expect(workspace.getSessionDraft(id)?.input).toBe('later')
+        expect(workspace.getQueue(id)).toMatchObject([{
+          content: 'same', paused: true, firstSend: true, delivery: 'uncertain',
+          attachments: [expect.objectContaining({ name: 'a.png', data: files[0]!.data })],
+        }])
+        expect(frames()).toHaveLength(1)
+      } finally {
+        window.dispatchEvent(new Event('pagehide'))
+        host.mockRestore()
+      }
+    })
+
     it.each(['snapshot', 'replay', 'history', 'paused'] as const)(
       'keeps the first turn UUID across document replacement until a matching %s', async source => {
         const sent: string[] = []
