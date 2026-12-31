@@ -16,6 +16,7 @@ import {
   writeFile,
 } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
+import { isDeepStrictEqual } from 'node:util'
 import { basename, dirname, join } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -28,6 +29,7 @@ import {
   getSessionId,
   getSessionProjectDir,
   isSessionPersistenceDisabled,
+  onSessionSwitch,
   switchSession,
 } from '../bootstrap/state.js'
 import { builtInCommandNames } from '../commands.js'
@@ -5205,51 +5207,94 @@ export async function getLogByIndex(index: number): Promise<LogOption | null> {
   return logs[index] || null
 }
 
+function isMainThreadIssuer(row: AssistantMessage): boolean {
+  return typeof row.uuid === 'string' && !!row.uuid.trim() &&
+    (!('sessionId' in row) || row.sessionId === getSessionId()) &&
+    !('isSidechain' in row && row.isSidechain) &&
+    !('agentId' in row && row.agentId) &&
+    !('parent_tool_use_id' in row && row.parent_tool_use_id) &&
+    !('parentToolUseID' in row && row.parentToolUseID) &&
+    !('forkedFrom' in row)
+}
+
+// Resume can omit an unresolved call or split it into one row per block.
+// A live copy must agree with the original issuer and input, and its result
+// may already be in memory while the transcript writer is still flushing.
+function matchesLiveToolUse(
+  owner: AssistantMessage,
+  toolUseId: string,
+  messages: readonly Message[],
+): boolean {
+  const original = owner.message.content.find(block => block.type === 'tool_use' && block.id === toolUseId)
+  if (!original) return false
+  const issuer = owner.sourceToolAssistantUUID ?? owner.uuid
+  let matched = false
+  for (const row of messages) {
+    if (row.type === 'user' && hasToolResultContent(row.message.content, id => id === toolUseId)) return false
+    if (row.type !== 'assistant') continue
+    for (const block of row.message.content) {
+      if (block.type !== 'tool_use' || block.id !== toolUseId) continue
+      if (matched || !isMainThreadIssuer(row) ||
+          (row.sourceToolAssistantUUID ?? row.uuid) !== issuer ||
+          !isDeepStrictEqual(block, original)) return false
+      matched = true
+    }
+  }
+  return true
+}
+
 /**
- * Looks up unresolved tool uses in the transcript by tool_use_id.
- * Returns the assistant message containing the tool_use, or null if not found
- * or the tool call already has a tool_result.
+ * A late permission names only a tool ID. It must identify exactly one
+ * unresolved call in the current session, even before history filtering.
  */
 export async function findUnresolvedToolUse(
   toolUseId: string,
+  liveMessages: readonly Message[] = [],
 ): Promise<AssistantMessage | null> {
+  if (!toolUseId.trim()) return null
+  const controller = new AbortController()
+  const unsubscribe = onSessionSwitch(() => controller.abort())
   try {
+    const sessionId = getSessionId()
     const transcriptPath = getTranscriptPath()
-    const { messages } = await loadTranscriptFile(transcriptPath)
-
-    let toolUseMessage = null
-
-    // Find the tool use but make sure there's not also a result
-    for (const message of messages.values()) {
-      if (message.type === 'assistant') {
-        const content = message.message.content
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (block.type === 'tool_use' && block.id === toolUseId) {
-              toolUseMessage = message
-              break
-            }
-          }
-        }
-      } else if (message.type === 'user') {
-        const content = message.message.content
-        if (Array.isArray(content)) {
-          for (const block of content) {
-            if (
-              block.type === 'tool_result' &&
-              block.tool_use_id === toolUseId
-            ) {
-              // Found tool result, bail out
-              return null
-            }
-          }
-        }
+    // Compaction, the large-file filter and UUID deduplication can all hide a
+    // previous use or result. Check the physical records before selecting a call.
+    const { streamSessionMetadata } = await import('../server/services/sessionMetadataReader.js')
+    let ownerId: string | undefined
+    const scan = await streamSessionMetadata(transcriptPath, entry => {
+      const message = entry.message
+      if (!message || typeof message !== 'object' || !('content' in message)) return
+      if (entry.type === 'user' && hasToolResultContent(message.content, id => id === toolUseId)) {
+        controller.abort()
+        return
       }
-    }
+      if (entry.type !== 'assistant' || !Array.isArray(message.content)) return
+      for (const block of message.content) {
+        if (block?.type !== 'tool_use' || block.id !== toolUseId) continue
+        if (ownerId || typeof entry.uuid !== 'string' || !entry.uuid.trim()) {
+          controller.abort()
+          return
+        }
+        ownerId = entry.uuid
+      }
+    }, controller.signal)
+    if (!ownerId || controller.signal.aborted || scan.omittedRecords) return null
 
-    return toolUseMessage
+    // Only the normal reader can supply an eligible, unabridged tool input.
+    const { messages } = await loadTranscriptFile(transcriptPath)
+    const file = await stat(transcriptPath, { bigint: true })
+    const version = `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`
+    if (controller.signal.aborted || version !== scan.sourceVersion) return null
+    const byId: ReadonlyMap<string, TranscriptMessage> = messages
+    const owner = byId.get(ownerId)
+    if (owner?.type !== 'assistant' || owner.sessionId !== sessionId || !isMainThreadIssuer(owner)) {
+      return null
+    }
+    return matchesLiveToolUse(owner, toolUseId, liveMessages) ? owner : null
   } catch {
     return null
+  } finally {
+    unsubscribe()
   }
 }
 

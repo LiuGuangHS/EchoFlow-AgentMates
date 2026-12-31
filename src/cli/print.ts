@@ -122,11 +122,11 @@ import type {
   SDKMessage,
   SDKUserMessage,
   SDKUserMessageReplay,
-  PermissionResult,
   McpServerConfigForProcessTransport,
   McpServerStatus,
   RewindFilesResult,
 } from 'src/entrypoints/agentSdkTypes.js'
+import { PermissionResultSchema } from 'src/entrypoints/sdk/coreSchemas.js'
 import type {
   StdinMessage,
   StdoutMessage,
@@ -1433,6 +1433,9 @@ function runHeadlessStreaming(
   let memorySessionGeneration: symbol | undefined = Symbol()
   const stopTrackingMemorySession = onSessionSwitch(() => {
     if (memorySessionGeneration) memorySessionGeneration = Symbol()
+    dequeueAllMatching(command =>
+      command.mode === 'orphaned-permission' && command.agentId === undefined,
+    )
   })
 
   const {
@@ -2338,6 +2341,7 @@ function runHeadlessStreaming(
             )
           }
 
+          const preparingSession = memorySessionGeneration
           // Non-prompt commands (task-notification, orphaned-permission) carry
           // side effects or orphanedPermission state, so they process singly.
           // Prompt commands greedily collect followers with matching workload.
@@ -2415,6 +2419,19 @@ function runHeadlessStreaming(
             invalidateComputerUseSkillGate()
             clearCommandsCache()
             currentCommands = filterCommandsForHeadlessMode(await getCommands(cwd()))
+          }
+          // The previous turn may have finished the tool while its late
+          // permission waited in the queue, even before its result is flushed.
+          if (!signal.aborted && command.mode === 'orphaned-permission') {
+            const approval = command.orphanedPermission
+            const toolUseID = approval?.permissionResult.toolUseID
+            if (!approval || !toolUseID || !preparingSession || preparingSession !== memorySessionGeneration) {
+              continue
+            }
+            const current = await findUnresolvedToolUse(toolUseID, mutableMessages)
+            if (preparingSession !== memorySessionGeneration || !isDeepStrictEqual(current, approval.assistantMessage)) {
+              continue
+            }
           }
           if (signal.aborted) {
             if (command.mode === 'task-notification') publishTaskNotification(command)
@@ -3189,6 +3206,7 @@ function runHeadlessStreaming(
     await handleOrphanedPermissionResponse({
       message,
       setAppState,
+      liveMessages: mutableMessages,
       handledToolUseIds: handledOrphanedToolUseIds,
       onEnqueued: () => {
         // The first message of a session might be the orphaned permission
@@ -5607,22 +5625,22 @@ function getStructuredIO(
 export async function handleOrphanedPermissionResponse({
   message,
   setAppState,
+  liveMessages,
   onEnqueued,
   handledToolUseIds,
 }: {
   message: SDKControlResponse
   setAppState: (f: (prev: AppState) => AppState) => void
+  liveMessages?: readonly Message[]
   onEnqueued?: () => void
   handledToolUseIds: Set<string>
 }): Promise<boolean> {
-  if (
-    message.response.subtype === 'success' &&
-    message.response.response?.toolUseID &&
-    typeof message.response.response.toolUseID === 'string'
-  ) {
-    const permissionResult = message.response.response as PermissionResult
+  if (message.response.subtype === 'success') {
+    const parsed = PermissionResultSchema().safeParse(message.response.response)
+    if (!parsed.success) return false
+    const permissionResult = parsed.data
     const { toolUseID } = permissionResult
-    if (!toolUseID) {
+    if (!toolUseID?.trim()) {
       return false
     }
 
@@ -5642,10 +5660,13 @@ export async function handleOrphanedPermissionResponse({
       return false
     }
 
-    const assistantMessage = await findUnresolvedToolUse(toolUseID)
-    if (!assistantMessage) {
+    const sessionId = getSessionId()
+    const assistantMessage = await findUnresolvedToolUse(toolUseID, liveMessages)
+    // A concurrent response can claim the ID while we are reading history.
+    // Keep the final check and claim synchronous with enqueue.
+    if (!assistantMessage || sessionId !== getSessionId() || handledToolUseIds.has(toolUseID)) {
       logForDebugging(
-        `handleOrphanedPermissionResponse: no unresolved tool_use found for toolUseID=${toolUseID} (already resolved in transcript)`,
+        `handleOrphanedPermissionResponse: no unique pending tool_use for toolUseID=${toolUseID}`,
       )
       return false
     }
