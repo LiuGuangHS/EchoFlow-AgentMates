@@ -22,6 +22,33 @@ afterEach(() => {
 })
 
 describe('stream-json stdout write callbacks', () => {
+  test.serial('joins split UTF-8 bytes and forwards the final null callback and backpressure', async () => {
+    const lines: string[] = []
+    const write: typeof process.stdout.write = (chunk, encodingOrCallback, callback?: WriteCallback) => {
+      lines.push(chunk.toString())
+      const done = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback
+      done?.(null)
+      return false
+    }
+    process.stdout.write = write
+    installStreamJsonStdoutGuard()
+
+    const line = '{"value":"中文"}\n'
+    const bytes = Buffer.from(line)
+    const split = bytes.indexOf('中') + 1
+    const results: Array<Error | null | undefined> = []
+    expect(process.stdout.write(bytes.subarray(0, split), error => results.push(error))).toBe(true)
+    expect(results).toEqual([])
+    await Promise.resolve()
+    expect(results).toEqual([undefined])
+    expect(lines).toEqual([])
+    expect(process.stdout.write(bytes.subarray(split), error => results.push(error))).toBe(false)
+    expect(lines).toEqual([line])
+    expect(results).toEqual([undefined, null])
+    _resetStreamJsonStdoutGuardForTesting()
+    expect(process.stdout.write).toBe(write)
+  })
+
   test.serial('waits for the original write callback even when write returns true', async () => {
     let downstreamCallback: WriteCallback | undefined
     process.stdout.write = ((_chunk, encodingOrCallback, callback) => {

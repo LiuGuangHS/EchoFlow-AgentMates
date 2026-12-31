@@ -1,4 +1,5 @@
 import { appendFile, rename } from 'fs/promises'
+import { StringDecoder } from 'node:string_decoder'
 import { basename, dirname, join } from 'path'
 import { getOriginalCwd, getSessionId } from '../bootstrap/state.js'
 import { createBufferedWriter } from './bufferedWriter.js'
@@ -187,27 +188,27 @@ export function installAsciicastRecorder(): void {
     maxBufferBytes: 10 * 1024 * 1024, // 10MB
   })
 
-  // Wrap process.stdout.write to capture output
-  const originalWrite = process.stdout.write.bind(
-    process.stdout,
-  ) as typeof process.stdout.write
-  process.stdout.write = function (
-    chunk: string | Uint8Array,
-    encodingOrCb?: BufferEncoding | ((err?: Error) => void),
-    cb?: (err?: Error) => void,
-  ): boolean {
-    // Record the output event
+  const originalWrite = process.stdout.write
+  const write: typeof originalWrite = originalWrite.bind(process.stdout)
+  const decoder = new StringDecoder('utf8')
+  function recordOutput(text: string): void {
     const elapsed = (performance.now() - startTime) / 1000
-    const text =
-      typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8')
     writer.write(jsonStringify([elapsed, 'o', text]) + '\n')
+  }
 
-    // Pass through to the real stdout
+  function recordWrite(
+    chunk: string | Uint8Array,
+    encodingOrCb?: BufferEncoding | ((error?: Error | null) => void),
+    cb?: (error?: Error | null) => void,
+  ): boolean {
+    // Byte writes can split a code point. Only the recording needs decoding.
+    recordOutput(typeof chunk === 'string' ? decoder.end() + chunk : decoder.write(chunk))
     if (typeof encodingOrCb === 'function') {
-      return originalWrite(chunk, encodingOrCb)
+      return write(chunk, encodingOrCb)
     }
-    return originalWrite(chunk, encodingOrCb, cb)
-  } as typeof process.stdout.write
+    return write(chunk, encodingOrCb, cb)
+  }
+  process.stdout.write = recordWrite
 
   // Handle terminal resize events
   function onResize(): void {
@@ -223,10 +224,15 @@ export function installAsciicastRecorder(): void {
       await pendingWrite
     },
     async dispose(): Promise<void> {
+      process.stdout.removeListener('resize', onResize)
+      // Cleanup starts concurrently. The JSON guard can flush its final
+      // line through us while earlier recording writes are finishing.
+      await pendingWrite
+      if (process.stdout.write === recordWrite) process.stdout.write = originalWrite
+      const tail = decoder.end()
+      if (tail) recordOutput(tail)
       writer.dispose()
       await pendingWrite
-      process.stdout.removeListener('resize', onResize)
-      process.stdout.write = originalWrite
     },
   }
 

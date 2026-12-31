@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
 
@@ -7,9 +8,7 @@ import { logForDebugging } from './debug.js'
  */
 export const STDOUT_GUARD_MARKER = '[stdout-guard]'
 
-let installed = false
-let buffer = ''
-let originalWrite: typeof process.stdout.write | null = null
+let resetGuard: (() => void) | undefined
 
 function isJsonLine(line: string): boolean {
   // Empty lines are tolerated in NDJSON streams — treat them as valid so a
@@ -47,29 +46,27 @@ function isJsonLine(line: string): boolean {
  * Installing twice is a no-op. Call before any stream-json output is emitted.
  */
 export function installStreamJsonStdoutGuard(): void {
-  if (installed) {
+  if (resetGuard) {
     return
   }
-  installed = true
-
-  originalWrite = process.stdout.write.bind(
-    process.stdout,
-  ) as typeof process.stdout.write
+  const originalWrite = process.stdout.write
+  const write: typeof originalWrite = originalWrite.bind(process.stdout)
+  const decoder = new StringDecoder('utf8')
+  let buffer = ''
 
   process.stdout.write = function (
     chunk: string | Uint8Array,
-    encodingOrCb?: BufferEncoding | ((err?: Error) => void),
-    cb?: (err?: Error) => void,
+    encodingOrCb?: BufferEncoding | ((error?: Error | null) => void),
+    cb?: (error?: Error | null) => void,
   ): boolean {
-    const text =
-      typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf-8')
     const callback = typeof encodingOrCb === 'function' ? encodingOrCb : cb
     const encoding =
       typeof chunk === 'string' && typeof encodingOrCb === 'string'
         ? encodingOrCb
         : undefined
 
-    buffer += text
+    // A byte write can end in the middle of a UTF-8 character.
+    buffer += typeof chunk === 'string' ? decoder.end() + chunk : decoder.write(chunk)
     let newlineIdx: number
     const lines: string[] = []
     while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
@@ -85,12 +82,12 @@ export function installStreamJsonStdoutGuard(): void {
         const lineCallback = index === callbackLineIndex ? callback : undefined
         if (encoding) {
           wrote = lineCallback
-            ? originalWrite!(line + '\n', encoding, lineCallback)
-            : originalWrite!(line + '\n', encoding)
+            ? write(line + '\n', encoding, lineCallback)
+            : write(line + '\n', encoding)
         } else {
           wrote = lineCallback
-            ? originalWrite!(line + '\n', lineCallback)
-            : originalWrite!(line + '\n')
+            ? write(line + '\n', lineCallback)
+            : write(line + '\n')
         }
       } else {
         process.stderr.write(`${STDOUT_GUARD_MARKER} ${line}\n`)
@@ -107,25 +104,27 @@ export function installStreamJsonStdoutGuard(): void {
       queueMicrotask(() => callback())
     }
     return wrote
-  } as typeof process.stdout.write
+  }
 
-  registerCleanup(async () => {
+  const unregister = registerCleanup(async () => {
+    restore()
     // Flush any partial line left in the buffer at shutdown. If it's a JSON
     // fragment it won't parse — divert it rather than drop it silently.
+    buffer += decoder.end()
     if (buffer.length > 0) {
-      if (originalWrite && isJsonLine(buffer)) {
-        originalWrite(buffer + '\n')
+      if (isJsonLine(buffer)) {
+        write(buffer + '\n')
       } else {
         process.stderr.write(`${STDOUT_GUARD_MARKER} ${buffer}\n`)
       }
-      buffer = ''
     }
-    if (originalWrite) {
-      process.stdout.write = originalWrite
-      originalWrite = null
-    }
-    installed = false
   })
+  function restore() {
+    unregister()
+    process.stdout.write = originalWrite
+    resetGuard = undefined
+  }
+  resetGuard = restore
 }
 
 /**
@@ -133,10 +132,5 @@ export function installStreamJsonStdoutGuard(): void {
  * buffer so subsequent tests start from a clean slate.
  */
 export function _resetStreamJsonStdoutGuardForTesting(): void {
-  if (originalWrite) {
-    process.stdout.write = originalWrite
-    originalWrite = null
-  }
-  buffer = ''
-  installed = false
+  resetGuard?.()
 }
