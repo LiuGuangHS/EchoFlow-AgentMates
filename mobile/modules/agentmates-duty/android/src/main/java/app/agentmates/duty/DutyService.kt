@@ -52,6 +52,7 @@ class DutyService : Service() {
     private const val RETRY_WAKE_MS = 20_000L
 
     @Volatile private var instance: DutyService? = null
+    private val postedRuns = DutyRunReceipts()
     /** While the app is on screen, alerts go to the shade without a heads-up, like iOS. */
     @Volatile var appActive = false
 
@@ -60,7 +61,13 @@ class DutyService : Service() {
 
     internal fun setHost(context: Context, host: DutyHost) =
       sync(context, host.hostId) {
-        DutyStore.update(context) { hosts -> hosts.filter { it.hostId != host.hostId } + host }
+        var sameBinding = false
+        val updated = DutyStore.update(context) { hosts ->
+          sameBinding = host.sameBinding(hosts.singleOrNull { it.hostId == host.hostId })
+          hosts.filter { it.hostId != host.hostId } + host
+        }
+        if (!sameBinding) postedRuns.forget(host.hostId)
+        updated
       }
 
     fun removeHost(context: Context, hostId: String) {
@@ -83,6 +90,7 @@ class DutyService : Service() {
     ): Boolean {
       synchronized(DutyStore) {
         val hosts = change() ?: return true
+        postedRuns.retain(hosts.map { it.hostId }.toSet())
         val current = instance
         when {
           hosts.isEmpty() -> {
@@ -197,6 +205,7 @@ class DutyService : Service() {
     if (destroyed || stopping || synchronized(workers) { workers[host.hostId] !== worker }) return@synchronized true
     worker.registration.retire(generation) {
       val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
+      postedRuns.forget(host.hostId)
       synchronized(workers) { workers.remove(host.hostId) }
       if (remaining.isEmpty()) {
         stopping = true
@@ -288,6 +297,16 @@ class DutyService : Service() {
     val manager = NotificationManagerCompat.from(this)
     if (!manager.areNotificationsEnabled()) return
     val data = item.optJSONObject("data") ?: JSONObject()
+    val resultCategory = item.optString("category") == "agentmatesResult" || item.optString("category") == "cchahaResult"
+    val deliveryId = item.opt("id") as? String
+    val target = dutyPostTarget(host.hostId, resultCategory, deliveryId, data.length(), data::has, data::opt) ?: return
+    val runTag = target.runTag
+    val canPost = try {
+      postedRuns.canPost(host.hostId, runTag) { tag ->
+        getSystemService(NotificationManager::class.java).activeNotifications.any { it.tag == tag && it.id == 1 }
+      }
+    } catch (_: SecurityException) { return }
+    if (!canPost) return
     val sessionId = data.optString("sessionId").ifEmpty { null }
     val requestId = data.optString("requestId").ifEmpty { null }
     val scheme = if (packageName.endsWith(".standalone")) "agentmates-standalone" else "codemobile"
@@ -295,12 +314,12 @@ class DutyService : Service() {
     val instance = if (data.has("requestInstanceId")) {
       "&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "")
     } else ""
-    val resultCategory = item.optString("category") == "agentmatesResult" || item.optString("category") == "cchahaResult"
     val event = data.opt("eventType") as? String
-    val deliveryId = item.opt("id") as? String
-    // Only a plain result from this pairing may return to an already open workspace.
+    val plain = data.length() == 3 && data.opt("hostId") == host.hostId && data.opt("sessionId") is String
+    // The delivery ID stays in Intent.data so even colliding request codes keep distinct taps.
+    // The router accepts only the existing host, dutyResult and dutyId query.
     val result = if (resultCategory && (event == "completed" || event == "error") &&
-      data.length() == 3 && data.opt("hostId") == host.hostId && data.opt("sessionId") is String &&
+      (plain || runTag != null) &&
       !deliveryId.isNullOrBlank()) "&dutyResult=$event&dutyId=${enc(deliveryId)}" else ""
     val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" +
       (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance + result }
@@ -320,6 +339,7 @@ class DutyService : Service() {
       .setCategory(if (resultCategory) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_REMINDER)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setContentIntent(launchIntent(base))
+      .setOnlyAlertOnce(runTag != null)
       .setSilent(appActive && !test)
     // Like the iOS category: the app opens, re-checks the exact pending request, then answers it.
     if (base != null && requestId != null &&
@@ -327,8 +347,12 @@ class DutyService : Service() {
       builder.addAction(0, "拒绝", launchIntent("$base&notificationAction=deny"))
       builder.addAction(0, "允许", launchIntent("$base&notificationAction=allow"))
     }
-    // A newer alert for the same session replaces the older one instead of stacking.
-    try { manager.notify("agentmates:${host.hostId}:${sessionId ?: "test"}", 1, builder.build()) } catch (_: SecurityException) {}
+    // Redeliveries replace only their run. Other alerts retain the original per-session tag.
+    val tag = runTag ?: "agentmates:${host.hostId}:${sessionId ?: "test"}"
+    try {
+      manager.notify(tag, 1, builder.build())
+      if (runTag != null) postedRuns.record(host.hostId, runTag)
+    } catch (_: SecurityException) {}
   }
 
   private fun enc(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
@@ -490,7 +514,7 @@ class DutyService : Service() {
           val data = item.optJSONObject("data")
           if (data != null && data.optString("eventType") == "host_address") {
             val proof = data.optString("addressProof")
-            if (data.optString("hostId") != host.hostId || !proof.matches(Regex("[A-Za-z0-9+/]{40,4096}={0,2}"))) {
+            if (data.has("runId") || data.optString("hostId") != host.hostId || !proof.matches(Regex("[A-Za-z0-9+/]{40,4096}={0,2}"))) {
               ack = id
               continue
             }
