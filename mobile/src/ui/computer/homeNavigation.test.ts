@@ -20,6 +20,7 @@ function run(body: string) {
         return [slots[id], next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial }; return slots[id] },
+      useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
       useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useLayoutEffect: () => {},
     }))
     const alerts = []

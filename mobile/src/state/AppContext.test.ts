@@ -910,6 +910,8 @@ test('a saved pairing survives failed device selection, restart and retry withou
     mock.module('../src/ui/home/useHomeGit', () => ({ useHomeGit: () => ({ groups: new Map(), refresh() {} }) }))
     mock.module('../src/ui/home/useBackgroundCounts', () => ({ useBackgroundCounts: () => ({}) }))
     const { Dashboard } = require('../src/ui/home/Dashboard')
+    let locale = 'zh-CN'
+    Intl.DateTimeFormat.prototype.resolvedOptions = () => ({ locale })
     function nodes(node) {
       if (!node?.props) return []
       return [node, ...[node.props.children].flat(Infinity).flatMap(nodes)]
@@ -921,6 +923,16 @@ test('a saved pairing survives failed device selection, restart and retry withou
     const switcher = home.find(node => node.props.accessibilityLabel?.includes('切换设备'))
     assert.equal(switcher.props.disabled, false)
     switcher.props.onPress()
+    assert.deepEqual(navigation, ['/hosts'])
+    navigation.length = 0
+    locale = 'en-US'
+    cursor = 0
+    const english = nodes(Dashboard())
+    const recovery = english.find(node => node.type === 'InlineError').props.text
+    assert.match(recovery, /Pairing was saved.*Switch devices/)
+    const retry = english.find(node => node.props.accessibilityLabel?.includes('Switch devices'))
+    assert.equal(retry.props.disabled, false)
+    retry.props.onPress()
     assert.deepEqual(navigation, ['/hosts'])
     await flushEffects()
     slots.forEach(slot => slot?.cleanup?.())

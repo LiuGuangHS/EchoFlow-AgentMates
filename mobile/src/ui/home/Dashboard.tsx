@@ -64,6 +64,8 @@ export function Dashboard() {
   const { host, client, error: credentialError, credentialIssue } = useConnection()
   const { snapshot: latest, loading, fresh, error, failure, refresh } = useDashboard()
   const local = host?.id === phoneId
+  const copy = brandCopy()
+  const deviceType = local ? copy.diagnostics.phone : host && copy.diagnostics[host.auth]
   const phoneRoot = local ? phoneProject : undefined
   const snapshot = latest?.hostId === host?.id ? latest : null
   const [mode, setMode] = useState<'home' | 'search' | 'archived' | { posting: typeof host }>('home')
@@ -243,7 +245,7 @@ export function Dashboard() {
             {host && startPhone ? (
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`${local ? '本机' : '远程'}，${host.name}，切换设备`}
+                accessibilityLabel={[deviceType !== host.name && deviceType, host.name, copy.devices].filter(Boolean).join(', ')}
                 disabled={phoneBusy}
                 onPress={() => router.push('/hosts')}
                 style={({ pressed }) => ({
@@ -322,7 +324,7 @@ export function Dashboard() {
             <>
               <InlineError
                 text={recoveryError || (credentialError && credentialErrorText(credentialIssue)) ||
-                  (link === 'failed' && error ? brandCopy().diagnostics.failed : '')}
+                  (link === 'failed' && error ? copy.diagnostics.failed : '')}
                 style={{ marginBottom: 12 }}
               />
               {local && (disconnected || phoneError) ? (
