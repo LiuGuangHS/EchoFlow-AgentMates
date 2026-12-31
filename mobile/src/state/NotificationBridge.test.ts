@@ -93,12 +93,12 @@ function runBridge(body: string, platform = 'android') {
     const preferences = {}, dashboard = {}
     let pushRegistration, schedule
     const scheduled = []
-    const observe = async (bridge, hostId, activity) => {
+    const observe = async (bridge, hostId, activity, sessions = []) => {
       delete pending.laptop
       app.registry = { selectedId: hostId, hosts: [{ id: hostId, name: hostId }] }
       dashboard.fresh = preferences.ready = true
       preferences.preferences ??= require('./src/state/preferences').migratePreferences(null)
-      dashboard.snapshot = { hostId, activity, sessions: [] }
+      dashboard.snapshot = { hostId, activity, sessions }
       render(bridge)
       await Bun.sleep(0)
     }
@@ -608,6 +608,122 @@ test('a result tap preserves native handoff, drafts, unavailable workspaces and 
     assert.deepEqual(targets, [{ type: 'session', sessionId: 'task' }])
     release()
     native('disposed')
+  `)
+})
+
+test.each(['android', 'ios'])('scheduled result notifications preserve the existing channel and hide task content on %s', platform => {
+  runBridge(sessionSetup + `
+    const { CHANNEL_IDS } = await import('./src/state/channelIds')
+    const { pendingNotificationHost } = await import('./src/core/approvalHandoff')
+    const at = Date.UTC(2026, 11, 30, 23, 0)
+    const run = (runId, status, notify = true) => ({ runId, status, notify, completedAt: at })
+    const row = {
+      id: 'task', activityState: 'failed', startedAt: at - 1000, preview: 'private-preview', scheduledResult: true,
+      scheduledRuns: [run('quiet', 'completed', false), run('done', 'completed'), run('fail', 'failed'), run('late', 'timeout')],
+    }
+    const sessions = [{ id: 'task', title: 'private-task-prompt' }]
+    for (const host of ['@phone', 'lan']) {
+      pushRegistration = host === '@phone' ? undefined : { status: 'notConfigured' }
+      const release = bind(host)
+      await observe(NotificationBridge, host, [{ id: 'task', activityState: 'running' }])
+      await observe(NotificationBridge, host, [row], sessions)
+      await observe(NotificationBridge, host, [row], sessions)
+      const results = scheduled.filter(item => item.content.data.hostId === host)
+      assert.deepEqual(results.map(item => item.content.data.runId), ['done', 'fail', 'late'])
+      assert.equal(new Set(results.map(item => item.identifier)).size, 3)
+      assert.doesNotMatch(JSON.stringify(results), /private-/)
+      for (const request of results) {
+        const { runId } = request.content.data
+        const done = runId === 'done'
+        assert.deepEqual(request.content.data, { hostId: host, sessionId: 'task', requestId: '',
+          eventType: done ? 'completed' : 'error', runId })
+        assert.equal(request.content.categoryIdentifier, CURRENT_PUSH_CATEGORIES.result)
+        const channelId = done ? CHANNEL_IDS.completed : CHANNEL_IDS.errors
+        assert.deepEqual(request.trigger, '${platform}' === 'android' ? { channelId } : null)
+        const tap = { actionIdentifier: defaultAction, notification: { request: { ...request, identifier: 'reused' } } }
+        deliver(tap)
+        deliver(tap)
+        deliver({ ...tap, actionIdentifier: 'open' })
+      }
+      assert.deepEqual(targets.splice(0), Array.from({ length: 3 }, () => ({ type: 'session', sessionId: 'task' })))
+      assert.deepEqual(opened.splice(0), ['/', '/', '/'])
+      assert.equal(pendingNotificationHost(), undefined)
+      release()
+    }
+    assert.equal(new Set(scheduled.map(item => item.identifier)).size, 6)
+  `, platform)
+})
+
+test('scheduled taps cannot answer an approval or consume a cached tap for another run on the same session', () => {
+  runBridge(sessionSetup + `
+    const { pendingNotificationHost } = await import('./src/core/approvalHandoff')
+    const old = notice('same', { runId: 'old' })
+    const latest = response = notice('same', { runId: 'new' })
+    navigationReady = false
+    render(NotificationBridge)
+    deliver(old)
+    assert.equal(response, latest)
+    navigationReady = true
+    render(NotificationBridge)
+    deliver(latest)
+    deliver(old)
+    assert.deepEqual(opened, [chat()])
+    for (const fields of [{ runId: 'bad/id' }, { runId: 'mixed', requestId: 'read' },
+      { runId: 'decision', eventType: 'decision', requestId: 'read', requestInstanceId: 'instance' }]) {
+      deliver(notice('bad', fields, 'allow'))
+    }
+    assert.deepEqual(opened, [chat()])
+    assert.equal(pendingNotificationHost(), undefined)
+    deliver(notice('valid', { runId: 'other' }, 'open'))
+    assert.deepEqual(opened, [chat(), chat()])
+  `)
+})
+
+test('scheduled receipts already tapped or received survive an empty tray and a change of delivery ownership', () => {
+  runBridge(sessionSetup + `
+    app.registry.selectedId = 'lan'
+    response = notice('cached', { runId: 'opened' })
+    pushRegistration = { status: 'registered' }
+    await observe(NotificationBridge, 'lan', [])
+    assert.equal(response, null)
+    assert.deepEqual(opened, [chat({ host: 'lan' })])
+    const delivered = notice('delivered', { runId: 'delivered', eventType: 'error' })
+    events.get('received')(delivered.notification)
+    const live = notice('live', { runId: 'live' })
+    deliver(live)
+    deliver(live)
+    assert.equal(opened.length, 2)
+    events.get('received')(notice('wrong-host', { hostId: 'desk', runId: 'new' }).notification)
+    events.get('received')(notice('wrong-session', { sessionId: 'other', runId: 'new' }).notification)
+    events.get('received')(notice('mixed', { requestId: 'read', runId: 'new' }).notification)
+    assert.deepEqual(tray, [])
+    const completedAt = Date.UTC(2026, 11, 30, 23, 0)
+    const scheduledRuns = ['opened', 'delivered', 'live', 'new'].map(runId => ({
+      runId, completedAt, status: runId === 'delivered' ? 'timeout' : 'completed', notify: true,
+    }))
+    pushRegistration = { status: 'notConfigured' }
+    await observe(NotificationBridge, 'lan', [{ id: 'task', activityState: 'idle', scheduledRuns }])
+    assert.deepEqual(scheduled.map(request => request.content.data.runId), ['new'])
+  `)
+})
+
+test('scheduled ownership stays with registered push, while a local none result stays silent after restart', () => {
+  runBridge(sessionSetup + `
+    const at = Date.UTC(2026, 11, 30, 23, 0)
+    const result = (runId, notify) => ({ id: 'task', activityState: 'idle', terminalOutcome: 'completed',
+      completedAt: at, scheduledResult: true, scheduledRuns: [{ runId, notify, completedAt: at, status: 'completed' }] })
+    await observe(NotificationBridge, '@phone', [{ id: 'task', activityState: 'running' }])
+    await observe(NotificationBridge, '@phone', [result('none', false)])
+    pushRegistration = { status: 'registered' }
+    await observe(NotificationBridge, 'lan', [])
+    await observe(NotificationBridge, 'lan', [result('remote', true)])
+    pushRegistration = { status: 'notConfigured' }
+    await observe(NotificationBridge, 'lan', [result('remote', true)])
+    assert.deepEqual(scheduled, [])
+    await observe(NotificationBridge, 'lan', [result('next', true)])
+    refs.length = 0
+    await observe(NotificationBridge, 'lan', [result('next', true)])
+    assert.deepEqual(scheduled.map(item => item.content.data.runId), ['next'])
   `)
 })
 

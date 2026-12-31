@@ -1,10 +1,13 @@
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
+import { phoneTaskBinding, taskRunNotificationAllowed } from '../../../src/shared/taskSchedule'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { migratePreferences } from '../state/preferences'
+import type { MobileActivity } from './dashboard'
 import {
   NOTIFICATION_COPY,
   decisionLabel,
+  isResultNotification,
   notificationEvents,
   notificationRequestTarget,
   notificationTarget,
@@ -12,6 +15,144 @@ import {
   type NotificationTarget,
 } from './notifications'
 const prefs = migratePreferences(null)
+const noon = new Date(2026, 11, 30, 12, 0)
+const completedAt = Date.UTC(2026, 11, 30, 19, 59, 58)
+const result = (runId: string, status: 'completed' | 'failed' | 'timeout', notify = true) =>
+  ({ runId, status, completedAt, notify })
+
+test('scheduled runs are independent of the current turn and only replace their own ordinary result', () => {
+  const baseline: MobileActivity = { id: 's', activityState: 'running', scheduledRuns: [result('old', 'completed')] }
+  const runs = [result('old', 'completed'), result('quiet', 'failed', false), result('a', 'completed'),
+    result('b', 'failed'), result('c', 'timeout'), result('a', 'completed')]
+  const done: MobileActivity = {
+    id: 's', activityState: 'idle', completedAt, terminalOutcome: 'completed',
+    scheduledRuns: runs, scheduledResult: true, preview: 'private task',
+  }
+  const failed: MobileActivity = { ...done, activityState: 'failed', terminalOutcome: 'failed', startedAt: completedAt - 1200 }
+  expect(notificationEvents(null, [done], prefs, noon)).toEqual([])
+  for (const item of [done, failed]) {
+    const events = notificationEvents([baseline], [item], prefs, noon)
+    expect(events.map(event => [event.sessionId, event.runId, event.kind])).toEqual([
+      ['s', 'a', 'completed'], ['s', 'b', 'error'], ['s', 'c', 'error'],
+    ])
+    expect(new Set(events.map(event => event.key)).size).toBe(3)
+    expect(events[2].preview).toContain('超时')
+    expect(events.every(event => event.category === CURRENT_PUSH_CATEGORIES.result && !event.requestId)).toBe(true)
+    expect(JSON.stringify(events)).not.toContain('private task')
+    expect(notificationEvents([item], [item], prefs, noon)).toEqual([])
+  }
+  const silent = [result('none', 'completed', false)]
+  expect(notificationEvents([baseline], [{ ...done, scheduledRuns: silent }], prefs, noon)).toEqual([])
+  expect(notificationEvents([baseline], [{ ...failed, scheduledRuns: silent }], prefs, noon)).toEqual([])
+  expect(notificationEvents([baseline], [{ ...failed, scheduledRuns: undefined }], prefs, noon)).toEqual([])
+  const ordinary = { ...done, scheduledResult: undefined, scheduledRuns: [result('a', 'completed')] }
+  expect(notificationEvents([baseline], [ordinary], prefs, noon).map(event => event.runId)).toEqual([undefined, 'a'])
+  for (const item of [
+    { ...done, activityState: 'waiting', requestId: 'approval', toolName: 'Bash' },
+    { ...done, activityState: 'waiting', decision: 'team_plan' },
+    { ...done, activityState: 'running', stalled: true, lastProgressAt: completedAt - 60_000 },
+  ] as MobileActivity[]) {
+    const events = notificationEvents([baseline], [item], prefs, noon)
+    expect(events.filter(event => !!event.runId)).toHaveLength(3)
+    expect(events.filter(event => !event.runId).map(event => event.kind)).toEqual([
+      item.activityState === 'waiting' ? 'decision' : 'error',
+    ])
+  }
+})
+
+test('scheduled notifications follow the shared policy for each run, including phone tasks and skipped reviews', () => {
+  const phone = phoneTaskBinding({ kind: 'session', targetSessionId: 's' }, '')
+  expect(phone?.notificationPolicy).toBe('none')
+  const decisions = [
+    ['local', phone?.notificationPolicy, { status: 'failed' }],
+    ['all', 'all', { status: 'completed' }],
+    ['skip', 'all', { status: 'completed', review: { outcome: 'skipped' } }],
+    ['important', 'important', { status: 'completed', notificationDecision: 'notify' }],
+    ['silent', 'important', { status: 'completed', notificationDecision: 'silent' }],
+    ['ok', 'failed', { status: 'completed' }],
+    ['failed', 'failed', { status: 'failed' }],
+    ['late', 'failed', { status: 'timeout' }],
+  ] as const
+  const scheduledRuns = decisions.map(([runId, policy, run], index) => ({
+    runId, completedAt: completedAt + index, status: run.status, notify: taskRunNotificationAllowed(policy, run),
+  }))
+  const events = notificationEvents([], [{ id: 's', activityState: 'idle', scheduledRuns }], prefs, noon)
+  expect(events.map(event => event.runId)).toEqual(['all', 'important', 'failed', 'late'])
+})
+
+test('scheduled results honor the host decision, exact run IDs, quiet hours and separate result preferences', () => {
+  const success = result('a_1-Z', 'completed')
+  const failure = result('b'.repeat(200), 'timeout')
+  const row: MobileActivity = { id: 'new', activityState: 'idle', scheduledRuns: [
+    result('skipped', 'completed', false), success, failure,
+    ...['', 'x/y', 'x y', 'x'.repeat(201)].map(id => result(id, 'failed')),
+    { ...success, runId: 'zero', completedAt: 0 }, { ...failure, runId: 'bad', completedAt: NaN },
+  ] }
+  const options = migratePreferences(null)
+  options.notifications.completed = false
+  expect(notificationEvents([], [row], options, noon).map(event => event.runId)).toEqual([failure.runId])
+  options.notifications.completed = true
+  options.notifications.errors = false
+  expect(notificationEvents([], [row], options, noon).map(event => event.runId)).toEqual([success.runId])
+  options.quietHours = { enabled: true, start: '12:00', end: '12:30' }
+  expect(notificationEvents([], [row], options, noon)).toEqual([])
+  for (const invalid of [null, {}, [null], [{ ...success, notify: 'true' }], [{ ...success, status: 'running' }]]) {
+    const malformed = { ...row, scheduledRuns: invalid } as unknown as MobileActivity
+    expect(notificationEvents([], [malformed], prefs, noon)).toEqual([])
+  }
+})
+
+test('the first poll after quiet hours skips scheduled results completed during the quiet period', () => {
+  const options = migratePreferences(null)
+  options.quietHours = { enabled: true, start: '23:00', end: '07:00' }
+  const morning = new Date(2026, 11, 31, 7, 0)
+  const scheduledRuns = [
+    { ...result('night', 'timeout'), completedAt: morning.getTime() - 1 },
+    { ...result('morning', 'completed'), completedAt: morning.getTime() },
+  ]
+  const events = notificationEvents([], [{ id: 's', activityState: 'idle', scheduledRuns }], options, morning)
+  expect(events.map(event => event.runId)).toEqual(['morning'])
+})
+
+test('scheduled result taps identify the run even with a reused OS identifier and can never authorize a request', () => {
+  const { opened, options } = recordRoutes(true, 'desk', 'second')
+  const data = { hostId: 'desk', sessionId: 's', eventType: 'completed', requestId: '', runId: 'a' }
+  const route = (fields: object, identifier = 'same', actionIdentifier = 'open') =>
+    routeNotificationResponse({ actionIdentifier, notification: { request: { identifier, content: { data: { ...data, ...fields } } } } }, options)
+  expect(route({})).toBe(true)
+  expect(route({}, 'repeated', 'default')).toBe(false)
+  expect(route({ runId: 'b' })).toBe(true)
+  expect(route({ hostId: 'second' })).toBe(true)
+  expect(route({ sessionId: 'other' })).toBe(true)
+  expect(route({ hostId: 'removed' })).toBe(false)
+  expect(opened.map(item => [item.hostId, item.sessionId])).toEqual([
+    ['desk', 's'], ['desk', 's'], ['second', 's'], ['desk', 'other'],
+  ])
+  for (const fields of [
+    { runId: 'bad/id' }, { runId: '' }, { runId: null }, { runId: 'a'.repeat(201) },
+    { requestInstanceId: 'instance' }, { requestId: 'read' }, { eventType: 'decision', requestId: 'read' },
+  ]) {
+    expect(isResultNotification({ ...data, ...fields }, null)).toBe(false)
+    expect(notificationTarget({ ...data, ...fields }, 'allow', options.hostIds)).toBeNull()
+  }
+  expect(opened.every(item => !item.action && !item.requestId && !('runId' in item))).toBe(true)
+})
+
+test('scheduled APNs and local results share a tap identity and reject conflicting decision categories', () => {
+  const { opened, options } = recordRoutes(true, 'desk')
+  const data = { hostId: 'desk', sessionId: 's', eventType: 'error', runId: 'a' }
+  const trigger = { type: 'push', payload: { ...data, aps: { category: CURRENT_PUSH_CATEGORIES.result } } }
+  const remote = { identifier: 'remote', content: { data: null }, trigger }
+  const local = { identifier: 'local', content: { data: { ...data, requestId: '' } } }
+  expect(routeNotificationResponse({ notification: { request: remote }, actionIdentifier: 'default' }, options)).toBe(true)
+  expect(routeNotificationResponse({ notification: { request: local }, actionIdentifier: 'open' }, options)).toBe(false)
+  expect(opened).toEqual([{ hostId: 'desk', sessionId: 's' }])
+  for (const categoryIdentifier of [CURRENT_PUSH_CATEGORIES.tool, LEGACY_PERSISTED_TAGS.pushCategoryDecision]) {
+    const request = { ...local, content: { ...local.content, categoryIdentifier } }
+    expect(notificationRequestTarget(request, 'allow', options.hostIds)).toBeNull()
+  }
+})
+
 // Direct APNs shape observed in the real plan notification. Expo 58 iOS maps
 // userInfo.body to content.data and preserves the entire userInfo in trigger.payload.
 const planPayload = {

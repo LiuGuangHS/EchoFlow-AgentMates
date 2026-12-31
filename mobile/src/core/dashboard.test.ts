@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import {
+  type MobileActivity,
   elapsedLabel,
   formatDuration,
   groupDashboard,
@@ -67,6 +68,22 @@ test('completion requires explicit time, ignores modifiedAt, and counts a sessio
   expect(groupDashboard([session('done')], activity, today).completedToday).toBe(1)
   expect(groupDashboard([session('done')], [], today).completedToday).toBe(0)
 })
+
+test('scheduled notices stay on one dashboard row without changing the ordinary completion count', () => {
+  const now = new Date(2026, 11, 30, 12)
+  const completedAt = now.getTime() - 1000
+  const item: MobileActivity = {
+    id: 'same', activityState: 'idle', terminalOutcome: 'completed', completedAt, scheduledResult: true,
+    scheduledRuns: [
+      { runId: 'first', completedAt, status: 'timeout', notify: false },
+      { runId: 'second', completedAt, status: 'completed', notify: true },
+    ],
+  }
+  const rows = groupDashboard([session('same')], [item], now)
+  expect(rows.completedToday).toBe(1)
+  expect(rows.settled.map(row => row.activity)).toEqual([item])
+})
+
 test('elapsed and relative labels never invent running durations or future negatives', () => {
   expect(
     elapsedLabel(

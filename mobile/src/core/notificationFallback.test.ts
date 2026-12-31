@@ -294,6 +294,184 @@ test('denied or failed permission lookup can be retried once the native state is
 
 const refused = () => Object.assign(new Error('scheduling refused'), { code: 'ERR_NOTIFICATIONS_FAILED_TO_SCHEDULE' })
 
+const midday = new Date(2026, 11, 30, 12, 0)
+const hostTime = Date.UTC(2026, 11, 30, 18, 30, 0)
+const run = (runId: string, notify = true, completedAt = hostTime) =>
+  ({ runId, notify, completedAt, status: 'completed' as const })
+const completed = (id: string, ...scheduledRuns: ReturnType<typeof run>[]): MobileActivity => ({
+  id, activityState: 'idle', terminalOutcome: 'completed', completedAt: hostTime,
+  scheduledResult: true, scheduledRuns,
+})
+
+test('scheduled baselines are per host, including new sessions, restart and silent runs that reappear', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const active = [completed('a', run('old'), run('r1'), run('r2')), completed('b', run('r1'))]
+  for (const hostId of [phoneId, 'paired']) {
+    const status = hostId === phoneId ? undefined : 'notConfigured'
+    const read = (activity: MobileActivity[]) => fallback.observe({ hostId, activity }, status, preferences, native, midday)
+    await read([completed('a', run('old'))])
+    await read([completed('a', run('none', false))])
+    await read([])
+    await read([...active, completed('ignored', run('off', false))])
+    await read(active)
+    await read([completed('a', run('none'), run('old'), run('r2', true, hostTime + 1)), completed('ignored', run('off'))])
+    const restarted = new NotificationFallback()
+    await restarted.observe({ hostId, activity: active }, status, preferences, native, midday)
+    await restarted.observe({ hostId, activity: [] }, status, preferences, native, midday)
+    await restarted.observe({ hostId, activity: active }, status, preferences, native, midday)
+  }
+  const expected = [['a', 'r1'], ['a', 'r2'], ['b', 'r1']]
+  expect(native.scheduled.map(item => [item.sessionId, item.runId])).toEqual([...expected, ...expected])
+})
+
+test('scheduled results baseline immediately while the first tray read is pending and ignore a visible receipt', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const first = deferred<[]>()
+  const pending = fallback.observe({ hostId: phoneId, activity: [completed('a', run('history'))] },
+    undefined, preferences, { ...native, presented: () => first.promise }, midday)
+  const data = { hostId: phoneId, sessionId: 'a', eventType: 'completed', runId: 'shown' }
+  const activity = [completed('a', run('history'), run('shown'), run('fresh'))]
+  await fallback.observe({ hostId: phoneId, activity }, undefined, preferences, {
+    ...native, presented: async () => [{ identifier: 'old', content: { data } }],
+  }, midday)
+  first.resolve([])
+  await pending
+  await fallback.observe({ hostId: phoneId, activity }, undefined, preferences, native, midday)
+  expect(native.scheduled.map(event => event.runId)).toEqual(['fresh'])
+})
+
+test('scheduled events keep remote, quiet, disabled and denied ownership independent of an ordinary decision', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const hostId = 'paired'
+  const poll = (activity: MobileActivity[], status = 'notConfigured', options = preferences) =>
+    fallback.observe({ hostId, activity }, status, options, native, midday)
+  await poll([completed('s', run('history'))], 'loading')
+  await poll([completed('s', run('history'), run('fresh'))])
+  await poll([completed('s', run('remote'))], 'registered')
+  const quiet = migratePreferences(null)
+  quiet.quietHours = { enabled: true, start: '12:00', end: '12:01' }
+  await poll([completed('s', run('quiet'))], 'notConfigured', quiet)
+  const disabled = migratePreferences(null)
+  disabled.notifications.completed = false
+  await poll([completed('s', run('disabled'))], 'notConfigured', disabled)
+  await poll([])
+  const mixed: MobileActivity = {
+    ...completed('s', run('remote'), run('quiet'), run('disabled'), run('none', false), run('live')),
+    activityState: 'waiting', requestId: 'read', toolName: 'Bash',
+  }
+  await fallback.observe({ hostId, activity: [mixed] }, 'notConfigured', preferences,
+    { ...native, permitted: async () => false }, midday)
+  expect(native.scheduled.map(event => event.runId)).toEqual(['fresh'])
+  await poll([{ ...mixed, scheduledRuns: [run('none'), run('live')] }])
+  await poll([mixed])
+  expect(native.scheduled.map(event => event.runId ?? event.requestId)).toEqual(['fresh', 'read', 'live'])
+})
+
+test('a silent scheduled result cannot return as a legacy completion after an unrelated permission denial', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const hostId = phoneId
+  const running: MobileActivity = { id: 's', activityState: 'running', startedAt: hostTime - 100 }
+  const result = completed('s', run('none', false))
+  await fallback.observe({ hostId, activity: [running] }, undefined, preferences, native, midday)
+  await fallback.observe({ hostId, activity: [result, ...waiting().activity] }, undefined, preferences,
+    { ...native, permitted: async () => false }, midday)
+  const legacy: MobileActivity = {
+    id: 's', activityState: 'idle', terminalOutcome: 'completed', completedAt: hostTime,
+  }
+  await fallback.observe({ hostId, activity: [legacy] }, undefined, preferences, native, midday)
+  expect(native.scheduled).toEqual([])
+  await fallback.observe({ hostId, activity: [{ ...legacy, completedAt: hostTime + 1 }] },
+    undefined, preferences, native, midday)
+  expect(native.scheduled.map(event => [event.kind, event.runId])).toEqual([['completed', undefined]])
+})
+
+test('a scheduled receipt during the permission check cancels only its own run, including a refused retry', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const hostId = 'desk'
+  const status = 'notConfigured'
+  const started = deferred<void>()
+  const permission = deferred<boolean>()
+  await fallback.observe({ hostId, activity: [] }, status, preferences, native, midday)
+  await fallback.observe({ hostId, activity: [completed('s', run('retry'))] }, status, preferences,
+    { ...native, schedule: async () => false }, midday)
+  const snapshot = { hostId, activity: [completed('s', run('retry'), run('first'), run('new'))] }
+  const pending = fallback.observe(snapshot, status, preferences, {
+    ...native, permitted: () => {
+      started.resolve()
+      return permission.promise
+    },
+  }, midday)
+  await started.promise
+  for (const runId of ['retry', 'first']) {
+    fallback.recordScheduledReceipt({ hostId, sessionId: 's', eventType: 'completed', runId })
+  }
+  permission.resolve(true)
+  await pending
+  await fallback.observe(snapshot, status, preferences, native, midday)
+  expect(native.scheduled.map(event => event.runId)).toEqual(['new'])
+})
+
+test('scheduled results retry only the exact refused run, even alongside a pending approval and lost receipts', async () => {
+  const fallback = new NotificationFallback()
+  const native = delivery()
+  const hostId = 'paired'
+  const snapshot = { hostId, activity: [{
+    ...completed('s', run('accepted'), run('refused'), run('lost'), run('cancelled')),
+    activityState: 'waiting' as const, requestId: 'approve', startedAt: 120,
+  }] }
+  await fallback.observe({ hostId, activity: [] }, 'notConfigured', preferences, native, midday)
+  await expect(fallback.observe(snapshot, 'notConfigured', preferences, {
+    ...native, schedule: async event => {
+      native.scheduled.push(event)
+      if (event.runId === 'refused') throw refused()
+      if (event.runId === 'lost') throw new Error('unknown outcome')
+      return event.runId !== 'cancelled'
+    },
+  }, midday)).rejects.toThrow()
+  const next = { ...snapshot, activity: [completed('s', run('accepted'), run('refused'), run('lost'), run('cancelled', false))] }
+  await fallback.observe(next, 'notConfigured', preferences, native, midday)
+  await fallback.observe(next, 'notConfigured', preferences, native, midday)
+  expect(native.scheduled.map(event => event.runId ?? event.requestId)).toEqual([
+    'approve', 'accepted', 'refused', 'lost', 'cancelled', 'refused',
+  ])
+})
+
+test('scheduled in-flight refusal cannot cross a host switch, missing run, remote registration or superseded receipt', async () => {
+  for (const change of ['switch', 'missing', 'registered', 'silenced', 'presented', 'overlap']) {
+    const fallback = new NotificationFallback()
+    const native = delivery()
+    const hostId = 'desk'
+    const snapshot = { hostId, activity: [completed('s', run('one'))] }
+    const started = deferred<void>()
+    const receipt = deferred<boolean>()
+    await fallback.observe({ hostId, activity: [] }, 'notConfigured', preferences, native, midday)
+    const pending = fallback.observe(snapshot, 'notConfigured', preferences, {
+      ...native, schedule: event => {
+        native.scheduled.push(event)
+        started.resolve()
+        return receipt.promise
+      },
+    }, midday)
+    await started.promise
+    expect(native.scheduled).toHaveLength(1)
+    const next = change === 'missing' ? [] : [completed('s', run('one', change !== 'silenced'))]
+    const data = { hostId, sessionId: 's', eventType: 'completed', runId: 'one' }
+    await fallback.observe({ hostId: change === 'switch' ? 'other' : hostId, activity: next },
+      change === 'registered' ? 'registered' : 'notConfigured', preferences, {
+        ...native, presented: async () => change === 'presented' ? [{ identifier: 'shown', content: { data } }] : [],
+      }, midday)
+    receipt.resolve(false)
+    await pending
+    await fallback.observe(snapshot, 'notConfigured', preferences, native, midday)
+    expect(native.scheduled.map(event => event.runId)).toEqual(change === 'overlap' ? ['one', 'one'] : ['one'])
+  }
+})
+
 test.each([phoneId, 'paired'])('only a definite local scheduling refusal can retry on a fresh snapshot for %s', async hostId => {
   const fallback = new NotificationFallback()
   const status = hostId === phoneId ? undefined : 'notConfigured'

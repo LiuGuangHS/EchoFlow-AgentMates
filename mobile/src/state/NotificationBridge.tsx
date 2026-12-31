@@ -143,6 +143,7 @@ export function NotificationBridge() {
     let pendingTap: Record<string, unknown> | undefined
     const receive = (request: NotificationRequestData, fromTap = false) => {
       const data = notificationData(request)
+      fallback.current.recordScheduledReceipt(data)
       if (Platform.OS === 'android' && AppState.currentState !== 'active') {
         if (fromTap && data?.eventType === 'host_address') pendingTap = data
         return
@@ -400,10 +401,8 @@ export function NotificationBridge() {
           Notifications.scheduleNotificationAsync({
             identifier: `${snapshot.hostId}:${event.key}`,
             content: {
-              title:
-                snapshot.sessions.find(
-                  (session) => session.id === event.sessionId
-                )?.title || host.name,
+              title: event.runId ? '定时任务' :
+                snapshot.sessions.find(session => session.id === event.sessionId)?.title || host.name,
               subtitle: host.name,
               body: event.preview,
               categoryIdentifier: event.category,
@@ -413,6 +412,7 @@ export function NotificationBridge() {
                 sessionId: event.sessionId,
                 requestId: event.requestId ?? '',
                 ...(event.requestInstanceId && { requestInstanceId: event.requestInstanceId }),
+                ...(event.runId && { runId: event.runId }),
                 eventType: event.kind,
               },
             },

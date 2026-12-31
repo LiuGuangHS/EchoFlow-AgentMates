@@ -1,3 +1,4 @@
+import type { ScheduledRunNotice } from '../../../src/shared/taskSchedule'
 import type { Session } from './types'
 export type MobileActivity = {
   id: string
@@ -11,6 +12,8 @@ export type MobileActivity = {
   lastProgressAt?: number
   completedAt?: number
   terminalOutcome?: 'completed' | 'failed' | 'stopped'
+  scheduledRuns?: ScheduledRunNotice[]
+  scheduledResult?: true
   stalled?: boolean
   /** 不是工具审批的决定：队长提交的团队方案在等你确认。 */
   decision?: 'team_plan'

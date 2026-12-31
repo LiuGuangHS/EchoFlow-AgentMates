@@ -1,4 +1,5 @@
 import type { MobileActivity } from './dashboard'
+import type { ScheduledRunNotice } from '../../../src/shared/taskSchedule'
 import type { Preferences } from '../state/preferences'
 import { isQuietTime } from '../state/preferences'
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PUSH_CATEGORY_ALIASES } from '../../../src/shared/brandCompatibility'
@@ -39,11 +40,13 @@ export function decisionText(toolName?: string, preview?: string) {
 export const NOTIFICATION_COPY = {
   stalled: '超过 5 分钟没有进展，打开看看',
   failed: '出错停下了，打开查看原因',
+  timeout: '运行超时，打开查看详情',
   completed: '完成了，打开查看结果',
 } as const
 
 export type NotificationEvent = {
   sessionId: string
+  runId?: string
   requestId?: string
   requestInstanceId?: string
   kind: 'decision' | 'completed' | 'error'
@@ -88,16 +91,42 @@ export function notificationIdentity(item: MobileActivity): string | undefined {
     return `${item.id}:completed:${item.completedAt}`
 }
 
+function validRunId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value)
+}
+
+// The fallback scopes its history to one host. A run can share its session and
+// completion timestamp with other runs, and with an unrelated foreground turn.
+export function scheduledRunKey(sessionId: string, runId: string) {
+  return JSON.stringify(['scheduled', sessionId, runId])
+}
+
+export function scheduledRunNotices(activity: MobileActivity[]) {
+  const notices = new Map<string, { sessionId: string; run: ScheduledRunNotice }>()
+  for (const { id, scheduledRuns } of activity) {
+    if (!Array.isArray(scheduledRuns) || typeof id !== 'string' || !id || id.length > 200) continue
+    for (const run of scheduledRuns) {
+      if (!validRunId(run?.runId) || typeof run.notify !== 'boolean' ||
+          !Number.isSafeInteger(run.completedAt) || run.completedAt <= 0 ||
+          !['completed', 'failed', 'timeout'].includes(run.status)) continue
+      const key = scheduledRunKey(id, run.runId)
+      if (!notices.has(key) || !run.notify) notices.set(key, { sessionId: id, run })
+    }
+  }
+  return notices
+}
+
 export function notificationEvents(
   previous: MobileActivity[] | null,
   current: MobileActivity[],
   preferences: Preferences,
   now: Date,
-  pending?: ReadonlyMap<string, { startedAt?: number }>
+  pending?: ReadonlyMap<string, { startedAt?: number }>,
+  scheduled?: { runs: ReturnType<typeof scheduledRunNotices>; seen: ReadonlySet<string> }
 ): NotificationEvent[] {
   if (isQuietTime(preferences, now)) return []
   const prior = new Map((previous ?? []).map((item) => [item.id, item]))
-  return current.flatMap<NotificationEvent>((item) => {
+  const events = current.flatMap<NotificationEvent>((item) => {
     const before = prior.get(item.id)
     const identity = notificationIdentity(item)
     const attempt = identity ? pending?.get(identity) : undefined
@@ -147,6 +176,7 @@ export function notificationEvents(
           key: identity ?? `${item.id}:stalled:${item.lastProgressAt ?? ''}`,
         } satisfies NotificationEvent,
       ]
+    if (item.scheduledResult === true) return []
     if (
       item.activityState === 'failed' &&
       (continuing || enteredFailure(before, item)) &&
@@ -179,6 +209,23 @@ export function notificationEvents(
       ]
     return []
   })
+  if (previous === null) return events
+  const known = scheduled?.seen ?? scheduledRunNotices(previous)
+  for (const [key, { sessionId, run }] of scheduled?.runs ?? scheduledRunNotices(current)) {
+    if (!run.notify || (known.has(key) && !pending?.has(key))) continue
+    if (isQuietTime(preferences, new Date(run.completedAt))) continue
+    const success = run.status === 'completed'
+    if (!(success ? preferences.notifications.completed : preferences.notifications.errors)) continue
+    events.push({
+      sessionId,
+      runId: run.runId,
+      kind: success ? 'completed' : 'error',
+      category: CURRENT_PUSH_CATEGORIES.result,
+      preview: NOTIFICATION_COPY[run.status],
+      key,
+    })
+  }
+  return events
 }
 export type NotificationTarget = {
   hostId: string
@@ -189,7 +236,7 @@ export type NotificationTarget = {
 }
 export type NotificationRequestData = {
   identifier: string
-  content: { data?: unknown }
+  content: { data?: unknown; categoryIdentifier?: string | null }
   trigger?: unknown
 }
 
@@ -198,25 +245,24 @@ function notificationRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function notificationData(request: NotificationRequestData) {
-  const data = request.content.data
+  let data = request.content.data
   // Expo 58 iOS exposes direct APNs custom fields in trigger.payload; content.data
   // only contains userInfo.body. Local/Expo/FCM data remains authoritative when set.
-  if (data != null && (!notificationRecord(data) || Object.keys(data).length))
-    return notificationRecord(data) ? data : null
-  const trigger = request.trigger
-  if (
-    notificationRecord(trigger) &&
-    trigger.type === 'push' &&
-    notificationRecord(trigger.payload)
-  )
-    return trigger.payload
-  return null
+  if (data == null || (notificationRecord(data) && !Object.keys(data).length)) {
+    const trigger = request.trigger
+    if (!notificationRecord(trigger) || trigger.type !== 'push') return null
+    data = trigger.payload
+  }
+  if (!notificationRecord(data)) return null
+  if ('runId' in data && !isResultNotification(data, request.content.categoryIdentifier ?? null)) return null
+  return data
 }
 
 /** Local results use an empty request ID. Decisions can omit it, and must still open natively. */
 export function isResultNotification(data: Record<string, unknown> | null, category: string | null) {
   if (data?.eventType !== 'completed' && data?.eventType !== 'error') return false
   if (data.requestId !== undefined && data.requestId !== '') return false
+  if ('runId' in data && (!validRunId(data.runId) || data.requestInstanceId !== undefined)) return false
   const identifier = category || (notificationRecord(data.aps) ? data.aps.category : undefined)
   return !identifier || (typeof identifier === 'string' && normalizeNotificationCategory(identifier) === CURRENT_PUSH_CATEGORIES.result)
 }
@@ -238,6 +284,7 @@ type NotificationResponse = {
 export function notificationResponseKey(response: NotificationResponse) {
   const { request } = response.notification
   const data = notificationData(request)
+  if (data?.runId) return JSON.stringify(['scheduled', data.hostId, data.sessionId, data.runId])
   return JSON.stringify([request.identifier, response.actionIdentifier, data?.hostId, data?.sessionId, data?.requestId, data?.requestInstanceId])
 }
 
@@ -290,6 +337,10 @@ function parseNotificationTarget(data: Record<string, unknown>, action: string):
     data.sessionId.length > 200
   )
     return null
+  if ('runId' in data) {
+    if (!isResultNotification(data, null)) return null
+    return { hostId: data.hostId, sessionId: data.sessionId }
+  }
   const requestId =
     typeof data.requestId === 'string' && data.requestId.length <= 200
       ? data.requestId

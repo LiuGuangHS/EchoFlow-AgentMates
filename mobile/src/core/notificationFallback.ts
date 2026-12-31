@@ -1,9 +1,12 @@
 import type { MobileActivity } from './dashboard'
 import { phoneId } from './localRuntime'
 import {
+  isResultNotification,
   notificationData,
   notificationEvents,
   notificationIdentity,
+  scheduledRunKey,
+  scheduledRunNotices,
   type NotificationEvent,
   type NotificationRequestData,
 } from './notifications'
@@ -20,7 +23,7 @@ type Delivery = {
 
 /** Local notification transition state, independent of the native delivery API. */
 export class NotificationFallback {
-  private previous = new Map<string, { activity: MobileActivity[]; seen: Set<string> }>()
+  private previous = new Map<string, { activity: MobileActivity[] | null; seen: Set<string> }>()
   private activeHost?: string
   private dismissed = new Set<string>()
   private attempts = new Map<string, { startedAt?: number; refused: boolean }>()
@@ -35,6 +38,26 @@ export class NotificationFallback {
     this.cancel()
     this.attempts.clear()
     this.dismissed.clear()
+  }
+
+  private historyFor(hostId: string) {
+    let history = this.previous.get(hostId)
+    if (!history) {
+      history = { activity: null, seen: new Set() }
+      this.previous.set(hostId, history)
+    }
+    return history
+  }
+
+  // A cached tap or incoming push can precede the first poll and disappear
+  // from the tray before this host switches to local delivery.
+  recordScheduledReceipt(data: Record<string, unknown> | null) {
+    if (typeof data?.runId !== 'string' || typeof data.hostId !== 'string' || !data.hostId ||
+        typeof data.sessionId !== 'string' || !data.sessionId || data.sessionId.length > 200 ||
+        !isResultNotification(data, null)) return
+    const key = scheduledRunKey(data.sessionId, data.runId)
+    this.historyFor(data.hostId).seen.add(key)
+    if (this.activeHost === data.hostId) this.attempts.delete(key)
   }
 
   async observe(
@@ -52,33 +75,46 @@ export class NotificationFallback {
     if (!local || this.activeHost !== snapshot.hostId) this.attempts.clear()
     if (!localOnly) this.dismissed.clear()
     this.activeHost = snapshot.hostId
-    if (!local && pushStatus !== 'registered') return
-    const previous = this.previous.get(snapshot.hostId)
-    const seen = previous?.seen ?? new Set<string>()
-    const rows = new Map(snapshot.activity.map(item => [item.id, item]))
+    const history = this.historyFor(snapshot.hostId)
+    const { activity: prior, seen } = history
+    const rows = new Map<string, MobileActivity>()
+    for (const item of snapshot.activity) {
+      rows.set(item.id, item)
+      // Retire the ordinary result even if a different event's permission
+      // check interrupts this poll and a legacy snapshot follows.
+      if (item.scheduledResult !== true || item.activityState === 'waiting' || item.activityState === 'running') continue
+      const key = notificationIdentity(item)
+      if (key) seen.add(key)
+    }
     const activity = [...rows.values()]
+    const runs = scheduledRunNotices(activity)
+    // Establish the host's run history before registration or native reads can
+    // delay the first observation. A later poll may contain entirely new sessions.
+    history.activity ??= []
+    const candidates = pushStatus === 'registered' ? [] : notificationEvents(
+      prior, activity, preferences, now, this.attempts, { runs, seen }
+    )
+    const current = new Set(candidates.map(event => event.key))
+    for (const key of runs.keys()) {
+      if (!current.has(key)) seen.add(key)
+    }
+    if (!local && pushStatus !== 'registered') return
     // A missing row or a stale poll must not revive a remote, silenced or historical event.
     const baseline = () => {
       for (const item of activity) {
         const key = notificationIdentity(item)
         if (key) seen.add(key)
       }
-      this.previous.set(snapshot.hostId, { activity, seen })
+      history.activity = activity
     }
     if (!local) {
       baseline()
       return
     }
-    const prior = previous?.activity ?? null
-    // Rebuild retries from the current preview, notification preferences and quiet hours.
-    const candidates = notificationEvents(prior, activity, preferences, now, this.attempts)
-    const current = new Set(candidates.map(event => event.key))
     for (const key of this.attempts.keys()) {
       if (!current.has(key)) this.attempts.delete(key)
     }
-    let events = candidates.filter(event =>
-      !seen.has(event.key) || this.attempts.get(event.key)?.refused
-    )
+    let events = candidates
     // Android leaves the notification in the tray after an action button.
     // Reconcile against the phone's current requests, including after restart.
     const matches = (id: string, requestId: unknown, instance: unknown) => {
@@ -87,13 +123,18 @@ export class NotificationFallback {
         row.requestInstanceId === instance
     }
     // Native presentation can lag both the scheduling receipt and the resolving poll.
-    if (localOnly) {
+    if (localOnly || events.some(event => event.runId)) {
       const presented = await delivery.presented().catch(() => [])
       if (epoch !== this.epoch) return
       const dismissed = new Set<string>()
       for (const request of presented) {
         const data = notificationData(request)
-        if (data?.hostId !== phoneId || data.eventType !== 'decision' || typeof data.sessionId !== 'string') continue
+        if (data?.hostId !== snapshot.hostId || typeof data.sessionId !== 'string') continue
+        if (data.runId) {
+          this.recordScheduledReceipt(data)
+          continue
+        }
+        if (!localOnly || data.eventType !== 'decision') continue
         if (!matches(data.sessionId, data.requestId, data.requestInstanceId)) {
           // The OS may still report the same entry after acknowledging dismissal.
           const key = JSON.stringify([request.identifier, data.sessionId, data.requestId, data.requestInstanceId])
@@ -110,12 +151,14 @@ export class NotificationFallback {
       }
       this.dismissed = dismissed
     }
+    const needsDelivery = (event: NotificationEvent) => !seen.has(event.key) || this.attempts.get(event.key)?.refused
+    events = events.filter(needsDelivery)
     if (events.length && (!await delivery.permitted() || epoch !== this.epoch)) return
     baseline()
     if (!events.length) return
     await Promise.all(events.map(async event => {
       const row = rows.get(event.sessionId)!
-      const key = notificationIdentity(row)
+      const key = event.runId ? event.key : notificationIdentity(row)
       if (!key) {
         // Older hosts can prove a transition but cannot identify it on a later poll.
         if (row.activityState === 'failed') {
@@ -124,6 +167,11 @@ export class NotificationFallback {
         }
         await delivery.schedule(event)
         return
+      }
+      if (event.runId) {
+        // A live receipt may have arrived during the permission lookup.
+        if (!needsDelivery(event)) return
+        seen.add(key)
       }
       // Reserve before native work. Late replies can only update their own attempt.
       const attempt = { startedAt: row.startedAt, refused: false }
