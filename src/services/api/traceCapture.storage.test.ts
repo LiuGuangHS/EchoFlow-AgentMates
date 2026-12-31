@@ -13,6 +13,7 @@ import {
   readTraceCaptureSettingsSync,
   setTraceAppendBeforeWriteHookForTests,
   TRACE_CAPTURE_CHAR_LIMIT,
+  TRACE_RECORD_BYTES_LIMIT,
   type TraceCallStatus,
   traceCaptureService,
   updateTraceCaptureSettings,
@@ -183,6 +184,8 @@ test('legacy trace completion agrees across the overview, near window and cached
     expect(overview.summary.failedCalls).toBe(2)
     expect((await traceCaptureService.getSessionTrace(sessionId)).summary.failedCalls).toBe(2)
     expect((await traceCaptureService.getSessionTraceCall(sessionId, 'legacy-error'))?.error).toEqual(error)
+    expect((await traceCaptureService.listSessionTraceFiles()).files.map(file => file.sessionId)).toEqual([sessionId])
+    expect((await traceCaptureService.listSessionTraces()).traces.map(trace => trace.sessionId)).toEqual([sessionId])
   }
   expect(await fs.readFile(file, 'utf8')).toBe(text)
 })
@@ -513,6 +516,105 @@ test('a directory shared with other JSONL files neither lists nor deletes them a
   expect(await traceCaptureService.deleteSessionTrace('history')).toMatchObject({ deleted: false })
   expect(await fs.readFile(history, 'utf8')).toContain('a user prompt')
   expect(await traceCaptureService.deleteSessionTrace('shared-session')).toMatchObject({ deleted: true })
+})
+
+test('shared trace storage preserves empty, anonymous and mismatched files on list, append and delete', async () => {
+  const shared = join(config, 'shared')
+  process.env.ECHOFLOW_TRACE_DIR = shared
+  await fs.mkdir(shared, { recursive: true })
+  const sources = {
+    empty: '',
+    history: '{"display":"another application"}\n',
+    call: '{"type":"call","action":"keep"}\n',
+    event: '{"type":"event","application":"other"}\n',
+    partial: '{"type":"call","record":',
+    mismatched: JSON.stringify({
+      type: 'event',
+      event: { id: 'e', sessionId: 'other', timestamp: '2026-07-15T00:00:00Z', phase: 'started', severity: 'info' },
+    }) + '\n',
+  }
+  for (const [id, bytes] of Object.entries(sources)) {
+    await fs.writeFile(join(shared, id + '.jsonl'), bytes)
+  }
+  const files = await traceCaptureService.listSessionTraceFiles()
+  const traces = await traceCaptureService.listSessionTraces({ all: true })
+  const appended: string[] = []
+  const deleted: string[] = []
+  for (const id of Object.keys(sources)) {
+    if (await record('new-call', id)) appended.push(id)
+    if (await traceCaptureService.recordEvent({ sessionId: id, phase: 'started' })) appended.push(id)
+    if ((await traceCaptureService.deleteSessionTrace(id)).deleted) deleted.push(id)
+  }
+  expect({ files: files.files.map(file => file.sessionId), traces: traces.traces.map(trace => trace.sessionId), appended, deleted })
+    .toEqual({ files: [], traces: [], appended: [], deleted: [] })
+  for (const [id, bytes] of Object.entries(sources)) {
+    expect(await fs.readFile(join(shared, id + '.jsonl'), 'utf8')).toBe(bytes)
+  }
+})
+
+test('a failed shared trace probe cannot authorize writes or deletion and a later retry works', async () => {
+  process.env.ECHOFLOW_TRACE_DIR = join(config, 'shared')
+  const id = 'event-first'
+  await traceCaptureService.recordEvent({ id: 'start', sessionId: id, phase: 'started' })
+  const file = join(getTraceStorageDir(), id + '.jsonl')
+  const bytes = await fs.readFile(file)
+  const open = fs.open.bind(fs)
+  const probe = spyOn(fs, 'open').mockImplementation(async (...args) => {
+    if (args[0] === file) throw Object.assign(new Error('read failed'), { code: 'EIO' })
+    return open(...args)
+  })
+  try {
+    const listed = (await traceCaptureService.listSessionTraceFiles()).total
+    const appended = await record('blocked', id)
+    const { deleted } = await traceCaptureService.deleteSessionTrace(id)
+    expect({ listed, appended, deleted }).toEqual({ listed: 0, appended: null, deleted: false })
+  } finally {
+    probe.mockRestore()
+  }
+  expect(await fs.readFile(file)).toEqual(bytes)
+  expect((await record('retry', id))?.id).toBe('retry')
+  expect((await traceCaptureService.getSessionTrace(id)).calls.map(call => call.id)).toEqual(['retry'])
+  expect((await traceCaptureService.deleteSessionTrace(id)).deleted).toBe(true)
+})
+
+test('shared trace evidence accepts a long legacy first record and stops at the record budget', async () => {
+  const shared = join(config, 'shared')
+  process.env.ECHOFLOW_TRACE_DIR = shared
+  await fs.mkdir(shared, { recursive: true })
+  const legacy = (sessionId: string, length: number) => JSON.stringify({
+    id: 'previous', source: 'proxy', startedAt: '2026-07-14T23:59:59.000Z',
+    request: { method: 'POST', url: '', headers: {} }, metadata: { extra: '中'.repeat(length) }, sessionId,
+  }) + '\n'
+  const file = join(shared, 'legacy.jsonl')
+  const original = legacy('legacy', 100_000)
+  const oversized = join(shared, 'oversized.jsonl')
+  const overBudget = legacy('oversized', Math.ceil(TRACE_RECORD_BYTES_LIMIT / 3))
+  await fs.writeFile(file, original)
+  await fs.writeFile(oversized, overBudget)
+  expect((await traceCaptureService.listSessionTraceFiles()).files.map(file => file.sessionId)).toEqual(['legacy'])
+  expect(await record('blocked', 'oversized')).toBeNull()
+  expect((await traceCaptureService.deleteSessionTrace('oversized')).deleted).toBe(false)
+  expect(await fs.readFile(oversized, 'utf8')).toBe(overBudget)
+  expect((await record('current', 'legacy'))?.id).toBe('current')
+  expect((await fs.readFile(file, 'utf8')).startsWith(original)).toBe(true)
+  expect((await traceCaptureService.getSessionTraceOverview('legacy')).calls.map(call => call.id)).toEqual(['previous', 'current'])
+  expect((await traceCaptureService.deleteSessionTrace('legacy')).deleted).toBe(true)
+})
+
+test('shared trace appends keep a final legacy record without a newline intact', async () => {
+  process.env.ECHOFLOW_TRACE_DIR = join(config, 'shared')
+  await fs.mkdir(getTraceStorageDir(), { recursive: true })
+  const file = join(getTraceStorageDir(), 'one_two.jsonl')
+  const original = JSON.stringify({
+    id: 'first', sessionId: 'one:two', source: 'proxy', startedAt: '2026-07-14T00:00:00.000Z', request: {},
+  })
+  await fs.writeFile(file, original)
+  expect(await record('collision', 'one/two')).toBeNull()
+  expect((await traceCaptureService.deleteSessionTrace('one/two')).deleted).toBe(false)
+  expect((await record('next', 'one:two'))?.id).toBe('next')
+  expect((await fs.readFile(file, 'utf8')).startsWith(original + '\n')).toBe(true)
+  expect((await traceCaptureService.getSessionTrace('one:two')).calls.map(call => call.id)).toEqual(['first', 'next'])
+  expect((await traceCaptureService.deleteSessionTrace('one_two')).deleted).toBe(true)
 })
 
 test('rejects relative paths without writing to the default directory', async () => {
