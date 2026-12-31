@@ -94,6 +94,78 @@ const pendingAcceptedMigration = `
 `
 
 describe('default headless migration admission', () => {
+  test.each(['headless', 'desktop'])('%s archives opaque migration history only from an owned previous profile', async entry => {
+    const result = await startup(`
+      import assert from 'node:assert/strict'
+      import { createHash, randomUUID } from 'node:crypto'
+      const { PRODUCT_IDENTITY } = await import('./src/utils/productIdentity.generated.ts')
+      const { prepareHeadlessStorage } = await import('./src/services/storageStartup.ts')
+      const { discoverDesktopStorage, initializeDesktopStorage } = await import('./desktop/electron/services/desktopStorageStartup.ts')
+      const parent = process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : process.env.XDG_CONFIG_HOME
+      const profile = path.join(parent, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+      const internal = path.join(profile, 'echoflow-code')
+      const migrations = path.join(internal, 'migrations')
+      const history = path.join(migrations, 'old', 'journal.json')
+      const marker = path.join(profile, 'app.json')
+      const app = {
+        getPath: name => name === 'home' ? home : name === 'exe' ? path.join(home, 'bin', 'app') : root,
+        commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+      }
+      const hooks = { platform: 'linux', assertQuiescent: async () => {} }
+      const launch = () => ${JSON.stringify(entry)} === 'desktop'
+        ? initializeDesktopStorage(discoverDesktopStorage(app, process.env, process.platform, home), hooks, async () => {})
+        : prepareHeadlessStorage({ hooks, validateRestrictedStartup: async () => {} })
+      const original = 'opaque historical bytes\\n'
+      await put(history, original)
+      await put(marker, '{}')
+      await assert.rejects(launch(), /ownership/)
+      await put(marker, JSON.stringify(buildEchoFlowOwnershipMarker()))
+      const { migrationDirectoryIdentity } = await import('./src/services/storageMigration.ts')
+      const id = randomUUID()
+      const transaction = path.join(migrations, id)
+      const journal = path.join(transaction, 'journal.json')
+      await fs.mkdir(transaction)
+      await assert.rejects(launch(), /Incomplete migration transaction/)
+      const pending = {
+        version: 2, id, root: profile, rootIdentity: await migrationDirectoryIdentity(profile),
+        transactionIdentity: await migrationDirectoryIdentity(transaction), state: 'blocked', phase: 'copying',
+        sources: [], entries: [], directories: [], issues: [],
+      }
+      await put(journal, JSON.stringify(pending))
+      await assert.rejects(launch(), /Incomplete previous storage migration/)
+      await put(journal, JSON.stringify({ ...pending, version: 999 }))
+      await assert.rejects(launch(), /Unsupported storage transaction journal/)
+      await fs.rename(journal, history)
+      await fs.rmdir(transaction)
+      await assert.rejects(launch(), /Unsupported storage transaction journal/)
+      await put(history, original)
+      await fs.mkdir(path.join(migrations, 'old', 'sources'))
+      await assert.rejects(launch(), /Incomplete migration transaction/)
+      await fs.rmdir(path.join(migrations, 'old', 'sources'))
+      const linked = path.join(home, 'linked')
+      await fs.link(history, linked)
+      await assert.rejects(launch(), /independent regular file/)
+      assert.equal(await fs.readFile(linked, 'utf8'), original)
+      await fs.unlink(linked)
+      await fs.symlink(path.dirname(history), path.join(migrations, 'alias'), 'junction')
+      await assert.rejects(launch(), /link/i)
+      await fs.unlink(path.join(migrations, 'alias'))
+      assert.equal(await fs.exists(path.join(internal, 'storage-handoffs')), false)
+      const scope = createHash('sha256').update(profile).update('\\0echoflow-code').digest('hex')
+      const target = path.join(root, 'echoflow-code')
+      const archived = path.join(target, 'migration-history', scope, 'migrations', 'old', 'journal.json')
+      for (let boot = 0; boot < 2; boot++) {
+        const lease = await launch()
+        await lease.release()
+        assert.equal(await fs.exists(profile), false)
+        assert.equal(await fs.readFile(archived, 'utf8'), original)
+      }
+      await put(path.join(target, 'migrations', 'old', 'journal.json'), original)
+      await assert.rejects(launch(), /Invalid storage transaction id/)
+    `)
+    expect(result).toEqual({ stdout: '', stderr: '', code: 0 })
+  })
+
   test.each(['desktop', 'headless'])('%s waits for a complete Windows split snapshot before admitting writers', async entry => {
     const result = await startup(`
       import assert from 'node:assert/strict'

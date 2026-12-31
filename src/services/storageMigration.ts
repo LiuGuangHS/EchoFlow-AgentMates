@@ -1578,17 +1578,59 @@ function journalIdentity(journal: StorageJournal): FileIdentity {
   return identity
 }
 
-async function readJournals(binding: StorageBinding, onlyId?: string): Promise<StorageJournal[]> {
+// Only a complete, owned source can contribute named archives. Empty sibling
+// directories alone are not evidence of history. Keep all bytes for collectSource.
+async function assertSourceHistory(binding: StorageBinding, names: string[]) {
+  await ownership(binding.root)
+  let foundArchive = false
+  for (const name of names) {
+    if (name.startsWith('.') || name.length === 36 || /^[a-f0-9-]+$/i.test(name) || /^[a-f0-9]{8}-/i.test(name)) {
+      throw new Error('Invalid storage transaction id')
+    }
+    const directory = path.join(transactionHome(binding), name)
+    await assertUnlinkedDirectoryPath(directory)
+    const entries = await fs.readdir(directory)
+    if (!entries.length) continue
+    if (!entries.includes(journalName) || entries.some(entry =>
+      ['sources', 'staged', 'copying', 'target-before', 'relocations-next.json', sessionDeletionName].includes(entry))) {
+      throw new Error(`Incomplete migration transaction requires inspection: ${name}`)
+    }
+    const file = path.join(directory, journalName)
+    const identity = await regularIdentity(file)
+    const text = (await readVerifiedJsonText(file, identity.digest)).trim()
+    // A renamed or truncated transaction cannot become an archive. Legacy
+    // metadata may carry its own version without any transaction fields.
+    if (!text || text.startsWith('[')) throw new Error('Unsupported storage transaction journal')
+    if (text.startsWith('{')) {
+      const value = parseStoredJson(text)
+      const transactionFields = ['id', 'root', 'rootIdentity', 'transactionIdentity', 'state', 'phase', 'sources', 'entries',
+        'directories', 'issues', 'attempt', 'legacySelection', 'sessionIndexFrom', 'sessionIndexChecked', 'relocation', 'archiveFiles', 'globalConfigDestination']
+      if (!storedObject(value) || value.version === 2 || !Object.keys(value).some(key => key !== 'version') ||
+        transactionFields.some(key => key in value)) {
+        throw new Error('Unsupported storage transaction journal')
+      }
+    }
+    foundArchive = true
+  }
+  if (!foundArchive) throw new Error('Invalid storage transaction id')
+}
+
+async function readJournals(binding: StorageBinding, onlyId?: string, scope: 'active' | 'import-source' = 'active'): Promise<StorageJournal[]> {
   const directory = transactionHome(binding)
   if (!await present(directory)) return []
   await assertUnlinkedDirectoryPath(directory)
   const journals: StorageJournal[] = []
+  const history: string[] = []
   for (const id of (await fs.readdir(directory)).sort()) {
     if (onlyId !== undefined && id !== onlyId) continue
     if (id === 'writers' || id === 'lock.json') continue
     if (/^\.pending-[a-f0-9-]{36}$/.test(id)) {
       // Migration cannot change business data before publishing its journal.
       await assertUnlinkedDirectoryPath(path.join(directory, id))
+      continue
+    }
+    if (scope === 'import-source' && !uuidPattern.test(id)) {
+      history.push(id)
       continue
     }
     const transaction = transactionPath(binding, id)
@@ -1614,6 +1656,7 @@ async function readJournals(binding: StorageBinding, onlyId?: string): Promise<S
     await whatsappTransaction(binding, journal.sources, journal)
     journals.push(journal)
   }
+  if (history.length) await assertSourceHistory(binding, history)
   for (const journal of journals) {
     if (!journal.sessionIndexFrom) continue
     await sessionIndexParent(binding, journals, journal.sessionIndexFrom)
@@ -2521,7 +2564,8 @@ async function* collectMigrationSources(binding: StorageBinding, sources: readon
   for (const source of sources) {
     if (arm) await armImportSource(source, binding)
     const collected = await collectSource(source, binding, sources)
-    if (!arm && !source.archive && isCompleteSource(source) && collected.files.some(mayCarrySessionIndex)) {
+    if (!arm && !source.archive && isCompleteSource(source) &&
+      collected.snapshot.directories.some(item => item.relative === path.join(INTERNAL_DIR, 'migrations'))) {
       await preflightMovingSessionIndex(resolveStorageBinding({ env: {}, roots: [source.directory] }))
     }
     yield collected
@@ -3412,9 +3456,10 @@ export async function prepareStorageMigration(input: Omit<StorageMigrationInput,
   return plan
 }
 
-export async function readConsumedStorageControls(binding: StorageBinding): Promise<{ directory: string; name: typeof legacyControlNames[number]; digest: string }[]> {
+export async function readConsumedStorageControls(binding: StorageBinding, sources: readonly StorageMigrationSource[] = []): Promise<{ directory: string; name: typeof legacyControlNames[number]; digest: string }[]> {
   const controls: { directory: string; name: typeof legacyControlNames[number]; digest: string }[] = []
-  for (const journal of await readJournals(binding)) {
+  const importing = sources.some(source => source.directory === binding.root && isCompleteSource(source) && !source.archive)
+  for (const journal of await readJournals(binding, undefined, importing ? 'import-source' : 'active')) {
     for (const entry of journal.entries) {
       const source = journal.sources[entry.source]!
       if (source.destination || !legacyControlNames.includes(entry.relative as typeof legacyControlNames[number])) continue
@@ -3601,7 +3646,7 @@ async function pendingSessionIndex(binding: StorageBinding, journals: StorageJou
 // may inspect a private SQLite copy and initiate the session-only transaction.
 async function preflightMovingSessionIndex(binding: StorageBinding) {
   try {
-    const journals = await readJournals(binding)
+    const journals = await readJournals(binding, undefined, 'import-source')
     if (journals.some(item => item.phase !== 'completed' || item.state !== 'ready')) throw new Error('Incomplete previous storage migration')
     const pending = await pendingSessionIndex(binding, journals)
     if (pending) {

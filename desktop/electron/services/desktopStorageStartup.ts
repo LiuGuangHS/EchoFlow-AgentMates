@@ -226,7 +226,7 @@ async function resolveDesktopStorageLaunch(launch: DesktopStorageLaunch, options
   for (const directory of directories) {
     const binding = resolveStorageBinding({ env: {}, roots: [directory] })
     const activeControls = !isWithin(shared, directory) && !isWithin(directory, shared) && existsSync(path.join(directory, 'app.json'))
-      ? await readConsumedStorageControls(binding) : []
+      ? await readConsumedStorageControls(binding, launch.sources) : []
     for (const control of activeControls) {
       const key = path.join(control.directory, control.name)
       const prior = consumed.get(key)
