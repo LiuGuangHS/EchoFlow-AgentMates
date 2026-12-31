@@ -14,7 +14,9 @@ import { useTaskTouchLayout } from '../components/tasks/useTaskTouchLayout'
 
 export function ScheduledTasks() {
   const { tasks, fetchTasks, loaded, isLoading, error } = useTaskStore()
-  const { activeModal, openModal, closeModal } = useUIStore()
+  const activeModal = useUIStore((s) => s.activeModal)
+  const openModal = useUIStore((s) => s.openModal)
+  const closeModal = useUIStore((s) => s.closeModal)
   const t = useTranslation()
   const createButton = useRef<HTMLButtonElement>(null)
   const touch = useTaskTouchLayout()
