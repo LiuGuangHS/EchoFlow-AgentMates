@@ -4,11 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createComputerUseReplWorker } from './replWorker'
 import { REPL_BOOTSTRAP_SOURCE } from '../../vendor/computer-use-mcp/replApi'
-
-type Message = Record<string, any>
+import type { ReplInput, ReplOutput } from '../../vendor/computer-use-mcp/replProtocol'
 
 function fixture() {
-  const messages: Message[] = []
+  const messages: ReplOutput[] = []
   const worker = createComputerUseReplWorker(message => messages.push(message))
   return { worker, messages }
 }
@@ -21,8 +20,29 @@ async function init(worker: ReturnType<typeof createComputerUseReplWorker>) {
   ` })
 }
 
-function texts(messages: Message[]) {
-  return messages.filter(message => message.type === 'emit').map(message => message.content.text)
+function texts(messages: ReplOutput[]) {
+  return messages.filter(message => message.type === 'emit').map(({ content, cellId }) => {
+    if (content.type !== 'text') throw new Error(`Expected text output from cell ${cellId}`)
+    return content.text
+  })
+}
+
+function requireDone(messages: ReplOutput[], cellId = 1) {
+  const done = messages.find(message => message.type === 'done' && message.cellId === cellId)
+  if (done?.type !== 'done') throw new Error(`Missing done message for cell ${cellId}`)
+  return done
+}
+
+function expectSuccessfulCells(messages: ReplOutput[], cellIds: number[]) {
+  const done = messages.filter(message => message.type === 'done')
+  expect(done.map(message => message.cellId)).toEqual(cellIds)
+  expect(done.every(message => !message.error)).toBe(true)
+}
+
+function requireInvoke(messages: ReplOutput[], index = 0) {
+  const request = messages.filter(message => message.type === 'invoke').at(index)
+  if (!request) throw new Error(`Missing invoke message at index ${index}`)
+  return request
 }
 
 async function until(predicate: () => boolean) {
@@ -43,7 +63,7 @@ describe('computer use persistent REPL worker', () => {
     await worker.receive({ type: 'run', cellId: 2, code: 'step(); nodeRepl.write({count,current:current()})' })
     await worker.receive({ type: 'run', cellId: 3, code: 'count=10; step(); nodeRepl.write({count,current:current()})' })
     expect(texts(messages)).toEqual(['{"count":1,"current":1}', '{"count":11,"current":11}'])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2, 3])
   })
 
   test('helpers resolve a future top-level App without replacing the VM global object', async () => {
@@ -63,7 +83,7 @@ describe('computer use persistent REPL worker', () => {
       nodeRepl.write([target().name, futureMath().name, missing(), globalThis.Math===originalMath])
     ` })
     expect(texts(messages)).toEqual(['"undefined"', '["Fixture","local","number",true]'])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2])
   })
 
   test('shared references preserve shorthand, destructuring, shadowing and lexical call receivers', async () => {
@@ -92,7 +112,7 @@ describe('computer use persistent REPL worker', () => {
         receiver()===undefined,tagged\`x\`===undefined,defaults()])
     ` })
     expect(texts(messages)).toEqual(['[{"count":4,"block":8,"loop":1,"caught":6},1,4,4,9,5,"count",7,true,true,true,[4,7,0]]'])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2])
   })
 
   test('failed declarations retain partial initialization and restore slots visible to old closures', async () => {
@@ -100,24 +120,31 @@ describe('computer use persistent REPL worker', () => {
     await init(worker)
     await worker.receive({ type: 'run', cellId: 1, code: 'let app="old"; function selected(){return app}; const fixed=1; function constant(){return fixed}' })
     await worker.receive({ type: 'run', cellId: 2, code: 'let app=selected()' })
-    expect(messages.find(message => message.type === 'done' && message.cellId===2).error).toMatch(/initializ|before/i)
+    expect(requireDone(messages, 2).error).toMatch(/initializ|before/i)
     await worker.receive({ type: 'run', cellId: 3, code: 'nodeRepl.write(selected()); const [first,second=(()=>{throw Error("stop")})()] = [7]' })
     await worker.receive({ type: 'run', cellId: 4, code: 'fixed=2; nodeRepl.write([first,typeof second,constant()]); const same=1; same=2' })
     expect(texts(messages)).toEqual(['"old"', 'Warning: fixed was declared with const; use let for reassignable variables.', '[7,"undefined",2]'])
-    expect(messages.find(message => message.type === 'done' && message.cellId===4).error).toContain('constant')
+    expect(requireDone(messages, 4).error).toContain('constant')
   })
 
   test('an existing App helper follows rebinding and never dispatches to the old App', async () => {
     const { worker, messages } = fixture()
     await worker.receive({ type: 'init', bootstrap: REPL_BOOTSTRAP_SOURCE })
+    const requests = () => messages.filter(message => message.type === 'invoke')
+    function requestApp(args: unknown) {
+      if (!args || typeof args !== 'object' || !('app' in args) || typeof args.app !== 'string') {
+        throw new Error('Missing app argument')
+      }
+      return args.app
+    }
     const run = async (cellId: number, code: string) => {
       const running = worker.receive({ type: 'run', cellId, code })
       const replied = new Set<number>()
       while (!messages.some(message => message.type === 'done' && message.cellId === cellId)) {
-        for (const request of messages.filter(message => message.type === 'invoke' && message.cellId === cellId && !replied.has(message.requestId))) {
+        for (const request of requests().filter(message => message.cellId === cellId && !replied.has(message.requestId))) {
           replied.add(request.requestId)
           await worker.receive({ type: 'response', cellId, requestId: request.requestId,
-            result: { app: request.args.app, content: [{ type: 'text', text: 'fixture state' }] } })
+            result: { app: requestApp(request.args), content: [{ type: 'text', text: 'fixture state' }] } })
         }
         await new Promise(resolve => setTimeout(resolve, 1))
       }
@@ -126,8 +153,8 @@ describe('computer use persistent REPL worker', () => {
     await run(1, 'let app = await cua.getApp("First"); async function build(){await app.click([1,2])}')
     await run(2, 'app = await cua.getApp("Second"); await build()')
     await run(3, 'let app = await cua.getApp("Third"); await build()')
-    expect(messages.filter(message => message.type === 'invoke' && message.name === 'click').map(message => message.args.app)).toEqual(['Second', 'Third'])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expect(requests().filter(message => message.name === 'click').map(message => requestApp(message.args))).toEqual(['Second', 'Third'])
+    expectSuccessfulCells(messages, [1, 2, 3])
   })
 
   test('retains top level await, variables, functions and object identity across cells', async () => {
@@ -145,7 +172,7 @@ describe('computer use persistent REPL worker', () => {
     ` })
     await worker.receive({ type: 'run', cellId: 3, code: 'const app = {clicks: 9}; nodeRepl.write(app.clicks)' })
     expect(texts(messages)).toEqual(['[5,1,true]', 'Warning: app was declared with const; use let for reassignable variables.', '9'])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2, 3])
   })
 
   test('tolerates prior const reassignment with a warning and saves initialized bindings after failure', async () => {
@@ -155,11 +182,11 @@ describe('computer use persistent REPL worker', () => {
     await worker.receive({ type: 'run', cellId: 2, code: 'count = 3; const reached = 7; throw new Error("stop"); const unreached = 8' })
     await worker.receive({ type: 'run', cellId: 3, code: 'nodeRepl.write([count, reached, typeof unreached]); fixed = 4' })
     expect(texts(messages)).toEqual(['Warning: fixed was declared with const; use let for reassignable variables.', '[3,7,"undefined"]'])
-    expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toContain('stop')
-    expect(messages.find(message => message.type === 'done' && message.cellId === 3).error).toBeUndefined()
+    expect(requireDone(messages, 2).error).toContain('stop')
+    expect(requireDone(messages, 3).error).toBeUndefined()
     await worker.receive({ type: 'run', cellId: 4, code: 'nodeRepl.write(fixed); const local = 1; local = 2' })
     expect(texts(messages).at(-1)).toBe('4')
-    expect(messages.find(message => message.type === 'done' && message.cellId === 4).error).toMatch(/constant|readonly/i)
+    expect(requireDone(messages, 4).error).toMatch(/constant|readonly/i)
   })
 
   test('failed cells retain reached declarations but discard unreached var and function bindings', async () => {
@@ -249,12 +276,12 @@ describe('computer use persistent REPL worker', () => {
       catch (error) { nodeRepl.write([error instanceof Error, error.message]) }
     ` })
     await until(() => messages.some(message => message.type === 'invoke'))
-    const first = messages.find(message => message.type === 'invoke')
+    const first = requireInvoke(messages)
     expect(first).toMatchObject({ cellId: 1, name: 'get_app_state', args: { app: 'Fixture' } })
     await worker.receive({ type: 'response', cellId: 99, requestId: first.requestId, result: { value: 99 } })
     await worker.receive({ type: 'response', cellId: 1, requestId: first.requestId, result: { value: 4 } })
     await until(() => messages.filter(message => message.type === 'invoke').length === 2)
-    const second = messages.filter(message => message.type === 'invoke')[1]!
+    const second = requireInvoke(messages, 1)
     await worker.receive({ type: 'response', cellId: 1, requestId: second.requestId, error: 'fixture failure' })
     await running
     expect(texts(messages)).toEqual(['[4,true]', '[true,"fixture failure"]'])
@@ -268,7 +295,7 @@ describe('computer use persistent REPL worker', () => {
     ` })
     await until(() => messages.some(message => message.type === 'invoke'))
     expect(messages.some(message => message.type === 'done')).toBe(false)
-    const first = messages.find(message => message.type === 'invoke')
+    const first = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: first.requestId, result: {} })
     await running
     expect(messages.filter(message => message.type === 'invoke')).toHaveLength(1)
@@ -283,10 +310,10 @@ describe('computer use persistent REPL worker', () => {
     const running = worker.receive({ type: 'run', cellId: 1, code: 'void __cuInvoke("click", {})' })
     await until(() => messages.some(message => message.type === 'invoke'))
     await Promise.resolve()
-    const request = messages.find(message => message.type === 'invoke')
+    const request = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, error: 'target moved' })
     await running
-    expect(messages.find(message => message.type === 'done').error).toContain('target moved')
+    expect(requireDone(messages).error).toContain('target moved')
   })
 
   test('retains an unobserved failure received while a different awaited call is pending', async () => {
@@ -297,11 +324,12 @@ describe('computer use persistent REPL worker', () => {
       await __cuInvoke('get_app_state', {})
     ` })
     await until(() => messages.filter(message => message.type === 'invoke').length === 2)
-    const [first, second] = messages.filter(message => message.type === 'invoke')
-    await worker.receive({ type: 'response', cellId: 1, requestId: first!.requestId, error: 'first action failed' })
-    await worker.receive({ type: 'response', cellId: 1, requestId: second!.requestId, result: {} })
+    const first = requireInvoke(messages)
+    const second = requireInvoke(messages, 1)
+    await worker.receive({ type: 'response', cellId: 1, requestId: first.requestId, error: 'first action failed' })
+    await worker.receive({ type: 'response', cellId: 1, requestId: second.requestId, result: {} })
     await running
-    expect(messages.find(message => message.type === 'done').error).toContain('first action failed')
+    expect(requireDone(messages).error).toContain('first action failed')
   })
 
   test('an ignored structured native rejection cannot become a successful cell', async () => {
@@ -309,13 +337,13 @@ describe('computer use persistent REPL worker', () => {
     await init(worker)
     const running = worker.receive({ type: 'run', cellId: 1, code: 'void __cuInvoke("click", {})' })
     await until(() => messages.some(message => message.type === 'invoke'))
-    const request = messages.find(message => message.type === 'invoke')!
+    const request = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, result: {
       isError: true, content: [{ type: 'text', text: 'native command rejected' }],
       nativeError: { name: 'SkyComputerUseError', message: 'native command rejected', code: -10007 },
     } })
     await running
-    expect(messages.find(message => message.type === 'done').error).toContain('native command rejected')
+    expect(requireDone(messages).error).toContain('native command rejected')
   })
 
   test('allows explicit error handling of a returned operation', async () => {
@@ -326,10 +354,10 @@ describe('computer use persistent REPL worker', () => {
       nodeRepl.write(await recovery)
     ` })
     await until(() => messages.some(message => message.type === 'invoke'))
-    const request = messages.find(message => message.type === 'invoke')
+    const request = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, error: 'expected' })
     await running
-    expect(messages.find(message => message.type === 'done').error).toBeUndefined()
+    expect(requireDone(messages).error).toBeUndefined()
     expect(texts(messages)).toEqual(['"handled"'])
   })
 
@@ -348,7 +376,7 @@ describe('computer use persistent REPL worker', () => {
   })
 
   test('observes after an awaited timer between paste and observation', async () => {
-    const messages: Message[] = []
+    const messages: ReplOutput[] = []
     const worker = createComputerUseReplWorker(message => {
       messages.push(message)
       if (message.type === 'invoke') queueMicrotask(() => worker.receive({
@@ -363,7 +391,7 @@ describe('computer use persistent REPL worker', () => {
       await new Promise(resolve => setTimeout(resolve, 0))
       await app.getAXState()
     ` })
-    expect(messages.find(message => message.type === 'done').error).toBeUndefined()
+    expect(requireDone(messages).error).toBeUndefined()
     expect(messages.filter(message => message.type === 'invoke').map(message => message.name))
       .toEqual(['get_app_state', 'paste', 'get_app_state'])
   })
@@ -388,7 +416,7 @@ describe('computer use persistent REPL worker', () => {
       nodeRepl.write(order)
     ` })
     expect(texts(messages)).toEqual(['["sync",["tick",true,"number"],["tick",true,"number"],"last"]'])
-    expect(messages.find(message => message.type === 'done').error).toBeUndefined()
+    expect(requireDone(messages).error).toBeUndefined()
   })
 
   test('allows an awaited timer callback to dispatch in its active cell', async () => {
@@ -405,12 +433,12 @@ describe('computer use persistent REPL worker', () => {
       nodeRepl.write('finished')
     ` })
     await until(() => messages.some(message => message.type === 'invoke'))
-    const request = messages.find(message => message.type === 'invoke')!
+    const request = requireInvoke(messages)
     expect(request).toMatchObject({ cellId: 1, name: 'click', args: { x: 12, y: 34 } })
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, result: {} })
     await running
     expect(messages.filter(message => message.type === 'invoke')).toHaveLength(1)
-    expect(messages.find(message => message.type === 'done').error).toBeUndefined()
+    expect(requireDone(messages).error).toBeUndefined()
     expect(texts(messages)).toEqual(['"finished"'])
   })
 
@@ -431,8 +459,8 @@ describe('computer use persistent REPL worker', () => {
       await new Promise(resolve => setTimeout(resolve, 30))
       nodeRepl.write(late)
     ` })
-    expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toContain('expected cell failure')
-    expect(messages.find(message => message.type === 'done' && message.cellId === 3).error).toBeUndefined()
+    expect(requireDone(messages, 2).error).toContain('expected cell failure')
+    expect(requireDone(messages, 3).error).toBeUndefined()
     expect(messages.filter(message => message.type === 'invoke')).toEqual([])
     expect(texts(messages)).toEqual(['0'])
   })
@@ -455,8 +483,10 @@ describe('computer use persistent REPL worker', () => {
       })
       nodeRepl.write(staleErrors)
     ` })
-    expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toBeUndefined()
-    expect(JSON.parse(texts(messages)[0]!)).toEqual([
+    expect(requireDone(messages, 2).error).toBeUndefined()
+    const [errors] = texts(messages)
+    if (errors === undefined) throw new Error('Missing stale timer errors')
+    expect(JSON.parse(errors)).toEqual([
       expect.stringContaining('cell has ended'), expect.stringContaining('cell has ended'),
     ])
     expect(messages.filter(message => message.type === 'invoke')).toEqual([])
@@ -475,8 +505,8 @@ describe('computer use persistent REPL worker', () => {
         await new Promise(resolve => setTimeout(resolve, 20))
         nodeRepl.write('recovered')
       ` })
-      expect(messages.find(message => message.type === 'done' && message.cellId === 1).error).toContain('timer broke')
-      expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toBeUndefined()
+      expect(requireDone(messages, 1).error).toContain('timer broke')
+      expect(requireDone(messages, 2).error).toBeUndefined()
       expect(messages.filter(message => message.type === 'invoke')).toEqual([])
       expect(texts(messages)).toEqual(['"recovered"'])
     },
@@ -501,7 +531,7 @@ describe('computer use persistent REPL worker', () => {
       nodeRepl.write('current cell')
     ` })
     expect(messages.filter(message => message.type === 'invoke')).toEqual([])
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2])
     expect(texts(messages)).toEqual(['"current cell"'])
   })
 
@@ -522,7 +552,7 @@ describe('computer use persistent REPL worker', () => {
       '"Timer callback must be a function"', '"Timer callback must be a function"',
       '"Too many active JavaScript timers (maximum 1024)"', '"undefined"',
     ])
-    expect(messages.find(message => message.type === 'done').error).toBeUndefined()
+    expect(requireDone(messages).error).toBeUndefined()
   })
 
   test('exposes realm timers without Node host objects, a module loader or code generation', async () => {
@@ -546,7 +576,7 @@ describe('computer use persistent REPL worker', () => {
       ...Array(7).fill('"blocked"'), 'false', '["number","undefined",true]',
     ])
     await worker.receive({ type: 'run', cellId: 2, code: 'await import("node:fs")' })
-    expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toContain('not available')
+    expect(requireDone(messages, 2).error).toContain('not available')
   })
 
   test('rejects concurrent cells instead of sharing active context', async () => {
@@ -555,22 +585,22 @@ describe('computer use persistent REPL worker', () => {
     const running = worker.receive({ type: 'run', cellId: 1, code: 'await __cuInvoke("click", {})' })
     await until(() => messages.some(message => message.type === 'invoke'))
     await worker.receive({ type: 'run', cellId: 2, code: 'nodeRepl.write("overlap")' })
-    expect(messages.find(message => message.type === 'done' && message.cellId === 2).error).toContain('already running')
-    const request = messages.find(message => message.type === 'invoke')
+    expect(requireDone(messages, 2).error).toContain('already running')
+    const request = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, result: {} })
     await running
     expect(texts(messages)).toEqual([])
   })
 
   test('does not retain a phantom request after a transport failure', async () => {
-    const messages: Message[] = []
+    const messages: ReplOutput[] = []
     const worker = createComputerUseReplWorker(message => {
       if (message.type === 'invoke') throw new Error('transport unavailable')
       messages.push(message)
     })
     await init(worker)
     await worker.receive({ type: 'run', cellId: 1, code: 'await __cuInvoke("click", {})' })
-    expect(messages.find(message => message.type === 'done').error).toContain('transport unavailable')
+    expect(requireDone(messages).error).toContain('transport unavailable')
     await worker.receive({ type: 'run', cellId: 2, code: 'nodeRepl.write("recovered")' })
     expect(texts(messages)).toEqual(['"recovered"'])
   })
@@ -595,7 +625,22 @@ describe('computer use persistent REPL worker', () => {
     await worker.receive({ type: 'run', cellId: 2, code: 'nodeRepl.write([typeof cua.getApp, value])' })
     expect(texts(messages)).toHaveLength(2)
     expect(texts(messages).join(' ')).toContain('function')
-    expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+    expectSuccessfulCells(messages, [1, 2])
+  })
+
+  test('emits text and encoded image bytes before the cell finishes', async () => {
+    const { worker, messages } = fixture()
+    await worker.receive({ type: 'init', bootstrap: REPL_BOOTSTRAP_SOURCE })
+    await worker.receive({ type: 'run', cellId: 1, code: `
+      await nodeRepl.write('fixture')
+      await nodeRepl.emitImage(new Uint8Array([0, 1, 254, 255]))
+    ` })
+    expect(messages).toEqual([
+      { type: 'ready' },
+      { type: 'emit', cellId: 1, content: { type: 'text', text: 'fixture' } },
+      { type: 'emit', cellId: 1, content: { type: 'image', data: 'AAH+/w==', mimeType: 'image/png' } },
+      { type: 'done', cellId: 1 },
+    ])
   })
 
   test('responds to host health checks even while a cell awaits a UI response', async () => {
@@ -605,22 +650,23 @@ describe('computer use persistent REPL worker', () => {
     await until(() => messages.some(message => message.type === 'invoke'))
     await worker.receive({ type: 'ping', nonce: 42 })
     expect(messages.at(-1)).toEqual({ type: 'pong', nonce: 42 })
-    const request = messages.find(message => message.type === 'invoke')
+    const request = requireInvoke(messages)
     await worker.receive({ type: 'response', cellId: 1, requestId: request.requestId, result: {} })
     await running
+    expect(requireDone(messages).error).toBeUndefined()
   })
 
-  test('runs the same persistent protocol in a separate process with a disposable home', async () => {
+  test.each(['idle', 'pending'])('runs the same persistent protocol in a separate process with a disposable home (%s at EOF)', async state => {
     const directory = await mkdtemp(join(tmpdir(), 'cu-repl-worker-'))
-    const child = Bun.spawn([process.execPath, '--no-env-file', new URL('./replWorker.ts', import.meta.url).pathname], {
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, 'replWorker.ts')], {
       cwd: directory,
-      env: { HOME: directory, TMPDIR: directory, CLAUDE_CONFIG_DIR: directory },
+      env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, CLAUDE_CONFIG_DIR: directory },
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'pipe',
     })
-    const messages: Message[] = []
-    const write = (message: Message) => {
+    const messages: ReplOutput[] = []
+    const write = (message: ReplInput) => {
       child.stdin.write(`${JSON.stringify(message)}\n`)
       child.stdin.flush()
     }
@@ -631,11 +677,15 @@ describe('computer use persistent REPL worker', () => {
         buffered += decoder.decode(bytes, { stream: true })
         let newline: number
         while ((newline = buffered.indexOf('\n')) !== -1) {
-          const message = JSON.parse(buffered.slice(0, newline))
+          const message: ReplOutput = JSON.parse(buffered.slice(0, newline))
           buffered = buffered.slice(newline + 1)
           messages.push(message)
-          if (message.type === 'invoke') {
-            write({ type: 'response', cellId: message.cellId, requestId: message.requestId, result: { value: message.args.value } })
+          if (message.type === 'invoke' && message.name === 'fixture') {
+            const { args, cellId, requestId } = message
+            if (!args || typeof args !== 'object' || !('value' in args) || typeof args.value !== 'number') {
+              throw new Error('Expected a numeric fixture argument')
+            }
+            write({ type: 'response', cellId, requestId, result: { value: args.value } })
           }
         }
       }
@@ -655,10 +705,17 @@ describe('computer use persistent REPL worker', () => {
       await until(() => messages.some(message => message.type === 'done' && message.cellId === 2))
       expect(messages.filter(message => message.type === 'invoke').map(message => message.args)).toEqual([{ value: 3 }, { value: 4 }])
       expect(texts(messages)).toEqual(['9'])
-      expect(messages.filter(message => message.type === 'done').every(message => !message.error)).toBe(true)
+      expectSuccessfulCells(messages, [1, 2])
+      if (state === 'pending') {
+        write({ type: 'run', cellId: 3, code: 'await __cuInvoke("pending", {}); await __cuInvoke("late", {})' })
+        await until(() => messages.some(message => message.type === 'invoke' && message.cellId === 3))
+        expect(messages.at(-1)).toMatchObject({ type: 'invoke', cellId: 3, name: 'pending' })
+      }
+      const beforeClose = messages.length
       child.stdin.end()
       await reading
       expect(await child.exited).toBe(0)
+      expect(messages).toHaveLength(beforeClose)
     } finally {
       child.kill()
       await child.exited

@@ -526,6 +526,7 @@ describe('frameAppStateEnvelope', () => {
           ...(format === 'jpeg' ? { mimeType: 'image/jpeg' as const } : {}) },
       })
       const [image] = imageBlocks(out)
+      if (!image?.data) throw new Error('Expected a captured image with encoded bytes')
       expect(image.mimeType).toBe(`image/${format}`)
       const returned = Buffer.from(image.data, 'base64')
       expect(returned.equals(bytes)).toBe(true)
