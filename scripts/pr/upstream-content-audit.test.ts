@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { Lexer } from 'marked'
+import { Lexer, type Token } from 'marked'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -524,6 +524,25 @@ describe('public content rules', () => {
       'docs/start/fixture.md:2: legacy-self-description: cc-haha is the product.',
     ])
     expect(stripNonProse(content).split('\n')).toHaveLength(7)
+  })
+
+  test.each([
+    ['- cc-haha', 'Cannot map Markdown list item tokens'],
+    ['- [x] cc-haha', 'Cannot map Markdown list item tokens'],
+    ['> cc-haha', 'Cannot map Markdown blockquote source'],
+  ])('rejects missing Markdown child tokens for %s', (content, error) => {
+    const lex = Lexer.lex.bind(Lexer)
+    using incomplete = spyOn(Lexer, 'lex').mockImplementation((source, options) => {
+      const tokens = lex(source, options)
+      const container = tokens[0]
+      const child: Token | undefined = container?.type === 'list' ? container.items[0] : container
+      if (!child || !('tokens' in child) || !child.tokens) {
+        throw new Error('Expected nested Markdown tokens in the fixture')
+      }
+      Reflect.deleteProperty(child, 'tokens')
+      return tokens
+    })
+    expect(() => stripNonProse(content)).toThrow(error)
   })
 
   test('unmappable lexer output fails explicitly rather than dropping prose', () => {

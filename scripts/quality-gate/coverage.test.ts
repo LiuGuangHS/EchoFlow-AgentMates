@@ -921,12 +921,15 @@ describe('coverage gate scope and process reporting', () => {
 
   test('fails with an unknown scope when an explicit diff cannot be collected', async () => {
     const { report, persisted, markdown } = await fixture({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
-    expect(report.changedLines?.scope).toMatchObject({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
-    expect(report.changedLines?.scope?.error).toContain('unknown')
-    expect(report.changedLines?.total).toBe(0)
-    expect(report.changedLines?.pct).toBeNull()
-    expect(report.changedLines?.failures).toEqual([`changed-lines: ${report.changedLines?.scope?.error}`])
-    expect(report.failures).toEqual(report.changedLines?.failures)
+    const { changedLines } = report
+    if (changedLines === undefined) throw new Error('Missing changed-line coverage for the failed diff')
+    expect(changedLines.scope).toMatchObject({ strategy: 'explicit-base', baseRef: 'missing-fixture-ref' })
+    expect(changedLines.scope?.error).toContain('unknown')
+    expect(changedLines.total).toBe(0)
+    expect(changedLines.pct).toBeNull()
+    expect(changedLines.failures).toEqual([`changed-lines: ${changedLines.scope?.error}`])
+    expect(report.failures).toEqual(changedLines.failures)
+    expect(persisted.changedLines).toEqual(changedLines)
     expect(persisted.failures).toEqual(report.failures)
     expect(markdown).toContain('Changed lines are unknown')
     expect(markdown).not.toContain('No changed executable production lines')

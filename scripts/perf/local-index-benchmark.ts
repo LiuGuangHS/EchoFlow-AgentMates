@@ -108,10 +108,7 @@ type LoopbackSessionResponse = SessionListResult & {
   index: LocalIndexStatus
 }
 
-type LoopbackServer = {
-  port: number
-  stop(closeActiveConnections?: boolean): void
-}
+type LoopbackServer = ReturnType<typeof import('../../src/server/serverRuntime.js').startServer>
 
 export class ProductGateTimeoutError extends Error {
   constructor(readonly timeoutMs: number) {
@@ -656,7 +653,9 @@ export async function runSqliteProductBenchmark(
 
     const serverStartedAt = Bun.nanoseconds()
     server = serverModule.startServer(0, '127.0.0.1')
-    const baseUrl = `http://127.0.0.1:${server.port}`
+    const port = server.port
+    if (!port) throw new Error('Expected a loopback TCP port for the product gates')
+    const baseUrl = `http://127.0.0.1:${port}`
 
     const requestSessions = async (): Promise<{
       body: LoopbackSessionResponse
@@ -1037,7 +1036,7 @@ export async function runSqliteProductBenchmark(
     stopMonitors()
     let cleanupError: unknown
     try {
-      server?.stop(true)
+      await server?.stop(true)
     } catch (error) {
       cleanupError = error
     }

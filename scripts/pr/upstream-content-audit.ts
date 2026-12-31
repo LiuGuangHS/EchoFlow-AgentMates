@@ -188,9 +188,10 @@ export function stripNonProse(content: string): string {
           visit(token.items, raw)
           break
         case 'list_item': {
+          if (!token.tokens) throw new Error('Cannot map Markdown list item tokens')
           let text = token.text
           if (token.task) {
-            const first = token.tokens?.[0]
+            const first = token.tokens[0]
             const checkbox = first?.type === 'checkbox'
               ? first
               : first && 'tokens' in first ? first.tokens?.[0] : undefined
@@ -199,7 +200,7 @@ export function stripNonProse(content: string): string {
             text = checkbox.raw + text
           }
           separate(raw)
-          visit(token.tokens!, proseSource(text, raw.lines))
+          visit(token.tokens, proseSource(text, raw.lines))
           separate(raw)
           break
         }
@@ -219,7 +220,7 @@ export function stripNonProse(content: string): string {
           break
         }
         case 'blockquote': {
-          if (!captured) throw new Error('Cannot map Markdown blockquote source')
+          if (!captured || !token.tokens) throw new Error('Cannot map Markdown blockquote source')
           separate(raw)
           visit(token.tokens, proseSource(captured.children, raw.lines))
           separate(raw)

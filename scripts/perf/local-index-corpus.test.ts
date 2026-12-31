@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import type { LocalIndexCorpusOptions } from './local-index-corpus.js'
+import { createSandboxedTestEnvironment } from '../pr/test-environment.js'
 import { getEchoFlowInternalDir } from '../../src/utils/echoFlowConfigRoot.js'
 import { envNamesWithLegacy, legacyEnvName, readLegacyProductEnv } from '../../src/shared/brandCompatibility'
 
@@ -464,6 +465,65 @@ describe('local index file benchmark', () => {
       }
     })
   }
+
+  const loopbackTest = 'checks the loopback port before probing and awaits listener shutdown'
+  it(loopbackTest, async () => {
+    // Isolate module mocks from the real server tests in this file.
+    if (process.env.ECHOFLOW_INDEX_PORT_FIXTURE !== '1') {
+      const home = await tempRoot('index-port')
+      const child = Bun.spawnSync([
+        process.execPath, '--no-install', '--no-env-file', 'test', '--max-concurrency=1',
+        '--timeout=20000', import.meta.path, '-t', loopbackTest,
+      ], {
+        cwd: home,
+        env: createSandboxedTestEnvironment(home, {
+          PATH: process.env.PATH ?? '', ECHOFLOW_INDEX_PORT_FIXTURE: '1',
+        }),
+        timeout: 15_000,
+      })
+      const output = child.stderr.toString() + child.stdout.toString()
+      expect(child.exitCode, output).toBe(0)
+      expect(output).toContain('1 pass')
+      return
+    }
+
+    const cleanup: string[] = []
+    let port: number | undefined
+    mock.module('../../src/server/serverRuntime.js', () => ({
+      startServer(requested: number, host: string) {
+        expect([requested, host]).toEqual([0, '127.0.0.1'])
+        return {
+          port,
+          async stop(force: boolean) {
+            await Promise.resolve()
+            cleanup.push(`listener:${force}`)
+          },
+        }
+      },
+      async stopServerRuntimeForShutdown({ waitForCli }: { waitForCli: boolean }) {
+        cleanup.push(`runtime:${waitForCli}`)
+      },
+    }))
+    mock.module('../../src/server/services/localIndex/coordinator.js', () => ({ localIndexCoordinator: {} }))
+    using probe = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline probe'))
+    const { parseBenchmarkArgs, runBenchmark } = await import('./local-index-benchmark.js')
+    const options = parseBenchmarkArgs([
+      '--mode', 'sqlite', '--sessions', '1', '--entries-per-session', '6',
+      '--warmup-runs', '0', '--runs', '1', '--sidebar-limit', '1',
+    ])
+    const before = benchmarkEnvironment()
+    await expect(runBenchmark(options)).rejects.toThrow('Expected a loopback TCP port')
+    expect(probe).not.toHaveBeenCalled()
+    expect(cleanup).toEqual(['listener:true', 'runtime:true'])
+    expect(benchmarkEnvironment()).toStrictEqual(before)
+
+    port = 4123
+    cleanup.length = 0
+    await expect(runBenchmark(options)).rejects.toThrow('offline probe')
+    expect(probe.mock.calls[0]?.[0]).toBe('http://127.0.0.1:4123/api/sessions?limit=1&offset=0')
+    expect(cleanup).toEqual(['listener:true', 'runtime:true'])
+    expect(benchmarkEnvironment()).toStrictEqual(before)
+  }, 20_000)
 
   it('enforces the real loopback product deadline and still cleans isolated state', async () => {
     await import('../../src/server/serverRuntime.js')
