@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { URL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
@@ -67,7 +66,7 @@ describe('Electron notification service', () => {
   })
 
   it('opens only the main process platform settings from the live main frame, including development runs', async () => {
-    const main = readFileSync(new URL('../main.ts', import.meta.url), 'utf8')
+    const main = readFileSync(resolve(__dirname, '../main.ts'), 'utf8')
     const guard = main.slice(main.indexOf('function desktopSettingsWindow('), main.indexOf('function registerHandler'))
     const registration = main.slice(
       main.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationOpenSettings,'),
