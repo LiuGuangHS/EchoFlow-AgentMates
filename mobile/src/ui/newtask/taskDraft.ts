@@ -107,7 +107,9 @@ export function taskDraftStore(drafts: Drafts, hostId: string) {
     if (!next) return 'occupied' as const
     clear(value.key)
     const target = hostId + ':' + sessionId
-    saveComposerDraft(target, { draft: value.draft, attachments: value.attachments, references: value.references, team }, drafts)
+    saveComposerDraft(target, {
+      draft: value.draft, attachments: value.attachments, references: value.references, team, firstDraft: next,
+    }, drafts)
     const parked = parkedComposer(target)
     const committed = await native.flush(target)
     if (owner.aborted || native.get(target) !== next || native.get(value.key) ||

@@ -525,8 +525,9 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       if (!store.native) store.clear(composer.key)
       opened = openCreatedSession(result.sessionId, client)
       if (!opened && !store.owner.aborted && takePendingTask(hostId, result.sessionId, pending)) {
-        saveComposerDraft(`${hostId}:${result.sessionId}`, {
-          draft: content, attachments, references, team: teamOn,
+        const key = `${hostId}:${result.sessionId}`
+        saveComposerDraft(key, {
+          draft: content, attachments, references, team: teamOn, firstDraft: store.native?.get(key),
           selectedCommand: pending.selectedCommand, commandTarget: pending.target,
         }, drafts)
       }

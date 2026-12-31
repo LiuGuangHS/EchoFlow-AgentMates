@@ -319,7 +319,7 @@ export class SessionTransport {
     this.#publish({ ...this.state, title: title.trim() })
   }
 
-  send(message: ClientMessage, options?: { firstTask?: boolean; onRejected?(): void }): boolean {
+  send(message: ClientMessage, options?: { firstTask?: boolean; manualFirst?: boolean; onRejected?(): void }): boolean {
     if (
       this.#disposed ||
       this.connection !== 'ready' ||
@@ -406,10 +406,9 @@ export class SessionTransport {
           clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
           cseq: encoded.cseq, steering: false, onRejected: options.onRejected,
         }
-        if (options?.firstTask) {
-          this.#firstTask = { cseq: encoded.cseq, id: next.items.at(-1)!.id }
-          if (this.state.stopTurnId !== undefined) next = this.#waitForFirstTurn(next)
-        }
+        // A user-confirmed retry can follow existing history, but still goes out only once.
+        if (options?.firstTask || (options?.manualFirst && input))
+          next = this.#trackFirstTask(next, encoded.cseq)
         this.#publish({
           ...next,
           status: 'thinking',
@@ -432,7 +431,7 @@ export class SessionTransport {
    * 服务端收到新消息会替换当前 activeTurn，若上一条还在写 SDK 之前，
    * 它会被静默丢掉，客户端却只看到一条已发送的乐观消息。
    */
-  steer(message: ClientMessage, guide?: RuntimeGuide, onRejected?: () => void): boolean {
+  steer(message: ClientMessage, guide?: RuntimeGuide, onRejected?: () => void, manualFirst = false): boolean {
     if (message.type !== 'user_message' || message.guideId !== undefined) return false
     if (guide) {
       if (this.state.antigravity?.state !== 'active' || this.state.runtimeUsage?.runId !== guide.runId ||
@@ -474,7 +473,7 @@ export class SessionTransport {
         clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
         cseq: encoded.cseq, steering: true, onRejected,
       }
-      this.#publish(next)
+      this.#publish(manualFirst && input ? this.#trackFirstTask(next, encoded.cseq) : next)
       return true
     } catch {
       this.#unsent(encoded)
@@ -850,6 +849,8 @@ export class SessionTransport {
     const input = this.#cliInput
     if ((event.type === 'error' || event.type === 'status') && event.clientMessageId !== undefined) {
       if (!input || input.clientMessageId !== event.clientMessageId) return
+      if (event.type === 'status' && event.state === 'thinking' && input.item.expectedReplayUuid &&
+          event.stopTurnId && event.stopTurnId !== input.item.expectedReplayUuid) return
       if (event.type === 'error') {
         if (!isCliInputRefusal(event)) return
         this.#finishInput(input)
@@ -1491,6 +1492,13 @@ export class SessionTransport {
   #identifyInput(message: Extract<ClientMessage, { type: 'user_message' }>, onRejected?: () => void) {
     if (!onRejected || this.state.antigravity || !canIdentifyCliInput(message)) return
     return { ...message, clientMessageId: this.#newInputId() }
+  }
+
+  #trackFirstTask(state: ChatState, cseq?: number) {
+    const item = state.items.at(-1)
+    if (!item?.pending || item.type !== 'user') return state
+    this.#firstTask = { cseq, id: item.id }
+    return state.stopTurnId === undefined ? state : this.#waitForFirstTurn(state)
   }
 
   // 支持回合号的电脑从首发起就等本机 thinking。旧端只在断线后隔离补发和历史。

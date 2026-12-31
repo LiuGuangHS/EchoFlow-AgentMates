@@ -462,15 +462,17 @@ test('cold native launch never reuses a local creation on a different runtime in
   `)
 })
 
-const connectedChat = commandChat + `
+const connectSocket = `
   await settle()
   socket.onopen()
   socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: false, next: 1, last: 0 })
-  socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+  socket.receive({ seq: 1, type: 'connected', sessionId: route.id, ...(!route.legacy && { stopTurnId: null, inputAttemptIds: true }) })
   socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
   socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
   await settle()
 `
+
+const connectedChat = commandChat + connectSocket
 
 const nativeChat = mounted + materials + `
   globalThis.requestAnimationFrame = () => 0
@@ -479,6 +481,278 @@ const nativeChat = mounted + materials + `
   client.sameConnection = other => other.host === host
   Object.assign(file, { type: 'image', name: '原图.png', mimeType: 'image/png' })
 `
+
+const sendFirstText = nativeChat + `
+  box().onDraft('继续')
+  await tick()
+  box().onSend()
+  reads[0].resolve(repo)
+  await tick()
+  creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+  await tick()
+  const task = peekPendingTask(host.id, 'created')
+  assert.ok(task)
+  page.dispose()
+` + connectedChat + `
+  socket.receive({ seq: 4, type: 'runtime_config_applied', ...task.runtime })
+  await settle()
+  assert.equal(messages().length, 1)
+  const { clientMessageId } = messages()[0]
+  assert.ok(clientMessageId)
+  check('')
+`
+
+const reopenFirst = `
+  navigation.push({ params: { id: 'created', host: 'h' } })
+  page.dispose()
+` + connectedChat + `
+  assert.equal(creates.length + recoveries.length + messages().length, 0)
+  assert.ok(!wire.some(frame => frame.type === 'set_runtime_config'))
+`
+
+test.each(['legacy', 'other sender', 'other message'])('cold native first text survives identical history from another device (%s)', scenario => {
+  coldScreens(`const scenario = ${JSON.stringify(scenario)}; route.legacy = scenario === 'legacy'\n` + sendFirstText + `
+    if (scenario !== 'legacy') socket.receive({
+      seq: 5, type: 'status', state: 'thinking',
+      clientMessageId: scenario === 'other sender' ? 'other' : clientMessageId,
+      stopTurnId: scenario === 'other sender' ? 'desktop' : 'phone',
+    })
+    await settle()
+    assert.equal(await drafts.native(host.id).flush(), true)
+    page.dispose()
+  `, nativeChat + `
+    route.history = [{ id: 'desktop', type: 'user', timestamp: '', content: '继续' }]
+  ` + reopenFirst + `
+    check('继续')
+    assert.match(find(box().above, 'Callout').props.children.join(''), /核对记录/)
+    assert.equal(drafts.native(host.id).get('h:created').draft, '继续')
+    assert.equal(messages().length, 0)
+    page.dispose()
+  `)
+})
+
+test('cold native first text needs its own complete record or a matching late replay and keeps both senders visible', () => {
+  const saved = nativeChat + `
+    route.history = [{ id: 'phone', type: 'user', timestamp: '', content: '继续' }]
+  `
+  coldScreens(sendFirstText + `
+    socket.receive({ seq: 5, type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'phone' })
+    await settle()
+    assert.equal(await drafts.native(host.id).flush(), true)
+    page.dispose()
+  `, saved + `
+    route.historyPage = { historyComplete: true, hasMore: false, nextCursor: null, contentTruncated: true }
+  ` + reopenFirst + `
+    check('继续')
+    page.dispose()
+  `, saved + `
+    route.history[0].bodyTruncated = true
+  ` + reopenFirst + `
+    check('继续')
+    page.dispose()
+  `, nativeChat + `
+    route.history = [{ id: 'desktop', type: 'user', timestamp: '', content: '继续' }]
+  ` + reopenFirst + `
+    check('继续')
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, 'phone')
+    socket.receive({ seq: 4, type: 'user_message_replay', content: '继续' })
+    await settle()
+    check('继续')
+    socket.receive({ seq: 5, type: 'user_message_replay', messageUuid: 'phone', content: '继续' })
+    await settle()
+    check('')
+    const rows = view('FlatList').data.filter(row => row.item?.type === 'user')
+    assert.deepEqual(rows.map(row => row.item.sourceMessageId), ['phone', undefined, 'desktop'])
+    assert.equal(messages().length, 0)
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    page.dispose()
+  `)
+})
+
+test.each(['unconfirmed', 'follow-up'])('a warm chat preserves the right same-text draft after remount (%s)', mode => {
+  coldScreens(sendFirstText + `
+    page.dispose()
+  `, nativeChat + reopenFirst + `
+    const followup = ${mode === 'follow-up'}
+    assert.equal(box().onSend(), true)
+    socket.receive({ seq: 4, type: 'status', state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'phone' })
+    await settle()
+    if (followup) box().onDraft('继续')
+    check(followup ? '继续' : '')
+    page.dispose()
+    route.history = [{ id: followup ? 'phone' : 'other', type: 'user', timestamp: '', content: '继续' }]
+    page = screen(() => {
+      const chatPage = Chat()
+      return chatPage.type(chatPage.props)
+    })
+  ` + connectSocket + `
+    assert.equal(messages().length, 1)
+    if (followup) assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    else assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, 'phone')
+    check('继续')
+    assert.equal(drafts.get('h:created'), '继续')
+    page.dispose()
+  `)
+})
+
+test('a legacy live echo without a bound turn cannot delete the native first draft', () => {
+  coldScreens('route.legacy = true\n' + sendFirstText + `
+    socket.receive({ seq: 5, type: 'user_message_replay', content: '继续' })
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(drafts.native(host.id).get('h:created')?.draft, '继续')
+    page.dispose()
+  `, nativeChat + reopenFirst + `
+    check('继续')
+    page.dispose()
+  `)
+})
+
+test.each(['no receipt', 'other echo'])('manual native first delivery never resends on resume (%s)', outcome => {
+  coldScreens(sendFirstText + `
+    page.dispose()
+  `, nativeChat + reopenFirst + `
+    check('继续')
+    assert.ok(box().onSend())
+    await settle()
+    assert.equal(messages().length, 1)
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    const other = ${outcome === 'other echo'}
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: true, next: 4, last: other ? 4 : 3 })
+    if (other) socket.receive({ seq: 4, type: 'user_message_replay', messageUuid: 'desktop', content: '继续' })
+    await settle()
+    assert.equal(messages().length, 1)
+    check('继续')
+    assert.equal(drafts.native(host.id).get('h:created').draft, '继续')
+    page.dispose()
+  `)
+})
+
+test('only the original targeted first receipt can settle while a later draft owns the composer', () => {
+  coldScreens(sendFirstText + `
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    box().onDraft('继续')
+    box().onAttachments([file])
+    const followup = parkedComposer('h:created')
+    socket.receive({ seq: 5, type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'phone' })
+    socket.receive({ seq: 6, type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'other' })
+    socket.receive({ seq: 7, type: 'user_message_replay', messageUuid: 'other', content: '继续' })
+    await settle()
+    assert.equal(drafts.native(host.id).get('h:created')?.draft, '继续')
+    check('继续', [file])
+    socket.receive({ seq: 8, type: 'user_message_replay', messageUuid: 'phone', content: '继续' })
+    await settle()
+    check('继续', [file])
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    assert.equal(drafts.get('h:created'), '继续')
+    assert.equal(parkedComposer('h:created'), followup)
+    assert.equal(messages().length, 1)
+    page.dispose()
+  `)
+})
+
+const queueEditedFirst = nativeChat + reopenFirst + `
+  const { QueuedMessages } = require('./src/ui/chat/QueuedMessages')
+  const queued = () => find(box().above, QueuedMessages)?.props
+  check('继续')
+  socket.receive({ seq: 4, type: 'status', state: 'thinking', stopTurnId: 'desktop' })
+  await settle()
+  box().onDraft('校对')
+  box().onAttachments([file])
+  assert.equal(box().onSend(), true)
+  await settle()
+  check('')
+  assert.equal(queued().items.length, 1)
+  assert.equal(messages().length, 0)
+  assert.equal(drafts.native(host.id).get('h:created').draft, '校对')
+`
+
+test.each(['auto', 'manual', 'guide'])('a queued native first draft settles only its own turn after %s dispatch', mode => {
+  coldScreens(sendFirstText + `
+    page.dispose()
+  `, queueEditedFirst + `
+    const mode = ${JSON.stringify(mode)}
+    const later = { ...file, id: 'second', data: 'Yg==' }
+    box().onDraft('校对')
+    box().onAttachments([later])
+    if (mode === 'guide') {
+      assert.ok(queued().guiding && !queued().guideDisabled)
+      queued().onGuide(queued().items[0].id)
+    } else {
+      socket.receive(mode === 'auto'
+        ? { seq: 5, type: 'status', state: 'idle' }
+        : { seq: 5, type: 'error', code: 'SEND_FAILED', message: 'stopped' })
+      await settle()
+      if (mode === 'manual') {
+        assert.equal(messages().length, 0)
+        const paused = queued()
+        assert.ok(paused.paused)
+        paused.onSendNow(paused.items[0].id)
+        paused.onSendNow(paused.items[0].id)
+      }
+    }
+    await settle()
+    check('校对', [later])
+    assert.equal(queued(), undefined)
+    assert.equal(messages().length, 1)
+    const sent = messages()[0]
+    assert.ok(sent.clientMessageId)
+    assert.equal(sent.content, '校对')
+    assert.equal(sent.attachments[0].data, file.data)
+    let seq = mode === 'guide' ? 5 : 6
+    socket.receive({ seq: seq++, type: 'status', state: 'thinking', clientMessageId: sent.clientMessageId, stopTurnId: 'queued' })
+    socket.receive({ seq: seq++, type: 'user_message_replay', messageUuid: 'desktop', content: sent.content })
+    await settle()
+    assert.equal(drafts.native(host.id).get('h:created').draft, '校对')
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, 'queued')
+    socket.receive({ seq, type: 'user_message_replay', messageUuid: 'queued', content: sent.content })
+    await settle()
+    check('校对', [later])
+    assert.equal(drafts.get('h:created'), '校对')
+    assert.deepEqual(require('./src/ui/chat/queue').parkedComposer('h:created').attachments, [later])
+    assert.equal(messages().length, 1)
+    assert.equal(await drafts.native(host.id).flush(), true)
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    box().onDraft('')
+    box().onAttachments([])
+    check('')
+    page.dispose()
+  `, nativeChat + reopenFirst + `
+    check('')
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
+    page.dispose()
+  `)
+})
+
+test('a targeted refusal returns a queued native first draft and retires the rejected turn across restart', () => {
+  coldScreens(sendFirstText + `
+    page.dispose()
+  `, queueEditedFirst + `
+    socket.receive({ seq: 5, type: 'status', state: 'idle' })
+    await settle()
+    assert.equal(messages().length, 1)
+    const { clientMessageId } = messages()[0]
+    socket.receive({ seq: 6, type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'refused' })
+    socket.receive({ seq: 7, type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId })
+    socket.receive({ seq: 8, type: 'status', state: 'idle' })
+    await settle()
+    assert.equal(queued(), undefined)
+    check('校对', [file])
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, undefined)
+    box().onDraft('校对新稿')
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(await drafts.native(host.id).flush(), true)
+    page.dispose()
+  `, nativeChat + reopenFirst + `
+    check('校对新稿', [file])
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, undefined)
+    page.dispose()
+  `)
+})
 
 test('cold native attachment-only first task reaches the missing material notice through the ordinary session action', () => {
   coldScreens(nativeChat + `
@@ -510,7 +784,8 @@ test('cold native attachment-only first task reaches the missing material notice
     assert.equal(box().onSend(), true)
     await settle()
     assert.equal(messages().length, 1)
-    socket.receive({ seq: 4, type: 'user_message_replay', content: messages()[0].content })
+    socket.receive({ seq: 4, type: 'status', state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'picture' })
+    socket.receive({ seq: 5, type: 'user_message_replay', content: messages()[0].content, messageUuid: 'picture' })
     await settle()
     assert.equal(drafts.native(host.id).get('h:created'), undefined)
     assert.equal(canOpenSessionInWorkspace(host.id, 'created'), true)
@@ -568,7 +843,8 @@ test('cold native first history cannot retire a later edit even when the text is
     assert.equal(box().onSend(), true)
     await settle()
     assert.equal(messages().length, 1)
-    socket.receive({ seq: 4, type: 'user_message_replay', content: '确认后手动发送' })
+    socket.receive({ seq: 4, type: 'status', state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'manual' })
+    socket.receive({ seq: 5, type: 'user_message_replay', content: '确认后手动发送', messageUuid: 'manual' })
     await settle()
     check('')
     page.dispose()
@@ -579,6 +855,15 @@ test('cold native first history cannot retire a later edit even when the text is
 })
 
 test('cold native first delivery opens the existing session for reconciliation without replay', () => {
+  const imageHistory = nativeChat + `
+    const sent = JSON.parse(fs.readFileSync(root + '/sent', 'utf8'))
+    const picture = { id: 'user-1', type: 'user', timestamp: '2026-01-01T00:00:00Z',
+      sessionReferences: sent.sessionReferences, content: [
+        { type: 'text', text: sent.content },
+        { type: 'image', source: { type: 'base64', media_type: file.mimeType, data: file.data } },
+      ] }
+    route.history = [picture]
+  `
   coldScreens(nativeChat + `
     fill(box())
     await tick()
@@ -596,6 +881,10 @@ test('cold native first delivery opens the existing session for reconciliation w
     assert.equal(messages().length, 1)
     assert.equal(box().draft, '')
     fs.writeFileSync(root + '/sent', JSON.stringify(messages()[0]))
+    socket.receive({ seq: 5, type: 'status', state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'user-1' })
+    await settle()
+    assert.equal(await drafts.native(host.id).flush(), true)
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, 'user-1')
     page.dispose()
   `, nativeChat + `
     check('')
@@ -610,25 +899,32 @@ test('cold native first delivery opens the existing session for reconciliation w
     assert.equal(messages().length, 0)
     assert.ok(!wire.some(frame => frame.type === 'set_runtime_config'))
     const sent = JSON.parse(fs.readFileSync(root + '/sent', 'utf8'))
-    socket.receive({ seq: 4, type: 'user_message_replay', content: sent.content,
+    socket.receive({ seq: 4, type: 'user_message_replay', content: sent.content, messageUuid: 'user-1',
       sessionReferences: sent.sessionReferences })
     await settle()
     // An unsolicited replay carries no image bytes. Text alone cannot retire this draft.
     check('draft-A', [file], refs, true)
     assert.equal(messages().length, 0)
     page.dispose()
-  `, nativeChat + `
-    const sent = JSON.parse(fs.readFileSync(root + '/sent', 'utf8'))
-    route.history = [{ id: 'user-1', type: 'user', timestamp: '2026-01-01T00:00:00Z',
-      sessionReferences: sent.sessionReferences, content: [
-        { type: 'text', text: sent.content },
-        { type: 'image', source: { type: 'base64', media_type: file.mimeType, data: file.data } },
-      ] }]
-    navigation.push({ params: { id: 'created', host: 'h' } })
+  `, imageHistory + `
+    picture.id = 'desktop'
+  ` + reopenFirst + `
+    check('draft-A', [file], refs, true)
+    assert.equal(drafts.native(host.id).get('h:created').expectedReplayUuid, 'user-1')
     page.dispose()
-  ` + connectedChat + `
+  `, imageHistory + `
+    picture.content[1].source.data = 'Yg=='
+  ` + reopenFirst + `
+    check('draft-A', [file], refs, true)
+    page.dispose()
+  `, imageHistory + `
+    picture.content.push({ type: 'text', text: '[Image source: /fixture/uploads/created/img.png]' })
+    route.history.unshift({ ...picture, id: 'desktop' })
+  ` + reopenFirst + `
     check('')
     assert.equal(messages().length, 0)
+    assert.equal(await drafts.native(host.id).flush(), true)
+    assert.equal(drafts.native(host.id).get('h:created'), undefined)
     page.dispose()
   `, mounted + `
     assert.equal(drafts.get('h:created'), undefined)

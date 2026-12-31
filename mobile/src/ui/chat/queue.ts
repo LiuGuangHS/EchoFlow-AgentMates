@@ -3,6 +3,7 @@ import { mergeComposerReferences, type ComposerReference } from '../../core/comp
 import type { ComposerAttachment, ComposerCommand } from '../../core/chatComposer'
 import type { ApiClient } from '../../core/client'
 import type { ClientMessage } from '../../core/types'
+import type { NativeTask } from '../../state/nativeTaskDrafts'
 import type { Drafts } from '../../state/storage'
 
 /**
@@ -12,6 +13,8 @@ import type { Drafts } from '../../state/storage'
 export type QueuedMessage = {
   id: string
   target?: string
+  /** Local ownership only. A later edit of the same session cannot inherit this receipt. */
+  firstDraft?: NativeTask
   /** 删除或回退前的输入只能在原连接上手动处理。 */
   pausedFor?: ApiClient
   commandTarget?: ComposerCommand['commandTarget']
@@ -101,7 +104,7 @@ export function withdrawQueuedComposer(
     team: current.team || taken.some((item) => item.team),
     ...(current.references?.length || taken.some((item) => item.references?.length) ? { references: mergeComposerReferences(...taken.map((item) => item.references), current.references) } : {}),
   } : current
-  saveComposerDraft(key, next, drafts)
+  saveComposerDraft(key, single?.firstDraft ? { ...next, firstDraft: single.firstDraft } : next, drafts)
   return next
 }
 
@@ -127,6 +130,8 @@ export function saveNewTaskDraft(key: string, current: Parked & { draft: string 
  * 回来时还给输入框。和草稿一样只在这次打开 App 期间有效，不落盘。
  */
 type Parked = ComposerCommand & {
+  /** A pure-text first draft also needs a distinct slot from a same-text follow-up. */
+  firstDraft?: NativeTask
   attachments: ComposerAttachment[]
   team: boolean
   references?: ComposerReference[]
@@ -145,11 +150,13 @@ export function composerLifetime(hostId: string) {
 
 export function parkComposer(key: string, value: Parked) {
   const queue = value.queue?.filter(item => item.pausedFor)
-  if (!value.attachments.length && !value.team && !value.references?.length && !value.project && !value.selectedCommand && !queue?.length) {
+  if (!value.firstDraft?.draft && !value.attachments.length && !value.team && !value.references?.length &&
+      !value.project && !value.selectedCommand && !queue?.length) {
     parked.delete(key)
     return
   }
   parked.set(key, {
+    ...(value.firstDraft && { firstDraft: value.firstDraft }),
     attachments: [...value.attachments],
     team: value.team,
     ...(value.selectedCommand && { selectedCommand: { ...value.selectedCommand }, commandTarget: value.commandTarget }),

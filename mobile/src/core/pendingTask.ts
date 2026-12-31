@@ -87,16 +87,28 @@ export function pendingTaskDraft(task: PendingTask) {
 export function firstTaskHistoryItem(
   host: string,
   session: string,
-  value: { draft: string; attachments: ComposerAttachment[]; references: ComposerReference[]; team: boolean },
+  value: {
+    draft: string
+    attachments: ComposerAttachment[]
+    references: ComposerReference[]
+    team: boolean
+    expectedReplayUuid?: string
+  },
+  saved: ChatItem,
 ): ChatItem | undefined {
+  if (!value.expectedReplayUuid || value.expectedReplayUuid !== saved.sourceMessageId) return
   try {
     const message = buildComposerMessage(
       serializeComposer(value.draft, value.references), value.attachments, value.team,
       sessionTargets(value.references, host, session),
     )
     return {
-      id: session, type: 'user', text: message.content,
-      attachments: message.attachments, sessionReferences: message.sessionReferences,
+      id: value.expectedReplayUuid, type: 'user', text: message.content,
+      expectedReplayUuid: value.expectedReplayUuid,
+      // The host adds an upload path to inline images. Still compare every byte, MIME type and slot.
+      attachments: message.attachments?.map((file, index) => file.type === 'image' && file.data && !file.path
+        ? { ...file, path: saved.attachments?.[index]?.path } : file),
+      sessionReferences: message.sessionReferences,
     }
   } catch {
     // A missing attachment or stale reference cannot prove delivery.

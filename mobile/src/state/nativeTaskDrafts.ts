@@ -23,15 +23,19 @@ type Input = Pick<ComposerCommand, 'selectedCommand'> & {
   path?: string
 }
 
-type NativeTask = Omit<Input, 'selectedCommand'> & {
+export type NativeTask = Omit<Input, 'selectedCommand'> & {
   origin: string
   creation?: Creation
   sessionId?: string
   sessionDir?: string
+  /** Server turn announced for this submission. Neither the local row nor the create request identifies a message. */
+  expectedReplayUuid?: string
   missing?: boolean
   pickAgain?: boolean
   edited?: boolean
 }
+
+type StoredTask = Omit<NativeTask, 'attachments'> & { attachmentCount: number }
 
 // Only the recovery endpoint may see these launch options. A stored permission is not a new grant.
 function readCreation(value: Creation): Creation {
@@ -83,8 +87,12 @@ function usableReference(ref: ComposerReference, host: string) {
   return (ref.kind === 'skill' || ref.kind === 'plugin') && typeof ref.modelText === 'string'
 }
 
-function decode(host: string, key: string, data: { composer: string; attachments?: string }): NativeTask {
-  const saved: NativeTask & { attachmentCount: number } = JSON.parse(data.composer)
+function validReplayUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[\w-]{1,128}$/.test(value)
+}
+
+function decode(host: string, key: string, data: { composer: string; attachments?: string }, parts: WeakMap<object, object>) {
+  const saved: StoredTask = JSON.parse(data.composer)
   if (!saved || typeof saved.draft !== 'string' || typeof saved.project !== 'string' ||
       typeof saved.path !== 'string' || typeof saved.team !== 'boolean' ||
       saved.origin !== newTaskDraftKey(host, saved.path) ||
@@ -93,26 +101,53 @@ function decode(host: string, key: string, data: { composer: string; attachments
       (saved.sessionDir !== undefined && typeof saved.sessionDir !== 'string')) {
     throw new Error('原生草稿无法读取。')
   }
-  if (saved.creation !== undefined) saved.creation = readCreation(saved.creation)
+  // Keep extensions with the exact restored part, never a similarly named replacement.
+  function project<T extends object>(original: object, view: T) {
+    for (const field of Object.keys(view)) {
+      if (!Object.hasOwn(original, field)) Reflect.deleteProperty(view, field)
+    }
+    parts.set(view, original)
+    return view
+  }
   let attachments: ComposerAttachment[] = []
   if (data.attachments) {
     try {
       const files: ComposerAttachment[] = JSON.parse(data.attachments)
-      if (Array.isArray(files)) attachments = files.filter(usableAttachment)
+      if (Array.isArray(files)) attachments = files.filter(usableAttachment).map(file => project(file, storedAttachment(file)))
     } catch { /* Keep the text and the creation receipt, even if the file is damaged. */ }
   }
   const references = Array.isArray(saved.references)
-    ? saved.references.filter(ref => usableReference(ref, host)) : []
-  return {
-    ...saved, references, attachments,
+    ? saved.references.filter(ref => usableReference(ref, host)).map(ref => project(ref, storedReference(ref))) : []
+  const value: NativeTask = {
+    origin: saved.origin, path: saved.path, project: saved.project, draft: saved.draft, team: saved.team,
+    sessionId: saved.sessionId, sessionDir: saved.sessionDir, edited: saved.edited, pickAgain: saved.pickAgain,
+    creation: saved.creation === undefined ? undefined : readCreation(saved.creation),
+    references, attachments,
+    expectedReplayUuid: saved.sessionId && validReplayUuid(saved.expectedReplayUuid) ? saved.expectedReplayUuid : undefined,
     missing: saved.missing || attachments.length !== saved.attachmentCount ||
       !Array.isArray(saved.references) || references.length !== saved.references.length,
+  }
+  return { value, saved }
+}
+
+function storedCreation(creation: Creation, previous?: Creation) {
+  const original = previous?.requestId === creation.requestId ? previous : undefined
+  const { received, repository } = creation
+  return {
+    ...original, ...creation,
+    repository: repository && { ...original?.repository, ...repository },
+    received: received && {
+      ...(original?.received?.sessionId === received.sessionId && original.received), ...received,
+    },
   }
 }
 
 /** The durable copy is always manual. Only the live creator can issue a one-shot pending task. */
 export class NativeTaskDrafts {
   private records = new Map<string, NativeTask>()
+  // Persistence retains newer fields. Editors and recovery requests see only the decoded projection.
+  private originals = new WeakMap<NativeTask, StoredTask>()
+  private parts = new WeakMap<object, object>()
   private manual = new WeakSet<Creation>()
   private file?: Pick<DraftFile, 'update' | 'flush'>
   private loading?: Promise<void>
@@ -135,13 +170,14 @@ export class NativeTaskDrafts {
     const file = await this.drafts.workspace.loadNative(this.host)
     if (!file || this.retired) return
     const records = Object.entries(file.entries ?? {}).map(([key, data]) =>
-      [key, decode(this.host, key, data)] as const)
-    for (const [key, value] of records) {
+      [key, decode(this.host, key, data, this.parts)] as const)
+    for (const [key, { value, saved }] of records) {
+      this.originals.set(value, saved)
       this.records.set(key, value)
       if (value.creation) this.manual.add(value.creation)
       if (this.drafts.get(key) || parkedComposer(key)) continue
       const { draft, team, attachments, references, project } = value
-      if (value.sessionId) saveComposerDraft(key, { draft, team, attachments, references }, this.drafts)
+      if (value.sessionId) saveComposerDraft(key, { draft, team, attachments, references, firstDraft: value }, this.drafts)
       else saveNewTaskDraft(key, { draft, team, attachments, references, project }, this.drafts)
     }
     if (file.active && this.get(file.active)?.origin === file.active) this.active = file.active
@@ -173,14 +209,21 @@ export class NativeTaskDrafts {
   private write(key: string, value: NativeTask, from?: string) {
     if (!this.ready) return
     const previous = this.records.get(from ?? key)
-    const { attachments, references, ...metadata } = value
-    const composer = JSON.stringify({
-      ...metadata, references: references.map(storedReference), attachmentCount: attachments.length,
-    })
+    const original = previous && this.originals.get(previous)
+    const { attachments, references, creation, ...metadata } = value
+    const saved = {
+      ...original, ...metadata,
+      creation: creation && storedCreation(creation, original?.creation),
+      references: references.map(ref => ({ ...this.parts.get(ref), ...storedReference(ref) })),
+      attachmentCount: attachments.length,
+    }
+    const composer = JSON.stringify(saved)
     const unchanged = previous && previous.attachments.length === attachments.length &&
       attachments.every((file, index) => file === previous.attachments[index])
-    const files = unchanged ? undefined : JSON.stringify(attachments.map(storedAttachment))
+    const files = unchanged ? undefined : JSON.stringify(attachments.map(file =>
+      ({ ...this.parts.get(file), ...storedAttachment(file) })))
     if (from) this.records.delete(from)
+    this.originals.set(value, saved)
     this.records.set(key, value)
     this.file?.update(key, { composer, attachments: files }, this.active, from)
   }
@@ -208,6 +251,15 @@ export class NativeTaskDrafts {
     if (value) this.write(key, { ...value, creation, edited: !!creation?.received && value.edited })
   }
 
+  setReplayUuid(key: string, expected: NativeTask, uuid: string | undefined) {
+    if (!expected.sessionId || this.get(key) !== expected) return
+    if (expected.expectedReplayUuid === uuid) return expected
+    if (uuid !== undefined && (!validReplayUuid(uuid) || expected.expectedReplayUuid)) return
+    const next = { ...expected, expectedReplayUuid: uuid, edited: uuid ? false : expected.edited }
+    this.write(key, next)
+    return next
+  }
+
   editSession(key: string, expected: NativeTask, input: Omit<Input, 'project' | 'references'> & { references?: ComposerReference[] }) {
     if (!expected.sessionId || this.get(key) !== expected) return
     const { draft, attachments, references = [], team } = input
@@ -216,7 +268,7 @@ export class NativeTaskDrafts {
       return
     }
     const next = {
-      ...expected, draft, attachments, references, team, edited: true,
+      ...expected, draft, attachments, references, team, edited: true, expectedReplayUuid: undefined,
       pickAgain: !!input.selectedCommand || (expected.pickAgain && expected.draft === draft),
       missing: expected.missing && attachments.length <= expected.attachments.length,
     }

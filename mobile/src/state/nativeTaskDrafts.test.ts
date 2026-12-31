@@ -74,6 +74,65 @@ test('native edits and the live workspace share one device commit without leakin
   expect(records.has(host + '.1')).toBe(false)
 })
 
+test('a native receipt preserves nested extensions on disk without projecting them into a launch or message', async () => {
+  const { records, restart } = fixture()
+  function read(key: string) {
+    const data = records.get(key)
+    if (!data) throw Error('missing private draft file')
+    return JSON.parse(data)
+  }
+  const { store, native } = await restart()
+  const reference = { id: 's', kind: 'session' as const, hostId: host, name: 's', displayName: '来源', description: '', modelText: '' }
+  const draft = store.save({ ...store.load('/work'), draft: '原稿', attachments: [image], references: [reference] })
+  const request = { ...creation, repository: { worktree: true, branch: 'topic' },
+    received: { sessionId: 'created', workDir: '/project' } }
+  store.setRequestId(draft.key, request.requestId, request)
+  expect(await native.flush()).toBe(true)
+  const manifest = read(host)
+  const saved = manifest.nativeDrafts[draft.key]
+  const original = JSON.parse(saved.composer)
+  const extension = { nested: ['future', { keep: true }] }
+  for (const item of [original, original.references[0], original.creation, original.creation.repository, original.creation.received])
+    item.extension = extension
+  saved.composer = JSON.stringify(original)
+  records.set(host, JSON.stringify(manifest))
+  records.set(host + '.' + saved.file, JSON.stringify([{ ...image, extension }]))
+
+  const cold = await restart()
+  const restored = cold.store.load('/work')
+  expect(cold.native.get(draft.key)?.creation).toEqual(request)
+  const edited = cold.store.save({ ...restored, draft: '改稿', attachments: [...restored.attachments, { ...image, id: 'new' }] })
+  expect(await cold.store.transfer(edited, 'created', '/project', false)).toBe('stored')
+  const key = host + ':created'
+  const first = cold.native.get(key)
+  if (!first) throw Error('missing transferred draft')
+  expect(cold.native.setReplayUuid(key, first, 'live:1')).toBeUndefined()
+  expect(cold.native.setReplayUuid(key, first, ' ')).toBeUndefined()
+  const uuid = '12345678-1234-4123-8123-111111111111'
+  const bound = cold.native.setReplayUuid(key, first, uuid)
+  if (!bound) throw Error('missing first-message identity')
+  expect(cold.native.setReplayUuid(key, first, 'stale')).toBeUndefined()
+  expect(cold.native.setReplayUuid(key, bound, 'other')).toBeUndefined()
+  expect(await cold.native.flush()).toBe(true)
+  const transferred = read(host).nativeDrafts[key]
+  const composer = JSON.parse(transferred.composer)
+  expect(composer).toMatchObject({ extension, draft: '改稿', expectedReplayUuid: uuid,
+    references: [{ ...reference, extension }], creation: { ...request, extension,
+      repository: { ...request.repository, extension }, received: { ...request.received, extension } } })
+  expect(read(host + '.' + transferred.file)).toEqual([{ ...image, extension }, { ...image, id: 'new' }])
+  expect(restored.references).toEqual([reference])
+  expect(restored.attachments).toEqual([image])
+  const next = await restart()
+  const record = next.native.get(key)
+  if (!record) throw Error('missing restored draft')
+  expect(record.expectedReplayUuid).toBe(uuid)
+  expect(JSON.stringify(record)).not.toContain('extension')
+  const revision = next.native.editSession(key, record, { ...record, draft: '修订稿' })
+  expect(revision?.expectedReplayUuid).toBeUndefined()
+  next.native.clear(key, record)
+  expect(next.native.get(key)?.draft).toBe('修订稿')
+})
+
 test.each(['missing', 'unreadable', 'invalid', 'bad padding', 'truncated', 'failed write'])('native material failure (%s) preserves the text and warns after restart', async failure => {
   const { storage, records, restart } = fixture()
   const { store, native } = await restart()

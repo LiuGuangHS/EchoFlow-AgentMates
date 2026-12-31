@@ -1022,7 +1022,7 @@ test.each(['uncertain', 'rejected', 'confirmed', 'late', 'edited', 'cleared', 'e
   `)
 })
 
-test.each(['missing', 'saved', 'other', 'corrected', 'confirmed'])('client replacement after first send keeps only the unconfirmed draft (%s)', outcome => {
+test.each(['missing', 'saved', 'other', 'unbound', 'different UUID', 'corrected', 'confirmed'])('client replacement after first send keeps only the unconfirmed draft (%s)', outcome => {
   runChat(firstTask + `
     const outcome = ${JSON.stringify(outcome)}
     host.url = 'http://127.0.0.1:3457'
@@ -1040,7 +1040,13 @@ test.each(['missing', 'saved', 'other', 'corrected', 'confirmed'])('client repla
     assert.equal(composer().draft, '')
     const old = channel
     const submitted = old.state.items[0]
-    const saved = { ...submitted, id: 'saved:first', pending: false, awaitingReplay: false, delivery: undefined }
+    if (outcome !== 'unbound' && outcome !== 'confirmed') {
+      old.options.onState({ ...old.state, items: [{ ...submitted, expectedReplayUuid: 'phone' }] })
+    }
+    const saved = {
+      ...submitted, id: 'saved:first', pending: false, awaitingReplay: false, delivery: undefined,
+      sourceMessageId: outcome === 'different UUID' ? 'desktop' : 'phone',
+    }
     if (outcome === 'confirmed') old.receive({
       type: 'user_message_replay', content: task.content, sessionReferences: [{ sessionId: reference.id }],
     })
@@ -1050,7 +1056,7 @@ test.each(['missing', 'saved', 'other', 'corrected', 'confirmed'])('client repla
     assert.notEqual(old, channel)
     channel.options.onState(channel.state)
     if (outcome === 'corrected') composer().onDraft('corrected')
-    if (outcome === 'saved' || outcome === 'corrected') channel.options.onState({ ...channel.state, items: [saved] })
+    if (['saved', 'unbound', 'different UUID', 'corrected'].includes(outcome)) channel.options.onState({ ...channel.state, items: [saved] })
     if (outcome === 'other') channel.options.onState({ ...channel.state, items: [{ ...saved, sessionReferences: [] }] })
     old.options.onState({ ...old.state, items: [saved] })
     await flushEffects()
