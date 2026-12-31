@@ -10,23 +10,13 @@ import type {
   SessionModelChange, SessionModelChangeInput, SessionModelOption, SessionRuntimeSelection,
   SessionUserInstruction, WorktreeSelection,
 } from '../../shared/sessionDelegation.js'
+import {
+  migrateCollaborationStore,
+  type CollaborationMember, type CollaborationMessage, type CollaborationState,
+  type CollaborationStore as Store, type StoredBatch,
+} from './sessionCollaborationStore.js'
 
-export type CollaborationState = 'queued' | 'running' | 'idle' | 'blocked' | 'completed' | 'failed' | 'stopped'
-export type CollaborationMessage = {
-  id: string
-  sourceSessionId: string
-  targetSessionId: string
-  content: string
-  kind: 'message' | 'assignment' | 'completed' | 'blocked' | 'failed'
-  status: 'queued' | 'accepted' | 'consumed' | 'cancelled'
-  createdAt: string
-  revision?: number
-  error?: string
-  errorCode?: string
-  /** Persisted immediately before writing to the CLI. A crash here leaves delivery uncertain. */
-  deliveryStarted?: true
-  deliveryOutcome?: 'unknown'
-}
+export { migrateCollaborationStore, type CollaborationMember, type CollaborationMessage, type CollaborationState } from './sessionCollaborationStore.js'
 
 function markDeliveryUnknown(message: CollaborationMessage, reason: string): void {
   message.status = 'accepted'
@@ -45,24 +35,6 @@ function interruptDelivery(message: CollaborationMessage, fallback: 'queued' | '
   }
 }
 
-export type CollaborationMember = {
-  sessionId: string
-  rootSessionId: string
-  parentSessionId: string | null
-  state: CollaborationState
-  stopped: boolean
-  result?: string
-  /** Observed successful root result; absent on historical records with no evidence. */
-  completedAt?: string
-  completionResultId?: string
-  /** This completion uses the scheduled run's notification policy. */
-  scheduledResult?: true
-  /** Display title, attached at snapshot time so tool results render names immediately. */
-  title?: string
-  runtime?: SessionRuntimeSelection
-  continuationId?: string
-  continuationSourceSessionId?: string
-}
 export type CollaborationCreateInput = Pick<SessionDelegationEntry, 'worktreePath' | 'worktreeRevision'> & {
   requestId?: string
   prompt: string
@@ -117,8 +89,6 @@ export type SessionCollaborationDependencies = {
   }
   now?: () => Date
 }
-type StoredBatch = SessionDelegationBatch & { input: string; stopEpoch: number }
-type Store = { batches?: Record<string, StoredBatch>; modelChanges?: Record<string, SessionModelChange & { input: string; continuations?: string[]; stopEpoch?: number }>; version: 1; revision: number; members: Record<string, CollaborationMember>; messages: CollaborationMessage[]; stopEpochs?: Record<string, number>; creations?: Record<string, { input: string; rootSessionId?: string; stopEpoch?: number; result?: { sessionId: string; workDir?: string; messageId: string; title?: string }; failure?: { message: string; code: string; status: number } }> }
 /** Pages one ReadSession cursor chain may serve before it stops instead of walking the whole transcript. */
 export const COLLABORATION_READ_MAX_PAGES = 8
 export const COLLABORATION_WAIT_MIN_MS = 10_000
@@ -174,37 +144,6 @@ export function projectCollaborationHistory(value: unknown, options: { limit?: n
   })).filter(Boolean)
   return { messages: projected, page: page.page, turnsIncluded: selected.length, truncated,
     historyComplete: page.page?.historyComplete === true && !truncated }
-}
-
-/** Versionless fixtures are the forward-compatible pre-release v0 shape. Unknown fields survive writes. */
-export function migrateCollaborationStore(value: unknown): Store {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid collaboration state')
-  const source = value as Record<string, unknown>
-  if (source.version !== undefined && source.version !== 1) throw new Error('Unsupported collaboration state version')
-  if (!source.members || typeof source.members !== 'object' || Array.isArray(source.members) || !Array.isArray(source.messages)) {
-    throw new Error('Invalid collaboration state records')
-  }
-  for (const [id, member] of Object.entries(source.members)) {
-    if (!member || typeof member !== 'object' || member.sessionId !== id || typeof member.rootSessionId !== 'string' ||
-      !['queued', 'running', 'idle', 'blocked', 'completed', 'failed', 'stopped'].includes(member.state) ||
-      (member.title !== undefined && typeof member.title !== 'string') ||
-      (member.scheduledResult !== undefined && member.scheduledResult !== true) ||
-      (member.completedAt !== undefined && (typeof member.completedAt !== 'string' || !Number.isFinite(Date.parse(member.completedAt)))) ||
-      (member.completionResultId !== undefined && typeof member.completionResultId !== 'string')) throw new Error('Invalid collaboration member')
-  }
-  for (const message of source.messages) {
-    if (!message || typeof message.id !== 'string' || typeof message.sourceSessionId !== 'string' ||
-      typeof message.targetSessionId !== 'string' || typeof message.content !== 'string' ||
-      !['queued', 'accepted', 'consumed', 'cancelled'].includes(message.status) ||
-      (message.deliveryStarted !== undefined && (message.deliveryStarted !== true || message.status !== 'accepted')) ||
-      (message.deliveryOutcome !== undefined && message.deliveryOutcome !== 'unknown')) throw new Error('Invalid collaboration message')
-  }
-  for (const field of ['batches', 'modelChanges'] as const) {
-    if (source[field] !== undefined && (!source[field] || typeof source[field] !== 'object' || Array.isArray(source[field]))) throw new Error(`Invalid collaboration ${field}`)
-  }
-  const revision = Math.max(typeof source.revision === 'number' ? source.revision : 0, source.messages.length ? 1 : 0)
-  return { ...source, version: 1, revision, batches: (source.batches ?? {}) as Store['batches'], modelChanges: (source.modelChanges ?? {}) as Store['modelChanges'],
-    members: source.members as Store['members'], messages: source.messages.map(message => ({ ...message, revision: message.revision ?? revision })) as CollaborationMessage[] }
 }
 
 export class SessionCollaborationService {

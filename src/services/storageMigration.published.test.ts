@@ -194,6 +194,20 @@ const transcript = join('projects', 'saved-project', session + '.jsonl')
 const subagent = join('projects', 'saved-project', session, 'subagents', 'agent-saved.jsonl')
 const other = join('projects', 'saved-project', 'b17cd7ef-d217-4bae-8488-222222222222.jsonl')
 const workbench = join('agent-teams', createHash('sha256').update(session).digest('hex') + '.json')
+const collaboration = join('session-collaboration', 'state.json')
+const stopped = {
+  version: 1, revision: 1,
+  members: { [session]: { sessionId: session, rootSessionId: session, parentSessionId: null, state: 'stopped', stopped: true } },
+  messages: [], stopEpochs: { [session]: 1 }, extension: { preserve: true },
+}
+
+async function sharedCollaboration(shared: string, state: unknown = stopped) {
+  const directory = join(shared, PRODUCT_IDENTITY.configDir)
+  const file = join(directory, collaboration)
+  await fs.mkdir(dirname(file), { recursive: true })
+  await fs.writeFile(file, JSON.stringify(state))
+  return { directory, file }
+}
 
 async function indexedHistory(f: Awaited<ReturnType<typeof fixture>>) {
   const message = JSON.stringify({ sessionId: session, type: 'user', message: { role: 'user', content: 'Read @file.md' } }) + '\n'
@@ -293,6 +307,80 @@ test.each([
   await expect(prepareStorageMigration(f)).rejects.toThrow()
   expect(await fs.readFile(file, 'utf8')).toBe(bytes!)
   expect(await fs.exists(f.binding.root)).toBe(false)
+})
+
+test.each(['legacy', 'renamed'])('0.7.7 reopens a stopped conversation with %s collaboration state', async kind => {
+  const f = await fixture()
+  const { message } = await indexedHistory(f)
+  if (kind === 'renamed') {
+    const { directory } = await sharedCollaboration(f.shared)
+    await fs.mkdir(join(directory, 'agent-teams'))
+    await fs.writeFile(join(directory, workbench), JSON.stringify({ schemaVersion: 1, sessionId: session, teams: [] }))
+  } else {
+    await fs.mkdir(join(f.directory, 'session-collaboration'))
+    await fs.writeFile(join(f.directory, collaboration), JSON.stringify(stopped))
+  }
+  const sources = (await discoverHeadlessStorageSources(f.binding)).reverse()
+  const result = await migrateStartupStorage({ ...f, sources })
+  expect(result.state, result.issues.join(' ')).toBe('validation-required')
+  const done = await completeStorageMigration(f.binding, result.id!, hooks)
+  expect(done.state, done.issues.join(' ')).toBe('ready')
+  expect(await fs.readFile(join(f.binding.internalDir, collaboration), 'utf8')).toBe(JSON.stringify(stopped))
+  if (kind === 'renamed') expect(await fs.exists(join(f.binding.internalDir, workbench))).toBe(true)
+  expect(await fs.readFile(join(f.binding.root, transcript), 'utf8')).toBe(message)
+  expect(await fs.readFile(join(f.shared, transcript), 'utf8')).toBe(message)
+  expect(await fs.readFile(join(f.shared, 'settings.json'), 'utf8')).toBe(settings)
+  expect(await discoverHeadlessStorageSources(f.binding)).toEqual([])
+  const writer = await acquireStorageWriter(f.binding)
+  await writer.release()
+})
+
+test.each(['only state', 'future state', 'bad member', 'bad message', 'bad revision', 'wrong team', 'invalid index',
+  'extra file', 'other parent', 'archived index', 'duplicate source', 'no host log', 'no search index'])(
+  '0.7.7 refuses unproven collaboration data: %s', async kind => {
+    const f = await fixture(kind === 'other parent' ? 'other' : '.claude')
+    const state = {
+      ...stopped,
+      ...(kind === 'future state' ? { version: 2 } : {}),
+      ...(kind === 'bad revision' ? { revision: -1 } : {}),
+      ...(kind === 'bad member' ? { members: { wrong: stopped.members[session] } } : {}),
+      ...(kind === 'bad message' ? { messages: [{ status: 'accepted' }] } : {}),
+    }
+    const { directory, file } = await sharedCollaboration(f.shared, state)
+    if (kind === 'invalid index') await fs.writeFile(f.index, 'not an index')
+    if (kind === 'no host log') await fs.unlink(join(f.directory, 'diagnostics', 'electron-host.log'))
+    if (kind === 'no search index') await fs.unlink(f.search)
+    if (kind === 'extra file') await fs.writeFile(join(directory, 'settings.json'), settings)
+    if (kind === 'wrong team') {
+      await fs.mkdir(join(directory, 'agent-teams'))
+      await fs.writeFile(join(directory, workbench), JSON.stringify({ schemaVersion: 1, sessionId: 'different', teams: [] }))
+    }
+    const sibling = { ...f.sources[0]!, directory }
+    const index = { ...f.sources[0]!, ...(kind === 'archived index' ? { archive: true as const } : {}) }
+    const sources = kind === 'only state' ? [sibling] : [sibling, index]
+    if (kind === 'duplicate source') sources.push({ ...sibling })
+    await expect(prepareStorageMigration({ ...f, sources })).rejects.toThrow()
+    expect((await executeStorageMigration({ ...f, sources })).state).toBe('blocked')
+    expect(await fs.readFile(file, 'utf8')).toBe(JSON.stringify(state))
+    expect(await fs.exists(join(f.binding.internalDir, collaboration))).toBe(false)
+    expect(await fs.exists(f.index)).toBe(true)
+  },
+)
+
+test('0.7.7 preserves conflicting collaboration states in both namespaces', async () => {
+  const f = await fixture()
+  const { file } = await sharedCollaboration(f.shared)
+  const original = JSON.stringify({ ...stopped, revision: 2 })
+  const legacy = join(f.directory, collaboration)
+  await fs.mkdir(dirname(legacy))
+  await fs.writeFile(legacy, original)
+  const sources = await discoverHeadlessStorageSources(f.binding)
+  const result = await migrateStartupStorage({ ...f, sources })
+  expect(result.state).toBe('blocked')
+  expect(result.issues.join(' ')).toContain('Conflicting storage entity')
+  expect(await fs.readFile(file, 'utf8')).toBe(JSON.stringify(stopped))
+  expect(await fs.readFile(legacy, 'utf8')).toBe(original)
+  expect(await fs.exists(join(f.binding.internalDir, collaboration))).toBe(false)
 })
 
 test('0.7.7 indexed history is copied once with its children and leaves shared originals intact', async () => {
@@ -534,6 +622,45 @@ async function publishedWindowsDesktop() {
   const { message, file } = await indexedHistory(f)
   return { ...f, binding, sources, hooks: windows, message, file }
 }
+
+test.each(['valid', 'changed', 'unrelated'])('Windows locks the 0.7.7 collaboration state with its index: %s', async kind => {
+  const oldLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = join(home, 'Local')
+  try {
+    const f = await publishedWindowsDesktop()
+    const { directory, file } = await sharedCollaboration(f.shared)
+    if (kind === 'unrelated') await fs.writeFile(join(directory, 'other.json'), '{}')
+    const sources = (await discoverHeadlessStorageSources(f.binding)).reverse()
+    const locked = new Set<string>()
+    const input = { ...f, sources, hooks: { ...windows,
+      lockWindowsSnapshot: async (files: readonly string[]) => {
+        files.forEach(path => locked.add(path))
+        if (kind === 'changed') await fs.appendFile(file, '\n')
+        return { check: async () => {}, release: async () => {} }
+      },
+    } }
+    const target = join(f.binding.internalDir, collaboration)
+    if (kind === 'valid') {
+      expect((await migrateStartupStorage(input)).state).toBe('ready')
+      expect(locked.has(file)).toBe(true)
+      expect(locked.has(f.index)).toBe(true)
+      expect(await fs.readFile(target, 'utf8')).toBe(JSON.stringify(stopped))
+      expect(await fs.readFile(join(f.binding.root, transcript), 'utf8')).toBe(f.message)
+      await fs.writeFile(target, JSON.stringify({ ...stopped, revision: 2 }))
+      expect((await migrateStartupStorage(input)).state).toBe('ready')
+      expect(JSON.parse(await fs.readFile(target, 'utf8')).revision).toBe(2)
+    } else {
+      await expect(migrateStartupStorage(input)).rejects.toThrow()
+      expect(await fs.exists(target)).toBe(false)
+      expect(await fs.exists(join(f.binding.root, transcript))).toBe(false)
+    }
+    expect(await fs.readFile(file, 'utf8')).toBe(JSON.stringify(stopped) + (kind === 'changed' ? '\n' : ''))
+    expect(await fs.exists(f.index)).toBe(true)
+  } finally {
+    if (oldLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = oldLocal
+  }
+})
 
 test.each(['Local', 'custom'])('Windows snapshots one published 0.7.7 namespace from %s and preserves later edits', async kind => {
   const oldLocal = process.env.LOCALAPPDATA

@@ -8,6 +8,7 @@ import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server
 import { migratePublicAccessStore } from '../server/publicAccessStore'
 import { captureSourceFingerprint, deserializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
 import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations'
+import { migrateCollaborationStore } from '../server/services/sessionCollaborationStore'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
@@ -2064,6 +2065,8 @@ async function assertWhatsAppSource(receipt: StorageApprovalReceipt, files: read
   }
 }
 
+const collaborationFile = path.join('session-collaboration', 'state.json')
+
 // The shared 0.7.7 store gains UI preferences on the first opened conversation.
 // Only an exact reference from a recognised record can claim an image.
 async function provePublishedDesktopFiles(
@@ -2120,6 +2123,12 @@ async function provePublishedDesktopFiles(
     const archive = await read(sessionArchiveStateName)
     if (archive.schemaVersion !== 1) throw invalid()
     migrateArchiveState(archive)
+  }
+  if (identities.has(collaborationFile)) {
+    const state = await read(collaborationFile, 1)
+    if ('schemaVersion' in state || !Number.isSafeInteger(state.revision) || Number(state.revision) < 0) throw invalid()
+    migrateCollaborationStore(state)
+    directories.add('session-collaboration')
   }
   // Only the old desktop's own namespace is in scope. Use the readers
   // solely for format checks, then preserve the original bytes and mode.
@@ -2214,28 +2223,40 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
     return { snapshot, files }
   }
   let published = false
+  let collaborationSibling = false
   let previousCustom = false
   if (source.layout === 'legacy-controls' || source.layout === 'desktop-state') {
     // These fixed files carry their own narrow proof; no shared-parent adoption.
     await assertUnlinkedDirectoryPath(source.directory)
   } else if (source.ownership === 'legacy-internal' && !await present(path.join(source.markerRoot, 'app.json'))) {
     if (!legacyInternalScope(source)) throw new Error('Invalid legacy product ownership scope')
+    await assertUnlinkedDirectoryPath(source.directory)
     if (await present(path.join(source.directory, 'providers.json'))) await assertLegacyProviders(source.directory)
     else {
-      const sibling = sources.find(candidate => candidate.directory !== source.directory && candidate.markerRoot === source.markerRoot && legacyInternalScope(candidate))
+      const namespaces = sources.filter(candidate => candidate.markerRoot === source.markerRoot && legacyInternalScope(candidate))
+      const sibling = namespaces.find(candidate => candidate.directory !== source.directory)
       if (sibling) {
         assertSourceScope(sibling, binding)
+        await assertUnlinkedDirectoryPath(sibling.directory)
+      }
+      if (sibling && await present(path.join(sibling.directory, 'providers.json'))) {
         await assertLegacyProviders(sibling.directory)
-        await assertUnlinkedDirectoryPath(source.directory)
         const nested = path.join(source.directory, 'db')
         if (await present(nested)) await assertUnlinkedDirectoryPath(nested)
         const flat = await present(path.join(source.directory, 'index-v1.sqlite'))
         if (flat && await present(path.join(nested, 'index-v1.sqlite'))) throw new Error('Conflicting legacy product index layouts')
         await assertLegacyIndex(flat ? source.directory : nested, binding)
       } else {
-        if (source.directory !== path.join(homedir(), '.claude', LEGACY_INTERNAL_DIR) ||
-            await present(path.join(source.markerRoot, INTERNAL_DIR))) throw new Error('Unproven legacy product subtree: no provider-owned sibling')
-        published = true
+        // In 0.7.7 the first user turn can write collaboration state under
+        // the renamed namespace while the desktop indexes stay in the old one.
+        // Both must participate in the same validated snapshot.
+        published = path.basename(source.directory) === LEGACY_INTERNAL_DIR
+        if (source.markerRoot !== path.join(homedir(), '.claude') ||
+            (sibling && (namespaces.length !== 2 || namespaces.some(item => item.archive || item.controls || item.layout))) ||
+            (!sibling && (!published || await present(path.join(source.markerRoot, INTERNAL_DIR))))) {
+          throw new Error('Unproven legacy product subtree: no provider-owned sibling')
+        }
+        collaborationSibling = !published
       }
     }
   } else if (isCompleteSource(source)) await verifyImportOwner(source.directory, binding)
@@ -2289,14 +2310,18 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
       await assertLegacyIndex(db, binding, publishedIndex(files, name))
     }
   }
-  if (published || publishedSnapshot) {
-    const databases = [publishedIndex(files, 'index-v1.sqlite'), publishedIndex(files, 'search-index-v1.sqlite')]
+  if (published || publishedSnapshot || collaborationSibling) {
+    if (collaborationSibling && (!files.length || files.some(({ relative }) =>
+      relative !== collaborationFile && path.dirname(relative) !== 'agent-teams'))) {
+      throw new Error('Unproven legacy product subtree: unexpected collaboration files')
+    }
+    const databases = collaborationSibling ? [] : [publishedIndex(files, 'index-v1.sqlite'), publishedIndex(files, 'search-index-v1.sqlite')]
     for (const name of ['scheduled-runs-v1.sqlite', 'trace-index-v1.sqlite'] as const) {
       if (files.some(file => file.relative === path.join('db', name))) databases.push(publishedIndex(files, name))
     }
     const devices = files.find(file => file.relative === 'public-access-devices.json')
     const hostLog = path.join('diagnostics', 'electron-host.log')
-    const directories = new Set(['db', 'diagnostics', path.join('diagnostics', 'exports'), 'pets', 'traces'])
+    const directories = new Set<string>(collaborationSibling ? [] : ['db', 'diagnostics', path.join('diagnostics', 'exports'), 'pets', 'traces'])
     const allowed = new Set([hostLog, path.join('diagnostics', 'diagnostics.jsonl'), path.join('diagnostics', 'cli-diagnostics.jsonl'),
       path.join('diagnostics', 'runtime-errors.log'), 'public-access-devices.json'])
     for (const database of databases) {
@@ -2309,7 +2334,7 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
     }
     await provePublishedDesktopFiles(source.directory, files, allowed, directories)
     if (snapshot.directories.some(item => !directories.has(item.relative)) ||
-        files.some(file => !allowed.has(file.relative)) || !files.some(file => file.relative === hostLog)) {
+        files.some(file => !allowed.has(file.relative)) || (!collaborationSibling && !files.some(file => file.relative === hostLog))) {
       throw new Error('Unproven legacy product subtree: unexpected 0.7.7 layout')
     }
     if (devices) {
@@ -2635,42 +2660,46 @@ async function windowsSplitSources(input: StorageMigrationInput): Promise<boolea
   }
   if (names.size || await present(path.join(shared, 'app.json'))) return false
   for (const source of sources) assertSourceScope(source, binding)
-  await ownership(binding.root)
-  await assertUnlinkedDirectoryPath(binding.internalDir)
   for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
     const directory = path.join(shared, name)
     await assertUnlinkedDirectoryPath(directory)
     if (!await present(path.join(directory, 'db')) || await present(path.join(directory, 'index-v1.sqlite'))) return false
     await assertUnlinkedDirectoryPath(path.join(directory, 'db'))
   }
-  return !await present(path.join(shared, INTERNAL_DIR, 'providers.json')) &&
-    await present(path.join(shared, LEGACY_INTERNAL_DIR, 'providers.json'))
+  if (await present(path.join(shared, INTERNAL_DIR, 'providers.json')) ||
+    !await present(path.join(shared, LEGACY_INTERNAL_DIR, 'providers.json'))) return false
+  await ownership(binding.root)
+  await assertUnlinkedDirectoryPath(binding.internalDir)
+  return true
 }
 
 type WindowsSnapshotKind = 'split' | 'shared' | 'custom'
 
-// A normal 0.7.7 installation has a single historical namespace. It needs
-// the same read locks as the two-index importer, without any provider merge.
+// The 0.7.7 desktop indexes and optional collaboration records need the same
+// read locks as the two-index importer, without any provider merge.
 async function windowsSnapshotKind(input: StorageMigrationInput): Promise<WindowsSnapshotKind | undefined> {
   const { binding, hooks, sources } = input
   if ((hooks.platform ?? process.platform) !== 'win32' || input.legacySelection) return
   if (await windowsSplitSources(input)) return 'split'
-  const legacy = sources.find(legacyInternalScope)
-  if (!legacy || path.basename(legacy.directory) !== LEGACY_INTERNAL_DIR) return
+  const legacy = sources.find(source => legacyInternalScope(source) && path.basename(source.directory) === LEGACY_INTERNAL_DIR)
+  if (!legacy) return
   const parent = legacy.markerRoot
   const custom = parent === binding.root
+  const sibling = sources.find(source => legacyInternalScope(source) && source.directory === path.join(parent, INTERNAL_DIR))
   if (custom) {
     if (binding.selection !== 'explicit' || sources.length !== 1) return
   } else {
     if (!process.env.LOCALAPPDATA || binding.root !== path.join(process.env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName) ||
       parent !== path.join(homedir(), '.claude') || await present(path.join(parent, 'app.json')) ||
-      await present(path.join(parent, INTERNAL_DIR))) return
+      await present(path.join(parent, INTERNAL_DIR)) !== !!sibling) return
   }
   for (const source of sources) {
     if (source.markerRoot !== parent || source.controls || source.archive || source.approval ||
-      (source !== legacy && source.layout !== 'desktop-state')) return
+      (source !== legacy && source !== sibling && source.layout !== 'desktop-state')) return
     assertSourceScope(source, binding)
+    await assertUnlinkedDirectoryPath(source.directory)
   }
+  if (sibling && await present(path.join(sibling.directory, 'providers.json'))) return
   if (!await present(path.join(legacy.directory, 'db', 'index-v1.sqlite')) ||
     !await present(path.join(legacy.directory, 'db', 'search-index-v1.sqlite')) ||
     await present(path.join(legacy.directory, 'providers.json'))) return
@@ -2947,9 +2976,15 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
     if (kind === 'split') {
       indexed = await indexedSessionPaths(binding, shared)
     } else {
-      const legacy = input.sources.find(legacyInternalScope)!
-      const evidence = await collectSource(legacy, binding, input.sources, true)
-      const verified = new Map(evidence.files.map(file => [path.join(LEGACY_INTERNAL_DIR, file.relative), file.identity]))
+      const verified = new Map<string, FileIdentity>()
+      indexed = new Map()
+      for (const source of input.sources.filter(legacyInternalScope)) {
+        const evidence = await collectSource(source, binding, input.sources, true)
+        if (evidence.indexed) indexed = evidence.indexed
+        for (const file of evidence.files) {
+          verified.set(path.join(path.basename(source.directory), file.relative), file.identity)
+        }
+      }
       for (const file of files) {
         if (!file.relative.includes(path.sep)) continue
         const identity = verified.get(file.relative)
@@ -2957,7 +2992,6 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
         verified.delete(file.relative)
       }
       if (verified.size) throw new Error('Incomplete Windows legacy snapshot')
-      indexed = evidence.indexed ?? new Map()
     }
     const transcripts = [...indexed.keys()].sort()
     assertSplitTranscripts(transcripts)
@@ -3105,7 +3139,8 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
       let destination: string
       if (parts[0] === 'projects' || parts.length === 1) destination = file.relative
       else if (scheduledOwners.length && sqliteSidecarBase(file.relative) === scheduledOwners[0]!.relative) destination = path.join(INTERNAL_DIR, ...parts.slice(1))
-      else if (kind !== 'split' && parts[0] === LEGACY_INTERNAL_DIR && parts[1] !== 'db' && parts[1] !== 'diagnostics') {
+      else if (kind !== 'split' && (parts[0] === LEGACY_INTERNAL_DIR || parts[0] === INTERNAL_DIR) &&
+        parts[1] !== 'db' && parts[1] !== 'diagnostics') {
         destination = path.join(INTERNAL_DIR, ...parts.slice(1))
       }
       else continue
