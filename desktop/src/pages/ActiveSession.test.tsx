@@ -899,7 +899,7 @@ describe('ActiveSession trajectory view', () => {
       olderCursor: 'older+page', tailToken: 'tail/2', historyComplete: false, turnBase: 1, omittedOversizedEntries: 0,
     }
 
-    function prepare(device: 'local' | 'lan' | 'remote' = 'local') {
+    function prepare(device: 'local' | 'lan' | 'remote' = 'local', pages?: { tail: object; older?: object }) {
       vi.stubEnv('MODE', 'phone-workspace')
       vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected browser fetch')))
       viewportMocks.isMobile = true
@@ -912,8 +912,8 @@ describe('ActiveSession trajectory view', () => {
       vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
       vi.spyOn(useWorkspaceContentStore.getState(), 'loadStatus').mockResolvedValue(undefined)
       const request = vi.spyOn(host, 'request').mockImplementation(async (_method, url) => {
-        if (url === path) return Response.json(page)
-        if (url === path + '?cursor=older%2Bpage') return Response.json({
+        if (url === path) return Response.json(pages?.tail ?? page)
+        if (url === path + '?cursor=older%2Bpage') return Response.json(pages?.older ?? {
           ...page, rows: [{ ...page.rows[0], id: 'u:old', turn: 1, loc: [[0, 1]] }], olderCursor: null,
         })
         if (url === path + '?after=tail%2F2') return Response.json({ ...page, rows: [] })
@@ -992,6 +992,82 @@ describe('ActiveSession trajectory view', () => {
       expect(screen.queryByRole('dialog')).toBeNull()
       expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true')
       expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('preserves measured request time and counts a split response once when paging backwards', async () => {
+      const reply = {
+        id: 'a:shared', messageId: 'shared', requestId: 'round', kind: 'assistant', turn: 2,
+        preview: 'private reply', model: 'private model', ts: '2026-12-29T00:00:04Z', loc: [[80, 110]],
+        usage: { input: 12, output: 3, cacheRead: 5, cacheWrite: 3 },
+      }
+      const { reads } = prepare('remote', {
+        tail: {
+          ...page, rows: [{ ...reply, durationMs: 640, ttftMs: 123, tokensPerSecond: 23 }],
+          requestMetrics: [{ requestId: 'earlier', durationMs: 0, extra: 'private metric' }],
+        },
+        older: {
+          ...page, olderCursor: null, historyComplete: true, tailToken: '', rows: [
+            { ...reply, turn: 1, requestId: 'earlier', ts: '2026-12-29T00:00:00Z', loc: [[0, 20]] },
+            { ...reply, id: 'r:["shared","round"]', ts: '2026-12-29T00:00:01Z', loc: [[30, 60]],
+              usage: { input: 12, output: 0, cacheRead: 0, cacheWrite: 0 } },
+          ],
+        },
+      })
+      render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      const sheet = await screen.findByRole('dialog', { name: 'Trajectory' })
+      const list = await within(sheet).findByRole('list')
+      expect(within(list).getByText('640ms')).toBeVisible()
+      expect(within(sheet).getByTestId('trajectory-totals')).toHaveTextContent('From turn 2 (loaded)')
+      fireEvent.click(within(list).getByRole('button', { name: 'Load earlier records' }))
+      expect(await within(list).findByText('0ms')).toBeVisible()
+      expect(within(list).getByText('640ms')).toBeVisible()
+      expect(within(list).getAllByText('20↑ 3↓')).toHaveLength(2)
+      expect(within(sheet).getByTestId('trajectory-totals')).toHaveTextContent('2 turns · 2 steps · 0 tool calls · 46 tok')
+      expect(within(sheet).queryByRole('button', { name: 'Load earlier records' })).toBeNull()
+      expect(sheet.innerHTML).not.toMatch(/private|123ms|tokensPerSecond/)
+      expect(reads()).toEqual([['GET', path], ['GET', path + '?cursor=older%2Bpage']])
+    })
+
+    it('counts the input and output reported by an older host without cache fields', async () => {
+      const { reads } = prepare('lan', {
+        tail: {
+          ...page, olderCursor: null, historyComplete: true,
+          rows: [{ ...page.rows[1], usage: { input: 5, output: 2, extra: 'private stats' } }],
+        },
+      })
+      render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      const list = await screen.findByRole('list', { name: 'Trajectory' })
+      expect(list).toHaveTextContent('5↑ 2↓')
+      expect(screen.getByTestId('trajectory-totals')).toHaveTextContent('1 turns · 1 steps · 0 tool calls · 7 tok')
+      expect(screen.getByRole('dialog').innerHTML).not.toContain('private')
+      expect(reads()).toEqual([['GET', path]])
+    })
+
+    it('waits for the earlier tool call before displaying a duration for a result-only row', async () => {
+      const resultTs = '2026-12-29T00:00:04Z'
+      const { reads } = prepare('local', {
+        tail: {
+          ...page, rows: [{ id: 't:tool', kind: 'tool', turn: 2, ts: resultTs, resultTs,
+            resultPreview: 'private result', loc: [[82, 120]] }],
+        },
+        older: {
+          ...page, olderCursor: null, historyComplete: true, tailToken: '',
+          rows: [{ ...page.rows[2], resultTs: undefined, resultPreview: undefined }],
+        },
+      })
+      render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      const list = await screen.findByRole('list', { name: 'Trajectory' })
+      expect(list).toHaveTextContent('(call is in earlier history)')
+      expect(list).not.toHaveTextContent('0ms')
+      fireEvent.click(within(list).getByRole('button', { name: 'Load earlier records' }))
+      expect(await within(list).findByText('Bash')).toBeVisible()
+      expect(within(list).getByText('2.00s')).toBeVisible()
+      expect(within(list).getAllByRole('listitem')).toHaveLength(1)
+      expect(screen.getByRole('dialog').innerHTML).not.toContain('private')
+      expect(reads()).toEqual([['GET', path], ['GET', path + '?cursor=older%2Bpage']])
     })
 
     it('can reach earlier history past a snapshot-only page and dismisses the sheet with Android back', async () => {

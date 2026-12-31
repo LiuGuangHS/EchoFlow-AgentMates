@@ -180,12 +180,25 @@ export function useTrajectoryData(options: {
     const page = await pages.read(JSON.stringify([key, activeViews.get(key)?.generation, params]), signal, sharedSignal =>
       trajectoryApi.getPage(sessionId, { ...params, agentId }, { signal: sharedSignal }))
     checkHost()
-    return phone ? projectPhoneTrajectory(page) : page
+    if (!phone) return page
+    // A rejected cursor must not contribute rows or consume pending metrics.
+    if (params.cursor && page.olderCursor === params.cursor) throw new Error('Phone trajectory cursor did not advance')
+    const summary = projectPhoneTrajectory(page)
+    // Older hosts may report only input and output. Normalize the projected
+    // copy before per-response maxima and totals are computed across pages.
+    for (const { usage } of summary.rows) {
+      if (!usage) continue
+      for (const field of ['input', 'output', 'cacheRead', 'cacheWrite'] as const) {
+        if (!Number.isSafeInteger(usage[field]) || usage[field] < 0) usage[field] = 0
+      }
+    }
+    return summary
   }, [agentId, key, phone, sessionId])
 
   const discardRead = useCallback((error: unknown, signal: AbortSignal) => {
-    if (signal.aborted || isAbort(error) || keyRef.current !== key) return true
-    if (!phone) return false
+    if (signal.aborted || keyRef.current !== key) return true
+    // A native port can abort a read before React retires its view.
+    if (!phone) return isAbort(error)
     const denied = error instanceof ApiError && (error.status === 401 || error.status === 403)
     if (!denied && phone.connected && phone === getPhoneWorkspace()) return false
 

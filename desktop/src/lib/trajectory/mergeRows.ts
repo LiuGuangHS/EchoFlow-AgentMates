@@ -86,6 +86,7 @@ export function mergeRowPieces(a: TrajectoryRow, b: TrajectoryRow): TrajectoryRo
     agentIdFromMetadata: agent.agentIdFromMetadata,
     model: a.model ?? b.model,
     requestId: a.requestId ?? b.requestId,
+    durationMs: first.durationMs ?? second.durationMs,
     usage: maxUsage(a.usage, b.usage),
     startTs: earlier(a.startTs, b.startTs),
     toolOnly: a.toolOnly === undefined ? b.toolOnly : b.toolOnly === undefined ? a.toolOnly : a.toolOnly && b.toolOnly,

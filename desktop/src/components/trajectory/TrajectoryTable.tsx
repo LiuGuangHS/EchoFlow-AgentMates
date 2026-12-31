@@ -192,7 +192,8 @@ type RowProps = {
 const TrajectoryRowView = memo(function TrajectoryRowView({ item, summaryOnly, selected, collapsed, terms, running, onSelect, onToggleTurn }: RowProps) {
   const t = useTranslation()
   const { row, turnStart, hiddenTools } = item
-  const duration = rowDurationMs(row)
+  // A receipt alone uses its completion time as the row timestamp.
+  const duration = summaryOnly && isOrphanTool(row) ? null : rowDurationMs(row)
   return (
     <div
       role={summaryOnly ? 'listitem' : undefined}
@@ -237,7 +238,7 @@ const TrajectoryRowView = memo(function TrajectoryRowView({ item, summaryOnly, s
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap">
           {summaryOnly ? (
             <span className="truncate text-xs tabular-nums text-[var(--color-text-secondary)]">
-              {row.kind === 'tool' ? row.toolName : hiddenTools
+              {row.kind === 'tool' ? row.toolName || t('trajectory.tool.callEarlier') : hiddenTools
                 ? t('trajectory.table.toolCount', { count: hiddenTools.count })
                 : Number.isFinite(Date.parse(row.ts)) && formatClockTime(row.ts)}
             </span>

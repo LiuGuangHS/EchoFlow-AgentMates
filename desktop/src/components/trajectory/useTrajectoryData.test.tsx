@@ -222,6 +222,80 @@ describe('trajectory history readers', () => {
     }
   })
 
+  it('keeps phone counters and pending durations intact when a page repeats its cursor', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const older = { ...row, id: 'a:older', requestId: 'older' }
+    getPage.mockResolvedValueOnce(page({
+      olderCursor: 'before', historyComplete: false, requestMetrics: [{ requestId: 'older', durationMs: 170 }],
+    })).mockResolvedValueOnce(page({
+      olderCursor: 'before', historyComplete: false,
+      rows: [{ ...row, id: 'a:wrong' }], requestMetrics: [{ requestId: 'older', durationMs: 470 }],
+    })).mockResolvedValueOnce(page({ rows: [older], tailToken: '' }))
+    const view = renderHook(() => useTrajectoryData({ ...options, phone: host }))
+    try {
+      await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+      await act(async () => { expect(await view.result.current.loadOlder()).toBe(false) })
+      expect(view.result.current.state.olderError).not.toBeNull()
+      expect([...view.result.current.state.rows.keys()]).toEqual([row.id])
+      await act(async () => { expect(await view.result.current.loadOlder()).toBe(true) })
+      expect(view.result.current.state.rows.get(older.id)?.durationMs).toBe(170)
+      expect(view.result.current.state).toMatchObject({ olderCursor: null, olderError: null, tailToken: 'tail' })
+      expect(getPage.mock.calls.map(([, request]) => request?.cursor)).toEqual([undefined, 'before', 'before'])
+    } finally {
+      view.unmount()
+      current.mockRestore()
+    }
+  })
+
+  it('retires the phone summary when a host switch aborts history before the next render', async () => {
+    const first = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    first.connected = true
+    next.connected = true
+    next.remote = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(first)
+    const history = deferred<void>()
+    const live = deferred<TrajectoryPage>()
+    getPage.mockResolvedValueOnce(page({ olderCursor: 'first-older', tailToken: 'first-tail' }))
+      .mockImplementationOnce(async () => {
+        await history.promise
+        throw new DOMException('private host', 'AbortError')
+      })
+      .mockReturnValueOnce(live.promise)
+      .mockResolvedValueOnce(page({ rows: [], tailToken: 'next-tail' }))
+    const sessionId = '7bb3e036-fbf7-41b3-88c7-d2c3e7dd4572'
+    const view = renderHook(({ host, running }) => useTrajectoryData({ ...options, sessionId, phone: host, running }), {
+      initialProps: { host: first, running: true },
+    })
+    try {
+      await waitFor(() => expect(view.result.current.state.olderCursor).toBe('first-older'))
+      act(() => { void view.result.current.loadOlder() })
+      view.rerender({ host: first, running: false })
+      expect(getPage.mock.calls[1]?.[1]).toMatchObject({ cursor: 'first-older' })
+      expect(getPage.mock.calls[2]?.[1]).toMatchObject({ after: 'first-tail' })
+      current.mockReturnValue(next)
+      await act(async () => history.resolve())
+      expect(view.result.current.state.rows.size).toBe(0)
+      expect(view.result.current.state).toMatchObject({
+        status: 'error', error: 'trajectory.loadFailed', olderCursor: null, tailToken: null, loadingOlder: false,
+      })
+      expect(getPage.mock.calls[2]?.[2]?.signal?.aborted).toBe(true)
+      view.rerender({ host: next, running: false })
+      await waitFor(() => expect(view.result.current.state.tailToken).toBe('next-tail'))
+      await act(async () => live.resolve(page({ tailToken: 'too-late', olderCursor: 'stale' })))
+      expect(getPage).toHaveBeenCalledTimes(4)
+      expect(getPage.mock.calls[3]?.[1]?.cursor).toBeUndefined()
+      expect(getPage.mock.calls[3]?.[1]?.after).toBeUndefined()
+      expect(view.result.current.state.rows.size).toBe(0)
+      expect(view.result.current.state).toMatchObject({ status: 'ready', olderCursor: null, tailToken: 'next-tail' })
+    } finally {
+      view.unmount()
+      current.mockRestore()
+    }
+  })
+
   it('discards concurrent history on revoked access and refreshes a rewritten paired transcript from the tail', async () => {
     const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     host.connected = true
