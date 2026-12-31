@@ -19,11 +19,16 @@
         "ws": "^8.18.0",
       },
       "devDependencies": {
+        "@types/better-sqlite3": "7.6.13",
         "@types/ws": "^8.5.0",
         "axios": "^1.13.6",
         "bun-types": "1.4.3",
       },
     },
+  },
+  "patchedDependencies": {
+    "baileys-core@0.6.1": "patches/baileys-core-types-0.6.1.patch",
+    "@whiskeysockets/baileys@7.3.1": "patches/baileys-types-7.3.1.patch",
   },
   "overrides": {
     "follow-redirects": "^1.16.0",
@@ -129,6 +134,8 @@
     "@tencent-connect/qqbot-nodejs": ["@tencent-connect/qqbot-nodejs@1.0.4", "https://registry.npmmirror.com/@tencent-connect/qqbot-nodejs/-/qqbot-nodejs-1.0.4.tgz", { "dependencies": { "ws": "^8.21.0" }, "peerDependencies": { "mpg123-decoder": "^1.0.3", "silk-wasm": "^3.7.1" }, "optionalPeers": ["mpg123-decoder", "silk-wasm"] }, "sha512-gU5HySLplczZXMUjM7NtiUACY7YfX9YlI/R9PKzCLMgLmHvwsX9L2sitsrYPMentGUr9b8NLfSaSTsndF77NBA=="],
 
     "@tootallnate/quickjs-emscripten": ["@tootallnate/quickjs-emscripten@0.23.0", "https://registry.npmmirror.com/@tootallnate/quickjs-emscripten/-/quickjs-emscripten-0.23.0.tgz", {}, "sha512-C5Mc6rdnsaJDjO3UpGW/CQTHtCKaYlScZTly4JIu97Jxo/odCiH0ITnDXSJPTOrEKk/ycSZ0AOgTmkDtkOsvIA=="],
+
+    "@types/better-sqlite3": ["@types/better-sqlite3@7.6.13", "", {"dependencies": {"@types/node": "*"}}, "sha512-NMv9ASNARoKksWtsq/SHakpYAYnhBrQgGD8zkLYk/jaK8jUGn08CfEdTRgYhMypUQAfzSP8W6gNLe0q19/t4VA=="],
 
     "@types/node": ["@types/node@25.5.2", "https://registry.npmmirror.com/@types/node/-/node-25.5.2.tgz", { "dependencies": { "undici-types": "~7.18.0" } }, "sha512-tO4ZIRKNC+MDWV4qKVZe3Ql/woTnmHDr5JD8UI5hn2pwBrHEwOEMZK7WlNb5RKB6EoJ02gwmQS9OrjuFnZYdpg=="],
 

@@ -1,0 +1,8 @@
+diff --git a/lib/Utils/link-preview.d.ts b/lib/Utils/link-preview.d.ts
+--- a/lib/Utils/link-preview.d.ts
++++ b/lib/Utils/link-preview.d.ts
+@@ -17,3 +17,3 @@
+         /** undici dispatcher (for example a ProxyAgent). The address is checked before each request, not when the dispatcher connects. */
+-        dispatcher?: RequestInit['dispatcher'];
++        dispatcher?: import('undici').RequestInit['dispatcher'];
+         /** Node http(s) Agent (for example an HttpsProxyAgent), checked the same way as `dispatcher` */

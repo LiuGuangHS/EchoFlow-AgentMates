@@ -1,0 +1,11 @@
+diff --git a/pkg/baileys_core.d.ts b/pkg/baileys_core.d.ts
+--- a/pkg/baileys_core.d.ts
++++ b/pkg/baileys_core.d.ts
+@@ -347,3 +347,3 @@
+     decrypt(ciphertext: Uint8Array): Uint8Array;
+-    encodeFrame(node: EncodingNode): Uint8Array;
++    encodeFrame(node: BinaryNode): Uint8Array;
+     encodeFrameRaw(data: Uint8Array): Uint8Array;
+@@ -452 +452 @@
+-export function encodeNode(node_val: EncodingNode): Uint8Array;
++export function encodeNode(node_val: BinaryNode): Uint8Array;

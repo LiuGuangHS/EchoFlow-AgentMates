@@ -2,6 +2,7 @@
 !package.json
 !bun.lock
 !patches/react-reconciler-types-0.33.1.patch
+!patches/gaxios-types-7.1.4.patch
 !bunfig.toml
 !preload.ts
 !tsconfig.json

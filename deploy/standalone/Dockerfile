@@ -1,7 +1,7 @@
 FROM oven/bun:1.4.3 AS base
 WORKDIR /opt/echoflow
 COPY package.json bun.lock ./
-COPY patches/react-reconciler-types-0.33.1.patch patches/
+COPY patches/react-reconciler-types-0.33.1.patch patches/gaxios-types-7.1.4.patch patches/
 RUN bun install --frozen-lockfile --production && mkdir -p /state && chown bun:bun /state
 
 FROM base AS web-dependencies

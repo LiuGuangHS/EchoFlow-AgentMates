@@ -94,6 +94,18 @@ of the derived portions. This file records provenance; it is not that review.
 - License: Apache-2.0
 - Scope of use: unmodified npm dependency; no SDK source is vendored or modified.
 
+## Gaxios fetch declarations
+
+Copyright 2018 Google LLC. Gaxios is distributed under Apache-2.0 and
+includes the license in `gaxios/LICENSE`. The root Bun installation applies
+`patches/gaxios-types-7.1.4.patch` to the ESM and CommonJS declarations in
+7.1.4. It backports the private `FetchCompliance` call signature from 8.4.0
+so the transport checks Fetch parameters and return values independently of
+Bun's static `fetch.preconnect` extension. The public method retains its
+generic request overload. Remove the patch when the Google authentication
+dependencies accept the upstream fix.
+[Installed release](https://www.npmjs.com/package/gaxios/v/7.1.4) · [Upstream fix](https://www.npmjs.com/package/gaxios/v/8.4.0) · [License](https://www.apache.org/licenses/LICENSE-2.0)
+
 ## React reconciler type declarations
 
 EchoFlow AgentMates patches the `HostTransitionContext` property in
@@ -123,6 +135,39 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
+
+## Baileys declaration patches
+
+EchoFlow AgentMates applies two declaration-only patches in `adapters/patches/`.
+The WhatsApp adapter uses `@whiskeysockets/baileys` 7.3.1 by Rajeh Taher.
+Its link preview options reference the dispatcher from undici's request type.
+The generated declarations for `baileys-core` 0.6.1 by João Lucas use the
+package's `BinaryNode` for both inputs read by `js_to_node_ref`.
+Both packages declare the MIT license.
+[Baileys](https://github.com/WhiskeySockets/Baileys/tree/0a8550e56691ac99b1ca35d4f06cf5bd87c38132/packages/baileys)
+[Core](https://github.com/WhiskeySockets/Baileys/tree/7488b13da32ae363dcb39d90e3354d720d2a7e0f/packages/core)
+
+MIT License
+
+Copyright (c) 2026 Rajeh Taher/WhiskeySockets
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## MCP Bundles
 

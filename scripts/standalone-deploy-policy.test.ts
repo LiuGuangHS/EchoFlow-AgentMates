@@ -40,6 +40,20 @@ test('the production install can read all patches pinned in the root manifest', 
   }
 })
 
+test('the adapter production install receives its locked dependency patches', () => {
+  const manifest: { patchedDependencies?: Record<string, string> } =
+    JSON.parse(readFileSync(join(root, 'adapters/package.json'), 'utf8'))
+  const [setup, runtime] = read('Dockerfile').split('RUN cd adapters && bun install --frozen-lockfile --production')
+  expect(runtime).toBeDefined()
+  expect(setup).toMatch(/^COPY adapters\/ adapters\/$/m)
+  const filter = dockerContextFilter()
+  for (const file of ['package.json', 'bun.lock', ...Object.values(manifest.patchedDependencies ?? {})]) {
+    const input = join(root, 'adapters', file)
+    expect(statSync(input).isFile(), file).toBe(true)
+    expect(filter(input), file).toBe(true)
+  }
+})
+
 test('the runtime image ships standalone imports without the optional native worker', () => {
   const filter = dockerContextFilter()
   for (const excluded of [
