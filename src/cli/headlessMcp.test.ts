@@ -13,7 +13,7 @@ import { bindHeadlessMcp, bindSdkMcp } from './headlessMcp.js'
 const name = 'board'
 const sdkConfig = { type: 'sdk', name } as const
 
-function fixture() {
+function fixture(beforeRefresh?: () => Promise<void>) {
   const store = createStore(getDefaultAppState())
   const pool = bindHeadlessMcp(store)
   const started = Promise.withResolvers<void>()
@@ -39,6 +39,7 @@ function fixture() {
       }
       if (message.method === 'tools/list') {
         const tool = { name: 'version' + (++reads), inputSchema: { type: 'object' } }
+        if (reads > 1 && beforeRefresh) await beforeRefresh()
         return { jsonrpc: '2.0', id: message.id, result: { tools: [tool] } }
       }
       if (message.method === 'resources/list') {
@@ -50,6 +51,47 @@ function fixture() {
   const sdk = bindSdkMcp(pool, { [name]: sdkConfig }, io)
   return { store, pool, sdk, started, release, handshakes: () => handshakes }
 }
+
+test.each([
+  ['updated', ['mcp__board__version2']],
+  ['coalesced', ['mcp__board__version3']],
+  ['failed', ['mcp__board__version1']],
+  ['disabled', []],
+] as const)('the next SDK turn uses the accepted list after an acknowledged change: %s', async (outcome, expected) => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const f = fixture(async () => {
+    started.resolve()
+    await release.promise
+    if (outcome === 'failed') throw new Error('tools unavailable')
+  })
+  const notify = () => f.sdk.receive(name, { jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+  let disabled = false
+  using policy = spyOn(config, 'isMcpServerDisabledForExecution').mockImplementation(() => disabled)
+  try {
+    f.release.resolve()
+    await f.sdk.update()
+    const versions = () => f.store.getState().mcp.tools.map(tool => tool.name).filter(tool => tool.startsWith('mcp__'))
+    expect(versions()).toEqual(['mcp__board__version1'])
+    notify()
+    await started.promise
+    if (outcome === 'coalesced') notify()
+    const nextTurn = f.sdk.update().then(versions)
+    await Bun.sleep(0)
+    expect(versions()).toEqual(['mcp__board__version1'])
+    if (outcome === 'disabled') {
+      disabled = true
+      await f.sdk.update()
+    } else {
+      release.resolve()
+    }
+    expect(await nextTurn).toEqual(expected)
+    expect(policy).toHaveBeenCalled()
+  } finally {
+    release.resolve()
+    f.sdk.dispose()
+  }
+})
 
 test('headless SDK buffers early lists and retires tools, commands and resources on disable', async () => {
   const f = fixture()

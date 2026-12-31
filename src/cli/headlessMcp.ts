@@ -5,6 +5,7 @@ import {
   isMcpConnectionClosed,
   setMcpConnectionClosedHandler,
   setupSdkMcpClients,
+  waitForPendingToolList,
   watchMcpMetadata,
   watchToolList,
 } from '../services/mcp/client.js'
@@ -274,7 +275,13 @@ export function bindSdkMcp(
   async function update() {
     if (pool.closed) return
     await Promise.all(Object.keys(configs).map(name => {
-      if (!isMcpServerDisabledForExecution(name)) return ensure(name)
+      if (!isMcpServerDisabledForExecution(name)) {
+        // The control reader acknowledges notifications before receiving
+        // tools/list replies. Synchronize here so that reader stays available.
+        return ensure(name)?.then(client => {
+          if (client?.type === 'connected' && pool.getClient(name) === client) return waitForPendingToolList(client)
+        })
+      }
       const prior = pool.getClient(name)
       if (prior?.config.type !== 'sdk' || prior.type === 'disabled') return
       retire(name)

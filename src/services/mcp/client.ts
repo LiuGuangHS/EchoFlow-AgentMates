@@ -1911,6 +1911,7 @@ type ToolListener = {
   pending: boolean
   refresh?: () => Promise<void>
   request?: AbortController
+  settled?: Promise<void>
 }
 
 // The same cache key can span multiple handshakes. Order them at connect time,
@@ -2302,6 +2303,18 @@ export const fetchToolsForClient = Object.assign(
   },
 )
 
+/** Wait only for changes known when the turn started. A noisy peer can
+ * keep scheduling new reads, but cannot keep extending this turn's wait. */
+export async function waitForPendingToolList(client: ConnectedMCPServer): Promise<void> {
+  const listener = toolListeners.get(client.client)
+  if (!listener?.request) return
+  const queued = listener.pending
+  await listener.settled
+  // A change during the original read discards that reply and starts a
+  // coalesced read synchronously, before this continuation runs.
+  if (queued) await listener.settled
+}
+
 /** A batched publisher must recheck isCurrent against the state it updates. */
 export function watchToolList(
   client: ConnectedMCPServer,
@@ -2324,6 +2337,8 @@ export function watchToolList(
       const inventory = currentInventory(client)
       if (!inventory) return
       const request = createAbortController()
+      const settled = Promise.withResolvers<void>()
+      listener.settled = settled.promise
       listener.request = request
       try {
         logMCPDebug(client.name, 'Received tools/list_changed notification, refreshing tools')
@@ -2352,6 +2367,8 @@ export function watchToolList(
         }
       } finally {
         listener.request = undefined
+        listener.settled = undefined
+        settled.resolve()
       }
     }
   }
