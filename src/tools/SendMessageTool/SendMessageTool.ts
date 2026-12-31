@@ -946,7 +946,7 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
           decisionReason: { type: 'safetyCheck', reason: route.error, classifierApprovable: false },
         }
       }
-      if (route?.scheme === 'bridge') {
+      if (route && 'scheme' in route && route.scheme === 'bridge') {
         return {
           behavior: 'ask' as const,
           message: `Send a message to Remote Control session ${input.to}? It arrives as a user prompt on the receiving Claude (possibly another machine) via Anthropic's servers.`,
