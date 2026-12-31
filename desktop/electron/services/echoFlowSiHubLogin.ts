@@ -13,6 +13,8 @@ type EchoFlowSiHubLoginOptions = {
 }
 
 let activeCallbackReceiver: ((callbackUrl: string) => void) | undefined
+// Only a known prior browser attempt can explain a mismatched state.
+const retiredStates: string[] = []
 
 export function deliverEchoFlowSiHubCallback(callbackUrl: string): void {
   activeCallbackReceiver?.(callbackUrl)
@@ -78,14 +80,7 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
     let closed = false
     let callbackUrl: string | undefined
     let syncFailed = false
-    const check = async (receivedCallback?: string) => {
-      if (receivedCallback && !callbackUrl) {
-        if (!isExpectedCallback(receivedCallback, start.state)) {
-          finish('failed')
-          return
-        }
-        callbackUrl = new URL('/oauth/callback', PRODUCT_IDENTITY.legacyDocsUrls[0] ?? PRODUCT_IDENTITY.docsUrl).href + new URL(receivedCallback).search
-      }
+    const check = async () => {
       if (closed || settled || !callbackUrl || checking || signal.aborted) return
       checking = true
       try {
@@ -113,16 +108,36 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
         checking = false
       }
     }
+    let ignorePairedCheck = false
+    const receiveCallback = (value: string) => {
+      if (callbackUrl) {
+        // DeepLinkHandler immediately calls onCheck too. A second link must not retry the first grant.
+        ignorePairedCheck = true
+        queueMicrotask(() => { ignorePairedCheck = false })
+        return
+      }
+      const callback = parseCallback(value)
+      if (!callback) return finish('failed')
+      if (callback.state !== start.state) {
+        if (!retiredStates.includes(callback.state)) finish('failed')
+        return
+      }
+      callbackUrl = redirect.href + callback.search
+      void check()
+    }
     let unsubscribe: (() => void) | undefined
-    let receiveCallback: ((value: string) => void) | undefined
     try {
-      receiveCallback = value => { void check(value) }
       activeCallbackReceiver = receiveCallback
-      unsubscribe = onCheck(() => { if (syncFailed) void check() })
+      unsubscribe = onCheck(() => {
+        if (ignorePairedCheck) ignorePairedCheck = false
+        else if (syncFailed) void check()
+      })
       void openExternal(authorize.href).catch(() => finish('failed'))
       return await outcome
     } finally {
       closed = true
+      retiredStates.push(start.state)
+      if (retiredStates.length > 32) retiredStates.shift()
       unsubscribe?.()
       if (activeCallbackReceiver === receiveCallback) activeCallbackReceiver = undefined
       clearTimeout(timer)
@@ -135,8 +150,8 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
   }
 }
 
-function isExpectedCallback(value: string, state: string): boolean {
-  if (value.length > 8192) return false
+function parseCallback(value: string): { state: string; search: string } | undefined {
+  if (value.length > 8192) return
   try {
     const callback = new URL(value)
     const params = callback.searchParams
@@ -146,11 +161,12 @@ function isExpectedCallback(value: string, state: string): boolean {
     const validResult = code.length === 1 && Boolean(code[0]) && error.length === 0 &&
       !/[\u0000-\u0020\u007f]/.test(code[0]!) ||
       code.length === 0 && error.length === 1 && error[0] === 'access_denied'
-    return callback.protocol === 'echoflowcode:' && callback.hostname === 'oauth' && !callback.port &&
+    const valid = callback.protocol === 'echoflowcode:' && callback.hostname === 'oauth' && !callback.port &&
       !callback.username && !callback.password && callback.pathname === '/callback' && !callback.href.includes('#') &&
-      callbackState.length === 1 && callbackState[0] === state && /^[A-Za-z0-9_-]{43}$/.test(callbackState[0]!) &&
+      callbackState.length === 1 && /^[A-Za-z0-9_-]{43}$/.test(callbackState[0]!) &&
       params.size === 2 && validResult
+    if (valid) return { state: callbackState[0]!, search: callback.search }
   } catch {
-    return false
+    return
   }
 }

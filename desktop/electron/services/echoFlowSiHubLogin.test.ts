@@ -4,7 +4,7 @@ import type { BrowserWindow } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DeepLinkHandler } from './deepLinkHandler'
 import { EchoFlowLoginViewHost } from './echoFlowLoginView'
-import { openEchoFlowSiHubLogin } from './echoFlowSiHubLogin'
+import { deliverEchoFlowSiHubCallback, openEchoFlowSiHubLogin } from './echoFlowSiHubLogin'
 
 const state = 's'.repeat(43)
 const redirectUri = 'https://code.echoflow.cn/oauth/callback'
@@ -23,7 +23,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function open(authorizeUrl = authorize.href, startError?: string, redirect = redirectUri) {
+function open(authorizeUrl = authorize.href, startError?: string, redirect = redirectUri, attemptState = state) {
   const owner = Object.assign(new EventEmitter(), {
     webContents: new EventEmitter(), isDestroyed: () => false,
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
@@ -40,7 +40,7 @@ function open(authorizeUrl = authorize.href, startError?: string, redirect = red
   const host = new EchoFlowLoginViewHost(makeView)
   const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
     if (url === route + 'browser-start' && startError) return Response.json({ error: startError }, { status: 503 })
-    if (url === route + 'browser-start') return Response.json({ authorizeUrl, state, redirectUri: redirect })
+    if (url === route + 'browser-start') return Response.json({ authorizeUrl, state: attemptState, redirectUri: redirect })
     return Response.json({ ok: true })
   })
   const result = host.open(owner as unknown as BrowserWindow, 'attempt', null, signal => openEchoFlowSiHubLogin({
@@ -58,9 +58,10 @@ describe('echoflowsihub external browser', () => {
     expect(await login.loading).toBe(authorize.href)
     expect(login.makeView).not.toHaveBeenCalled()
     expect(login.request).toHaveBeenCalledTimes(1)
-    const handler = new DeepLinkHandler(vi.fn())
+    const handler = new DeepLinkHandler(vi.fn(), login.check)
     handler.handle('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
     handler.handle('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    handler.handle('echoflowcode://oauth/callback?error=access_denied&state=' + state)
     await expect(login.result).resolves.toBe('authenticated')
     expect(login.unsubscribe).toHaveBeenCalledOnce()
     expect(login.request).toHaveBeenCalledTimes(2)
@@ -75,11 +76,15 @@ describe('echoflowsihub external browser', () => {
     const login = open()
     await login.loading
     login.request.mockResolvedValueOnce(Response.json({ pending: true, syncFailed: true }))
-    new DeepLinkHandler(vi.fn()).handle('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    const handler = new DeepLinkHandler(vi.fn(), login.check)
+    handler.handle('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
     await login.syncFailed
     expect(login.onSyncFailed).toHaveBeenCalledOnce()
     expect(login.unsubscribe).not.toHaveBeenCalled()
+    handler.handle('echoflowcode://oauth/callback?error=access_denied&state=' + state)
+    expect(login.request).toHaveBeenCalledTimes(2)
     login.check()
+    expect(login.request).toHaveBeenCalledTimes(3)
     await expect(login.result).resolves.toBe('authenticated')
     expect(login.external).toHaveBeenCalledOnce()
     expect(login.request.mock.calls.map(([url]) => url)).toEqual([
@@ -98,7 +103,9 @@ describe('echoflowsihub external browser', () => {
     const denied = open()
     await denied.loading
     denied.request.mockResolvedValueOnce(Response.json({ error: 'cancelled' }, { status: 400 }))
-    new DeepLinkHandler(vi.fn()).handle('echoflowcode://oauth/callback?error=access_denied&state=' + state)
+    const handler = new DeepLinkHandler(vi.fn(), denied.check)
+    handler.handle('echoflowcode://oauth/callback?error=access_denied&state=' + state)
+    handler.handle('echoflowcode://oauth/callback?code=late&state=' + state)
     await expect(denied.result).resolves.toBe('cancelled')
     expect(denied.request.mock.calls.map(([url]) => url)).toEqual([
       route + 'browser-start', route + 'callback', route + 'cancel',
@@ -108,18 +115,53 @@ describe('echoflowsihub external browser', () => {
     }) })
   })
 
-  it.each(['cancel', 'timeout'])('discards the pending session on %s', async action => {
+  it('reports a rejected current callback immediately', async () => {
+    const login = open()
+    await login.loading
+    login.request.mockResolvedValueOnce(Response.json({ error: 'invalid_callback' }, { status: 400 }))
+    new DeepLinkHandler(vi.fn(), login.check).handle('echoflowcode://oauth/callback?code=invalid&state=' + state)
+    await expect(login.result).resolves.toBe('failed')
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
+  })
+
+  it.each(['error=server_error', 'error=access_denied&code=mixed', 'error=access_denied&error=access_denied'])(
+    'fails immediately when the login receiver gets invalid current parameters: %s', async params => {
+      const login = open()
+      await login.loading
+      deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?' + params + '&state=' + state)
+      await expect(login.result).resolves.toBe('failed')
+      expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'cancel'])
+    },
+  )
+
+  it.each(['cancel', 'timeout'])('discards the pending session on %s and ignores its late callbacks after restart', async action => {
     vi.useFakeTimers()
     vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => new AbortController().signal)
-    const login = open()
+    const previous = action.padEnd(43, '_')
+    const login = open(authorize.href.replace(state, previous), undefined, redirectUri, previous)
     await login.loading
     if (action === 'cancel') login.host.cancel('attempt')
     if (action === 'timeout') vi.advanceTimersByTime(300_000)
     await expect(login.result).resolves.toBe(action === 'timeout' ? 'failed' : 'cancelled')
     login.check()
     expect(login.request).toHaveBeenCalledTimes(2)
-    expect(login.request).toHaveBeenLastCalledWith(route + 'cancel', expect.objectContaining({ body: JSON.stringify({ state }) }))
+    expect(login.request).toHaveBeenLastCalledWith(route + 'cancel', expect.objectContaining({ body: JSON.stringify({ state: previous }) }))
     expect(vi.getTimerCount()).toBe(0)
+
+    login.request.mockRestore()
+    const next = open()
+    await next.loading
+    const handler = new DeepLinkHandler(vi.fn(), next.check)
+    const stale = action === 'cancel' ? 'code=stale' : 'error=access_denied'
+    handler.handle('echoflowcode://oauth/callback?' + stale + '&state=' + previous)
+    vi.advanceTimersByTime(0)
+    expect(next.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start'])
+    handler.handle('echoflowcode://oauth/callback?code=fresh&state=' + state)
+    await expect(next.result).resolves.toBe('authenticated')
+    expect(next.request).toHaveBeenCalledTimes(2)
+    expect(next.request).toHaveBeenLastCalledWith(route + 'callback', expect.objectContaining({
+      body: JSON.stringify({ callback: redirectUri + '?code=fresh&state=' + state }),
+    }))
   })
 
   it.each(['state', 'code_challenge_method', 'client_id', 'scope'])('rejects a duplicate or incorrect %s', async name => {
