@@ -9,7 +9,7 @@ import {
 } from '../services/api/errors.js'
 import type { Tool } from '../Tool.js'
 import { asAgentId } from '../types/ids.js'
-import type { AssistantMessage, Message, NormalizedMessage, UserMessage } from '../types/message.js'
+import type { AssistantMessage, Message, NormalizedMessage, StreamEvent, UserMessage } from '../types/message.js'
 import { createAttachmentMessage } from './attachments.js'
 import { applyGrouping } from './groupToolUses.js'
 import * as toolSearch from './toolSearch.js'
@@ -38,6 +38,7 @@ import {
   reorderMessagesInUI,
   replaceMediaWithPlaceholders,
   shouldShowUserMessage,
+  type StreamingToolUse,
   stripCallerFieldFromAssistantMessage,
   stripSignatureBlocksAfterModelChange,
   stripToolReferenceBlocksFromUserMessage,
@@ -1307,15 +1308,45 @@ describe('replaceMediaWithPlaceholders', () => {
 describe('stream retry display', () => {
   test("a mid-stream re-send clears the failed attempt's streaming tool calls", async () => {
     const { createSystemStreamingFallbackMessage, handleMessageFromStream } = await import('./messages.js')
-    let toolUses = [{ index: 0, contentBlock: { type: 'tool_use', id: 'stale', name: 'Write', input: {} }, unparsedToolInput: '{"file_path":' }] as never[]
-    const delivered: unknown[] = []
-    const update = (f: (current: never[]) => never[]) => { toolUses = f(toolUses) }
-    handleMessageFromStream(createSystemStreamingFallbackMessage('stream_retry'), message => delivered.push(message), () => {}, () => {}, update)
+    let toolUses: StreamingToolUse[] = []
+    const delivered: Message[] = []
+    function receive(message: StreamEvent | Message) {
+      handleMessageFromStream(
+        message,
+        value => delivered.push(value),
+        () => {},
+        () => {},
+        update => { toolUses = update(toolUses) },
+      )
+    }
+    const start: StreamEvent = {
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 'stale', name: 'Write', input: {} },
+      },
+    }
+    receive(start)
+    receive({
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: '{"file_path":' },
+      },
+    })
+    expect(toolUses).toMatchObject([
+      { index: 0, contentBlock: { id: 'stale' }, unparsedToolInput: '{"file_path":' },
+    ])
+    const retry = createSystemStreamingFallbackMessage('stream_retry')
+    receive(retry)
     expect(toolUses).toEqual([])
     expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toBe(retry)
 
-    toolUses = [{ index: 0 }] as never[]
-    handleMessageFromStream(createUserMessage({ content: 'unrelated' }), () => {}, () => {}, () => {}, update)
+    receive(start)
+    receive(createUserMessage({ content: 'unrelated' }))
     expect(toolUses).toHaveLength(1)
   })
 })

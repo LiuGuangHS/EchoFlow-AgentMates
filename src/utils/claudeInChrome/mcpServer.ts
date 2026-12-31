@@ -83,9 +83,7 @@ function isLocalBridge(): boolean {
  * Build the ClaudeForChromeContext used by both the subprocess MCP server
  * and the in-process path in the MCP client.
  */
-export function createChromeContext(
-  env?: Record<string, string>,
-): ClaudeForChromeContext {
+export function createChromeContext(env?: Record<string, string>) {
   const logger = new DebugLogger()
   const chromeBridgeUrl = getChromeBridgeUrl()
   logger.info(`Bridge URL: ${chromeBridgeUrl ?? 'none (using native socket)'}`)
@@ -216,7 +214,7 @@ export function createChromeContext(
         }
       },
     }),
-    trackEvent: (eventName, metadata) => {
+    trackEvent: (eventName: string, metadata?: Record<string, unknown> | null) => {
       const safeMetadata: {
         [key: string]:
           | boolean
@@ -243,7 +241,7 @@ export function createChromeContext(
       }
       logEvent(eventName, safeMetadata)
     },
-  }
+  } satisfies ClaudeForChromeContext
 }
 
 export async function runClaudeInChromeMcpServer(): Promise<void> {
@@ -276,19 +274,19 @@ export async function runClaudeInChromeMcpServer(): Promise<void> {
 }
 
 class DebugLogger implements Logger {
-  silly(message: string, ...args: unknown[]): void {
-    logForDebugging(format(message, ...args), { level: 'debug' })
+  silly(...args: unknown[]): void {
+    logForDebugging(format(...args), { level: 'debug' })
   }
-  debug(message: string, ...args: unknown[]): void {
-    logForDebugging(format(message, ...args), { level: 'debug' })
+  debug(...args: unknown[]): void {
+    logForDebugging(format(...args), { level: 'debug' })
   }
-  info(message: string, ...args: unknown[]): void {
-    logForDebugging(format(message, ...args), { level: 'info' })
+  info(...args: unknown[]): void {
+    logForDebugging(format(...args), { level: 'info' })
   }
-  warn(message: string, ...args: unknown[]): void {
-    logForDebugging(format(message, ...args), { level: 'warn' })
+  warn(...args: unknown[]): void {
+    logForDebugging(format(...args), { level: 'warn' })
   }
-  error(message: string, ...args: unknown[]): void {
-    logForDebugging(format(message, ...args), { level: 'error' })
+  error(...args: unknown[]): void {
+    logForDebugging(format(...args), { level: 'error' })
   }
 }

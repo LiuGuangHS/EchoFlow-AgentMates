@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { composeEffectiveProfile, readEgressBlocklist } from '../src/profileConfig.js'
 
-const blocklist = readEgressBlocklist()
+const blocklist: typeof import('../egress-blocklist.json') = readEgressBlocklist()
 let tempDirs: string[] = []
 
 afterEach(() => {
