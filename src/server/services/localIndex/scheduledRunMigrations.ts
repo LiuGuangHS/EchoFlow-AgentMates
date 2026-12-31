@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 
-export const SCHEDULED_RUN_INDEX_SCHEMA_VERSION = 3
+export const SCHEDULED_RUN_INDEX_SCHEMA_VERSION = 4
 export const SCHEDULED_RUN_INDEX_SCHEMA_UNSUPPORTED =
   'SCHEDULED_RUN_INDEX_SCHEMA_UNSUPPORTED' as const
 
@@ -97,13 +97,13 @@ export function migrateScheduledRunIndexDatabase(database: Database): void {
   database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
 }
 
-// The v2 metadata schema also identifies legacy storage snapshots. Promote it
-// only in the transaction that replaces the rows from a verified source, so a
-// failed rebuild cannot publish a new schema with missing review outcomes.
+// Promote old projections only when replacing every row from verified history.
+// A failed rebuild must not turn missing delivery decisions into permissions.
 export function migrateScheduledRunProjection(database: Database): void {
   const version = getUserVersion(database)
   if (version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION) return
-  if (version !== 2) throw new UnsupportedScheduledRunIndexSchemaError()
-  database.exec('ALTER TABLE scheduled_runs ADD COLUMN review_outcome TEXT')
+  if (version !== 2 && version !== 3) throw new UnsupportedScheduledRunIndexSchemaError()
+  if (version === 2) database.exec('ALTER TABLE scheduled_runs ADD COLUMN review_outcome TEXT')
+  database.exec('ALTER TABLE scheduled_runs ADD COLUMN notification_allowed INTEGER CHECK (notification_allowed IN (0, 1))')
   database.exec(`PRAGMA user_version = ${SCHEDULED_RUN_INDEX_SCHEMA_VERSION}`)
 }

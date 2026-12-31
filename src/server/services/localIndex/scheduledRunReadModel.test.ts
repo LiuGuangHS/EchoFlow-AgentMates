@@ -74,13 +74,13 @@ describe('scheduled run read model', () => {
     })
   })
 
-  test('rebuilds a ready v2 projection even for an unchanged log and reuses the upgraded outcomes', async () => {
+  test.each([2, 3])('rebuilds a ready v%i projection even for an unchanged log and reuses the upgraded outcomes', async version => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scheduled-run-read-model-'))
     process.env.CLAUDE_CONFIG_DIR = tmpDir
     const sourcePath = path.join(tmpDir, 'scheduled_tasks_log.json')
     const original = JSON.stringify({ runs: [{
       id: 'skip', taskId: 'task', taskName: 'Check', startedAt: '2026-07-15T00:00:00.000Z',
-      status: 'completed', prompt: 'Check', review: { outcome: 'skipped' },
+      status: 'completed', prompt: 'Check', review: { outcome: 'skipped' }, notificationPolicy: 'all',
     }] })
     await fs.writeFile(sourcePath, original)
     const options = { summaryOnly: true }
@@ -89,14 +89,16 @@ describe('scheduled run read model', () => {
     // Retain the exact source fingerprint while recreating the old projection.
     const legacy = new Database(getScheduledRunIndexDatabasePath())
     try {
-      legacy.exec('ALTER TABLE scheduled_runs DROP COLUMN review_outcome')
-      legacy.exec('PRAGMA user_version = 2')
+      legacy.exec('ALTER TABLE scheduled_runs DROP COLUMN notification_allowed')
+      if (version === 2) legacy.exec('ALTER TABLE scheduled_runs DROP COLUMN review_outcome')
+      legacy.exec(`PRAGMA user_version = ${version}`)
     } finally {
       legacy.close(true)
     }
 
     const upgraded = await readScheduledRunPage(sourcePath, options)
     expect(upgraded?.runs[0]?.review).toEqual({ outcome: 'skipped' })
+    expect(upgraded?.runs[0]?.notificationAllowed).toBe(false)
     expect(getScheduledRunReadModelDiagnosticsForTests()).toEqual({ canonicalReadCount: 1, rebuildCount: 1 })
     await resetScheduledRunReadModelForTests()
     expect(await readScheduledRunPage(sourcePath, options)).toEqual(upgraded)

@@ -104,6 +104,66 @@ describe('scheduled run read index', () => {
     })
   })
 
+  test('the file and SQLite projections expose just the notification decision for each execution', async () => {
+    const target = await createIndex()
+    const startedAt = '2026-07-15T02:00:00.000Z'
+    const source = { path: '/tmp/scheduled_tasks_log.json', size: 100, mtimeMs: 100, fingerprint: 'first' }
+    const runs = [
+      run('muted', startedAt, { notificationPolicy: 'none' }),
+      run('normal', startedAt, { notificationPolicy: 'important', notificationDecision: 'silent' }),
+      run('requested', startedAt, { notificationPolicy: 'important', notificationDecision: 'notify' }),
+      run('timeout', startedAt, { status: 'timeout', notificationPolicy: 'failed' }),
+      run('success', startedAt, { notificationPolicy: 'failed' }),
+      run('always', startedAt, { notificationPolicy: 'all', notificationDecision: 'silent' }),
+      run('no-commit', startedAt, { notificationPolicy: 'all', review: { outcome: 'skipped' } }),
+      run('future', startedAt, { notificationPolicy: 'private-future-option' }),
+      run('legacy', startedAt),
+    ]
+    target.replaceAll({ source, runs })
+    const file = paginateScheduledRunRecords(runs, { summaryOnly: true }).runs
+    const sqlite = target.list({ summaryOnly: true }).runs
+    expect(file).toEqual(sqlite)
+    expect(sqlite.map(item => item.notificationAllowed)).toEqual([
+      false, false, true, true, false, true, false, false, undefined,
+    ])
+    expect(sqlite.at(-1)).not.toHaveProperty('notificationAllowed')
+    expect(JSON.stringify(sqlite)).not.toMatch(/private-future-option|notificationPolicy|notificationDecision|prompt-/)
+  })
+
+  test('only a successful source rebuild upgrades v3 notification metadata and future versions stay untouched', async () => {
+    const target = await createIndex()
+    const file = path.join(tmpDir!, 'scheduled-runs-v1.sqlite')
+    const source = { path: '/tmp/scheduled_tasks_log.json', size: 100, mtimeMs: 100, fingerprint: 'first' }
+    const runs = [run('prior', '2026-07-15T02:00:00.000Z', {
+      notificationPolicy: 'failed', review: { outcome: 'reviewed' },
+    })]
+    target.replaceAll({ source, runs })
+    target.close()
+    index = undefined
+    const legacy = new Database(file)
+    try {
+      legacy.exec('ALTER TABLE scheduled_runs DROP COLUMN notification_allowed')
+      legacy.exec('PRAGMA user_version = 3')
+    } finally {
+      legacy.close(true)
+    }
+    index = openScheduledRunIndex({ path: file })
+    expect(index.getStatus().state).toBe('degraded')
+    expect(() => index!.replaceAll({ source, runs, failAfterRows: 1 })).toThrow('injected')
+    expect(index.list({ summaryOnly: true }).runs[0]).toMatchObject({ id: 'prior', review: { outcome: 'reviewed' } })
+    expect(index.getStatus().state).toBe('degraded')
+    index.replaceAll({ source, runs })
+    expect(index.list({ summaryOnly: true }).runs[0]).toMatchObject({ notificationAllowed: false })
+    index.close()
+    index = undefined
+    const future = new Database(file)
+    future.exec('PRAGMA user_version = 800')
+    future.close(true)
+    const bytes = await fs.readFile(file)
+    expect(() => openScheduledRunIndex({ path: file })).toThrow(/unsupported/i)
+    expect(await fs.readFile(file)).toEqual(bytes)
+  })
+
   test('keeps only known review outcomes across projection replacement and reopen', async () => {
     const target = await createIndex()
     const databasePath = path.join(tmpDir!, 'scheduled-runs-v1.sqlite')

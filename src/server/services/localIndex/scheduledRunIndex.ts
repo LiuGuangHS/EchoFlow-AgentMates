@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
-import type { TaskReviewRun } from '../../../shared/taskSchedule.js'
+import { taskRunNotificationAllowed, type TaskReviewRun } from '../../../shared/taskSchedule.js'
 import { closeIndexConnection } from './database.js'
 import { getInternalStorageDir, getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
 import {
@@ -39,6 +39,7 @@ export type ScheduledRunSummary = {
   completedAt?: string
   status: string
   review?: Pick<TaskReviewRun, 'outcome'>
+  notificationAllowed?: boolean
   hasOutput: boolean
   hasError: boolean
   exitCode?: number
@@ -104,6 +105,7 @@ type RunRow = {
   completed_at: string | null
   status: string
   review_outcome: string | null
+  notification_allowed: number | null
   has_output: number
   has_error: number
   exit_code: number | null
@@ -213,6 +215,13 @@ function reviewOutcome(value: unknown): TaskReviewRun['outcome'] | null {
     value === 'skipped' || value === 'diverged' || value === 'uncertain' ? value : null
 }
 
+// Keep old records distinguishable from explicitly muted runs. The projection
+// never stores a prompt, a notification target, or free-form policy values.
+function notificationAllowed(run: ScheduledRunRecord): boolean | undefined {
+  if (run.notificationPolicy === undefined) return undefined
+  return taskRunNotificationAllowed(run.notificationPolicy, run)
+}
+
 function summaryFromRow(row: RunRow): ScheduledRunSummary {
   const outcome = reviewOutcome(row.review_outcome)
   return {
@@ -222,6 +231,7 @@ function summaryFromRow(row: RunRow): ScheduledRunSummary {
     ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
     status: row.status,
     ...(outcome && { review: { outcome } }),
+    ...(row.notification_allowed !== null && { notificationAllowed: row.notification_allowed === 1 }),
     hasOutput: row.has_output === 1,
     hasError: row.has_error === 1,
     ...(row.exit_code === null ? {} : { exitCode: row.exit_code }),
@@ -232,6 +242,7 @@ function summaryFromRow(row: RunRow): ScheduledRunSummary {
 
 function summaryFromRecord(run: ScheduledRunRecord): ScheduledRunSummary {
   const outcome = reviewOutcome(run.review?.outcome)
+  const allowed = notificationAllowed(run)
   return {
     id: run.id,
     taskId: run.taskId,
@@ -239,6 +250,7 @@ function summaryFromRecord(run: ScheduledRunRecord): ScheduledRunSummary {
     ...(run.completedAt === undefined ? {} : { completedAt: run.completedAt }),
     status: run.status,
     ...(outcome && { review: { outcome } }),
+    ...(allowed !== undefined && { notificationAllowed: allowed }),
     hasOutput: typeof run.output === 'string',
     hasError: typeof run.error === 'string',
     ...(run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
@@ -365,12 +377,13 @@ export function openScheduledRunIndex(options?: {
           INSERT INTO scheduled_runs (
             run_id, task_id, started_at, started_at_ms, completed_at, completed_at_ms,
             status, has_output, has_error, exit_code, duration_ms, session_id,
-            source_ordinal, revision, review_outcome
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_ordinal, revision, review_outcome, notification_allowed
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         input.runs.forEach((run, ordinal) => {
           const startedAtMs = Date.parse(run.startedAt)
           const completedAtMs = Date.parse(run.completedAt ?? run.startedAt)
+          const allowed = notificationAllowed(run)
           insert.run(
             run.id,
             run.taskId,
@@ -387,6 +400,7 @@ export function openScheduledRunIndex(options?: {
             ordinal,
             revision,
             reviewOutcome(run.review?.outcome),
+            allowed === undefined ? null : Number(allowed),
           )
           if (input.failAfterRows === ordinal + 1) {
             throw new Error('injected scheduled-run projection failure')
@@ -426,7 +440,8 @@ export function openScheduledRunIndex(options?: {
       const limit = Math.max(Math.trunc(options.limit ?? 100), 0)
       const source = statusStatement.get()
       const status = statusFromRow(source)
-      const reviewColumn = source?.user_version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION ? 'review_outcome' : 'NULL'
+      const reviewColumn = (source?.user_version ?? 0) >= 3 ? 'review_outcome' : 'NULL'
+      const notificationColumn = source?.user_version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION ? 'notification_allowed' : 'NULL'
       const revisionToken = `sqlite:${stableToken(status.sourceFingerprint)}`
       const cursorRevision = cursorRevisionFor(revisionToken, options)
       const decodedCursor = decodeCursor(options.cursor, cursorRevision)
@@ -458,7 +473,8 @@ export function openScheduledRunIndex(options?: {
       const rows = database.query<RunRow, Array<number | string>>(`
         SELECT run_id, task_id, started_at, completed_at, status,
           has_output, has_error, exit_code, duration_ms, session_id,
-          source_ordinal, started_at_ms, ${reviewColumn} AS review_outcome
+          source_ordinal, started_at_ms, ${reviewColumn} AS review_outcome,
+          ${notificationColumn} AS notification_allowed
         FROM scheduled_runs
         ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
         ORDER BY started_at_ms DESC, source_ordinal ASC, run_id ASC
