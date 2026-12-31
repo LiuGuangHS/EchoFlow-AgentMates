@@ -274,21 +274,27 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       projectHistory: {
         ...state.projectHistory,
         [projectRoot]: {
-          initialized: false,
-          hasMore: true,
-          nextCursor: null,
-          sessionIds: new Set(),
-          ...state.projectHistory[projectRoot],
+          ...(previous ?? {
+            initialized: false,
+            hasMore: true,
+            nextCursor: null,
+            sessionIds: new Set<string>(),
+          }),
           isLoading: true,
           error: null,
           requestId,
         },
       },
     }))
-    const isCurrent = () => !controller.signal.aborted &&
-      get().projectHistory[projectRoot]?.requestId === requestId
+    // Publishing loading, cursor resets or results can synchronously release
+    // this project or switch connections before the next side effect.
+    const currentPage = () => {
+      const page = get().projectHistory[projectRoot]
+      return !controller.signal.aborted && page?.requestId === requestId ? page : undefined
+    }
     const cursor = previous?.nextCursor
     try {
+      if (!currentPage()) return
       let response: ProjectSessionHistoryResponse
       try {
         response = await sessionsApi.listProjectHistory(
@@ -298,19 +304,21 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           { signal: controller.signal },
         )
       } catch (error) {
-        if (!isCurrent()) return
+        const history = currentPage()
+        if (!history) return
         if (!cursor || !(error instanceof ApiError) || error.status !== 409) throw error
         // Snapshot cursors can expire. Restart once, keeping visible rows and
         // discarding the expired cursor even if the replacement request fails.
         set((state) => ({
           projectHistory: {
             ...state.projectHistory,
-            [projectRoot]: { ...state.projectHistory[projectRoot]!, nextCursor: null, initialized: false, hasMore: true },
+            [projectRoot]: { ...history, nextCursor: null, initialized: false, hasMore: true },
           },
         }))
+        if (!currentPage()) return
         response = await sessionsApi.listProjectHistory(initialProjectHistoryParams(projectRoot, get()), { signal: controller.signal })
       }
-      if (!isCurrent()) return
+      if (!currentPage()) return
       const incoming = reconcileSessionSnapshots(
         response.sessions.filter((session) => !request.excludedSessionIds.has(session.id)),
         get().sessions,
@@ -334,13 +342,14 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           },
         }
       })
-      syncOpenSessionTabTitles(incoming)
+      if (currentPage()) syncOpenSessionTabTitles(incoming)
     } catch (error) {
-      if (!isCurrent()) return
+      const history = currentPage()
+      if (!history) return
       set((state) => ({
         projectHistory: {
           ...state.projectHistory,
-          [projectRoot]: { ...state.projectHistory[projectRoot]!, isLoading: false, error: error instanceof Error ? error.message : String(error) },
+          [projectRoot]: { ...history, isLoading: false, error: error instanceof Error ? error.message : String(error) },
         },
       }))
     } finally {

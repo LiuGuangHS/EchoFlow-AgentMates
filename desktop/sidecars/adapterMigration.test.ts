@@ -11,6 +11,57 @@ import { ensureEchoFlowConfigRoot } from '../../src/utils/echoFlowConfigRoot'
 
 const run = promisify(execFile)
 
+it.each([
+  { mode: 'enabled', flag: '1', value: 'fixture', reads: 1, installed: ['fixture'] },
+  { mode: 'missing token', flag: '1', value: '', reads: 1, installed: [] },
+  { mode: 'disabled', flag: '0', value: 'unused', reads: 0, installed: [] },
+])('adapter migration control uses only the checked token when $mode', async ({ flag, value, reads, installed }) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'adapter-migration-control-'))
+  const repo = path.resolve(import.meta.dirname, '../..')
+  try {
+    // Launch the real dispatch with an in-memory adapter. A second lookup
+    // after the module import would now return a different credential.
+    const script = `
+      import { mock, spyOn } from 'bun:test'
+      import { join } from 'node:path'
+      const root = ${JSON.stringify(repo)}
+      const entry = join(root, 'desktop/sidecars/agentmates-sidecar.ts')
+      const brand = await import(join(root, 'src/shared/brandCompatibility.ts'))
+      const read = brand.readLegacyProductEnv
+      let reads = 0
+      const installed = []
+      spyOn(brand, 'readLegacyProductEnv').mockImplementation(key => {
+        if (key === 'LOCAL_ACCESS_TOKEN' && ++reads > 1) return 'replacement'
+        return read(key)
+      })
+      mock.module(join(root, 'src/services/storageStartup.ts'), () => ({ initializeProcessStorage() {} }))
+      mock.module(join(root, 'preload.ts'), () => ({}))
+      mock.module(join(root, 'adapters/common/config.ts'), () => ({
+        loadConfig: () => ({ telegram: { botToken: 'offline' } }),
+      }))
+      mock.module(join(root, 'adapters/telegram/index.ts'), () => ({}))
+      mock.module(join(root, 'adapters/common/migration-control.ts'), () => ({
+        installAdapterMigrationControl: ({ token }) => installed.push(token),
+      }))
+      process.argv = [process.execPath, entry, 'adapters', '--telegram']
+      await import(entry)
+      console.log(JSON.stringify({ reads, installed }))
+    `
+    const { stdout } = await run('bun', ['--no-env-file', '--no-install', '--eval', script], {
+      cwd: home, timeout: 8000,
+      env: createSandboxedTestEnvironment(home, {
+        PATH: process.env.PATH!,
+        ECHOFLOW_MIGRATION_CONTROL: flag,
+        AGENTMATES_LOCAL_ACCESS_TOKEN: value,
+      }),
+    })
+    expect(stdout).toContain('starting Telegram adapter')
+    expect(JSON.parse(stdout.trim().split('\n').at(-1)!)).toEqual({ reads, installed })
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 it('the real adapter launcher confirms inactivity when migration races credential gating', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'haha-adapter-inactive-'))
   const data = path.join(root, 'data')

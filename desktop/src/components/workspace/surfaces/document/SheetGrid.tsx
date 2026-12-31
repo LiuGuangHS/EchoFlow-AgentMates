@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, type ReactElement, useMemo, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { useTranslation } from '@/i18n'
 import type { DocumentAnnotationSelection } from '@/components/workspace/surfaces/document/DocumentAnnotation'
@@ -156,7 +156,7 @@ export function SheetGrid({
     ...grid.rowHeights.slice(0, rows).map((height) => (height === undefined ? `minmax(${MIN_ROW_HEIGHT}px, auto)` : `${height}px`)),
   ].join(' ')
 
-  const cells = []
+  const cells: ReactElement[] = []
   let firstVisibleCell = true
   for (let row = 0; row < rows; row += 1) {
     if (grid.rowHeights[row] === 0) continue

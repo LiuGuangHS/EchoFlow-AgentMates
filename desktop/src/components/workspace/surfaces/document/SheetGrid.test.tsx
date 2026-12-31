@@ -33,6 +33,20 @@ describe('columnLabel', () => {
 
 describe('SheetGrid', () => {
   describe('the grid', () => {
+    it('renders an empty grid without retaining a previous selection or offering more rows', () => {
+      const onAnnotate = vi.fn()
+      const { rerender } = render(<SheetGrid grid={gridOf([['old']])} label="Sheet" onAnnotate={onAnnotate} />)
+      fireEvent.click(screen.getByRole('gridcell', { name: 'A1: old' }))
+      rerender(<SheetGrid grid={gridOf([])} label="Sheet" onAnnotate={onAnnotate} />)
+      const grid = screen.getByRole('grid', { name: 'Sheet' })
+      expect(grid).toHaveAttribute('aria-rowcount', '0')
+      expect(grid).toHaveAttribute('aria-colcount', '0')
+      expect(within(grid).queryAllByRole('gridcell')).toHaveLength(0)
+      expect(screen.getByRole('button', { name: 'Add comment' })).toBeDisabled()
+      expect(screen.getAllByRole('button')).toHaveLength(1)
+      expect(onAnnotate).not.toHaveBeenCalled()
+    })
+
     it('is a table named for the sheet, with its full size for a screen reader', () => {
       render(<SheetGrid grid={gridOf([['a', 'b'], ['c', 'd'], ['e', 'f']])} label="Budget" />)
 

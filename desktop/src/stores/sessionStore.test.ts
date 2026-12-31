@@ -1680,6 +1680,90 @@ describe('sessionStore', () => {
     })
   })
 
+  it('initializes a complete first project page and retries an empty history after failure', async () => {
+    const root = '/workspace/first'
+    const store = useSessionStore.getState()
+    projectHistoryMock.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce({ sessions: [], nextCursor: null })
+    const first = store.loadMoreProjectSessions(root)
+    const loading = useSessionStore.getState().projectHistory[root]
+    expect(loading).toEqual({
+      initialized: false, hasMore: true, nextCursor: null, sessionIds: new Set(),
+      isLoading: true, error: null, requestId: expect.any(Number),
+    })
+    await first
+    expect(useSessionStore.getState().projectHistory[root]).toEqual({ ...loading, isLoading: false, error: 'Offline' })
+    await store.loadMoreProjectSessions(root)
+    await store.loadMoreProjectSessions(root)
+    expect(projectHistoryMock).toHaveBeenCalledTimes(2)
+    expect(useSessionStore.getState().projectHistory[root]).toMatchObject({
+      initialized: true, hasMore: false, nextCursor: null, isLoading: false, error: null, sessionIds: new Set(),
+    })
+  })
+
+  it.each(['first page', 'expired cursor'])('stops before requesting the %s when a subscriber switches projects', async phase => {
+    const root = '/workspace/project'
+    const other = '/workspace/other'
+    const store = useSessionStore.getState()
+    if (phase === 'expired cursor') {
+      projectHistoryMock.mockResolvedValueOnce({ sessions: [], nextCursor: 'expired' })
+      await store.loadMoreProjectSessions(root)
+      projectHistoryMock.mockRejectedValueOnce(new ApiError(409, 'Expired'))
+    }
+    projectHistoryMock.mockResolvedValue({ sessions: [], nextCursor: null })
+    let replacement: Promise<void> | undefined
+    const unsubscribe = useSessionStore.subscribe(state => {
+      const page = state.projectHistory[root]
+      if (page?.isLoading && !page.initialized) {
+        store.releaseProjectHistory(root)
+        replacement = store.loadMoreProjectSessions(other)
+      }
+    })
+    try {
+      await store.loadMoreProjectSessions(root)
+      await replacement
+      expect(projectHistoryMock.mock.calls.map(([params]) => params.projectRoot))
+        .toEqual(phase === 'expired cursor' ? [root, root, other] : [other])
+      expect(useSessionStore.getState().projectHistory[root]).toBeUndefined()
+      expect(useSessionStore.getState().projectHistory[other]?.initialized).toBe(true)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('does not sync an old project title into a replacement connection during page publication', async () => {
+    const old = makeSession('same-project-id', '2025-01-01T00:00:00.000Z', 'Old project')
+    projectHistoryMock.mockResolvedValueOnce({ sessions: [old], nextCursor: null })
+    const unsubscribe = useSessionStore.subscribe(state => {
+      if (!state.projectHistory[old.projectRoot]?.initialized) return
+      endConnection()
+      useTabStore.getState().openTab(old.id, 'Current project')
+    })
+    try {
+      await useSessionStore.getState().loadMoreProjectSessions(old.projectRoot)
+      expect(useSessionStore.getState().projectHistory[old.projectRoot]).toBeUndefined()
+      expect(useTabStore.getState().tabs[0]?.title).toBe('Current project')
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('ignores an old project failure after reopening the same project', async () => {
+    const row = makeSession('reopened', '2025-01-01T00:00:00.000Z')
+    const root = row.projectRoot
+    const old = createDeferred<void>()
+    projectHistoryMock.mockReturnValueOnce(old.promise.then(() => { throw new Error('Old failure') }))
+      .mockResolvedValueOnce({ sessions: [row], nextCursor: 'current' })
+    const store = useSessionStore.getState()
+    const previous = store.loadMoreProjectSessions(root)
+    store.releaseProjectHistory(root)
+    await store.loadMoreProjectSessions(root)
+    const current = useSessionStore.getState().projectHistory[root]
+    old.resolve()
+    await previous
+    expect(useSessionStore.getState().projectHistory[root]).toBe(current)
+    expect(current).toMatchObject({ nextCursor: 'current', sessionIds: new Set([row.id]), error: null })
+  })
+
   it('loads one project below its recent boundary without skipping restored old tabs and retains pages on refresh', async () => {
     const root = '/workspace/project'
     const recent = makeSession('project-recent', '2026-08-01T00:00:00.000Z')

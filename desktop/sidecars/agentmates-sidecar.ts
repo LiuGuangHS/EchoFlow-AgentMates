@@ -258,9 +258,12 @@ async function runAdapters(rawArgs: string[]): Promise<void> {
     process.exit(1)
   }
 
-  if (readLegacyProductEnv('MIGRATION_CONTROL') === '1' && readLegacyProductEnv('LOCAL_ACCESS_TOKEN')) {
+  const migrationToken = readLegacyProductEnv('MIGRATION_CONTROL') === '1'
+    ? readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
+    : undefined
+  if (migrationToken) {
     const { installAdapterMigrationControl } = await import('../../adapters/common/migration-control.js')
-    installAdapterMigrationControl({ token: readLegacyProductEnv('LOCAL_ACCESS_TOKEN') })
+    installAdapterMigrationControl({ token: migrationToken })
   }
 
   // 每个 adapter 的 WebSocket / long-polling 持有 event loop，自然保持进程存活。
