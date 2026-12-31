@@ -77,7 +77,7 @@ export function emitRuntimeTurnEvent(event: RuntimeEvent, turnId: string, origin
 
 export type SessionTurnEvent =
   | { type: 'user-input' | 'input-committed' | 'stopped' | 'deleted'; sessionId: string }
-  | { type: 'output'; sessionId: string; message: Record<string, any> }
+  | { type: 'output'; sessionId: string; message: Record<string, any>; scheduledResult?: true }
 
 // The transport owns turn admission. Collaboration observes it without making
 // the WebSocket handler depend on its persistence or HTTP implementation.

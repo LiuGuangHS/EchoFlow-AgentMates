@@ -325,6 +325,7 @@ type TurnDelivery = {
   messageId: string
   sourceSessionId?: string
   scheduledTask?: ScheduledTaskMetadata
+  scheduledResult?: boolean
   canSend?: () => boolean
   beforeSend?: () => Promise<boolean>
   signal?: AbortSignal
@@ -352,6 +353,7 @@ type ActiveUserTurnState = {
   replacementAfterStop?: boolean
   expectedReplayUuid?: string
   scheduledTask?: ScheduledTaskMetadata
+  scheduledResult?: boolean
   scheduledDelivery?: {
     owner: ScheduledTaskProcess
     started: boolean
@@ -389,7 +391,11 @@ const pendingInterruptedTurnResults = new Map<string, number>()
 
 const interruptedTurnResultMessages = new WeakMap<object, string>()
 
-const scheduledTurnResults = new WeakMap<object, { sessionId: string; metadata: ScheduledTaskMetadata }>()
+const scheduledTurnResults = new WeakMap<object, {
+  sessionId: string
+  metadata: ScheduledTaskMetadata
+  scheduledResult?: boolean
+}>()
 
 const sessionClearInProgress = new Set<string>()
 const sessionRewinds = new Set<string>()
@@ -421,9 +427,9 @@ const legacyQueuedSessionChats = new Set<string>()
 
 const interruptedSessionChats = new Set<string>()
 
-function beginSessionChatActivity(sessionId: string): void {
+function beginSessionChatActivity(sessionId: string, scheduledResult = false): void {
   powerActivityClock.changed()
-  mobileActivityClock.start(sessionId)
+  mobileActivityClock.start(sessionId, scheduledResult)
   terminalSessionChatStates.delete(sessionId)
   legacyQueuedSessionChats.delete(sessionId)
   interruptedSessionChats.delete(sessionId)
@@ -2117,7 +2123,7 @@ async function handleUserMessage(
   // output belongs to this turn, while allowing validated input to start its
   // own activity lifecycle.
   sessionService.claimPlaceholder(sessionId)
-  beginSessionChatActivity(sessionId)
+  beginSessionChatActivity(sessionId, delivery?.scheduledResult)
   clearPrewarmState(sessionId)
 
   activeTurn.expectedReplayUuid ??= crypto.randomUUID()
@@ -2612,6 +2618,7 @@ export async function submitScheduledTaskTurn(
     messageSent: false,
     expectedReplayUuid: sessionMessageUuid(options.messageId),
     scheduledTask: options.scheduledTask,
+    scheduledResult: options.scheduledResult,
   }
   try {
     await handleUserMessage(connection, { type: 'user_message', content }, turn, options)
@@ -2810,7 +2817,13 @@ function bindSessionTurnObserver(sessionId: string): void {
     }
     queueMicrotask(() => {
       if (sessionTurnObservers.get(sessionId) === callback) {
-        emitSessionTurnEvent({ type: 'output', sessionId, message })
+        // A result and its scheduled-run record have independent write clocks.
+        // Attach the host's attribution after all synchronous output listeners ran.
+        const turn = scheduledTurnResults.get(message)
+        emitSessionTurnEvent({
+          type: 'output', sessionId, message,
+          ...(turn?.sessionId === sessionId && turn.scheduledResult && { scheduledResult: true }),
+        })
       }
     })
   }
@@ -3020,7 +3033,9 @@ function bindActiveUserTurnCompletion(
       if (!(stillOwnsTurn && interruptedResult && activeTurn.cancelled && activeTurn.collaborationAck)) return
     }
     if (isResult && !earlierInput && activeTurn.scheduledTask) {
-      scheduledTurnResults.set(cliMsg, { sessionId, metadata: activeTurn.scheduledTask })
+      scheduledTurnResults.set(cliMsg, {
+        sessionId, metadata: activeTurn.scheduledTask, scheduledResult: activeTurn.scheduledResult,
+      })
     }
     if (activeTurn.cancelled) {
       if (!isResult || (stillOwnsTurn && interruptedResult && pendingInterruptedTurnResults.has(sessionId))) return

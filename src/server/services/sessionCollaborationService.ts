@@ -55,6 +55,8 @@ export type CollaborationMember = {
   /** Observed successful root result; absent on historical records with no evidence. */
   completedAt?: string
   completionResultId?: string
+  /** This completion uses the scheduled run's notification policy. */
+  scheduledResult?: true
   /** Display title, attached at snapshot time so tool results render names immediately. */
   title?: string
   runtime?: SessionRuntimeSelection
@@ -70,7 +72,7 @@ export type CollaborationCreateInput = Pick<SessionDelegationEntry, 'worktreePat
   providerId?: string | null
   runtime?: SessionRuntimeSelection
 }
-export type SessionCompletionState = Pick<CollaborationMember, 'state' | 'completedAt'> & { id: string }
+export type SessionCompletionState = Pick<CollaborationMember, 'state' | 'completedAt' | 'scheduledResult'> & { id: string }
 /**
  * The agent-facing HTTP bridge always passes the authenticated caller. Without a
  * scope (desktop UI, delegation internals, tests) every session stays reachable.
@@ -186,6 +188,7 @@ export function migrateCollaborationStore(value: unknown): Store {
     if (!member || typeof member !== 'object' || member.sessionId !== id || typeof member.rootSessionId !== 'string' ||
       !['queued', 'running', 'idle', 'blocked', 'completed', 'failed', 'stopped'].includes(member.state) ||
       (member.title !== undefined && typeof member.title !== 'string') ||
+      (member.scheduledResult !== undefined && member.scheduledResult !== true) ||
       (member.completedAt !== undefined && (typeof member.completedAt !== 'string' || !Number.isFinite(Date.parse(member.completedAt)))) ||
       (member.completionResultId !== undefined && typeof member.completionResultId !== 'string')) throw new Error('Invalid collaboration member')
   }
@@ -999,6 +1002,7 @@ export class SessionCollaborationService {
       id: member.sessionId,
       state: member.state,
       ...(member.completedAt ? { completedAt: member.completedAt } : {}),
+      ...(member.scheduledResult && member.state === 'completed' ? { scheduledResult: true as const } : {}),
     }))
   }
 
@@ -1252,7 +1256,9 @@ export class SessionCollaborationService {
     return Boolean(message && message.status === 'accepted' && !message.deliveryOutcome && !this.store.members[message.targetSessionId]?.stopped)
   }
 
-  async onSessionState(sessionId: string, state: CollaborationState, result?: string, eventId?: string): Promise<void> {
+  async onSessionState(
+    sessionId: string, state: CollaborationState, result?: string, eventId?: string, scheduledResult?: true,
+  ): Promise<void> {
     await this.mutate(() => {
       const member = this.ensureMember(sessionId)
       // Replayed terminal events cannot move a completion into another day, or
@@ -1283,6 +1289,8 @@ export class SessionCollaborationService {
       if (state === 'completed' && !member.stopped && (changed || eventId || !member.completedAt)) {
         member.completedAt = (this.deps.now?.() ?? new Date()).toISOString()
         member.completionResultId = eventId
+        if (scheduledResult) member.scheduledResult = true
+        else delete member.scheduledResult
       }
       if (!member.stopped) member.state = state
       if (result !== undefined) member.result = result

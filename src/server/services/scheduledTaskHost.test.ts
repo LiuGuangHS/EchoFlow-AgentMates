@@ -6,7 +6,7 @@ import { sessionService } from './sessionService.js'
 import { conversationService } from './conversationService.js'
 import * as handler from '../ws/handler.js'
 import * as catalog from './sessionModelCatalog.js'
-import { emitSessionTurnEvent } from './sessionTurnEvents.js'
+import { emitSessionTurnEvent, observeSessionTurns } from './sessionTurnEvents.js'
 import { executeScheduledSessionTask } from './scheduledTaskHost.js'
 import { reportScheduledTaskNotificationDecision } from './scheduledTaskNotificationDecision.js'
 import { ScheduledTaskBusyError, withScheduledTaskExecution, type ScheduledSessionTaskInput } from './scheduledTaskExecution.js'
@@ -37,6 +37,7 @@ test('scheduled host accepts only its receipt and root result and retains the no
   const resolved = mock(async () => {})
   const deliver = spyOn(handler, 'submitScheduledTaskTurn').mockImplementation(async (id, _content, options) => {
     expect(options.scheduledTask).toMatchObject({ taskId: 'task', runId: 'run' })
+    expect(options.scheduledResult).toBe(true)
     expect(options.messageId).toBe('occurrence')
     emitSessionTurnEvent({ type: 'output', sessionId: id, message: { type: 'result', is_error: false, result: 'stale result' } })
     consumed()
@@ -92,6 +93,42 @@ test.each(['confirmed', 'wrong range', 'empty', 'already consumed', 'lost acknow
     } else expect(result).toMatchObject({ status: 'failed', delivery: 'uncertain' })
   },
 )
+
+test.each(['none', 'legacy'] as const)('only a bound policy marks the terminal observer event (%s)', async policy => {
+  const request = input()
+  if (policy === 'legacy') delete request.task.notificationPolicy
+  else request.task.notificationPolicy = policy
+  const callbacks = new Set<(message: any) => void>()
+  const emit = (message: object) => { for (const callback of [...callbacks]) callback(message) }
+  const drained = new AbortController()
+  spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+  spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+  spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Scheduled')
+  spyOn(conversationService, 'hasSession').mockReturnValue(true)
+  spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+  spyOn(conversationService, 'onOutput').mockImplementation((_id, callback) => { callbacks.add(callback) })
+  spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, callback) => { callbacks.delete(callback) })
+  const observed: boolean[] = []
+  const unbind = observeSessionTurns(event => {
+    if (event.type === 'output' && event.sessionId === 'target' && event.message.type === 'result') {
+      observed.push(event.scheduledResult === true)
+    }
+  })
+  spyOn(conversationService, 'requestControl').mockImplementation(async (_id, _request, _ms, _signal, _canSend, _before, dispatch) => {
+    dispatch?.({ isCurrent: () => true, drained: drained.signal })
+    emit({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: request.occurrenceId })
+    emit({ type: 'result', is_error: false, scheduledResult: policy === 'legacy', result: 'done' })
+    return { status: 'queued' }
+  })
+  try {
+    expect(await executeScheduledSessionTask(request, endpoint)).toMatchObject({ status: 'completed', output: 'done' })
+    expect(observed).toEqual([policy === 'none'])
+  } finally {
+    unbind()
+    drained.abort()
+    handler.__resetWebSocketHandlerStateForTests()
+  }
+})
 
 test.each(['detached', 'cli'] as const)('a consumed review distinguishes an exit diagnostic from a CLI failure (%s)', async source => {
   const request = input()

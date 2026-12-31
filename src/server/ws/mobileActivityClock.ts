@@ -1,12 +1,17 @@
 /** In-memory timing from accepted turns and actual CLI output, never transcript mtimes. */
-export type MobileActivityTiming = { startedAt: number; lastProgressAt: number; completedAt?: number }
+export type MobileActivityTiming = {
+  startedAt: number
+  lastProgressAt: number
+  completedAt?: number
+  scheduledResult?: true
+}
 export class MobileActivityClock {
   private entries = new Map<string, MobileActivityTiming>()
   constructor(private now: () => number = Date.now) {}
-  start(id: string) {
-    const now=this.now()
+  start(id: string, scheduledResult = false) {
+    const now = this.now()
     this.entries.delete(id)
-    this.entries.set(id,{startedAt:now,lastProgressAt:now})
+    this.entries.set(id, { startedAt: now, lastProgressAt: now, ...(scheduledResult && { scheduledResult: true }) })
     while(this.entries.size>5000) this.entries.delete(this.entries.keys().next().value!)
   }
   progress(id: string) {

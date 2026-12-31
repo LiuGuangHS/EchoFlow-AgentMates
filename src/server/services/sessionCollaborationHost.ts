@@ -313,7 +313,7 @@ export async function handleSessionCollaborationEvent(service: SessionCollaborat
     }
     const succeeded = !message.is_error && (!message.subtype || message.subtype === 'success')
     await service.onSessionState(event.sessionId, succeeded ? 'completed' : 'failed',
-      String(message.result ?? message.errors?.join('\n') ?? '').slice(0, 8000), message.uuid)
+      String(message.result ?? message.errors?.join('\n') ?? '').slice(0, 8000), message.uuid, event.scheduledResult)
     collaborationStateChanged = true
   } else if (message.type === 'control_request' && message.request?.subtype === 'can_use_tool') {
     if (typeof message.request_id !== 'string' || !message.request_id) return false

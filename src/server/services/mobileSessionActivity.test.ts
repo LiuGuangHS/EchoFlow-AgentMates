@@ -45,6 +45,81 @@ describe('team plans waiting for review', () => {
 })
 
 describe('persistent mobile completion projection', () => {
+  test('keeps each scheduled result behind a single session row and preserves the current approval', () => {
+    const first = run('same', { id: 'a', notificationPolicy: 'all', output: 'private-output' })
+    const second = run('same', {
+      id: 'b', status: 'timeout', notificationPolicy: 'failed', error: 'private-error',
+      startedAt: '2026-10-24T10:10:00Z', completedAt: '2026-10-24T11:00:00Z',
+    })
+    const waiting = { id: 'same', activityState: 'waiting' as const, requestId: 'permission' }
+    const rows = projectMobileSessionActivity([waiting], [], [second, first, first], since)
+    expect(rows).toEqual([{
+      ...waiting,
+      scheduledRuns: [
+        { runId: 'a', status: 'completed', completedAt: Date.parse(completedAt), notify: true },
+        { runId: 'b', status: 'timeout', completedAt: Date.parse(second.completedAt!), notify: true },
+      ],
+    }])
+  })
+
+  test('a scheduled error can notify without becoming a successful or open foreground session', () => {
+    const task = run('same', { status: 'failed', notificationPolicy: 'failed' })
+    const failed = { id: 'same', activityState: 'failed' as const, startedAt: Date.parse(task.startedAt) }
+    const [row] = projectMobileSessionActivity([], [], [task], since)
+    expect(row).toEqual({
+      id: 'same', activityState: 'idle',
+      scheduledRuns: [{ runId: task.id, status: 'failed', completedAt: Date.parse(completedAt), notify: true }],
+    })
+    const [same] = projectMobileSessionActivity([{ ...failed, scheduledResult: true }], [], [task], since)
+    expect(same?.scheduledResult).toBe(true)
+    const [other] = projectMobileSessionActivity([{ ...failed, startedAt: now }], [], [task], since)
+    expect(other?.scheduledResult).toBeUndefined()
+  })
+
+  test('a muted scheduled completion cannot mask a later manual turn or enable an invalid run', () => {
+    const task = run('same', { notificationPolicy: 'important', notificationDecision: 'silent' })
+    const rows = projectMobileSessionActivity([], [], [
+      task,
+      run('bad', { id: 'private run text', notificationPolicy: 'all' }),
+      run('old', { completedAt: new Date(since - 1).toISOString(), notificationPolicy: 'all' }),
+      run('running', { status: 'running', notificationPolicy: 'all' }),
+      run('legacy'),
+    ], since)
+    expect(rows.filter(row => row.scheduledRuns)).toEqual([{
+      id: 'same', activityState: 'idle', terminalOutcome: 'completed', completedAt: Date.parse(completedAt),
+      scheduledResult: true,
+      scheduledRuns: [{ runId: task.id, status: 'completed', completedAt: Date.parse(completedAt), notify: false }],
+    }])
+    const [manual] = projectMobileSessionActivity([], [
+      { id: 'same', state: 'completed', completedAt: new Date(now).toISOString() },
+    ], [task], since)
+    expect(manual?.completedAt).toBe(now)
+    expect(manual?.scheduledResult).toBeUndefined()
+    expect(manual?.scheduledRuns?.[0]?.notify).toBe(false)
+  })
+
+  test('a busy completion writer hides stale dashboard success but retains individual scheduled notices', async () => {
+    const stop = Promise.withResolvers<void>()
+    const unbind = bindMobileTerminalWrites(new Map([['busy', stop.promise]]))
+    try {
+      const task = run('busy', { notificationPolicy: 'all' })
+      const rows = await loadMobileSessionActivity({
+        runs: async () => ({ runs: [task], revisionToken: 'r' }),
+        completions: async () => [{ id: 'busy', state: 'completed', completedAt }],
+        teamReviews: async () => [{ sessionId: 'lead', addition: false }],
+        live: () => [{ id: 'busy', activityState: 'idle' }],
+        now: () => now,
+      })
+      expect(rows.find(row => row.id === 'busy')).toEqual({
+        id: 'busy', activityState: 'idle',
+        scheduledRuns: [{ runId: task.id, status: 'completed', completedAt: Date.parse(completedAt), notify: true }],
+      })
+    } finally {
+      stop.resolve()
+      unbind()
+    }
+  })
+
   test('an outstanding stop cannot expose the previous success while approvals bypass the read barrier', async () => {
     const stop = Promise.withResolvers<void>()
     const unbind = bindMobileTerminalWrites(new Map([['stopping', stop.promise]]))

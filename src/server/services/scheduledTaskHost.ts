@@ -171,6 +171,8 @@ export async function executeScheduledSessionTask(
     input.signal.throwIfAborted()
     const ack = await submitScheduledTaskTurn(target, formatScheduledTaskPrompt(input.task.prompt, input.runId, input.task.notificationPolicy === 'important'), {
       ...endpoint, messageId: input.occurrenceId, signal: input.signal,
+      // The CLI can finish before the scheduler publishes this run's decision.
+      scheduledResult: input.task.notificationPolicy !== undefined,
       scheduledTask: { taskId: input.task.id, runId: input.runId, scheduledFor: input.scheduledFor, taskName: input.task.name || input.task.prompt.slice(0, 80) },
       canSend: () => !input.signal.aborted && !settled,
       beforeSend: input.canSend,
