@@ -82,6 +82,7 @@ describe('session summary', () => {
     const fullRead = spyOn(internals, 'readJsonlFile')
     try {
       const summary = await service.getSessionSummary(SESSION_ID)
+      if (!summary) throw new Error('Missing summary for the selected session')
       expect(summary).toMatchObject({
         id: SESSION_ID,
         title: 'Old conversation',

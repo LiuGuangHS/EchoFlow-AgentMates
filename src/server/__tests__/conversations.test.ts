@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach, spyOn } from 'bun:test'
+import { strictEqual } from 'node:assert/strict'
 import * as fs from 'fs/promises'
 import { readFileSync } from 'node:fs'
 import * as path from 'path'
@@ -293,7 +294,7 @@ describe('ConversationService', () => {
     svc.attachSdkConnection(sessionId, replacementSocket)
     svc.detachSdkConnection(sessionId, firstSocket)
 
-    expect(session.sdkSocket).toBe(replacementSocket)
+    strictEqual(session.sdkSocket, replacementSocket)
   })
 
   it('should forward suggested permission updates for allow-for-session decisions', () => {
@@ -6980,8 +6981,7 @@ describe('WebSocket Chat Integration', () => {
       const sessionId = `chat-reconnect-completed-${crypto.randomUUID()}`
       const firstMessages: any[] = []
       const reconnectMessages: any[] = []
-      let firstSocket: WebSocket | null = null
-      let reconnectSocket: WebSocket | null = null
+      const sockets: WebSocket[] = []
 
       try {
         await new Promise<void>((resolve, reject) => {
@@ -6994,12 +6994,13 @@ describe('WebSocket Chat Integration', () => {
             reject(error instanceof Error ? error : new Error(String(error)))
           }
 
-          firstSocket = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+          const firstSocket = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+          sockets.push(firstSocket)
           firstSocket.onmessage = (event) => {
             const message = JSON.parse(event.data as string)
             firstMessages.push(message)
             if (message.type === 'connected') {
-              firstSocket?.send(JSON.stringify({
+              firstSocket.send(JSON.stringify({
                 type: 'user_message',
                 content: 'finish while disconnected',
               }))
@@ -7007,7 +7008,7 @@ describe('WebSocket Chat Integration', () => {
             }
             if (message.type !== 'thinking') return
 
-            firstSocket?.close()
+            firstSocket.close()
             void (async () => {
               const deadline = Date.now() + 5_000
               while (
@@ -7025,12 +7026,13 @@ describe('WebSocket Chat Integration', () => {
                 return
               }
 
-              reconnectSocket = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+              const reconnectSocket = new WebSocket(`${wsUrl}/ws/${sessionId}`)
+              sockets.push(reconnectSocket)
               reconnectSocket.onmessage = (reconnectEvent) => {
                 const reconnectMessage = JSON.parse(reconnectEvent.data as string)
                 reconnectMessages.push(reconnectMessage)
                 if (reconnectMessage.type === 'connected') {
-                  reconnectSocket?.send(JSON.stringify({ type: 'sync_state' }))
+                  reconnectSocket.send(JSON.stringify({ type: 'sync_state' }))
                   return
                 }
                 if (
@@ -7059,8 +7061,7 @@ describe('WebSocket Chat Integration', () => {
         })
         expect(reconnectMessages.some((message) => message.type === 'message_complete')).toBe(false)
       } finally {
-        firstSocket?.close()
-        reconnectSocket?.close()
+        for (const socket of sockets) socket.close()
         conversationService.stopSession(sessionId)
       }
     })

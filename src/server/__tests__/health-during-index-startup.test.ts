@@ -78,6 +78,7 @@ test('API registration reads the assigned port once', async () => {
   const serve = spyOn(Bun, 'serve').mockReturnValueOnce(listener)
   const protect = spyOn(BrowserSessions.prototype, 'protectPort')
   try {
+    if (!port) throw new Error('Expected a bound probe port')
     server = startServer(0, '127.0.0.1')
     expect(reads).toBe(1)
     expect(protect).toHaveBeenCalledWith(port)

@@ -386,7 +386,9 @@ echo '{"ok":true,"result":{"accessibility":false,"screenRecording":true}}'
     const { checkCuHelperPermissions } = await importComputerUseApi()
     const controller = new AbortController()
     const late = Promise.withResolvers<never>()
-    const record = spyOn(diagnosticsService, 'recordEvent').mockImplementation(async () => undefined)
+    const record = spyOn(diagnosticsService, 'recordEvent').mockResolvedValue({
+      ok: false, error: 'Unexpected diagnostic after cancellation',
+    })
     try {
       const result = checkCuHelperPermissions(() => late.promise, controller.signal)
       controller.abort(new Error('expired'))

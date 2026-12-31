@@ -429,6 +429,7 @@ describe('provider settings isolation', () => {
         publication.mockRestore()
       }
       expect(await fs.readFile(index, 'utf8')).toBe(external)
+      if (!published) throw new Error('Expected managed settings to be published before the conflict')
       expect(await fs.readFile(managed)).toEqual(published)
       await expect(service.listProviders()).rejects.toMatchObject({ statusCode: 409 })
       expect(await fs.exists(index + '.pending')).toBe(true)

@@ -2407,6 +2407,7 @@ describe('ProviderService', () => {
           model: 'gpt-4',
         })
         expect(trace.calls[0].request.body.preview).toContain('capture this call')
+        if (!trace.calls[0].response) throw new Error('Missing response for the proxied OpenAI Chat call')
         expect(trace.calls[0].response.body.preview).toContain('chatcmpl-trace')
         expect(upstreamHeaders[0].get('Authorization')).toBe('Bearer sk-test-key-123')
         expect(upstreamHeaders[0].get('Authorization')).not.toContain('desktop-local-secret')

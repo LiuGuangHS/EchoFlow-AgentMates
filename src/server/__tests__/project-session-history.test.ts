@@ -104,11 +104,12 @@ describe('logical project session history', () => {
       projects: [{ projectRoot, total: 1 }],
       total: 1,
     })
-    for (const params of [
+    const invalidParams: Record<string, string>[] = [
       { view: 'unknown' },
       { view: 'sidebar', perProjectLimit: '0' },
       { view: 'sidebar', perProjectLimit: '2junk' },
-    ]) expect((await sidebarRequest(params)).status).toBe(400)
+    ]
+    for (const params of invalidParams) expect((await sidebarRequest(params)).status).toBe(400)
   })
 
   it.each(['off', 'on', 'shadow'] as const)('groups root, external and removed worktree transcripts in %s mode', async (mode) => {
@@ -308,10 +309,11 @@ describe('logical project session history', () => {
     const result = await request({ projectRoot, limit: '1000' })
     expect(result.status).toBe(200)
     expect((await result.json()).sessions).toHaveLength(100)
-    for (const params of [
+    const invalidParams: Record<string, string>[] = [
       {}, { projectRoot: '' }, { projectRoot, limit: '-1' }, { projectRoot, limit: '2junk' },
       { projectRoot, cursor: 'not-a-cursor' }, { projectRoot, beforeId: idFor(0) },
-    ]) expect((await request(params)).status).toBe(400)
+    ]
+    for (const params of invalidParams) expect((await request(params)).status).toBe(400)
     expect((await request({ projectRoot }, 'POST')).status).toBe(405)
     const service = new SessionService()
     const internals = service as unknown as { resolveProjectRootFromSessionMetadata: (...args: unknown[]) => Promise<unknown> }

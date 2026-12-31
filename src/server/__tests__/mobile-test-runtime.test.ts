@@ -32,6 +32,10 @@ const providerPort = ProviderService.getServerPort()
 const instanceId = crypto.randomUUID()
 const credential = crypto.randomUUID()
 const headers = { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' }
+const forwardedHeaders: Record<string, string>[] = [
+  { Origin: 'https://other.invalid' },
+  { 'X-Forwarded-For': '192.0.2.1' },
+]
 let sandbox: ReturnType<typeof createQualityGateSandbox>
 let project: string
 let executable: string
@@ -212,7 +216,7 @@ test('the mobile API requires the process bearer and excludes desktop routes bef
 test('mobile API errors are JSON and local credentials do not authorize forwarded requests', async () => {
   const unauthenticated = await fetch(base + '/api/status')
   expect(await unauthenticated.json()).toMatchObject({ error: 'Unauthorized' })
-  for (const extra of [{ Origin: 'https://other.invalid' }, { 'X-Forwarded-For': '192.0.2.1' }]) {
+  for (const extra of forwardedHeaders) {
     const response = await fetch(base + '/api/status', { headers: { ...headers, ...extra } })
     expect(response.status).toBe(403)
   }
@@ -652,7 +656,7 @@ test('local phone settings require the launch bearer and a direct request to the
     expect((await fetch(url, { ...mutation, headers: fakeHeaders })).status).toBe(401)
   }
   expect((await fetch(url + '&localToken=' + credential, { ...mutation, headers })).status).toBe(401)
-  for (const extra of [{ Origin: 'https://other.invalid' }, { 'X-Forwarded-For': '192.0.2.1' }]) {
+  for (const extra of forwardedHeaders) {
     expect((await fetch(url, { ...mutation, headers: { ...headers, ...extra } })).status).toBe(403)
   }
   expect(await readFile(file, 'utf8').catch(() => null)).toBe(before)

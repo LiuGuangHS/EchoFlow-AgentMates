@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { deepStrictEqual } from 'node:assert/strict'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -1601,19 +1602,18 @@ describe('ConversationService', () => {
     await service.sendMessage(id, 'Review only.', undefined, { planExecution: true })
 
     async function* input() { yield* sent }
-    const frames = []
-    for await (const frame of new StructuredIO(input()).structuredInput) frames.push(frame)
+    const frames = await Array.fromAsync(new StructuredIO(input()).structuredInput)
     expect(frames).toHaveLength(5)
     const legacy = {
       type: 'user', session_id: '', parent_tool_use_id: null,
       message: { role: 'user', content: [{ type: 'text', text }] },
     }
     expect(SDKUserMessageSchema().parse(frames[0])).toMatchObject({ ...legacy, uuid: automatic.messageUuid })
-    expect(frames[1]).toEqual({ ...legacy, planExecution: false })
-    expect(frames[2]).toEqual(legacy)
-    expect(frames[3]).toEqual({ ...legacy, isSynthetic: true })
+    deepStrictEqual(frames[1], { ...legacy, planExecution: false })
+    deepStrictEqual(frames[2], legacy)
+    deepStrictEqual(frames[3], { ...legacy, isSynthetic: true })
     expect(frames[4]).not.toHaveProperty('planExecution')
-    expect(frames[0]).toEqual({ ...legacy, uuid: automatic.messageUuid, planExecution: true })
+    deepStrictEqual(frames[0], { ...legacy, uuid: automatic.messageUuid, planExecution: true })
   })
 
   test('sendMessage commits the caller UUID with the SDK user payload', async () => {
@@ -2283,12 +2283,14 @@ describe('ConversationService', () => {
     const original = readLegacyProductEnv('GROK_MODEL_CATALOG')
     process.env.ECHOFLOW_GROK_MODEL_CATALOG = 'stale-parent-catalog'
     try {
-      const service = new ConversationService() as any
-      const grokEnv = await service.buildChildEnv('/tmp', undefined, { providerId: 'grok-official' })
-      expect(JSON.parse(readEnvWithLegacy(grokEnv, 'GROK_MODEL_CATALOG')).some((entry: { value: string }) => entry.value === 'grok-4.7')).toBe(true)
-      const otherEnv = await service.buildChildEnv('/tmp', undefined, { providerId: 'deepseek-account' })
+      const service = new ConversationService()
+      const grokEnv = await service['buildChildEnv']('/tmp', undefined, { providerId: 'grok-official' })
+      const catalog = readEnvWithLegacy(grokEnv, 'GROK_MODEL_CATALOG')
+      if (catalog === undefined) throw new Error('Missing Grok model catalog')
+      expect(JSON.parse(catalog).some((entry: { value: string }) => entry.value === 'grok-4.7')).toBe(true)
+      const otherEnv = await service['buildChildEnv']('/tmp', undefined, { providerId: 'deepseek-account' })
       expect(readEnvWithLegacy(otherEnv, 'GROK_MODEL_CATALOG')).toBeUndefined()
-      const claudeEnv = await service.buildChildEnv('/tmp', undefined, { providerId: null })
+      const claudeEnv = await service['buildChildEnv']('/tmp', undefined, { providerId: null })
       expect(readEnvWithLegacy(claudeEnv, 'GROK_MODEL_CATALOG')).toBeUndefined()
     } finally {
       if (original === undefined) deleteEnvWithLegacy(process.env, 'GROK_MODEL_CATALOG')

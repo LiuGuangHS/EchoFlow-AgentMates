@@ -579,6 +579,12 @@ describe('Adapters API', () => {
     const credentials = new Map<string, string>()
     const jid = (key: string) => key.replace('fixture-', '1555010000') + '@s.whatsapp.net'
 
+    function fixtureCredentials(sessionKey: string) {
+      const expected = credentials.get(sessionKey)
+      if (expected === undefined) throw new Error(`Missing credentials for ${sessionKey}`)
+      return expected
+    }
+
     function post(action: string, sessionKey?: string, bindingId: string | null = null) {
       const body = action === 'unbind' ? { accountJid: sessionKey, bindingId } : { sessionKey }
       const { req, url, segments } = makeRequest('POST', '/api/adapters/whatsapp/' + action, body)
@@ -739,7 +745,7 @@ describe('Adapters API', () => {
         whatsapp: { accountJid, bindingId: current },
       })
       expect((await post('unbind', accountJid, previous)).status).toBe(409)
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8') === credentials.get('fixture-0')).toBe(true)
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8') === fixtureCredentials('fixture-0')).toBe(true)
       expect((await adapterService.getRawConfig()).whatsapp?.bindingId).toBe(current)
       expect((await post('unbind', accountJid, current)).status).toBe(200)
       expect((await adapterService.getRawConfig()).whatsapp?.bindingId).toBeUndefined()
@@ -770,7 +776,7 @@ describe('Adapters API', () => {
       expect(await adapterService.getRawConfig()).toMatchObject({
         whatsapp: { accountJid: jid('fixture-1'), defaultWorkDir: 'keep' }, other: { keep: true },
       })
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(fixtureCredentials('fixture-1'))
       expect(await fs.readdir(root())).toEqual(['default'])
     })
 
@@ -794,7 +800,7 @@ describe('Adapters API', () => {
       }
       expect((await old).status).toBe(400)
       expect(await (await post('login/poll', 'fixture-0')).json()).toMatchObject({ status: 'expired' })
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(fixtureCredentials('fixture-1'))
       expect(await fs.readdir(root())).toEqual(['default'])
     })
 
@@ -915,7 +921,7 @@ describe('Adapters API', () => {
         await first
       }
       expect((await first).status).toBe(200)
-      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-0'))
+      expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(fixtureCredentials('fixture-0'))
     })
 
     it('revokes a start before its QR is ready even when unbind fails', async () => {
@@ -961,7 +967,8 @@ describe('Adapters API', () => {
         await post('login/start')
         const activation = post('login/poll', 'fixture-0')
         await saving.promise
-        const confirmed = (await adapterService.getConfig()).whatsapp!
+        const confirmed = (await adapterService.getConfig()).whatsapp
+        if (!confirmed) throw new Error('Missing confirmed WhatsApp binding')
         const unbind = post('unbind', confirmed.accountJid, confirmed.bindingId)
         const next = post('login/start')
         release.resolve()
@@ -969,10 +976,12 @@ describe('Adapters API', () => {
         expect((await unbind).status).toBe(200)
         expect((await next).status).toBe(200)
         expect((await adapterService.getRawConfig()).whatsapp?.accountJid).toBeUndefined()
-        expect(await fs.readdir(root())).toEqual([path.basename(stages.get('fixture-1')!)])
+        const nextStage = stages.get('fixture-1')
+        if (!nextStage) throw new Error('Missing replacement WhatsApp staging directory')
+        expect(await fs.readdir(root())).toEqual([path.basename(nextStage)])
         const bound = await post('login/poll', 'fixture-1')
         expect(bound.status).toBe(200)
-        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(credentials.get('fixture-1'))
+        expect(await fs.readFile(path.join(target(), 'creds.json'), 'utf8')).toBe(fixtureCredentials('fixture-1'))
       } finally {
         release.resolve()
         save.mockRestore()

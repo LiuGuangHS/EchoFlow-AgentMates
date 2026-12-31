@@ -13,6 +13,7 @@ import { isPhoneWorkspaceRoute } from '../../shared/phoneWorkspace.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import type { SkillSlashCommand } from '../api/skills.js'
 import { PET_ACCESS_TOKEN_ENV } from '../localAccessAuth.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import type { SessionTurnCheckpointPreview } from '../services/sessionRewindService.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
 import { ProviderService } from '../services/providerService.js'
@@ -3406,7 +3407,10 @@ describe('SessionService', () => {
   it('should map a case-folded collision onto the already-exists code', async () => {
     const workDir = await createCleanGitRepo(tmpDir)
     const created = await createRepositoryBranch(workDir, { name: 'Main' })
-      .then(() => 'created' as const, (error: { code?: string }) => error.code)
+      .then(() => 'created', (error: unknown) => {
+        if (!(error instanceof ApiError) || error.code === undefined) throw error
+        return error.code
+      })
 
     // macOS and Windows fold the ref path, so git rejects this even though the
     // branch list has no exact match. Case-sensitive filesystems create it
@@ -4851,29 +4855,22 @@ describe('SessionService', () => {
       { ...assistant, sessionId },
     ])
 
-    const providerService = (service as unknown as {
-      providerService: {
-        listProviders: () => Promise<unknown>
-        getProviderRuntimeEnv: (id: string) => Promise<Record<string, string> | null>
-      }
-    }).providerService
-    // The snapshot cache is keyed on the saved providers, so the capped state
-    // has to be visible there as it is when the user saves the setting.
-    let autoCompactWindow: number | undefined
-    spyOn(providerService, 'listProviders').mockImplementation(async () => ({
-      activeId: 'cap-provider',
-      providers: [{ id: 'cap-provider', models: {}, autoCompactWindow }],
-    }))
-    spyOn(providerService, 'getProviderRuntimeEnv').mockImplementation(async () => (
-      autoCompactWindow === undefined
-        ? {}
-        : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow) }
-    ))
+    const providers = new ProviderService()
+    const model = 'deepseek-v4-flash'
+    const provider = await providers.addProvider({
+      presetId: 'custom', name: 'Context window', apiKey: 'fixture', baseUrl: 'https://fixture.invalid',
+      apiFormat: 'anthropic', activateOnSave: true,
+      models: { main: model, haiku: model, sonnet: model, opus: model },
+    })
+    expect((await providers.listProviders()).activeId).toBe(provider.id)
+    expect((await providers.getProviderRuntimeEnv(provider.id)).CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
 
     const uncapped = await service.getInspectionTranscriptSnapshot(sessionId)
     expect(uncapped?.contextEstimate?.rawMaxTokens).toBe(1_000_000)
 
-    autoCompactWindow = 200_000
+    // Saving the cap must invalidate the snapshot even though the transcript did not change.
+    await providers.updateProvider(provider.id, { autoCompactWindow: 200_000 })
+    expect((await providers.getProviderRuntimeEnv(provider.id)).CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000')
     const capped = await service.getInspectionTranscriptSnapshot(sessionId)
     expect(capped?.contextEstimate?.rawMaxTokens).toBe(200_000)
   })
@@ -6326,7 +6323,8 @@ describe('Sessions API', () => {
       { branch: 'feature/rail', worktree: true },
     )
     const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
-    const plannedPath = launchInfo?.repository?.worktreePath
+    if (!launchInfo) throw new Error('Missing launch information for the planned worktree')
+    const plannedPath = launchInfo.repository?.worktreePath
     expect(plannedPath).toBeTruthy()
 
     const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/git-info`)
@@ -6339,7 +6337,7 @@ describe('Sessions API', () => {
         plannedPath: string | null
       } | null
     }
-    expect(body.workDir).toBe(launchInfo?.workDir)
+    expect(body.workDir).toBe(launchInfo.workDir)
     expect(body.worktree).toMatchObject({
       path: null,
       plannedPath,
@@ -6358,8 +6356,11 @@ describe('Sessions API', () => {
     expect(repository?.worktreePath).toBeTruthy()
     expect(repository?.worktreeBranch).toBeTruthy()
 
-    const activeWorktree = repository!.worktreePath!
-    git(workDir, 'worktree', 'add', '-b', repository!.worktreeBranch!, activeWorktree, 'feature/rail')
+    if (!repository?.worktreePath || !repository.worktreeBranch || !repository.worktreeSlug) {
+      throw new Error('Missing isolated worktree identity')
+    }
+    const activeWorktree = repository.worktreePath
+    git(workDir, 'worktree', 'add', '-b', repository.worktreeBranch, activeWorktree, 'feature/rail')
     const sessionsMap = (conversationService as any).sessions as Map<string, { workDir: string }>
 
     sessionsMap.set(sessionId, { workDir: activeWorktree })
@@ -6385,9 +6386,9 @@ describe('Sessions API', () => {
         enabled: true,
         path: activeWorktree,
         plannedPath: activeWorktree,
-        sourceWorkDir: repository!.requestedWorkDir,
-        slug: repository!.worktreeSlug,
-        branch: repository!.worktreeBranch,
+        sourceWorkDir: repository.requestedWorkDir,
+        slug: repository.worktreeSlug,
+        branch: repository.worktreeBranch,
       })
     } finally {
       sessionsMap.delete(sessionId)

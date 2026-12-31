@@ -7,6 +7,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as os from 'os'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { oauthProfileSchema } from '../../services/oauth/types.js'
 import * as lockfile from '../../utils/lockfile.js'
 import {
   HahaOAuthService,
@@ -20,14 +21,14 @@ let originalSystemProxyUrl: string | undefined
 let originalFetch: typeof globalThis.fetch
 let service: HahaOAuthService
 
-function grant(accessToken: string): StoredOAuthTokens {
+function grant(accessToken: string) {
   return {
     accessToken,
     refreshToken: `refresh-${accessToken}`,
     expiresAt: Date.now() + 3600_000,
     scopes: ['user:inference', 'user:profile'],
     subscriptionType: 'pro',
-  }
+  } satisfies StoredOAuthTokens
 }
 
 function startPeer(action: 'login' | 'logout' | 'metadata') {
@@ -236,10 +237,10 @@ describe('HahaOAuthService — session management', () => {
     }))
     service.setFetchProfileFn(async () => ({
       subscriptionType: 'max',
-      rawProfile: {
+      rawProfile: oauthProfileSchema().parse({
         account: { uuid: 'second', email: 'second@example.test' },
         organization: { uuid: 'org' },
-      },
+      }),
     }))
     await expect(service.completeSession('code', session.state)).rejects.toThrow(/account/i)
     expect(await service.loadTokens()).toEqual(original)

@@ -15,6 +15,7 @@ import { sessionService } from '../services/sessionService.js'
 import { legacyEnvName, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
 test('validation startup keeps business traffic and index writes disabled until activation', async () => {
+  if (!getGlobalClaudeFile.cache.clear) throw new Error('Expected a clearable global config path cache')
   const root = await mkdtemp(join(tmpdir(), 'migration-validation-'))
   const old = { root: process.env.CLAUDE_CONFIG_DIR, token: readLegacyProductEnv('LOCAL_ACCESS_TOKEN'), validation: readLegacyProductEnv('MIGRATION_VALIDATION') }
   process.env.CLAUDE_CONFIG_DIR = root
@@ -60,9 +61,13 @@ test('validation startup keeps business traffic and index writes disabled until 
     migrationMaintenance.resetForTests()
     mock.restore()
     getGlobalClaudeFile.cache.clear()
-    for (const [key, value] of [['CLAUDE_CONFIG_DIR', old.root], [legacyEnvName('LOCAL_ACCESS_TOKEN'), old.token], [legacyEnvName('MIGRATION_VALIDATION'), old.validation]]) {
-      if (value === undefined) delete process.env[key!]
-      else process.env[key!] = value
+    for (const [key, value] of [
+      ['CLAUDE_CONFIG_DIR', old.root],
+      [legacyEnvName('LOCAL_ACCESS_TOKEN'), old.token],
+      [legacyEnvName('MIGRATION_VALIDATION'), old.validation],
+    ] as const) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
     }
     await rm(root, { recursive: true, force: true })
   }

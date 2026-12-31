@@ -93,12 +93,12 @@ describe('titleService', () => {
   })
 
   test('sends disabled thinking for title generation by default', async () => {
-    let requestBody: Record<string, unknown> | null = null
+    const requestBodies: Array<Record<string, unknown>> = []
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
-        requestBody = await req.json() as Record<string, unknown>
+        requestBodies.push(await req.json())
         return Response.json({
           content: [{ type: 'text', text: '{"title":"Trace ok"}' }],
         })
@@ -132,7 +132,8 @@ describe('titleService', () => {
       )
 
       await expect(generateTitle('请只回复 trace-ok')).resolves.toBe('Trace ok')
-      expect(requestBody?.thinking).toEqual({ type: 'disabled' })
+      expect(requestBodies).toHaveLength(1)
+      expect(requestBodies[0].thinking).toEqual({ type: 'disabled' })
     } finally {
       server.stop(true)
     }
@@ -191,12 +192,12 @@ describe('titleService', () => {
   })
 
   test('sends disabled thinking for DeepSeek title generation', async () => {
-    let requestBody: Record<string, unknown> | null = null
+    const requestBodies: Array<Record<string, unknown>> = []
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
-        requestBody = await req.json() as Record<string, unknown>
+        requestBodies.push(await req.json())
         return Response.json({
           content: [{ type: 'text', text: '{"title":"Trace ok"}' }],
         })
@@ -230,19 +231,20 @@ describe('titleService', () => {
       )
 
       await expect(generateTitle('请只回复 trace-ok')).resolves.toBe('Trace ok')
-      expect(requestBody?.thinking).toEqual({ type: 'disabled' })
+      expect(requestBodies).toHaveLength(1)
+      expect(requestBodies[0].thinking).toEqual({ type: 'disabled' })
     } finally {
       server.stop(true)
     }
   })
 
   test('budgets output tokens a thinking model can spend before the title (#1340)', async () => {
-    let requestBody: Record<string, unknown> | null = null
+    const requestBodies: Array<Record<string, unknown>> = []
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
-        requestBody = await req.json() as Record<string, unknown>
+        requestBodies.push(await req.json())
         return Response.json({
           content: [{ type: 'text', text: '{"title":"Budget respected"}' }],
         })
@@ -262,8 +264,9 @@ describe('titleService', () => {
       await expect(generateTitle('给这条会话起个短标题', provider.id)).resolves.toBe('Budget respected')
       // 100 tokens left nothing for the text once reasoning ran: empty content,
       // null title, placeholder forever (#1340).
-      expect(requestBody?.max_tokens).toBeGreaterThanOrEqual(1024)
-      expect(requestBody?.thinking).toEqual({ type: 'disabled' })
+      expect(requestBodies).toHaveLength(1)
+      expect(requestBodies[0].max_tokens).toBeGreaterThanOrEqual(1024)
+      expect(requestBodies[0].thinking).toEqual({ type: 'disabled' })
     } finally {
       server.stop(true)
     }
@@ -340,16 +343,14 @@ describe('titleService', () => {
   })
 
   test('sends cleaned slash-command text to the title model', async () => {
-    let requestBody: {
+    const requestBodies: Array<{
       messages?: Array<{ content?: string }>
-    } | null = null
+    }> = []
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
-        requestBody = await req.json() as {
-          messages?: Array<{ content?: string }>
-        }
+        requestBodies.push(await req.json())
         return Response.json({
           content: [{ type: 'text', text: '{"title":"Redesign website"}' }],
         })
@@ -388,7 +389,8 @@ describe('titleService', () => {
         '<command-args>@website 重新设计首页</command-args>',
       ].join('\n'))).resolves.toBe('Redesign website')
 
-      const titlePrompt = String(requestBody?.messages?.[0]?.content ?? '')
+      expect(requestBodies).toHaveLength(1)
+      const titlePrompt = String(requestBodies[0].messages?.[0]?.content ?? '')
       expect(titlePrompt).toContain('/frontend-design @website 重新设计首页')
       expect(titlePrompt).toContain('<conversation>')
       expect(titlePrompt).not.toContain('<command-message>')

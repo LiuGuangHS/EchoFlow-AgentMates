@@ -27,6 +27,12 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
   await fs.writeFile(filePath, JSON.stringify(value, null, 2), 'utf-8')
 }
 
+function requireActiveProviderEnv() {
+  const env = readActiveProviderManagedEnv(tmpDir)
+  if (!env) throw new Error('Missing active provider environment')
+  return env
+}
+
 async function savedRoute() {
   const service = new ProviderService()
   const { id, models } = await service.addProvider({
@@ -148,7 +154,7 @@ describe('providerRuntimeEnv', () => {
       await writeJson(path.join(tmpDir, 'echoflow-code', 'providers.json'), {
         activeId: config.id, providers: [{ ...config, modelContextWindows }],
       })
-      const env = readActiveProviderManagedEnv(tmpDir)!
+      const env = requireActiveProviderEnv()
       expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(model)
       runWithAgentProviderRoute({ providerId: config.id, providerName: config.name, env, model }, () => {
         expect(getContextWindowForModel(model)).toBe(expected)
@@ -400,7 +406,7 @@ describe('providerRuntimeEnv', () => {
       ],
     })
 
-    const env = readActiveProviderManagedEnv(tmpDir)
+    const env = requireActiveProviderEnv()
 
     expect(env).toMatchObject({
       ANTHROPIC_BASE_URL: 'https://api.example.com/anthropic',
@@ -614,7 +620,7 @@ describe('providerRuntimeEnv', () => {
       ],
     })
 
-    const env = readActiveProviderManagedEnv(tmpDir)
+    const env = requireActiveProviderEnv()
 
     expect(env.ENABLE_TOOL_SEARCH).toBe('true')
   })
@@ -642,7 +648,7 @@ describe('providerRuntimeEnv', () => {
       ],
     })
 
-    const env = readActiveProviderManagedEnv(tmpDir)
+    const env = requireActiveProviderEnv()
 
     expect(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS).toBe('1')
   })
@@ -670,7 +676,7 @@ describe('providerRuntimeEnv', () => {
       ],
     })
 
-    const env = readActiveProviderManagedEnv(tmpDir)
+    const env = requireActiveProviderEnv()
 
     expect(env.ANTHROPIC_BASE_URL).toBe('https://api.example.com/anthropic')
     expect(env.ENABLE_TOOL_SEARCH).toBe('false')
@@ -699,7 +705,7 @@ describe('providerRuntimeEnv', () => {
       ],
     })
 
-    const env = readActiveProviderManagedEnv(tmpDir)
+    const env = requireActiveProviderEnv()
 
     expect(env.ENABLE_TOOL_SEARCH).toBeUndefined()
   })
