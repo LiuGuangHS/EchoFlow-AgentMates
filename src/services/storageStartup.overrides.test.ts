@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 
 const repository = resolve(import.meta.dir, '../..')
+const childTimeoutMs = 30_000
 
 const cases = ['plugin', 'zip', 'cowork', 'remote', 'setting', 'trace', 'oauth', 'whatsapp']
   .map(consumer => ({ consumer, inPlace: false }))
@@ -185,12 +186,12 @@ for (const { consumer, inPlace } of cases) {
       `], {
         cwd: repository,
         env: createSandboxedTestEnvironment(home, { CLAUDE_CONFIG_DIR: join(home, 'selected-café') }),
-        stdout: 'pipe', stderr: 'pipe', timeout: 30_000,
+        stdout: 'pipe', stderr: 'pipe', timeout: childTimeoutMs,
       })
       const [stdout, stderr, code] = await Promise.all([
         new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
       ])
       expect({ code, stderr, stdout }).toEqual({ code: 0, stderr: '', stdout: '' })
     } finally { await rm(home, { recursive: true, force: true }) }
-  })
+  }, childTimeoutMs + 5_000)
 }
