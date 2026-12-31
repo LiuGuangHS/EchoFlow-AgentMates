@@ -16,7 +16,7 @@ import {
 import { isUltraplanTask, type TaskState } from '../../tasks/types.js'
 import { enqueuePendingNotification } from '../messageQueueManager.js'
 import { enqueueSdkEvent } from '../sdkEventQueue.js'
-import { getTaskOutputDelta, getTaskOutputPath } from './diskOutput.js'
+import { getTaskOutputDelta, getTaskOutputPath, releaseTaskOutputPath } from './diskOutput.js'
 
 // Standard polling interval for all tasks
 export const POLL_INTERVAL_MS = 1000
@@ -152,21 +152,7 @@ export function evictTerminalTask(
   taskId: string,
   setAppState: SetAppState,
 ): void {
-  setAppState(prev => {
-    const task = prev.tasks?.[taskId]
-    if (!task) return prev
-    if (!isTerminalTaskStatus(task.status)) return prev
-    if (!task.notified) return prev
-    // Panel grace period — blocks eviction until deadline passes.
-    // 'retain' in task narrows to LocalAgentTaskState (the only type with
-    // that field); evictAfter is optional so 'evictAfter' in task would
-    // miss tasks that haven't had it set yet.
-    if ('retain' in task && (task.evictAfter ?? Infinity) > Date.now()) {
-      return prev
-    }
-    const { [taskId]: _, ...remainingTasks } = prev.tasks
-    return { ...prev, tasks: remainingTasks }
-  })
+  applyTaskOffsetsAndEvictions(setAppState, {}, [taskId])
 }
 
 /**
@@ -268,6 +254,7 @@ export function applyTaskOffsetsAndEvictions(
         continue
       }
       delete newTasks[id]
+      releaseTaskOutputPath(id)
       changed = true
     }
     return changed ? { ...prev, tasks: newTasks } : prev

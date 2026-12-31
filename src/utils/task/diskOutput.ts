@@ -45,45 +45,52 @@ export const MAX_TASK_OUTPUT_BYTES_DISPLAY = '5GB'
  * keeps the inode alive but reads via path fail ENOENT, and getStdout() returned
  * empty string (inc-4586 / boris-20260309-060423).
  *
- * The session ID is captured at FIRST CALL, not re-read on every invocation.
- * /clear calls regenerateSessionId(), which would otherwise cause
- * ensureOutputDir() to create a new-session path while existing TaskOutput
- * instances still hold old-session paths — open() would ENOENT. Background
- * bash tasks surviving /clear need their output files to stay reachable.
+ * /clear preserves background tasks. Pin each task to its producer's directory
+ * before the first await, while new tasks use the new session's directory.
  */
-let _taskOutputDir: string | undefined
 export function getTaskOutputDir(): string {
-  if (_taskOutputDir === undefined) {
-    _taskOutputDir = join(getProjectTempDir(), getSessionId(), 'tasks')
+  return join(getProjectTempDir(), getSessionId(), 'tasks')
+}
+
+const taskFiles = new Map<string, TaskOutputFile>()
+
+// Temporary shells and hooks need a stable path but no process-wide entry.
+// Only a task that another caller can look up by ID retains its location.
+export class TaskOutputFile {
+  readonly directory = getTaskOutputDir()
+  readonly path: string
+  // When links are unavailable only reads follow the agent transcript (#1141).
+  // Its lifetime is bound to this producer, even if a later task reuses the ID.
+  redirect?: string
+  pendingLink?: Promise<string>
+
+  constructor(readonly taskId: string) {
+    this.path = join(this.directory, `${taskId}.output`)
   }
-  return _taskOutputDir
+
+  retain() {
+    taskFiles.set(this.taskId, this)
+    return this
+  }
 }
 
-/** Test helper — clears the memoized dir. */
+function bindOutputFile(taskId: string) {
+  return taskFiles.get(taskId) ?? new TaskOutputFile(taskId).retain()
+}
+
+/** Test helper — clears the recorded output locations. */
 export function _resetTaskOutputDirForTest(): void {
-  _taskOutputDir = undefined
+  taskFiles.clear()
   _symlinkCapable = undefined
-  outputPathRedirects.clear()
 }
 
 /**
- * Ensure the task output directory exists
+ * Capture the exact destination before mkdir yields to a session switch.
  */
-async function ensureOutputDir(): Promise<void> {
-  await mkdir(getTaskOutputDir(), { recursive: true })
+async function prepareTaskOutputFile(file: TaskOutputFile): Promise<string> {
+  await mkdir(file.directory, { recursive: true })
+  return file.path
 }
-
-/**
- * taskId → the file that actually holds this task's output, for tasks whose
- * .output could not be symlinked to it (see initTaskOutputAsSymlink).
- *
- * Agent tasks never write their .output file — it is a symlink to the agent
- * transcript. When the symlink can't be created we can't fabricate the
- * content either, so reads (and the path handed to the model) are redirected
- * to the real file instead of pointing at a placeholder that stays empty
- * forever (#1141).
- */
-const outputPathRedirects = new Map<string, string>()
 
 /**
  * The task's own file inside the tasks directory.
@@ -93,7 +100,18 @@ const outputPathRedirects = new Map<string, string>()
  * truncating or unlinking it would destroy the agent's history.
  */
 function getOwnedTaskOutputPath(taskId: string): string {
-  return join(getTaskOutputDir(), `${taskId}.output`)
+  return taskFiles.get(taskId)?.path ?? join(getTaskOutputDir(), `${taskId}.output`)
+}
+
+/** Reserve the output location when a task is created, including deferred writes. */
+export function bindTaskOutputPath(taskId: string): string {
+  const file = bindOutputFile(taskId)
+  return file.redirect ?? file.path
+}
+
+/** The state row has gone away. Keep its receipt and output file on disk. */
+export function releaseTaskOutputPath(taskId: string): void {
+  taskFiles.delete(taskId)
 }
 
 /**
@@ -102,7 +120,7 @@ function getOwnedTaskOutputPath(taskId: string): string {
  * symlink couldn't be created.
  */
 export function getTaskOutputPath(taskId: string): string {
-  return outputPathRedirects.get(taskId) ?? getOwnedTaskOutputPath(taskId)
+  return taskFiles.get(taskId)?.redirect ?? getOwnedTaskOutputPath(taskId)
 }
 
 // Tracks fire-and-forget promises (initTaskOutput, initTaskOutputAsSymlink,
@@ -127,7 +145,7 @@ function track<T>(p: Promise<T>): Promise<T> {
  * where every reaction captures its data until the whole chain resolves.
  */
 export class DiskTaskOutput {
-  #path: string
+  readonly #file: TaskOutputFile
   #fileHandle: FileHandle | null = null
   #queue: string[] = []
   #bytesWritten = 0
@@ -135,8 +153,8 @@ export class DiskTaskOutput {
   #flushPromise: Promise<void> | null = null
   #flushResolve: (() => void) | null = null
 
-  constructor(taskId: string) {
-    this.#path = getOwnedTaskOutputPath(taskId)
+  constructor(task: string | TaskOutputFile) {
+    this.#file = typeof task === 'string' ? bindOutputFile(task) : task
   }
 
   append(content: string): void {
@@ -174,9 +192,9 @@ export class DiskTaskOutput {
     while (true) {
       try {
         if (!this.#fileHandle) {
-          await ensureOutputDir()
+          await mkdir(this.#file.directory, { recursive: true })
           this.#fileHandle = await open(
-            this.#path,
+            this.#file.path,
             process.platform === 'win32'
               ? 'a'
               : fsConstants.O_WRONLY |
@@ -282,7 +300,7 @@ export async function _clearOutputsForTest(): Promise<void> {
     await Promise.allSettled([..._pendingOps])
   }
   outputs.clear()
-  outputPathRedirects.clear()
+  taskFiles.clear()
 }
 
 function getOrCreateOutput(taskId: string): DiskTaskOutput {
@@ -312,9 +330,9 @@ export function appendTaskOutput(taskId: string, content: string): void {
 export function writeTaskOutput(taskId: string, content: string): Promise<void> {
   return track(
     (async () => {
-      await ensureOutputDir()
+      const outputPath = await prepareTaskOutputFile(bindOutputFile(taskId))
       const handle = await open(
-        getOwnedTaskOutputPath(taskId),
+        outputPath,
         process.platform === 'win32'
           ? 'w'
           : fsConstants.O_WRONLY |
@@ -353,7 +371,7 @@ export function evictTaskOutput(taskId: string): Promise<void> {
       const output = outputs.get(taskId)
       if (output) {
         await output.flush()
-        outputs.delete(taskId)
+        if (outputs.get(taskId) === output) outputs.delete(taskId)
       }
     })(),
   )
@@ -445,10 +463,10 @@ export async function cleanupTaskOutput(taskId: string): Promise<void> {
   }
   // Drop the redirect before unlinking so a redirected task can never route
   // this delete at the agent transcript it was pointing to.
-  outputPathRedirects.delete(taskId)
-
+  const file = getOwnedTaskOutputPath(taskId)
+  releaseTaskOutputPath(taskId)
   try {
-    await unlink(getOwnedTaskOutputPath(taskId))
+    await unlink(file)
   } catch (e) {
     const code = getErrnoCode(e)
     if (code === 'ENOENT') {
@@ -465,8 +483,7 @@ export async function cleanupTaskOutput(taskId: string): Promise<void> {
 export function initTaskOutput(taskId: string): Promise<string> {
   return track(
     (async () => {
-      await ensureOutputDir()
-      const outputPath = getOwnedTaskOutputPath(taskId)
+      const outputPath = await prepareTaskOutputFile(bindOutputFile(taskId))
       // SECURITY: O_NOFOLLOW prevents symlink-following attacks from the sandbox.
       // O_EXCL ensures we create a new file and fail if something already exists at this path.
       // On Windows, use string flags — numeric O_EXCL can produce EINVAL through libuv.
@@ -543,40 +560,52 @@ export function initTaskOutputAsSymlink(
   taskId: string,
   targetPath: string,
 ): Promise<string> {
+  const file = bindOutputFile(taskId)
   // Synchronous, because the caller (registerAsyncAgent) is sync and the model
   // is handed getTaskOutputPath() in the same tick — a redirect registered from
   // inside the async body below would land after the model already had the
   // placeholder path.
   if (!canCreateSymlink()) {
-    outputPathRedirects.set(taskId, targetPath)
+    file.redirect = targetPath
     return Promise.resolve(targetPath)
   }
 
-  return track(
-    (async () => {
+  // Consecutive clears can retarget the same published path before the
+  // preceding link operation finishes. Complete them in registration order.
+  async function linkTranscript(): Promise<string> {
+    try {
+      const outputPath = await prepareTaskOutputFile(file)
+      if (taskFiles.get(taskId) !== file) return file.path
       try {
-        await ensureOutputDir()
-        const outputPath = getOwnedTaskOutputPath(taskId)
-
-        // 'file' is explicit because the target usually doesn't exist yet —
-        // the transcript appears once the agent starts producing output. Left
-        // to infer, Windows stats the missing target on every call.
-        try {
-          await symlink(targetPath, outputPath, 'file')
-        } catch {
-          await unlink(outputPath)
-          await symlink(targetPath, outputPath, 'file')
-        }
-
-        return outputPath
+        // The transcript generally doesn't exist yet. Use 'file' explicitly
+        // to avoid an extra stat of the missing target on Windows.
+        await symlink(targetPath, outputPath, 'file')
       } catch (error) {
-        logError(error)
-        // Read-only mount, SELinux, a filesystem without symlink support —
-        // redirect reads at the real file. Still create the placeholder so the
-        // path stays valid for anyone who already captured it.
-        outputPathRedirects.set(taskId, targetPath)
-        return initTaskOutput(taskId)
+        if (getErrnoCode(error) !== 'EEXIST') throw error
+        if (taskFiles.get(taskId) !== file) return file.path
+        await unlink(outputPath)
+        await symlink(targetPath, outputPath, 'file')
       }
-    })(),
-  )
+      file.redirect = undefined
+      return outputPath
+    } catch (error) {
+      if (taskFiles.get(taskId) !== file) return file.path
+      logError(error)
+      // Keep the original path valid for callers that already captured it.
+      file.redirect = targetPath
+      try {
+        return await initTaskOutput(taskId)
+      } catch (placeholderError) {
+        if (getErrnoCode(placeholderError) !== 'EEXIST') logError(placeholderError)
+        return targetPath
+      }
+    }
+  }
+  const pending = file.pendingLink
+    ? file.pendingLink.then(linkTranscript, linkTranscript)
+    : linkTranscript()
+  file.pendingLink = pending
+  return track(pending.finally(() => {
+    if (file.pendingLink === pending) file.pendingLink = undefined
+  }))
 }

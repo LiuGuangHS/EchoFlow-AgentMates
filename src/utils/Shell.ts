@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process'
 import { constants as fsConstants, readFileSync, unlinkSync } from 'fs'
 import { type FileHandle, mkdir, open, realpath } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
-import { isAbsolute, resolve } from 'path'
+import { dirname, isAbsolute, resolve } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import {
   getOriginalCwd,
@@ -23,7 +23,6 @@ import {
   type ShellCommand,
   wrapSpawn,
 } from './ShellCommand.js'
-import { cleanupTaskOutput, getTaskOutputDir } from './task/diskOutput.js'
 import { TaskOutput } from './task/TaskOutput.js'
 import { which } from './which.js'
 
@@ -289,11 +288,18 @@ export async function exec(
   // StreamWrapper → TaskOutput in-memory buffer instead of a file fd.
   // This lets callers receive real-time stdout callbacks.
   const usePipeMode = !!onStdout
-  await mkdir(getTaskOutputDir(), { recursive: true })
-  if (abortSignal.aborted) return createAbortedCommand()
-
   const taskId = generateTaskId('local_bash')
   const taskOutput = new TaskOutput(taskId, onProgress ?? null, !usePipeMode)
+  try {
+    await mkdir(dirname(taskOutput.path), { recursive: true })
+  } catch (error) {
+    taskOutput.clear()
+    throw error
+  }
+  if (abortSignal.aborted) {
+    taskOutput.clear()
+    return createAbortedCommand()
+  }
 
   // In file mode, both stdout and stderr go to the same file fd.
   // On POSIX, O_APPEND makes each write atomic (seek-to-end + write), so
@@ -332,7 +338,7 @@ export async function exec(
     if (abortSignal.aborted) {
       taskOutput.clear()
       await closeOutputHandle(outputHandle)
-      await cleanupTaskOutput(taskId)
+      await taskOutput.deleteOutputFile()
       return createAbortedCommand()
     }
   }

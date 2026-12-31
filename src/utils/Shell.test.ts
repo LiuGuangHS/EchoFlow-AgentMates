@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getSessionId, getSessionProjectDir, regenerateSessionId, switchSession } from '../bootstrap/state.js'
 import { runWithCwdOverride } from './cwd.js'
 import { exec, type ExecOptions, getShellConfig } from './Shell.js'
 import { createBashShellProvider } from './shell/bashProvider.js'
@@ -79,6 +80,27 @@ test('cancelling during task directory creation skips opening the output file', 
   expect(opened.mock.calls.some(([path]) => String(path).endsWith('.output'))).toBe(false)
 })
 
+test('a failed output directory releases the unstarted progress tracker', async () => {
+  const controller = new AbortController()
+  const mkdir = fs.mkdir
+  const taskDir = getTaskOutputDir()
+  const failure = new Error('fixture directory unavailable')
+  using created = spyOn(fs, 'mkdir').mockImplementation(
+    async (...args: Parameters<typeof fs.mkdir>) => {
+      if (args[0] === taskDir) throw failure
+      await mkdir(...args)
+      return undefined
+    },
+  )
+  using clear = spyOn(TaskOutput.prototype, 'clear')
+  using spawn = spyOn(guard, 'spawnWithParentProcessGuard')
+  await expect(runWithCwdOverride(directory, () =>
+    exec('printf unused', controller.signal, 'bash', { onProgress: () => {} }),
+  )).rejects.toBe(failure)
+  expect(spawn).not.toHaveBeenCalled()
+  expect(clear).toHaveBeenCalledTimes(1)
+})
+
 test('cancellation during output open closes the file and releases progress tracking', async () => {
   const controller = new AbortController()
   const open = fs.open
@@ -96,6 +118,34 @@ test('cancellation during output open closes the file and releases progress trac
   expect(output?.fd).toBe(-1)
   expect(await fs.readdir(getTaskOutputDir())).toEqual([])
   expect(clear).toHaveBeenCalledTimes(1)
+})
+
+test('a session switch during mkdir keeps output open and cancellation on the original file', async () => {
+  const session = getSessionId()
+  const project = getSessionProjectDir()
+  const controller = new AbortController()
+  const taskDir = getTaskOutputDir()
+  const { mkdir, open } = fs
+  using created = spyOn(fs, 'mkdir').mockImplementation(
+    async (...args: Parameters<typeof fs.mkdir>) => {
+      await mkdir(...args)
+      if (args[0] === taskDir) regenerateSessionId()
+      return undefined
+    },
+  )
+  using opened = spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args)
+    if (String(args[0]).endsWith('.output')) controller.abort()
+    return handle
+  })
+  try {
+    await expectCancelled(controller.signal, {})
+    expect(getTaskOutputDir()).not.toBe(taskDir)
+    expect(await fs.readdir(taskDir)).toEqual([])
+    expect(existsSync(getTaskOutputDir())).toBe(false)
+  } finally {
+    switchSession(session, project)
+  }
 })
 
 test('a pre-existing output file is never claimed for cancellation cleanup', async () => {

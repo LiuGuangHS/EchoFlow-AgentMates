@@ -361,7 +361,7 @@ class ShellCommandImpl implements ShellCommand {
         this.#startSizeWatchdog()
       } else {
         // Pipe mode: spill the in-memory buffer so readers can find it on disk.
-        this.taskOutput.spillToDisk()
+        this.taskOutput.spillToDisk(taskId)
       }
       return true
     }

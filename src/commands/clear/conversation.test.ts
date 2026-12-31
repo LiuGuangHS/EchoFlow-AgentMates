@@ -1,19 +1,25 @@
 import { feature } from 'bun:bundle'
 import { expect, mock, spyOn, test } from 'bun:test'
+import { ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
 import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import * as state from '../../bootstrap/state.js'
 import * as runtime from '../../proactive/runtime.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
+import { registerForeground, spawnShellTask, unregisterForeground } from '../../tasks/LocalShellTask/LocalShellTask.js'
 import type { LocalCommandCall, LocalJSXCommandContext } from '../../types/command.js'
 import { asSessionId } from '../../types/ids.js'
 import * as hooks from '../../utils/hooks.js'
+import { resetCommandQueue } from '../../utils/messageQueueManager.js'
 import { createUserMessage } from '../../utils/messages.js'
 import * as plans from '../../utils/plans.js'
 import * as start from '../../utils/sessionStart.js'
 import * as storage from '../../utils/sessionStorage.js'
 import * as settings from '../../utils/settings/settings.js'
 import * as shell from '../../utils/Shell.js'
+import { createAbortedCommand, wrapSpawn } from '../../utils/ShellCommand.js'
+import { _clearOutputsForTest, getTaskOutputPath } from '../../utils/task/diskOutput.js'
+import { TaskOutput } from '../../utils/task/TaskOutput.js'
 import * as worktree from '../../utils/worktree.js'
 import * as caches from './caches.js'
 import clear from './index.js'
@@ -89,6 +95,49 @@ const registered = await clear.load()
 const proactive = feature('PROACTIVE') || feature('KAIROS')
   ? registered
   : await buildProactiveClear()
+
+test('/clear drops foreground locations and retains the original background shell receipt', async () => {
+  const session = state.getSessionId()
+  const project = state.getSessionProjectDir()
+  const input = { command: 'fixture', description: 'test task' }
+  const child = Object.defineProperties(new ChildProcess(), {
+    stdout: { value: null },
+    stderr: { value: null },
+    pid: { value: undefined },
+  })
+  const output = new TaskOutput('background-id', null)
+  const command = wrapSpawn(child, new AbortController().signal, 10000, output)
+  try {
+    await runClear(async (args, context) => {
+      const foreground = registerForeground({ ...input, shellCommand: createAbortedCommand() }, context.setAppState)
+      const ended = registerForeground({ ...input, shellCommand: createAbortedCommand() }, context.setAppState)
+      const oldPath = getTaskOutputPath(foreground)
+      const endedPath = getTaskOutputPath(ended)
+      unregisterForeground(ended, context.setAppState)
+      const handle = await spawnShellTask({ ...input, shellCommand: command }, context)
+      try {
+        const result = await registered.call(args, context)
+        state.switchSession(asSessionId('new-session'))
+        expect(context.getAppState().tasks[foreground]).toBeUndefined()
+        expect(getTaskOutputPath(foreground)).not.toBe(oldPath)
+        expect(getTaskOutputPath(ended)).not.toBe(endedPath)
+        expect(context.getAppState().tasks[handle.taskId]?.outputFile).toBe(output.path)
+        expect(getTaskOutputPath(handle.taskId)).toBe(output.path)
+        return result
+      } finally {
+        handle.cleanup?.()
+      }
+    })
+  } finally {
+    child.emit('exit', 0, null)
+    await command.result
+    await Bun.sleep(0)
+    command.cleanup()
+    await _clearOutputsForTest()
+    resetCommandQueue()
+    state.switchSession(session, project)
+  }
+})
 
 test('/clear tolerates a missing runtime in a proactive build', async () => {
   expect(runtime.proactiveModule).toBeNull()

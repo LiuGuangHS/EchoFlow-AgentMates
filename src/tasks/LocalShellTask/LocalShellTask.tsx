@@ -11,7 +11,7 @@ import { tailFile } from '../../utils/fsOperations.js';
 import { logError } from '../../utils/log.js';
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js';
 import type { ShellCommand } from '../../utils/ShellCommand.js';
-import { evictTaskOutput, getTaskOutputPath } from '../../utils/task/diskOutput.js';
+import { evictTaskOutput, getTaskOutputPath, releaseTaskOutputPath } from '../../utils/task/diskOutput.js'
 import { registerTask, updateTaskState } from '../../utils/task/framework.js';
 import { escapeXml } from '../../utils/xml.js';
 import { backgroundAgentTask, isLocalAgentTask } from '../LocalAgentTask/LocalAgentTask.js';
@@ -197,6 +197,7 @@ export async function spawnShellTask(input: LocalShellSpawnInput & {
     taskOutput
   } = shellCommand;
   const taskId = taskOutput.taskId;
+  taskOutput.retainPath()
   const unregisterCleanup = registerCleanup(async () => {
     killTask(taskId, setAppState);
   });
@@ -266,6 +267,7 @@ export function registerForeground(input: LocalShellSpawnInput & {
     agentId
   } = input;
   const taskId = shellCommand.taskOutput.taskId;
+  shellCommand.taskOutput.retainPath()
   const unregisterCleanup = registerCleanup(async () => {
     killTask(taskId, setAppState);
   });
@@ -499,6 +501,7 @@ export function unregisterForeground(taskId: string, setAppState: SetAppState): 
 
     // Capture cleanup function to call outside of updater
     cleanupFn = task.unregisterCleanup;
+    releaseTaskOutputPath(taskId)
     const {
       [taskId]: removed,
       ...rest

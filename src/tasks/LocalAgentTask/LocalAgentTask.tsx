@@ -17,7 +17,7 @@ import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { getToolSearchOrReadInfo } from '../../utils/collapseReadSearch.js';
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js';
 import { getAgentTranscriptPath } from '../../utils/sessionStorage.js';
-import { evictTaskOutput, getTaskOutputPath, initTaskOutputAsSymlink } from '../../utils/task/diskOutput.js';
+import { evictTaskOutput, getTaskOutputPath, initTaskOutputAsSymlink, releaseTaskOutputPath } from '../../utils/task/diskOutput.js'
 import { PANEL_GRACE_MS, registerTask, updateTaskState } from '../../utils/task/framework.js';
 import { emitTaskProgress } from '../../utils/task/sdkProgress.js';
 import { emitTaskTerminatedSdk } from '../../utils/sdkEventQueue.js';
@@ -740,6 +740,7 @@ export function unregisterAgentForeground(taskId: string, setAppState: SetAppSta
 
     // Capture cleanup function to call outside of updater
     cleanupFn = task.unregisterCleanup;
+    releaseTaskOutputPath(taskId)
     const {
       [taskId]: removed,
       ...rest

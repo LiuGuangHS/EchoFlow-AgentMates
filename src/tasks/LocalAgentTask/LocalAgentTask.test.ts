@@ -18,7 +18,7 @@ import {
 } from '../../utils/messageQueueManager.js'
 import { createAssistantMessage } from '../../utils/messages.js'
 import { drainSdkEvents } from '../../utils/sdkEventQueue.js'
-import { _clearOutputsForTest } from '../../utils/task/diskOutput.js'
+import { _clearOutputsForTest, getTaskOutputPath } from '../../utils/task/diskOutput.js'
 import { createAgentId } from '../../utils/uuid.js'
 import {
   backgroundAgentTask,
@@ -29,6 +29,7 @@ import {
   type LocalAgentTaskState,
   registerAgentForeground,
   registerAsyncAgent,
+  unregisterAgentForeground,
   updateAgentSummary,
   updateProgressFromMessage,
 } from './LocalAgentTask.js'
@@ -86,6 +87,22 @@ afterEach(async () => {
   drainSdkEvents()
   resetCommandQueue()
   resetStateForTests()
+})
+
+test('finishing a foreground agent releases only its own old session location', () => {
+  const { getAppState, setAppState } = makeHarness()
+  const original = localTask(getAppState(), 'root-agent')
+  const { taskId } = registerAgentForeground({
+    agentId: 'foreground-finished', description: 'Finishes in foreground',
+    prompt: 'Inspect', selectedAgent, setAppState,
+  })
+  const before = getTaskOutputPath(taskId)
+  switchSession(asSessionId('after-foreground'))
+  unregisterAgentForeground(taskId, setAppState)
+  unregisterAgentForeground(original.id, setAppState)
+  expect(getAppState().tasks[taskId]).toBeUndefined()
+  expect(getTaskOutputPath(taskId)).not.toBe(before)
+  expect(getTaskOutputPath(original.id)).toBe(original.outputFile)
 })
 
 test('unmetered tool calls retain progress until the next reported input, including zero', () => {

@@ -1,4 +1,5 @@
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
+import { basename } from 'path'
 import * as React from 'react';
 import { extractTag } from 'src/utils/messages.js';
 import { FallbackToolUseErrorMessage } from '../../components/FallbackToolUseErrorMessage.js';
@@ -8,7 +9,7 @@ import { Text } from '../../ink.js';
 import { FILE_NOT_FOUND_CWD_NOTE, getDisplayPath } from '../../utils/file.js';
 import { formatFileSize } from '../../utils/format.js';
 import { getPlansDirectory } from '../../utils/plans.js';
-import { getTaskOutputDir } from '../../utils/task/diskOutput.js';
+import { getTaskOutputPath } from '../../utils/task/diskOutput.js'
 import type { Input, Output } from './FileReadTool.js';
 
 /**
@@ -16,16 +17,11 @@ import type { Input, Output } from './FileReadTool.js';
  * Agent output files follow the pattern: {projectTempDir}/tasks/{taskId}.output
  */
 function getAgentOutputTaskId(filePath: string): string | null {
-  const prefix = `${getTaskOutputDir()}/`;
-  const suffix = '.output';
-  if (filePath.startsWith(prefix) && filePath.endsWith(suffix)) {
-    const taskId = filePath.slice(prefix.length, -suffix.length);
-    // Validate it looks like a task ID (alphanumeric, reasonable length)
-    if (taskId.length > 0 && taskId.length <= 20 && /^[a-zA-Z0-9_-]+$/.test(taskId)) {
-      return taskId;
-    }
-  }
-  return null;
+  if (!filePath.endsWith('.output')) return null
+  const taskId = basename(filePath, '.output')
+  return /^[a-zA-Z0-9_-]{1,20}$/.test(taskId) && getTaskOutputPath(taskId) === filePath
+    ? taskId
+    : null
 }
 export function renderToolUseMessage({
   file_path,

@@ -43,6 +43,7 @@ import {
 import {
   evictTaskOutput,
   initTaskOutputAsSymlink,
+  releaseTaskOutputPath,
 } from '../../utils/task/diskOutput.js'
 import { getCurrentWorktreeSession } from '../../utils/worktree.js'
 import { clearSessionCaches } from './caches.js'
@@ -161,6 +162,7 @@ export async function clearConversation({
           logError(error)
         }
         void evictTaskOutput(taskId)
+        releaseTaskOutputPath(taskId)
       }
 
       return {

@@ -5,7 +5,7 @@ import { logForDebugging } from '../debug.js'
 import { readFileRange, tailFile } from '../fsOperations.js'
 import { getMaxOutputLength } from '../shell/outputLimits.js'
 import { safeJoinLines } from '../stringUtils.js'
-import { DiskTaskOutput, getTaskOutputPath } from './diskOutput.js'
+import { DiskTaskOutput, TaskOutputFile } from './diskOutput.js'
 
 const DEFAULT_MAX_MEMORY = 8 * 1024 * 1024 // 8MB
 const POLL_INTERVAL_MS = 1000
@@ -33,6 +33,7 @@ type ProgressCallback = (
 export class TaskOutput {
   readonly taskId: string
   readonly path: string
+  readonly #file: TaskOutputFile
   /** True when stdout goes to a file fd (bypassing JS). False for pipe mode (hooks). */
   readonly stdoutToFile: boolean
   #stdoutBuffer = ''
@@ -63,7 +64,8 @@ export class TaskOutput {
     maxMemory: number = DEFAULT_MAX_MEMORY,
   ) {
     this.taskId = taskId
-    this.path = getTaskOutputPath(taskId)
+    this.#file = new TaskOutputFile(taskId)
+    this.path = this.#file.path
     this.stdoutToFile = stdoutToFile
     this.#maxMemory = maxMemory
     this.#onProgress = onProgress
@@ -255,7 +257,7 @@ export class TaskOutput {
   }
 
   #spillToDisk(stderrChunk: string | null, stdoutChunk: string | null): void {
-    this.#disk = new DiskTaskOutput(this.taskId)
+    this.#disk = new DiskTaskOutput(this.#file)
 
     // Flush existing buffers
     if (this.#stdoutBuffer) {
@@ -360,10 +362,16 @@ export class TaskOutput {
   }
 
   /** Force all buffered content to disk. Call when backgrounding. */
-  spillToDisk(): void {
+  spillToDisk(taskId = this.taskId): void {
+    // Async hooks use a separate process ID and read from this instance.
+    if (taskId === this.taskId) this.retainPath()
     if (!this.#disk) {
       this.#spillToDisk(null, null)
     }
+  }
+
+  retainPath(): void {
+    this.#file.retain()
   }
 
   async flush(): Promise<void> {

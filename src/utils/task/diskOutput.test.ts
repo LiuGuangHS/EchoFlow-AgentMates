@@ -3,12 +3,16 @@ import * as fsPromises from 'fs/promises'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 
+import { getSessionId, getSessionProjectDir, regenerateSessionId, switchSession } from '../../bootstrap/state.js'
+import { createTaskStateBase } from '../../Task.js'
+import { TaskOutput } from './TaskOutput.js'
 import {
   _clearOutputsForTest,
   _resetTaskOutputDirForTest,
   _setSymlinkCapableForTest,
   appendTaskOutput,
   cleanupTaskOutput,
+  evictTaskOutput,
   flushTaskOutput,
   getTaskOutput,
   getTaskOutputDir,
@@ -40,6 +44,119 @@ afterEach(async () => {
   mock.restore()
   rmSync(join(getTaskOutputDir(), '..'), { recursive: true, force: true })
   _resetTaskOutputDirForTest()
+})
+
+test('after /clear only new producers move to the new session and each shell receipt reads its own output', async () => {
+  const { BashTool } = await import('../../tools/BashTool/BashTool.js')
+  const { readSessionBackgroundTaskOutput } = await import('../../server/services/sessionBackgroundActivity.js')
+  const session = getSessionId()
+  const project = getSessionProjectDir()
+  const first = new TaskOutput('pre-clear', null)
+  first.writeStdout('before\n')
+  const workflow = createTaskStateBase('deferred', 'local_workflow', 'deferred snapshot')
+  const pending = initTaskOutput('pending')
+  const firstDir = getTaskOutputDir()
+  const next = regenerateSessionId()
+  try {
+    const second = new TaskOutput('post-clear', null, true)
+    const secondDir = join(dirname(dirname(firstDir)), next, 'tasks')
+    expect(await pending).toBe(join(firstDir, 'pending.output'))
+    await writeTaskOutput(workflow.id, 'completed')
+    expect(readFileSync(workflow.outputFile, 'utf8')).toBe('completed')
+    expect(second.path).toBe(join(secondDir, 'post-clear.output'))
+    expect(getTaskOutputDir()).toBe(secondDir)
+    mkdirSync(secondDir, { recursive: true })
+    writeFileSync(second.path, 'new session\n', { flag: 'wx' })
+    first.spillToDisk()
+    first.writeStdout('after\n')
+    await first.flush()
+    first.clear()
+    await evictTaskOutput(first.taskId)
+    expect(await getTaskOutput(first.taskId)).toBe('before\nafter\n')
+    expect(existsSync(join(secondDir, 'pre-clear.output'))).toBe(false)
+    expect(existsSync(join(firstDir, 'post-clear.output'))).toBe(false)
+
+    const receipt = (taskId: string) => {
+      const data = { stdout: '', stderr: '', interrupted: false, backgroundTaskId: taskId }
+      const result = BashTool.mapToolResultToToolResultBlockParam(data, 'run')
+      return (owner: string) => readSessionBackgroundTaskOutput(owner, taskId, [
+        { id: 'call', type: 'tool_use', cwd: firstDir, timestamp: '', content: [
+          { type: 'tool_use', id: 'run', name: 'Bash', input: { command: 'fixture', run_in_background: true } },
+        ] },
+        { id: 'receipt', type: 'tool_result', timestamp: '', toolUseResult: data, content: [result] },
+      ])
+    }
+    const readFirst = receipt(first.taskId)
+    const readSecond = receipt(second.taskId)
+    _resetTaskOutputDirForTest()
+    expect((await readFirst(session)).text).toBe('before\nafter\n')
+    await expect(readFirst(next)).rejects.toMatchObject({ statusCode: 403 })
+    expect((await readSecond(next)).text).toBe('new session\n')
+    await expect(readSecond(session)).rejects.toMatchObject({ statusCode: 403 })
+  } finally {
+    await pending
+    await first.flush()
+    first.clear()
+    rmSync(join(dirname(dirname(firstDir)), next), { recursive: true, force: true })
+    switchSession(session, project)
+  }
+})
+
+test('temporary shells and hooks keep their own path without reserving future tasks', async () => {
+  const session = getSessionId()
+  const project = getSessionProjectDir()
+  const temporary = new TaskOutput('finished', null, true)
+  const hook = new TaskOutput('hook_77', null, false, 1)
+  const before = getTaskOutputDir()
+  temporary.clear()
+  const next = regenerateSessionId()
+  try {
+    hook.writeStdout('delayed')
+    await hook.flush()
+    expect(readFileSync(hook.path, 'utf8')).toBe('delayed')
+    expect(dirname(hook.path)).toBe(before)
+    expect(getTaskOutputPath(temporary.taskId)).toBe(join(getTaskOutputDir(), 'finished.output'))
+    expect(getTaskOutputPath(hook.taskId)).toBe(join(getTaskOutputDir(), 'hook_77.output'))
+    expect(new TaskOutput(hook.taskId, null).path).not.toBe(hook.path)
+  } finally {
+    hook.clear()
+    rmSync(join(dirname(dirname(before)), next), { recursive: true, force: true })
+    switchSession(session, project)
+  }
+})
+
+test('the file reader recognizes preserved task receipts after a session switch', async () => {
+  const { renderToolUseMessage } = await import('../../tools/FileReadTool/UI.js')
+  const session = getSessionId()
+  const project = getSessionProjectDir()
+  const job = createTaskStateBase('retained', 'local_workflow', 'deferred')
+  regenerateSessionId()
+  try {
+    expect(renderToolUseMessage({ file_path: job.outputFile }, { verbose: true })).toBe('')
+    const unrelated = join(dirname(job.outputFile), 'unrelated.output')
+    expect(renderToolUseMessage({ file_path: unrelated }, { verbose: true })).not.toBe('')
+  } finally {
+    switchSession(session, project)
+  }
+})
+
+test('a missing read and a cleaned task cannot reserve a later producer in the old session', async () => {
+  const session = getSessionId()
+  const project = getSessionProjectDir()
+  expect(await getTaskOutput('missing')).toBe('')
+  await initTaskOutput('released')
+  await cleanupTaskOutput('released')
+  const firstDir = getTaskOutputDir()
+  const next = regenerateSessionId()
+  try {
+    for (const id of ['missing', 'released']) {
+      expect(await initTaskOutput(id)).toBe(join(getTaskOutputDir(), id + '.output'))
+      expect(existsSync(join(firstDir, id + '.output'))).toBe(false)
+    }
+  } finally {
+    rmSync(join(dirname(dirname(firstDir)), next), { recursive: true, force: true })
+    switchSession(session, project)
+  }
 })
 
 describe('writeTaskOutput', () => {
@@ -95,6 +212,22 @@ describe('initTaskOutputAsSymlink', () => {
 
     expect((await fsPromises.lstat(outputPath)).isSymbolicLink()).toBe(true)
     expect(await getTaskOutput(taskId)).toBe(TRANSCRIPT_BODY)
+  })
+
+  test('successive clears keep the latest transcript at the originally published path', async () => {
+    const taskId = 'multiple-clears'
+    const original = writeTranscript(taskId)
+    _setSymlinkCapableForTest(false)
+    await initTaskOutputAsSymlink(taskId, original)
+    _setSymlinkCapableForTest(true)
+    const first = initTaskOutputAsSymlink(taskId, writeTranscript('first-clear'))
+    const target = writeTranscript('last-clear')
+    writeFileSync(target, 'current')
+    const last = initTaskOutputAsSymlink(taskId, target)
+    await Promise.all([first, last])
+    expect(getTaskOutputPath(taskId)).toBe(join(getTaskOutputDir(), `${taskId}.output`))
+    expect(await getTaskOutput(taskId)).toBe('current')
+    expect(readFileSync(original, 'utf8')).toBe(TRANSCRIPT_BODY)
   })
 
   // #1141: Windows only grants symlink privileges to administrators / Developer
@@ -181,6 +314,27 @@ describe('initTaskOutputAsSymlink', () => {
     expect(await disk.getTaskOutput(taskId)).toBe(TRANSCRIPT_BODY)
     // Placeholder still exists so a path captured earlier stays valid.
     expect(statSync(join(getTaskOutputDir(), `${taskId}.output`)).size).toBe(0)
+
+    // If a foreground row disappears while its link is pending, a late
+    // fallback must not redirect a later task that happens to use its ID.
+    const session = getSessionId()
+    const project = getSessionProjectDir()
+    const pending = disk.initTaskOutputAsSymlink('reused', target)
+    disk.releaseTaskOutputPath('reused')
+    regenerateSessionId()
+    const second = getTaskOutputDir()
+    try {
+      disk._setSymlinkCapableForTest(false)
+      const replacement = writeTranscript('reused')
+      await disk.initTaskOutputAsSymlink('reused', replacement)
+      await pending
+      expect(disk.getTaskOutputPath('reused')).toBe(replacement)
+      expect(existsSync(join(second, 'reused.output'))).toBe(false)
+      expect(readFileSync(target, 'utf8')).toBe(TRANSCRIPT_BODY)
+    } finally {
+      switchSession(session, project)
+      rmSync(dirname(second), { recursive: true, force: true })
+    }
     await disk._clearOutputsForTest()
   })
 })

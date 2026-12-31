@@ -22,7 +22,8 @@ import {
 import { asSessionId, type AgentId } from '../../types/ids.js'
 import { drainSdkEvents, emitTaskTerminatedSdk } from '../sdkEventQueue.js'
 import { createAgentId } from '../uuid.js'
-import { registerTask, updateTaskState } from './framework.js'
+import { _resetTaskOutputDirForTest, getTaskOutputPath } from './diskOutput.js'
+import { applyTaskOffsetsAndEvictions, evictTerminalTask, registerTask, updateTaskState } from './framework.js'
 import { emitTaskProgress } from './sdkProgress.js'
 
 beforeEach(() => {
@@ -33,6 +34,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  _resetTaskOutputDirForTest()
   drainSdkEvents()
   resetStateForTests()
 })
@@ -76,6 +78,23 @@ function makeShellTask(id: string, toolUseId: string, agentId?: AgentId): LocalS
     agentId,
   }
 }
+
+test.each(['poll', 'eager'])('%s eviction releases the location only after the task is removed', mode => {
+  const store = createStore(getDefaultAppState())
+  const shell = makeShellTask('retained-task', 'tool')
+  const evict = () => mode === 'poll'
+    ? applyTaskOffsetsAndEvictions(store.setState, {}, [shell.id])
+    : evictTerminalTask(shell.id, store.setState)
+  registerTask(shell, store.setState)
+  switchSession(asSessionId('after-clear'))
+  evict()
+  expect(getTaskOutputPath(shell.id)).toBe(shell.outputFile)
+  registerTask({ ...shell, status: 'completed', notified: true }, store.setState)
+  evict()
+  expect(store.getState().tasks[shell.id]).toBeUndefined()
+  expect(getTaskOutputPath(shell.id)).not.toBe(shell.outputFile)
+  expect(getTaskOutputPath(shell.id)).toContain('after-clear')
+})
 
 function makeAgentTask(
   id: string,

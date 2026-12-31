@@ -28,6 +28,7 @@ import {
   _clearOutputsForTest,
   _resetTaskOutputDirForTest,
   cleanupTaskOutput,
+  getTaskOutputPath,
 } from '../../utils/task/diskOutput.js'
 import { createAgentId } from '../../utils/uuid.js'
 import { WORKFLOW_PREVIEW_MAX_CHARS, WORKFLOW_PROGRESS_BATCH_MS } from '../../utils/workflows/constants.js'
@@ -152,9 +153,10 @@ describe('launchWorkflow lifecycle ownership', () => {
     const owner = createAgentId('parent')
     const callTool = await loadToolCaller()
     const run = launch({ taskId: 'w-resume', ownerAgentId: owner, scriptBody: 'await new Promise(() => {})' })
+    const script = "export const meta = { name: 'again', description: 'Again' }\nreturn 'resumed'"
     const resume = async (agentId: AgentId) => {
       const reply = await callTool(WorkflowTool, {
-        script: "export const meta = { name: 'again', description: 'Again' }\nreturn 'resumed'",
+        script,
         resumeFromRunId: 'wf_w-resume-owner',
       }, { ...run.context, agentId })
       const { taskId, status, runId } = WorkflowTool.outputSchema.parse(reply.data)
@@ -164,9 +166,34 @@ describe('launchWorkflow lifecycle ownership', () => {
       return taskId
     }
     await expect(resume(owner)).rejects.toThrow(/running/i)
+    const prepared = prepareWorkflowScript(script)
+    if (prepared.ok === false) throw new Error(prepared.error)
+    const retry = (taskId: string) => launchWorkflow({
+      taskId,
+      workflowRunId: 'wf_w-resume-owner',
+      script,
+      meta: prepared.meta,
+      vmScript: prepared.vmScript,
+      toolUseContext: run.context,
+      canUseTool: hasPermissionsToUseTool,
+      toolUseId: 'workflow-retry',
+      isResume: true,
+    })
+    const activePath = getTaskOutputPath('w-resume')
+    const rejectedPath = getTaskOutputPath('w-declined')
+    await expect(retry('w-resume')).rejects.toThrow(/already in use/i)
+    await expect(retry('w-declined')).rejects.toThrow(/running/i)
+    switchSession(asSessionId('after-rejected-resume'))
+    try {
+      expect(getTaskOutputPath('w-resume')).toBe(activePath)
+      expect(getTaskOutputPath('w-declined')).not.toBe(rejectedPath)
+    } finally {
+      switchSession(asSessionId('workflow-owner-test'), path.join(configDir, 'project'))
+    }
     expect(pauseWorkflowTask('w-resume', run.setAppState)).toBe(true)
     await expect(resume(createAgentId('other'))).rejects.toThrow(/owner/i)
     expect(run.context.getAppState().tasks['w-resume']?.status).toBe('paused')
+    const previousPath = getTaskOutputPath('w-resume')
     const resumedId = await resume(owner)
     const deadline = Date.now() + 2000
     while (!run.context.getAppState().tasks[resumedId]?.notified && Date.now() < deadline) await Bun.sleep(5)
@@ -175,6 +202,14 @@ describe('launchWorkflow lifecycle ownership', () => {
     expect(drainSdkEvents().filter(e => e.subtype === 'task_notification')).toMatchObject([
       { task_id: resumedId, owner_agent_id: owner, workflow_run_id: 'wf_w-resume-owner' },
     ])
+    const resumedPath = getTaskOutputPath(resumedId)
+    switchSession(asSessionId('after-workflow'))
+    try {
+      expect(getTaskOutputPath(resumedId)).toBe(resumedPath)
+      expect(getTaskOutputPath('w-resume')).not.toBe(previousPath)
+    } finally {
+      switchSession(asSessionId('workflow-owner-test'), path.join(configDir, 'project'))
+    }
   })
 
   async function saveChildScript(body: string) {

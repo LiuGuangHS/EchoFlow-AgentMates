@@ -27,6 +27,7 @@ import {
   loadTranscriptFile,
   readAgentMetadata,
 } from '../../utils/sessionStorage.js'
+import { releaseTaskOutputPath } from '../../utils/task/diskOutput.js'
 import { registerTask, updateTaskState } from '../../utils/task/framework.js'
 import { emitTaskProgress } from '../../utils/task/sdkProgress.js'
 import {
@@ -225,23 +226,30 @@ export async function launchWorkflow(params: LaunchWorkflowParams): Promise<Laun
   })
   // The registration and replacement must see the same task store, including
   // when a nested tool has its own getAppState but writes through to the root.
+  const replacedIds: string[] = []
   registerTask(task, register => setAppState(prev => {
     if (prev.tasks[taskId]) throw new Error('Workflow task id is already in use')
     if (!isResume) return register(prev)
     const tasks = { ...prev.tasks }
     for (const [id, previous] of Object.entries(tasks)) {
       if (!isLocalWorkflowTask(previous) || previous.workflowRunId !== workflowRunId) continue
-      if (previous.ownerAgentId !== task.ownerAgentId) throw new Error('Workflow owner does not match')
+      if (previous.ownerAgentId !== task.ownerAgentId) {
+        releaseTaskOutputPath(taskId)
+        throw new Error('Workflow owner does not match')
+      }
       if (previous.status === 'running' || previous.status === 'pending' || !previous.notified) {
+        releaseTaskOutputPath(taskId)
         throw new Error('Workflow is already running or completing')
       }
       for (const row of previous.workflowProgress) {
         if (row.type === 'workflow_agent' && row.agentId) previousIndices.set(row.agentId, row.index)
       }
       delete tasks[id]
+      replacedIds.push(id)
     }
     return register({ ...prev, tasks })
   }))
+  for (const id of replacedIds) releaseTaskOutputPath(id)
   recentRuns.set(transcriptDir, knownRun ?? {
     ownerAgentId, agentIds: journal.agentIds, indices: previousIndices, workflowNames,
   })
