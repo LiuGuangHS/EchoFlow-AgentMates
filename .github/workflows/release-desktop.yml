@@ -678,12 +678,14 @@ jobs:
               | head -1 \
               | sed -E 's/^[^"]*"([^"]+)".*$/\1/'
           )"
-          if [ -z "$identity" ]; then
+          # Native runtimes use the full identity. electron-builder selects the certificate type itself.
+          builder_name="${identity#Developer ID Application: }"
+          if [[ -z "${builder_name//[[:space:]]/}" || "$builder_name" == "Developer ID Application:"* ]]; then
             echo "::error::Imported certificate does not contain a Developer ID Application identity."
             exit 1
           fi
           echo "ECHOFLOW_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-          echo "CSC_NAME=$identity" >> "$GITHUB_ENV"
+          echo "CSC_NAME=$builder_name" >> "$GITHUB_ENV"
           echo "ECHOFLOW_CI_KEYCHAIN=$keychain_path" >> "$GITHUB_ENV"
           echo "ECHOFLOW_CI_CERTIFICATE=$certificate_path" >> "$GITHUB_ENV"
           echo "Imported native-runtime signing identity: $identity"

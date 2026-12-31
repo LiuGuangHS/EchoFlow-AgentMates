@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { zipSync } from 'fflate'
 import { parse, stringify } from 'yaml'
+import { createCuHelperBuildEnv } from '../../desktop/scripts/cu-helper-build-target'
+import { codesignTimestampArgument, resolveStableSigningIdentity } from '../../desktop/scripts/sign-identity'
 import { freezeUpgradeRelease, verifyDesktopUpgrade } from '../../desktop/scripts/verify-desktop-upgrade'
 import { PRODUCT_IDENTITY } from '../../src/utils/productIdentity.generated'
 import { fingerprintInputs } from '../mobile-release'
@@ -414,6 +416,7 @@ describe('release desktop workflow', () => {
   test('macOS previews use native builders and explicitly select unsigned helper and app builds', () => {
     const workflow = readFileSync('.github/workflows/build-desktop-dev.yml', 'utf8')
     const prepare = extractStep(workflow, 'Select unsigned macOS native runtime identities')
+    if (prepare === undefined) throw new Error('Missing unsigned macOS native runtime step')
     expect(prepare).toContain("if: matrix.smoke_platform == 'macos'")
     expect(prepare).toContain('ECHOFLOW_SIGN_IDENTITY=-')
     expect(prepare).toContain('ECHOFLOW_MACOS_SIGNING_MODE=unsigned')
@@ -619,10 +622,9 @@ describe('release desktop workflow', () => {
 
     expect(importIdentityStep).toContain('echo "ECHOFLOW_CI_KEYCHAIN=$keychain_path" >> "$GITHUB_ENV"')
     expect(signedBuildStep).toContain('export CSC_KEYCHAIN="${ECHOFLOW_CI_KEYCHAIN:?macOS signing keychain was not prepared}"')
-    // All three signers must consume the exact identity selected from the imported keychain.
-    for (const key of ['ECHOFLOW_SIGN_IDENTITY', 'CSC_NAME']) {
-      expect(importIdentityStep).toContain(`echo "${key}=$identity" >> "$GITHUB_ENV"`)
-    }
+    expect(importIdentityStep).toContain('echo "ECHOFLOW_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"')
+    expect(importIdentityStep).toContain('echo "CSC_NAME=$builder_name" >> "$GITHUB_ENV"')
+    expect(importIdentityStep).not.toContain('echo "CSC_NAME=$identity" >> "$GITHUB_ENV"')
     expect(signedBuildStep).not.toContain('CSC_LINK:')
     expect(signedBuildStep).not.toContain('CSC_KEY_PASSWORD:')
     expect(cleanupStep).toContain('security delete-keychain "$ECHOFLOW_CI_KEYCHAIN"')
@@ -632,6 +634,68 @@ describe('release desktop workflow', () => {
     expect(workflow.indexOf('Remove temporary macOS signing keychain')).toBeGreaterThan(
       workflow.indexOf('Verify macOS launch policy'),
     )
+  })
+
+  test('macOS signing passes the selected Developer ID to native runtimes and the matching name to builder', () => {
+    const step = parse(readReleaseWorkflow()).jobs.build.steps.find(
+      (entry: { name: string }) => entry.name === 'Import macOS signing identity for native runtimes',
+    )
+    expect(step.if).toBe("matrix.smoke_platform == 'macos' && needs.signing-preflight.outputs.macos_signed == 'true'")
+    // Exercise only selection and export, with synthetic rows in place of the keychain query.
+    const script: string = step.run
+    const selection = script.match(/^(identity="\$\([\s\S]*?^\)"\n)([\s\S]*?)(?=^echo "ECHOFLOW_CI_KEYCHAIN=)/m)
+    if (!selection) throw new Error('Missing macOS identity selection and export')
+    const [, lookup, assignments] = selection
+    const query = 'security find-identity -v -p codesigning "$keychain_path"'
+    expect(lookup).toContain(query)
+    const fixture = lookup.replace(query, 'cat "$ROWS"') + assignments
+    expect(fixture).not.toContain('security ')
+    const directory = mkdtempSync(join(tmpdir(), 'mac-signing-input-'))
+    try {
+      const rows = join(directory, 'virtual identities')
+      const output = join(directory, 'github-env')
+      const env = createSandboxedTestEnvironment(directory, {
+        PATH: process.env.PATH ?? '', ROWS: rows, GITHUB_ENV: output,
+      })
+      function run(names: string[], identity?: string) {
+        writeFileSync(rows, names.map((name, i) => `  ${i + 1}) ${String(i + 1).repeat(40)} "${name}"\n`).join(''))
+        writeFileSync(output, '')
+        const result = Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', identity === undefined ? fixture : assignments], {
+          cwd: directory, env: { ...env, identity },
+        })
+        return { code: result.exitCode, output: readFileSync(output, 'utf8') }
+      }
+
+      const first = "O'Brien & Co., Ltd. [R+D] $Labs=1 (TEAM000001)"
+      const second = "O'Brien & Co., Ltd. [R+D] $Labs=1 (TEAM000002)"
+      const other = ['Apple Development: Fixture (TEAM000001)', 'Developer ID Installer: Fixture (TEAM000001)']
+      for (const [name, alternate] of [[first, second], [second, first]]) {
+        const full = `Developer ID Application: ${name}`
+        const result = run([...other, full, `Developer ID Application: ${alternate}`])
+        expect(result).toEqual({ code: 0, output: `ECHOFLOW_SIGN_IDENTITY=${full}\nCSC_NAME=${name}\n` })
+        const native = result.output.match(/^ECHOFLOW_SIGN_IDENTITY=(.+)$/m)?.[1]
+        const selected = resolveStableSigningIdentity(readFileSync(rows, 'utf8'), native)
+        expect(selected).toBe(full)
+        expect(codesignTimestampArgument(selected)).toBe('--timestamp')
+        const helper = createCuHelperBuildEnv('aarch64-apple-darwin', { ECHOFLOW_SIGN_IDENTITY: native })
+        expect(helper.CU_HELPER_IDENTITY).toBe(full)
+      }
+
+      // The export alone is idempotent. The keychain lookup still requires a distribution identity.
+      const plain = 'Fixture: R&D + $Labs (TEAM000003)'
+      expect(run([], plain)).toEqual({ code: 0, output: `ECHOFLOW_SIGN_IDENTITY=${plain}\nCSC_NAME=${plain}\n` })
+      expect(run([], '')).toEqual({ code: 1, output: '' })
+      for (const invalid of [
+        [], other, [plain], ['Developer ID Application:'], ['Developer ID Application:   '],
+        ['Developer ID Application:Missing space (TEAM000003)'],
+      ]) {
+        const result = run(invalid)
+        expect(result.code).not.toBe(0)
+        expect(result.output).toBe('')
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   test('release workflow preserves signed macOS requirements and SignPath draft policy', () => {
@@ -1257,7 +1321,7 @@ case "$*" in
   *) exit 88 ;;
 esac
 `, { mode: 0o700 })
-      const run = (name: string, overrides: Record<string, string> = {}) => {
+      const run = (name: string, overrides: NodeJS.ProcessEnv = {}) => {
         for (const file of [log, output]) writeFileSync(file, '')
         const script = name === 'promote' ? promote : name === 'seal' ? 'bun --no-env-file scripts/joint-release.ts --seal artifacts'
           : writer.steps.find((step: { name: string }) => step.name === name).run
@@ -1449,7 +1513,7 @@ esac
         expect(replay.output).toBe('release_tag=' + tag + '\n')
         writeFileSync(join(directory, 'receipt.zip'), archive)
       }
-      const failures = []
+      const failures: [scenario: string, rejected: boolean, output: string, patches: number][] = []
       for (const changed of [replaced, { ...latest, assets: previous.assets }]) {
         const rejected = run('promote', { ...approval, LATEST: JSON.stringify(changed) })
         failures.push(['previous assets', rejected.code !== 0, rejected.output, rejected.log.match(/--method PATCH/g)?.length ?? 0])
@@ -1715,7 +1779,7 @@ fi
       return digest + '  artifacts/evidence/' + name
     })
     writeFileSync(join(directory, 'desktop-reports.sha256'), reports.join('\n') + '\n')
-    const run = (name: string, overrides: Record<string, string> = {}) => {
+    const run = (name: string, overrides: NodeJS.ProcessEnv = {}) => {
       writeFileSync(log, '')
       writeFileSync(output, '')
       rmSync(receiptPath, { force: true })
