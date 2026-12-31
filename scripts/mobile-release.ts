@@ -180,14 +180,24 @@ export function buildMessage(platform: Platform, fingerprint: string) {
   return `agentmates-release:${platform}:${fingerprint}`
 }
 
-type BuildInput = Pick<Delivery, 'platform' | 'commit' | 'fingerprint' | 'version'> & { requireSettled?: boolean }
+function matchesApkBuild(asset: string, version: string, buildId: string) {
+  const prefixes = [PRODUCT_IDENTITY.mobileArtifactPrefix, ...PRODUCT_IDENTITY.legacyMobileArtifactPrefixes]
+  return typeof buildId === 'string' && uuid.test(buildId) &&
+    prefixes.some(prefix => asset === `${prefix}-${version}-${buildId}.apk`)
+}
+
+type BuildInput = Pick<Delivery, 'platform' | 'commit' | 'fingerprint' | 'version'> & {
+  requireSettled?: boolean
+  publishedApk?: string
+}
 
 export function selectReusableBuild(builds: Build[], input: BuildInput) {
   const candidates = builds.filter(build => build.platform.toLowerCase() === input.platform && build.gitCommitHash === input.commit
     && build.message === buildMessage(input.platform, input.fingerprint))
   const matching = candidates.filter(build => build.appVersion === input.version
     && build.buildProfile === 'production' && build.distribution === 'STORE' && !build.isForIosSimulator)
-  const finished = matching.find(build => build.status === 'FINISHED')
+  const finished = matching.find(build => build.status === 'FINISHED' &&
+    (!input.publishedApk || matchesApkBuild(input.publishedApk, input.version, build.id)))
   if (finished && !input.requireSettled) return finished
   const attempts = input.requireSettled ? candidates : matching
   if (attempts.some(build => !['FINISHED', 'ERRORED', 'CANCELED'].includes(build.status))) {
@@ -337,11 +347,9 @@ async function previousAndroidDelivery(releases: Release[], stage: ReturnType<ty
   }
   const body = await readManifest(manifest.id)
   const delivery = parseDelivery(JSON.parse(body), repoUrl)
-  const prefixes = [PRODUCT_IDENTITY.mobileArtifactPrefix, ...PRODUCT_IDENTITY.legacyMobileArtifactPrefixes]
   if (!isAndroidUpdate(delivery, repoUrl) || delivery.tag !== previous.tag_name || delivery.commit !== frozen.previous_release_sha
     || typeof delivery.fingerprint !== 'string' || typeof delivery.deliveredAt !== 'string'
-    || typeof delivery.buildId !== 'string' || !uuid.test(delivery.buildId)
-    || !prefixes.some(prefix => delivery.asset === `${prefix}-${delivery.version}-${delivery.buildId}.apk`)) {
+    || !matchesApkBuild(delivery.asset, delivery.version, delivery.buildId)) {
     throw new Error('Expected a complete paired Android delivery for the frozen previous release')
   }
   const manifestSha256 = verifyAndroidPair([previous], manifest.id, body, delivery)
@@ -370,13 +378,15 @@ async function command(args: string[], cwd: string, stream = false) {
 // same uploaded bytes before the planner can try to complete that delivery.
 function verifyPartialAndroidUpload(target: Release, listed: Release) {
   const names = new Set([...target.assets, ...listed.assets].map(asset => asset.name).filter(isApkAsset))
-  for (const asset of names) {
-    const apk = uploadedAsset(target, asset)
-    const expected = { asset, sha256: apk.digest?.slice('sha256:'.length), size: apk.size }
-    verifyExistingApk(target, expected)
-    const copy = verifyExistingApk(listed, expected)
-    if (copy.id !== apk.id) throw new Error('Published Android APK changed during retry')
-  }
+  if (names.size > 1) throw new Error('Multiple published APKs without an Android manifest. Check the original upload')
+  const [asset] = names
+  if (!asset) return
+  const apk = uploadedAsset(target, asset)
+  const expected = { asset, sha256: apk.digest?.slice('sha256:'.length), size: apk.size }
+  verifyExistingApk(target, expected)
+  const copy = verifyExistingApk(listed, expected)
+  if (copy.id !== apk.id) throw new Error('Published Android APK changed during retry')
+  return asset
 }
 
 async function readReleaseHistory(repo: string, platform: Platform, tag?: string) {
@@ -393,6 +403,7 @@ async function readReleaseHistory(repo: string, platform: Platform, tag?: string
   const releases: Release[] = JSON.parse(await gh('--paginate', '--slurp', `repos/${repo}/releases?per_page=100`)).flat()
   const androidTargets: Release[] = []
   let current: Delivery | undefined
+  let publishedApk: string | undefined
   if (target && platform === 'android') {
     const matches = releases.filter(item => item.tag_name === tag || item.id === target.id)
     const listed = matches[0]
@@ -410,10 +421,10 @@ async function readReleaseHistory(repo: string, platform: Platform, tag?: string
       if (current.tag !== tag || current.platform !== platform) throw new Error('Mobile delivery manifest does not match its release')
       verifyAndroidPair(androidTargets, manifest.id, body, current)
     } else {
-      verifyPartialAndroidUpload(target, listed)
+      publishedApk = verifyPartialAndroidUpload(target, listed)
     }
   }
-  return { target, releases, readManifest, androidTargets, current }
+  return { target, releases, readManifest, androidTargets, current, publishedApk }
 }
 
 // The workflow may be newer than the published tag. Only verify its assets
@@ -445,7 +456,7 @@ async function main() {
   const commit = await revision(`refs/tags/${tag}^{commit}`)
   if (commit !== await revision('HEAD')) throw new Error('Checkout must match the exact release tag commit')
   const request = option === '--stage-android' ? androidStage(repo, platform, tag, commit) : undefined
-  const { target, releases, readManifest, androidTargets, current } = await readReleaseHistory(repo, platform, request ? undefined : tag)
+  const { target, releases, readManifest, androidTargets, current, publishedApk } = await readReleaseHistory(repo, platform, request ? undefined : tag)
   const projectId = process.env.EXPO_PROJECT_ID ?? ''
   const owner = process.env.EXPO_OWNER ?? ''
   const ascAppId = platform === 'ios' ? process.env.ASC_APP_ID : undefined
@@ -475,8 +486,12 @@ async function main() {
   }
   const plan = planDelivery({ platform, tag, commit, fingerprint, version, deliveries })
   if (stage && !plan.build) throw new Error('Android staging requires a new mobile version and build inputs')
-  console.log(`${platform}: ${plan.reason}`)
-  if (!stage && process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Mobile ${platform}\n\n${plan.reason}. Mobile version: ${version}.\n`)
+  if (publishedApk && plan.carry && publishedApk !== plan.previous?.asset) {
+    throw new Error('The published APK does not match the previous delivery. Check the original upload')
+  }
+  const reason = publishedApk ? 'Verify the published APK and upload only the missing Android manifest' : plan.reason
+  console.log(`${platform}: ${reason}`)
+  if (!stage && process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Mobile ${platform}\n\n${reason}. Mobile version: ${version}.\n`)
   if (dryRun || (!plan.build && !plan.carry)) return
   const outputDir = stage?.outputDir ?? resolve(process.env.RUNNER_TEMP ?? root, `mobile-release-${platform}`)
   if (!stage) mkdirSync(outputDir, { recursive: true })
@@ -514,8 +529,8 @@ async function main() {
     const candidate = { schemaVersion: 1, platform, destination: 'github-release', tag, version, asset, sha256, ...metadata }
     if (!isAndroidUpdate(candidate, repoUrl)) throw new Error('Invalid Android update metadata')
     if (!target) return metadata
-    // A retry can find the APK already public after losing the manifest upload.
-    if (androidTargets.some(release => release.assets.some(item => item.name === asset))) {
+    // Once the APK is public, only the missing manifest may be uploaded.
+    if (publishedApk) {
       for (const release of androidTargets) verifyExistingApk(release, { asset, sha256, size: metadata.size })
     } else {
       await gh('release', 'upload', tag, path, '--repo', repo)
@@ -555,13 +570,14 @@ async function main() {
   if (stage) mkdirSync(outputDir)
   try {
     writeFileSync(easPath, JSON.stringify(easConfig, null, 2) + '\n')
-    const input = { platform, commit, fingerprint, version, requireSettled: Boolean(stage) }
+    const input = { platform, commit, fingerprint, version, requireSettled: Boolean(stage), publishedApk }
     const lookup = () => findReusableBuild(input, async (offset, limit) => JSON.parse(await eas(
       'build:list', '--platform', platform, '--build-profile', 'production', '--git-commit-hash', commit,
       '--offset', String(offset), '--limit', String(limit), '--json', '--non-interactive',
     )))
     let build = await lookup()
     if (!build) {
+      if (publishedApk) throw new Error('No matching finished EAS build for the published APK. Check the original build before retrying')
       if (stage && stage.candidate.run_attempt > 1) {
         throw new Error('No matching finished EAS build on this retry. Check the original build before retrying')
       }
@@ -604,7 +620,7 @@ async function main() {
         if (!response.ok) throw new Error(`APK download failed: ${response.status}`)
         const bytes = new Uint8Array(await response.arrayBuffer())
         if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error('EAS artifact is not an APK archive')
-        const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${finished.id}.apk`
+        const asset = publishedApk ?? `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${finished.id}.apk`
         const path = resolve(outputDir, asset)
         const sha256 = createHash('sha256').update(bytes).digest('hex')
         if (stage?.previous.sha256 === sha256) throw new Error('Refusing to stage the previous APK as a new build')

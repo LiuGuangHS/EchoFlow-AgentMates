@@ -9,6 +9,7 @@ import { buildMessage, carryForwardApk, deliverBuild, describeApk, EAS_CLI_VERSI
 const commit = 'a'.repeat(40)
 const fingerprint = 'b'.repeat(64)
 const buildId = '12345678-1234-1234-1234-123456789abc'
+const otherBuildId = '11111111-1234-1234-1234-123456789abc'
 const delivery: Delivery = { schemaVersion: 1, platform: 'ios', tag: 'v1.2.0', commit, fingerprint, version: '0.1.0', buildId, destination: 'app-store-connect', deliveredAt: '2026-10-25T12:00:00Z' }
 const input = { platform: 'ios' as const, tag: 'v1.3.0', commit: 'c'.repeat(40), fingerprint, version: '0.1.0', deliveries: [delivery] }
 
@@ -430,7 +431,7 @@ function androidStageFixture() {
   }`)
   const run = (overrides: NodeJS.ProcessEnv = {}, args = ['--stage-android']) => {
     writeFileSync(join(root, 'calls'), '')
-    const result = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--preload', './mock-fetch.ts', 'scripts/mobile-release.ts', ...args], {
+    const result = Bun.spawnSync([process.execPath, '--no-env-file', 'run', '--no-install', '--preload', './mock-fetch.ts', 'scripts/mobile-release.ts', ...args], {
       cwd: root, env: {
         ...env, GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
         GITHUB_WORKFLOW_REF: 'fixture/repo/.github/workflows/release-please.yml@refs/heads/main',
@@ -442,7 +443,10 @@ function androidStageFixture() {
         HISTORY: JSON.stringify([[release]]), MANIFEST: manifest, APK_BYTES: apkBytes, ...overrides,
       },
     })
-    return { code: result.exitCode, error: result.stderr.toString(), calls: readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean) }
+    return {
+      code: result.exitCode, stdout: result.stdout.toString(), error: result.stderr.toString(),
+      calls: readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean),
+    }
   }
   return { root, env, run, runner, output, tag, version, head, releaseFingerprint, previous, frozen, release, finished, easConfig, easPath }
 }
@@ -790,7 +794,7 @@ test('old tag workflow cannot start the tag planner with an incomplete or confli
 })
 
 function androidRetryFixture(legacy = false) {
-  const { run, tag, version, head, releaseFingerprint, finished, previous, release } = androidStageFixture()
+  const { run, tag, version, head, releaseFingerprint, finished, previous, release, output } = androidStageFixture()
   const asset = legacy ? `echoflow-code-mobile-${version}-${buildId}.apk` : `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${buildId}.apk`
   const record = {
     ...delivery, tag, version, commit: head, fingerprint: releaseFingerprint, platform: 'android', destination: 'github-release',
@@ -803,16 +807,19 @@ function androidRetryFixture(legacy = false) {
   const body = JSON.stringify(record) + '\n'
   const manifest = { id: 41, name: 'mobile-release-android.json', state: 'uploaded', size: Buffer.byteLength(body), digest: 'sha256:' + hash(body) }
   const apk = { id: 42, name: asset, state: 'uploaded', size: Buffer.byteLength(apkBytes), digest: 'sha256:' + record.sha256 }
-  const retry = (assets: object[], listed = assets, change: {
-    id?: number, tag_name?: string, draft?: boolean, prerelease?: boolean,
-  } | null = {}) => {
+  const retry = (assets: object[], { listed = assets, change = {}, builds = [finished], dryRun = false }: {
+    listed?: object[]
+    change?: { id?: number, tag_name?: string, draft?: boolean, prerelease?: boolean } | null
+    builds?: (typeof finished)[]
+    dryRun?: boolean
+  } = {}) => {
     const target = { id: 32, tag_name: tag, draft: false, prerelease: false, assets }
     return run({
       TARGET: JSON.stringify(target), HISTORY: JSON.stringify([change ? [{ ...target, assets: listed, ...change }] : []]),
-      MANIFEST: body, BEFORE_LIST: JSON.stringify([finished]),
-    }, [])
+      MANIFEST: body, BEFORE_LIST: JSON.stringify(builds),
+    }, dryRun ? ['--dry-run'] : [])
   }
-  return { retry, manifest, apk, backups: release.assets.slice(2) }
+  return { retry, manifest, apk, backups: release.assets.slice(2), finished, output }
 }
 
 test.each(['apk', 'manifest'])('ordinary Android retry rejects an invalid published %s before reporting success', kind => {
@@ -838,7 +845,7 @@ test('ordinary Android retry fails closed when the tag and history disagree abou
   const { retry, manifest, apk } = androidRetryFixture()
   const changed = { ...apk, digest: 'sha256:' + hash('replaced') }
   for (const [target, listed] of [[apk, changed], [changed, apk], [apk, { ...apk, id: 57 }]] as const) {
-    const result = retry([manifest, target], [manifest, listed])
+    const result = retry([manifest, target], { listed: [manifest, listed] })
     expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
     expect(result.code).toBe(1)
   }
@@ -853,7 +860,7 @@ test.each([
 ] as const)('ordinary Android retry rejects a release that %s between reads', (_, change) => {
   const { retry, manifest, apk } = androidRetryFixture()
   for (const assets of [[manifest, apk], [apk], []]) {
-    const result = retry(assets, assets, change)
+    const result = retry(assets, { change })
     expect(result.code).toBe(1)
     expect(result.error).toContain('Published Android release changed')
     expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
@@ -871,7 +878,7 @@ test('ordinary Android retry accepts verified current and legacy deliveries alon
 
 test('ordinary Android retry refuses to complete a missing manifest when the listed APK has changed', () => {
   const { retry, apk } = androidRetryFixture()
-  const result = retry([apk], [{ ...apk, digest: 'sha256:' + hash('replacement') }])
+  const result = retry([apk], { listed: [{ ...apk, digest: 'sha256:' + hash('replacement') }] })
   expect(result.calls.filter(call => call.startsWith('gh release') || call === 'eas build')).toEqual([])
   expect(result.code).toBe(1)
 })
@@ -893,12 +900,63 @@ test('ordinary Android retry only completes a missing manifest for one verified 
   ])
 })
 
-test('the production Android runner publishes the verified build descriptor last and restores EAS config', () => {
+test('ordinary Android dry-run identifies a manifest-only retry before contacting EAS', () => {
+  const { retry, apk } = androidRetryFixture()
+  const result = retry([apk], { dryRun: true })
+  expect(result.code, result.error).toBe(0)
+  expect(result.stdout).toContain('only the missing Android manifest')
+  expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+})
+
+test('ordinary Android retry selects the published build ahead of another finished build and uploads only its manifest', () => {
+  for (const legacy of [false, true]) {
+    const { retry, apk, backups, finished, output } = androidRetryFixture(legacy)
+    const newer = { ...finished, id: otherBuildId, artifacts: { buildUrl: 'https://fixture.invalid/other.apk' } }
+    const backup = { ...apk, id: 71, name: apk.name + '.original' }
+    const result = retry([...backups, backup, apk], { builds: [newer, finished] })
+    expect(result.code, result.error).toBe(0)
+    expect(result.calls.filter(call => !call.startsWith('gh api '))).toEqual([
+      'eas build:list', 'gh release upload v0.8.1 ' + join(output, 'mobile-release-android.json') + ' --repo fixture/repo',
+    ])
+    const manifest = JSON.parse(readFileSync(join(output, 'mobile-release-android.json'), 'utf8'))
+    expect(parseDelivery(manifest, 'https://github.com/fixture/repo')).toMatchObject({
+      buildId: finished.id, asset: apk.name, sha256: hash(apkBytes), size: apk.size,
+      downloadUrl: 'https://github.com/fixture/repo/releases/download/v0.8.1/' + apk.name,
+    })
+  }
+})
+
+test.each([
+  ['missing', null],
+  ['different', { id: otherBuildId }],
+  ['failed', { status: 'ERRORED' }],
+  ['for another fingerprint', { message: 'other fingerprint' }],
+] as const)('ordinary Android retry stops without building or uploading when the original build is %s', (_, change) => {
+  const { retry, apk, finished } = androidRetryFixture()
+  const result = retry([apk], { builds: change ? [{ ...finished, ...change }] : [] })
+  expect(result.calls.filter(call => !call.startsWith('gh api '))).toEqual(['eas build:list'])
+  expect(result.code).toBe(1)
+  expect(result.error).toContain('published APK')
+})
+
+test('ordinary Android retry refuses two different published builds without a manifest', () => {
+  const { retry, apk } = androidRetryFixture()
+  const other = { ...apk, id: 43, name: apk.name.replace(buildId, otherBuildId) }
+  const result = retry([apk, other])
+  expect(result.code).toBe(1)
+  expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
+})
+
+test.each(['empty release', 'backups only'])('the production Android runner publishes the verified build descriptor last and restores EAS config (%s)', scenario => {
+  const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-0.1.0-${buildId}.apk`
+  const existing = scenario === 'backups only' ? ['.original', '.before-workspace'].map((suffix, index) => ({
+    id: 70 + index, name: asset + suffix, state: 'uploaded', size: 90, digest: 'sha256:' + hash(suffix),
+  })) : []
   const { root, env } = fixtureRepo('v1.1.0', `#!/usr/bin/env bun
     import { appendFileSync, copyFileSync } from 'node:fs'
     import { basename, join } from 'node:path'
     const args = process.argv.slice(2)
-    const target = { id: 32, tag_name: 'v1.1.0', draft: false, prerelease: false, assets: [] }
+    const target = { id: 32, tag_name: 'v1.1.0', draft: false, prerelease: false, assets: ${JSON.stringify(existing)} }
     if (args.includes('--paginate')) console.log(JSON.stringify([[target]]))
     else if (args[0] === 'api') console.log(JSON.stringify(target))
     else if (args[1] === 'upload' && !args.includes('--clobber')) {
@@ -930,7 +988,6 @@ test('the production Android runner publishes the verified build descriptor last
     env: { ...env, MOBILE_RELEASE_PLATFORM: 'android', GITHUB_ACTIONS: 'true', RUNNER_TEMP: runner, EXPO_TOKEN: 'fixture-only' },
   })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
-  const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-0.1.0-${buildId}.apk`
   expect(readFileSync(join(runner, 'uploads'), 'utf8')).toBe(`${asset}\nmobile-release-android.json\n`)
   const manifest = JSON.parse(readFileSync(join(runner, 'mobile-release-android.json'), 'utf8'))
   expect(parseDelivery(manifest, 'https://github.com/fixture/repo')).toMatchObject({
@@ -965,7 +1022,7 @@ const dir = process.env.FIXTURE_DIR
 const args = process.argv.slice(2)
 const release = (id, tag, assets) => ({ id, tag_name: tag, draft: false, prerelease: false, assets })
 const assets = process.env.FIXTURE_DIGEST ? [{
-  id: 21, name: '${apkName}', state: 'uploaded', size: readFileSync(join(dir, 'previous.apk')).length, digest: process.env.FIXTURE_DIGEST,
+  id: 21, name: process.env.FIXTURE_ASSET ?? '${apkName}', state: 'uploaded', size: readFileSync(join(dir, 'previous.apk')).length, digest: process.env.FIXTURE_DIGEST,
 }] : []
 if (args[0] === 'api' && args.at(-1).endsWith('/releases/tags/v1.1.0')) {
   writeSync(1, JSON.stringify(release(2, 'v1.1.0', assets)) + '\n')
@@ -1001,6 +1058,9 @@ else throw new Error('unexpected gh ' + args.join(' '))
   const conflict = run({ FIXTURE_DIGEST: 'sha256:' + 'f'.repeat(64) })
   expect(conflict.exitCode).toBe(1)
   expect(conflict.stderr.toString()).toContain('existing APK')
+  expect(() => readFileSync(join(fixtureDir, 'uploads.log'))).toThrow()
+  const different = run({ FIXTURE_DIGEST: 'sha256:' + sha256, FIXTURE_ASSET: apkName.replace(buildId, otherBuildId) })
+  expect(different.exitCode).toBe(1)
   expect(() => readFileSync(join(fixtureDir, 'uploads.log'))).toThrow()
   for (const [key, value] of [
     ['apkanalyzer', 'com.example.wrong-app 17 0.1.0'],
