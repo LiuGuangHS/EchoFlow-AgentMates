@@ -1137,6 +1137,28 @@ describe('single-root storage transaction', () => {
     expect(future.issues.join('; ')).toMatch(/Unsupported storage transaction journal/)
   })
 
+  test.each([
+    ['old', '{"version":999,"state":"accepted","future":true}'],
+    ['old', '{"version":2,"archived":true}'],
+    ['old', '{"version":999}'],
+    ['old', '[]'],
+    ['old', ''],
+    ['01234567-incomplete', 'archive'],
+    ['.pending-unknown', 'archive'],
+  ])('refuses a disguised transaction in source history %s with bytes %j', async (name, bytes) => {
+    const f = await fixture()
+    const relative = path.join('echoflow-code', 'migrations', name, 'journal.json')
+    const source = await f.owned('old', { [relative]: bytes })
+    const input = { binding: f.binding, sources: [source] }
+    await expect(prepareStorageMigration(input)).rejects.toThrow(/Unsupported storage transaction journal|Invalid storage transaction id/)
+    const result = await executeStorageMigration({ ...input, hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(result.issues.join('\n')).toMatch(/Unsupported storage transaction journal|Invalid storage transaction id/)
+    expect(await fs.readFile(path.join(source.directory, relative), 'utf8')).toBe(bytes)
+    expect(await fs.exists(path.join(source.directory, 'echoflow-code', 'storage-handoffs'))).toBe(false)
+    expect(await fs.exists(path.join(f.binding.internalDir, 'migration-history'))).toBe(false)
+  })
+
   test('historical archive collisions retain both originals and existing target bytes', async () => {
     const f = await fixture()
     const a = await f.owned('old', { 'echoflow-code/migrations/old/journal.json': 'source history' })
