@@ -28,6 +28,7 @@ import type {
   WorkflowAgentEvent,
   WorkflowAgentOptions,
   WorkflowProgressEvent,
+  WorkflowTokenBudget,
 } from './types.js'
 
 /** Thrown when a script's loop keeps calling `agent()` past the hard cap. */
@@ -58,7 +59,7 @@ export type WorkflowHarnessParams = {
   emit: (event: WorkflowProgressEvent) => void
   /** Titles from `meta.phases`, seeded so the phase list exists before agents run. */
   seedPhaseTitles?: string[]
-  tokenBudget?: { total: number | null; getTurnSpent: () => number }
+  tokenBudget?: WorkflowTokenBudget
   journal?: WorkflowJournal
   journalSnapshot?: WorkflowJournalSnapshot
   /** Registers/unregisters a running agent so the UI can skip or retry it. */
@@ -192,8 +193,9 @@ export function createWorkflowHarness(
     throw new WorkflowAgentCapError()
   }
 
-  function assertBudget(): void {
-    const total = tokenBudget?.total
+  function assertBudget(queued?: WorkflowAgentEvent): void {
+    if (!tokenBudget) return
+    const { total } = tokenBudget
     if (total == null || total <= 0) return
     const spent = tokenBudget.getTurnSpent()
     if (spent < total) return
@@ -201,7 +203,12 @@ export function createWorkflowHarness(
       budgetReported = true
       logForDebugging(`Workflow ${runId} exhausted its ${total} token budget`)
     }
-    throw new WorkflowBudgetExceededError(spent, total)
+    const error = new WorkflowBudgetExceededError(spent, total)
+    // A queued call already has a start row, even though it never ran.
+    if (queued) {
+      emit({ ...queued, state: 'error', lastProgressAt: Date.now(), error: error.message })
+    }
+    throw error
   }
 
   function neverResolves<T>(): Promise<T> {
@@ -352,7 +359,7 @@ export function createWorkflowHarness(
     return runAgentLimiter(async () => {
       if (abortSignal?.aborted) return neverResolves()
       if (shared.resumeError) throw shared.resumeError
-      assertBudget()
+      assertBudget(baseEvent)
 
       const controller = createWorkflowAgentController(abortSignal)
       const startedAt = Date.now()
