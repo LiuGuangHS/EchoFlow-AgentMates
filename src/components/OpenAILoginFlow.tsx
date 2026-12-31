@@ -48,6 +48,8 @@ export function OpenAILoginFlow({
   const [urlCopied, setUrlCopied] = useState(false)
   const [pastedCode, setPastedCode] = useState('')
   const [cursorOffset, setCursorOffset] = useState(0)
+  const activeLogin = useRef<symbol | null>(null)
+  const activeCopy = useRef<symbol | null>(null)
   const terminal = useTerminalNotification()
   const textInputColumns = useTerminalSize().columns - PASTE_HERE_MSG.length - 1
 
@@ -70,6 +72,8 @@ export function OpenAILoginFlow({
     () => {
       if (status.state === 'error' && status.toRetry) {
         setPastedCode('')
+        setCursorOffset(0)
+        setUrlCopied(false)
         setStatus({
           state: 'about_to_retry',
           nextState: status.toRetry,
@@ -82,6 +86,18 @@ export function OpenAILoginFlow({
     },
   )
 
+  // Both hints belong to the displayed URL, including while a copy is pending.
+  useEffect(() => {
+    if (status.state !== 'waiting_for_login') return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (!showPastePrompt) timer = setTimeout(setShowPastePrompt, 3000, true)
+    else if (urlCopied) timer = setTimeout(setUrlCopied, 2000, false)
+    return () => {
+      clearTimeout(timer)
+      activeCopy.current = null
+    }
+  }, [status, showPastePrompt, urlCopied])
+
   // Clipboard copy: type 'c' to copy the auth URL
   useEffect(() => {
     if (
@@ -90,12 +106,19 @@ export function OpenAILoginFlow({
       showPastePrompt &&
       !urlCopied
     ) {
-      void setClipboard(status.url).then(raw => {
-        if (raw) process.stdout.write(raw)
-        setUrlCopied(true)
-        setTimeout(setUrlCopied, 2000, false)
-      })
+      const copy = Symbol()
+      activeCopy.current = copy
+      void setClipboard(status.url)
+        .then(raw => {
+          if (activeCopy.current !== copy) return
+          if (raw) process.stdout.write(raw)
+          setUrlCopied(true)
+        })
+        .catch(error => {
+          if (activeCopy.current === copy) logError(error)
+        })
       setPastedCode('')
+      setCursorOffset(0)
     }
   }, [pastedCode, status, showPastePrompt, urlCopied])
 
@@ -137,16 +160,22 @@ export function OpenAILoginFlow({
     [oauthService],
   )
 
-  const startOAuth = useCallback(async () => {
+  const startOAuth = useCallback(async (attempt: symbol) => {
+    if (activeLogin.current !== attempt) return
     try {
       logEvent('tengu_openai_oauth_flow_start', {})
+      let waitingForCode = true
       const tokens = await oauthService.startOAuthFlow(
         async url => {
+          if (!waitingForCode || activeLogin.current !== attempt) return
+          setShowPastePrompt(false)
           setStatus({ state: 'waiting_for_login', url })
-          setTimeout(setShowPastePrompt, 3000, true)
         },
       )
+      waitingForCode = false
+      if (activeLogin.current !== attempt) return
       const warning = await installOpenAIOAuthTokens(tokens)
+      if (activeLogin.current !== attempt) return
       setStatus({ state: 'success', warning })
       void sendNotification(
         {
@@ -156,6 +185,7 @@ export function OpenAILoginFlow({
         terminal,
       )
     } catch (error) {
+      if (activeLogin.current !== attempt) return
       const errorMessage = (error as Error).message
       const sslHint = getSSLErrorHint(error)
       logError(error)
@@ -168,27 +198,24 @@ export function OpenAILoginFlow({
         error: errorMessage as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         ssl_error: sslHint !== null,
       })
+    } finally {
+      if (activeLogin.current === attempt) activeLogin.current = null
     }
   }, [oauthService, terminal])
 
-  const pendingOAuthStartRef = useRef(false)
-
+  // Manual code correction returns to the same listener. Only a fresh login
+  // queues a start, and cleanup must invalidate even a not-yet-run nextTick.
   useEffect(() => {
-    if (
-      status.state === 'ready_to_start' &&
-      !pendingOAuthStartRef.current
-    ) {
-      pendingOAuthStartRef.current = true
-      process.nextTick(() => {
-        void startOAuth()
-        pendingOAuthStartRef.current = false
-      })
-    }
+    if (status.state !== 'ready_to_start' || activeLogin.current) return
+    const attempt = Symbol()
+    activeLogin.current = attempt
+    process.nextTick(() => void startOAuth(attempt))
   }, [status.state, startOAuth])
 
   // Cleanup OAuth service when component unmounts
   useEffect(() => {
     return () => {
+      activeLogin.current = null
       oauthService.cleanup()
     }
   }, [oauthService])
