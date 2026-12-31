@@ -1,6 +1,7 @@
 import { filterAgentProfileTools, getAgentProfile } from './utils/agentProfile.js'
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { toolMatchesName, type Tool, type Tools } from './Tool.js'
+import { getListPeersTool } from './utils/peerMessaging.js'
 import { sessionCollaborationTools } from './tools/SessionCollaborationTool/SessionCollaborationTool.js'
 import { ScheduledTaskTool } from './tools/ScheduledTaskTool/ScheduledTaskTool.js'
 import { isDesktopScheduleAvailable } from './tools/ScheduledTaskTool/gate.js'
@@ -80,9 +81,11 @@ const getTeamDeleteTool = () =>
 const getTeamPlanTool = () =>
   require('./tools/TeamPlanTool/TeamPlanTool.js')
     .TeamPlanTool as typeof import('./tools/TeamPlanTool/TeamPlanTool.js').TeamPlanTool
-const getSendMessageTool = () =>
-  require('./tools/SendMessageTool/SendMessageTool.js')
-    .SendMessageTool as typeof import('./tools/SendMessageTool/SendMessageTool.js').SendMessageTool
+function getSendMessageTool(discovery = true) {
+  const sender: typeof import('./tools/SendMessageTool/SendMessageTool.js') =
+    require('./tools/SendMessageTool/SendMessageTool.js')
+  return feature('UDS_INBOX') && !discovery ? sender.sendMessageWithoutDiscovery : sender.SendMessageTool
+}
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { AskUserQuestionTool } from './tools/AskUserQuestionTool/AskUserQuestionTool.js'
 import { LSPTool } from './tools/LSPTool/LSPTool.js'
@@ -194,9 +197,6 @@ const coordinatorModeModule = feature('COORDINATOR_MODE')
 const snipModule: typeof import('./tools/SnipTool/SnipTool.js') | null =
   feature('HISTORY_SNIP') ? require('./tools/SnipTool/SnipTool.js') : null
 const SnipTool = snipModule && getOptionalTool(snipModule, 'SnipTool')
-const ListPeersTool = feature('UDS_INBOX')
-  ? require('./tools/ListPeersTool/ListPeersTool.js').ListPeersTool
-  : null
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 // Lazy require: WorkflowTool -> launchWorkflow -> tools.js (assembleToolPool)
 // is a cycle, so it cannot be a top-level import.
@@ -252,9 +252,8 @@ export function parseToolPreset(preset: string): ToolPreset | null {
  * @returns Array of tool names
  */
 export function getToolsForDefaultPreset(): string[] {
-  const tools = getAllBaseTools()
-  const isEnabled = tools.map(isToolEnabled)
-  return tools.filter((_, i) => isEnabled[i]).map(tool => tool.name)
+  const { tools, enabled } = loadBaseTools()
+  return tools.filter(enabled).map(tool => tool.name)
 }
 
 /**
@@ -266,8 +265,13 @@ export function getToolsForDefaultPreset(): string[] {
  * NOTE: This MUST stay in sync with https://console.statsig.com/4aF3Ewatb6xPVpCwxb5nA3/dynamic_configs/claude_code_global_system_caching, in order to cache the system prompt across users.
  */
 export function getAllBaseTools(): Tools {
+  return loadBaseTools().tools
+}
+
+function loadBaseTools() {
   const powerShellTool = getPowerShellTool()
-  return [
+  const listPeersTool = getListPeersTool()
+  const tools: Tools = [
     AgentTool,
     TaskOutputTool,
     ...(isBashToolEnabled() ? [BashTool] : []),
@@ -299,10 +303,10 @@ export function getAllBaseTools(): Tools {
     ...(TerminalCaptureTool ? [TerminalCaptureTool] : []),
     ...(isEnvTruthy(process.env.ENABLE_LSP_TOOL) ? [LSPTool] : []),
     ...(isWorktreeModeEnabled() ? [EnterWorktreeTool, ExitWorktreeTool] : []),
-    getSendMessageTool(),
+    getSendMessageTool(listPeersTool !== null),
     ...sessionCollaborationTools,
     ScheduledTaskTool,
-    ...(ListPeersTool ? [ListPeersTool] : []),
+    ...(listPeersTool ? [listPeersTool] : []),
     ...(isAgentSwarmsEnabled()
       ? [getTeamCreateTool(), getTeamPlanTool(), getTeamDeleteTool()]
       : []),
@@ -328,6 +332,9 @@ export function getAllBaseTools(): Tools {
     // The actual decision to defer tools happens at request time in claude.ts
     ...(isToolSearchEnabledOptimistic() ? [ToolSearchTool] : []),
   ]
+  // The optional discovery export has already passed its runtime probe.
+  const enabled = (tool: Tool) => tool === listPeersTool || isToolEnabled(tool)
+  return { tools, listPeersTool, enabled }
 }
 
 /**
@@ -360,7 +367,7 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
         feature('COORDINATOR_MODE') &&
         coordinatorModeModule?.isCoordinatorMode()
       ) {
-        replSimple.push(TaskStopTool, getSendMessageTool())
+        replSimple.push(TaskStopTool, getSendMessageTool(false))
       }
       return filterToolsByDenyRules(replSimple, permissionContext)
     }
@@ -377,7 +384,7 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
       feature('COORDINATOR_MODE') &&
       coordinatorModeModule?.isCoordinatorMode()
     ) {
-      simpleTools.push(AgentTool, TaskStopTool, getSendMessageTool())
+      simpleTools.push(AgentTool, TaskStopTool, getSendMessageTool(false))
     }
     return filterToolsByDenyRules(simpleTools, permissionContext)
   }
@@ -389,7 +396,8 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
     SYNTHETIC_OUTPUT_TOOL_NAME,
   ])
 
-  const tools = getAllBaseTools().filter(tool => !specialTools.has(tool.name))
+  const { tools: baseTools, listPeersTool, enabled } = loadBaseTools()
+  const tools = baseTools.filter(tool => !specialTools.has(tool.name))
 
   // Filter out tools that are denied by the deny rules
   let allowedTools = filterToolsByDenyRules(tools, permissionContext)
@@ -407,8 +415,12 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
     }
   }
 
-  const isEnabled = allowedTools.map(isToolEnabled)
-  return filterAgentProfileTools(allowedTools.filter((_, i) => isEnabled[i]))
+  const selected = filterAgentProfileTools(allowedTools.filter(enabled))
+  if (feature('UDS_INBOX') && listPeersTool && !selected.includes(listPeersTool)) {
+    const sender = getSendMessageTool()
+    return selected.map(tool => tool === sender ? getSendMessageTool(false) : tool)
+  }
+  return selected
 }
 
 /**

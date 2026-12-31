@@ -3,6 +3,7 @@ import type {
   BetaTool,
   BetaToolUnion,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { feature } from 'bun:bundle'
 import { createHash } from 'crypto'
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from 'src/constants/prompts.js'
 import { getSystemContext, getUserContext } from 'src/context.js'
@@ -33,6 +34,7 @@ import type { Tool, ToolPermissionContext, Tools } from '../Tool.js'
 import { AGENT_TOOL_NAME } from '../tools/AgentTool/constants.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { EXIT_PLAN_MODE_V2_TOOL_NAME } from '../tools/ExitPlanModeTool/constants.js'
+import { SEND_MESSAGE_TOOL_NAME } from '../tools/SendMessageTool/constants.js'
 import { TASK_OUTPUT_TOOL_NAME } from '../tools/TaskOutputTool/constants.js'
 import type { Message } from '../types/message.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
@@ -120,7 +122,7 @@ function filterSwarmFieldsFromSchema(
 // A list refresh replaces MCP tool objects even when the wire name and schema
 // stay the same. Keep the shared cache key used by autoCompact, without keeping
 // a retired tool's client alive or reusing its description for an SDK override.
-const mcpSchemaOwners = new WeakMap<BetaTool, WeakRef<Tool>>()
+const schemaOwners = new WeakMap<BetaTool, WeakRef<Tool>>()
 
 export async function toolToAPISchema(
   tool: Tool,
@@ -153,18 +155,29 @@ export async function toolToAPISchema(
     'inputJSONSchema' in tool && tool.inputJSONSchema
       ? `${tool.name}:${jsonStringify(tool.inputJSONSchema)}`
       : tool.name
+  const isMcp = tool.isMcp || tool.mcpInfo !== undefined
+  // SendMessage imports the tool registry transitively. Resolve it only at request time.
+  const sender: typeof import('../tools/SendMessageTool/SendMessageTool.js') | undefined =
+    feature('UDS_INBOX') && !isMcp && tool.name === SEND_MESSAGE_TOOL_NAME
+      ? require('../tools/SendMessageTool/SendMessageTool.js')
+      : undefined
+  const message = sender && await sender.getSendMessageSchemaForRequest(tool, options)
+  // Each SendMessage variant has its own memoized Zod schema. Keep the shared
+  // cache key for autoCompact, but never reuse a different pool's peer hints.
+  const messageInput = message && zodToJsonSchema(message.inputSchema)
+  const trackOwner = isMcp || message !== undefined
   const cache = getToolSchemaCache()
   let base = cache.get(cacheKey)
-  const owner = base && mcpSchemaOwners.get(base)
-  const isMcp = tool.isMcp || tool.mcpInfo !== undefined
-  if (!base || (isMcp ? owner?.deref() !== tool : owner !== undefined)) {
+  if (messageInput && base?.input_schema !== messageInput) base = undefined
+  const owner = base && schemaOwners.get(base)
+  if (!base || (trackOwner ? owner?.deref() !== tool : owner !== undefined)) {
     const strictToolsEnabled =
       checkStatsigFeatureGate_CACHED_MAY_BE_STALE('tengu_tool_pear')
     // Use tool's JSON schema directly if provided, otherwise convert Zod schema
     let input_schema = (
       'inputJSONSchema' in tool && tool.inputJSONSchema
         ? tool.inputJSONSchema
-        : zodToJsonSchema(tool.inputSchema)
+        : messageInput ?? zodToJsonSchema(tool.inputSchema)
     ) as Anthropic.Tool.InputSchema
 
     // Filter out swarm-related fields when swarms are not enabled
@@ -175,7 +188,7 @@ export async function toolToAPISchema(
 
     base = {
       name: tool.name,
-      description: await tool.prompt({
+      description: message?.description ?? await tool.prompt({
         getToolPermissionContext: options.getToolPermissionContext,
         tools: options.tools,
         agents: options.agents,
@@ -212,7 +225,7 @@ export async function toolToAPISchema(
       base.eager_input_streaming = true
     }
 
-    if (isMcp) mcpSchemaOwners.set(base, new WeakRef(tool))
+    if (trackOwner) schemaOwners.set(base, new WeakRef(tool))
     cache.set(cacheKey, base)
   }
 

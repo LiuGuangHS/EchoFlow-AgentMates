@@ -10,6 +10,7 @@ import {
   type Tool,
   type ToolDef,
   type Tools,
+  type ToolUseContext,
 } from '../../Tool.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { lazySchema } from '../../utils/lazySchema.js'
@@ -60,28 +61,7 @@ function getDeferredToolsCacheKey(deferredTools: Tools): string {
 
 // A refreshed MCP tool can have a new description under the same name.
 // Cache the resolved tool so SDK overrides follow normal lookup precedence.
-let descriptions = new WeakMap<Tool, Promise<string>>()
-
-async function getToolDescriptionMemoized(toolName: string, tools: Tools): Promise<string> {
-  const tool = findToolByName(tools, toolName)
-  if (!tool) return ''
-  const cached = descriptions.get(tool)
-  if (cached) return cached
-  const description = tool.prompt({
-    getToolPermissionContext: async () => ({
-      mode: 'default' as const,
-      additionalWorkingDirectories: new Map(),
-      alwaysAllowRules: {},
-      alwaysDenyRules: {},
-      alwaysAskRules: {},
-      isBypassPermissionsModeAvailable: false,
-    }),
-    tools,
-    agents: [],
-  })
-  descriptions.set(tool, description)
-  return description
-}
+let mcpDescriptions = new WeakMap<Tool, Promise<string>>()
 
 /**
  * Invalidate the description cache if deferred tools have changed.
@@ -98,7 +78,7 @@ function maybeInvalidateCache(deferredTools: Tools): void {
 }
 
 export function clearToolSearchDescriptionCache(): void {
-  descriptions = new WeakMap()
+  mcpDescriptions = new WeakMap()
   cachedDeferredToolNames = null
 }
 
@@ -184,7 +164,7 @@ function compileTermPatterns(terms: string[]): Map<string, RegExp> {
 async function searchToolsWithKeywords(
   query: string,
   deferredTools: Tools,
-  tools: Tools,
+  { options: { tools }, getAppState }: ToolUseContext,
   maxResults: number,
 ): Promise<string[]> {
   const queryLower = query.toLowerCase().trim()
@@ -230,13 +210,31 @@ async function searchToolsWithKeywords(
     requiredTerms.length > 0 ? [...requiredTerms, ...optionalTerms] : queryTerms
   const termPatterns = compileTermPatterns(allScoringTerms)
 
+  // Built-in prompts can depend on this agent's tool pool and current rules.
+  // Only share them between filtering and scoring the same search.
+  const requestDescriptions = new Map<Tool, Promise<string>>()
+  async function descriptionFor(name: string): Promise<string> {
+    const tool = findToolByName(tools, name)
+    if (!tool) return ''
+    const cache = tool.isMcp || tool.mcpInfo ? mcpDescriptions : requestDescriptions
+    const cached = cache.get(tool)
+    if (cached) return cached
+    const description = tool.prompt({
+      getToolPermissionContext: async () => getAppState().toolPermissionContext,
+      tools,
+      agents: [],
+    })
+    cache.set(tool, description)
+    return description
+  }
+
   // Pre-filter to tools matching ALL required terms in name or description
   let candidateTools = deferredTools
   if (requiredTerms.length > 0) {
     const matches = await Promise.all(
       deferredTools.map(async tool => {
         const parsed = parseToolName(tool.name)
-        const description = await getToolDescriptionMemoized(tool.name, tools)
+        const description = await descriptionFor(tool.name)
         const descNormalized = description.toLowerCase()
         const hintNormalized = tool.searchHint?.toLowerCase() ?? ''
         const matchesAll = requiredTerms.every(term => {
@@ -257,7 +255,7 @@ async function searchToolsWithKeywords(
   const scored = await Promise.all(
     candidateTools.map(async tool => {
       const parsed = parseToolName(tool.name)
-      const description = await getToolDescriptionMemoized(tool.name, tools)
+      const description = await descriptionFor(tool.name)
       const descNormalized = description.toLowerCase()
       const hintNormalized = tool.searchHint?.toLowerCase() ?? ''
 
@@ -323,7 +321,8 @@ export const ToolSearchTool = buildTool({
   get outputSchema(): OutputSchema {
     return outputSchema()
   },
-  async call(input, { options: { tools }, getAppState }) {
+  async call(input, context) {
+    const { options: { tools }, getAppState } = context
     const { query, max_results = 5 } = input
 
     const deferredTools = tools.filter(isDeferredTool)
@@ -407,7 +406,7 @@ export const ToolSearchTool = buildTool({
     const matches = await searchToolsWithKeywords(
       query,
       deferredTools,
-      tools,
+      context,
       max_results,
     )
 

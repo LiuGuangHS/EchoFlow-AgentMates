@@ -110,10 +110,11 @@ const ultraplanModule: typeof import('./commands/ultraplan.js') | null =
   feature('ULTRAPLAN') ? require('./commands/ultraplan.js') : null
 const ultraplan: Command | null = ultraplanModule?.default ?? null
 const torch = feature('TORCH') ? require('./commands/torch.js').default : null
-const peersCmd = feature('UDS_INBOX')
-  ? (
-      require('./commands/peers/index.js') as typeof import('./commands/peers/index.js')
-    ).default
+const peersModule: typeof import('./commands/peers/index.js') | null = feature('UDS_INBOX')
+  ? require('./commands/peers/index.js')
+  : null
+const peersCmd: Command | null = peersModule && !Object.hasOwn(peersModule, '__stubMissing')
+  ? peersModule.default
   : null
 const forkCmd = feature('FORK_SUBAGENT')
   ? (

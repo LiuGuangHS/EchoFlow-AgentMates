@@ -3,7 +3,7 @@ import { z } from 'zod/v4'
 import { isReplBridgeActive } from '../../bootstrap/state.js'
 import { getReplBridgeHandle } from '../../bridge/replBridgeHandle.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
-import { buildTool, type ToolDef } from '../../Tool.js'
+import { buildTool, findToolByName, type ToolDef } from '../../Tool.js'
 import { findTeammateTaskByAgentId } from '../../tasks/InProcessTeammateTask/InProcessTeammateTask.js'
 import {
   isLocalAgentTask,
@@ -22,6 +22,7 @@ import { lazySchema } from '../../utils/lazySchema.js'
 import { parseAddress } from '../../utils/peerAddress.js'
 import { canDiscoverPeers, getBridgePeerSender, getLocalPeerSender } from '../../utils/peerMessaging.js'
 import { toExternalPermissionMode } from '../../utils/permissions/PermissionMode.js'
+import { getDenyRuleForTool } from '../../utils/permissions/permissions.js'
 import { semanticBoolean } from '../../utils/semanticBoolean.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import type { BackendType } from '../../utils/swarm/backends/types.js'
@@ -77,12 +78,12 @@ const StructuredMessage = lazySchema(() =>
   ]),
 )
 
-const standardInputSchema = lazySchema(() =>
-  z.object({
+function createStandardInputSchema(peers: boolean) {
+  return z.object({
     to: z
       .string()
       .describe(
-        canDiscoverPeers()
+        peers
           ? 'Recipient: teammate name, "*" for broadcast, "uds:<socket-path>" for a local peer, or "bridge:<session-id>" for a Remote Control peer (use ListPeers to discover)'
           : 'Recipient: teammate name, or "*" for broadcast to all teammates',
       ),
@@ -90,28 +91,89 @@ const standardInputSchema = lazySchema(() =>
       .string()
       .optional()
       .describe(
-        'A 5-10 word summary shown as a preview in the UI (required when message is a string)',
+        peers
+          ? 'A 5-10 word preview, required for plain text sent to teammates or broadcast'
+          : 'A 5-10 word summary shown as a preview in the UI (required when message is a string)',
       ),
     message: z.union([
       z.string().describe('Plain text message content'),
       StructuredMessage(),
     ]),
-  }),
-)
+  })
+}
+const standardInputSchema = lazySchema(() => createStandardInputSchema(false))
+const peerInputSchema = lazySchema(() => createStandardInputSchema(true))
 const leanInputSchema = lazySchema(() => z.strictObject({
   to: z.string().describe('ID or name of a subagent started in this session'),
   message: z.string().describe('Follow-up instructions for the subagent'),
   summary: z.string().optional().describe('Short preview of the message'),
 }))
-function inputSchema() {
-  return getAgentProfile() === 'lean' ? leanInputSchema() : standardInputSchema()
+function inputSchema(peers?: boolean) {
+  if (getAgentProfile() === 'lean') return leanInputSchema()
+  return (peers ?? canDiscoverPeers()) ? peerInputSchema() : standardInputSchema()
 }
 type InputSchema = ReturnType<typeof inputSchema>
 
 export type Input = z.infer<InputSchema>
 
+type PromptContext = Pick<Parameters<Tool['prompt']>[0], 'tools' | 'getToolPermissionContext'>
+
+async function showPeers({ tools, getToolPermissionContext }: PromptContext) {
+  if (getAgentProfile() === 'lean' || !tools) return false
+  const list = findToolByName(tools, 'ListPeers')
+  if (!list) return false
+  // A retained pool can outlive a rule change. Probe the current export and
+  // both senders after reading permissions, including on a schema cache hit.
+  const permissions = await getToolPermissionContext()
+  return !getDenyRuleForTool(permissions, list) && canDiscoverPeers(list)
+}
+
 const peerUnavailable = 'Cross-session messaging is unavailable in this build.'
 const peerTextOnly = 'structured messages cannot be sent cross-session — only plain text'
+const bareNameRequired = 'to must be a bare teammate name or "*" — there is only one team per session'
+
+type PeerRoute =
+  | { scheme: 'uds'; target: string; text: string; send: NonNullable<ReturnType<typeof getLocalPeerSender>> }
+  | { scheme: 'bridge'; target: string; text: string; send: NonNullable<ReturnType<typeof getBridgePeerSender>> }
+  | { error: string }
+
+// Only ordinary names can reach the agent registry or team mailbox. Resolve
+// again at delivery because the bridge can disconnect while approval is open.
+function resolvePeerRoute(input: Input, context: ToolUseContext, sending = false): PeerRoute | null {
+  const { scheme, target } = parseAddress(input.to)
+  if (scheme === 'other') return null
+  if (!target.trim()) return { error: 'address target must not be empty' }
+  if (input.to.includes('@')) return { error: bareNameRequired }
+  if (typeof input.message !== 'string') return { error: peerTextOnly }
+  if (getAgentProfile() === 'lean') return { error: peerUnavailable }
+
+  if (scheme === 'uds') {
+    const send = getLocalPeerSender()
+    return send ? { scheme, target, text: input.message, send } : { error: peerUnavailable }
+  }
+  const send = getBridgePeerSender()
+  if (!send) return { error: peerUnavailable }
+  // An outbound-only mirror has a handle but cannot identify a peer sender.
+  if (!getReplBridgeHandle() || !isReplBridgeActive()) {
+    return {
+      error: sending
+        ? `Remote Control disconnected before send — cannot deliver to ${input.to}`
+        : 'Remote Control is not connected — cannot send to a bridge: target. Reconnect with /remote-control first.',
+    }
+  }
+  const permissions = context.getAppState().toolPermissionContext
+  // The permission engine skips safety prompts in bypass modes. A bridge
+  // message is a user prompt on another machine and needs explicit consent.
+  if (
+    permissions.mode === 'bypassPermissions' ||
+    (permissions.mode === 'plan' && permissions.isBypassPermissionsModeAvailable) ||
+    permissions.shouldAvoidPermissionPrompts ||
+    (sending && permissions.mode === 'dontAsk')
+  ) {
+    return { error: 'Bridge messages require explicit approval. Switch to a permission mode that prompts for approval.' }
+  }
+  return { scheme, target, text: input.message, send }
+}
 
 function getLeanMessageError(input: Input): string | undefined {
   if (typeof input.message !== 'string' || isStructuredProtocolMessage(input.message)) {
@@ -815,7 +877,7 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
     },
 
     get inputSchema(): InputSchema {
-      return inputSchema()
+      return inputSchema(false)
     },
     shouldDefer: true,
 
@@ -825,6 +887,12 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
 
     isReadOnly(input) {
       return typeof input.message === 'string'
+    },
+
+    // A tool-wide ask rule runs before checkPermissions. Keep that prompt
+    // out of the auto-mode allowlist when a bridge sender is available.
+    requiresUserInteraction() {
+      return getAgentProfile() !== 'lean' && getBridgePeerSender() !== null
     },
 
     backfillObservableInput(input) {
@@ -869,14 +937,19 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       }
     },
 
-    async checkPermissions(input, _context) {
-      if (feature('UDS_INBOX') && parseAddress(input.to).scheme === 'bridge') {
+    async checkPermissions(input, context) {
+      const route = resolvePeerRoute(input, context)
+      if (route && 'error' in route) {
+        return {
+          behavior: 'deny',
+          message: route.error,
+          decisionReason: { type: 'safetyCheck', reason: route.error, classifierApprovable: false },
+        }
+      }
+      if (route?.scheme === 'bridge') {
         return {
           behavior: 'ask' as const,
           message: `Send a message to Remote Control session ${input.to}? It arrives as a user prompt on the receiving Claude (possibly another machine) via Anthropic's servers.`,
-          // safetyCheck (not mode) — permissions.ts guards this before both
-          // bypassPermissions (step 1g) and auto-mode's allowlist/classifier.
-          // Cross-machine prompt injection must stay bypass-immune.
           decisionReason: {
             type: 'safetyCheck',
             reason:
@@ -888,7 +961,7 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       return { behavior: 'allow' as const, updatedInput: input }
     },
 
-    async validateInput(input, _context) {
+    async validateInput(input, context) {
       if (getAgentProfile() === 'lean') {
         const error = getLeanMessageError(input)
         return error ? { result: false, message: error, errorCode: 9 } : { result: true }
@@ -900,45 +973,14 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
           errorCode: 9,
         }
       }
-      const addr = parseAddress(input.to)
-      if (
-        (addr.scheme === 'bridge' || addr.scheme === 'uds') &&
-        addr.target.trim().length === 0
-      ) {
-        return {
-          result: false,
-          message: 'address target must not be empty',
-          errorCode: 9,
-        }
+      const route = resolvePeerRoute(input, context)
+      if (route) {
+        return 'error' in route
+          ? { result: false, message: route.error, errorCode: 9 }
+          : { result: true }
       }
       if (input.to.includes('@')) {
-        return {
-          result: false,
-          message:
-            'to must be a bare teammate name or "*" — there is only one team per session',
-          errorCode: 9,
-        }
-      }
-      if (addr.scheme !== 'other') {
-        if (typeof input.message !== 'string') {
-          return { result: false, message: peerTextOnly, errorCode: 9 }
-        }
-        const send = addr.scheme === 'bridge' ? getBridgePeerSender() : getLocalPeerSender()
-        if (!send) return { result: false, message: peerUnavailable, errorCode: 9 }
-        if (addr.scheme === 'uds') return { result: true }
-        // postInterClaudeMessage derives from= via getReplBridgeHandle() —
-        // check handle directly for the init-timing window. Also check
-        // isReplBridgeActive() to reject outbound-only (CCR mirror) mode
-        // where the bridge is write-only and peer messaging is unsupported.
-        if (!getReplBridgeHandle() || !isReplBridgeActive()) {
-          return {
-            result: false,
-            message:
-              'Remote Control is not connected — cannot send to a bridge: target. Reconnect with /remote-control first.',
-            errorCode: 9,
-          }
-        }
-        return { result: true }
+        return { result: false, message: bareNameRequired, errorCode: 9 }
       }
       if (typeof input.message === 'string') {
         if (isStructuredProtocolMessage(input.message)) {
@@ -997,8 +1039,8 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
       return DESCRIPTION
     },
 
-    async prompt() {
-      return getPrompt()
+    async prompt(options) {
+      return getPrompt(await showPeers(options))
     },
 
     mapToolResultToToolResultBlockParam(data, toolUseID) {
@@ -1019,58 +1061,22 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
         const error = getLeanMessageError(input)
         if (error) return { data: { success: false, message: error } }
       }
-      const addr = parseAddress(input.to)
-      if (addr.scheme !== 'other') {
-        if (typeof input.message !== 'string') return { data: { success: false, message: peerTextOnly } }
-        if (addr.scheme === 'bridge') {
-          const postInterClaudeMessage = getBridgePeerSender()
-          if (!postInterClaudeMessage) return { data: { success: false, message: peerUnavailable } }
-          // Re-check handle — checkPermissions blocks on user approval (can be
-          // minutes). validateInput's check is stale if the bridge dropped
-          // during the prompt wait; without this, from="unknown" ships.
-          // Also re-check isReplBridgeActive for outbound-only mode.
-          if (!getReplBridgeHandle() || !isReplBridgeActive()) {
-            return {
-              data: {
-                success: false,
-                message: `Remote Control disconnected before send — cannot deliver to ${input.to}`,
-              },
+      const route = resolvePeerRoute(input, context, true)
+      if (route) {
+        if ('error' in route) return { data: { success: false, message: route.error } }
+        try {
+          if (route.scheme === 'bridge') {
+            const result = await route.send(route.target, route.text)
+            if (!result.ok) {
+              return { data: { success: false, message: `Failed to send to ${input.to}: ${result.error ?? 'unknown'}` } }
             }
+          } else {
+            await route.send(route.target, route.text)
           }
-          const result = await postInterClaudeMessage(
-            addr.target,
-            input.message,
-          )
-          const preview = input.summary || truncate(input.message, 50)
-          return {
-            data: {
-              success: result.ok,
-              message: result.ok
-                ? `“${preview}” → ${input.to}`
-                : `Failed to send to ${input.to}: ${result.error ?? 'unknown'}`,
-            },
-          }
-        }
-        if (addr.scheme === 'uds') {
-          const sendToUdsSocket = getLocalPeerSender()
-          if (!sendToUdsSocket) return { data: { success: false, message: peerUnavailable } }
-          try {
-            await sendToUdsSocket(addr.target, input.message)
-            const preview = input.summary || truncate(input.message, 50)
-            return {
-              data: {
-                success: true,
-                message: `“${preview}” → ${input.to}`,
-              },
-            }
-          } catch (e) {
-            return {
-              data: {
-                success: false,
-                message: `Failed to send to ${input.to}: ${errorMessage(e)}`,
-              },
-            }
-          }
+          const preview = input.summary || truncate(route.text, 50)
+          return { data: { success: true, message: `“${preview}” → ${input.to}` } }
+        } catch (e) {
+          return { data: { success: false, message: `Failed to send to ${input.to}: ${errorMessage(e)}` } }
         }
       }
 
@@ -1205,5 +1211,25 @@ export const SendMessageTool: Tool<InputSchema, SendMessageToolOutput> =
     renderToolResultMessage,
   } satisfies ToolDef<InputSchema, SendMessageToolOutput>)
 
-// buildTool spreads the definition; retain profile selection until schema use.
+// buildTool spreads the definition. Defer the capability probe until use and
+// keep the restricted view independent of other agents sharing this process.
+export const sendMessageWithoutDiscovery = feature('UDS_INBOX')
+  ? {
+      ...SendMessageTool,
+      get inputSchema() { return inputSchema(false) },
+      async prompt() { return getPrompt(false) },
+    }
+  : SendMessageTool
+
 Object.defineProperty(SendMessageTool, 'inputSchema', { get: inputSchema, enumerable: true, configurable: true })
+
+// Take one visibility decision for both halves of the serialized tool. The
+// caller's final agent tool pool can be narrower than the session tool pool.
+export async function getSendMessageSchemaForRequest(tool: Tool, options: PromptContext) {
+  if (tool !== SendMessageTool && tool !== sendMessageWithoutDiscovery) return
+  const peers = tool === SendMessageTool && await showPeers(options)
+  return {
+    inputSchema: inputSchema(peers),
+    get description() { return getPrompt(peers) },
+  }
+}
