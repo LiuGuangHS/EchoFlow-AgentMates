@@ -1,6 +1,7 @@
 import { ApiClient, ApiError } from '../core/client'
 import { phoneId } from '../core/localRuntime'
 import type { Storage } from './storage'
+import type { PushProvider } from './pushProvider'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 
 type PushClient = Pick<ApiClient, 'host' | 'request'>
@@ -33,11 +34,50 @@ export type PushRegistrationResult = {
   status: 'registered' | 'notConfigured'
   id?: string
 }
-export type PushRegistrationProofs = { version: 1; tokens: string[] }
+export type PushRegistrationProofs = {
+  version: 1
+  tokens: string[]
+  lanNotifications?: unknown[]
+}
 export type RetirePreviousChannel = (signal: AbortSignal) => Promise<void>
-type LanNotification = Pick<PushRegistrationInput, 'platform' | 'provider' | 'token'> & {
-  client: PushClient
-  id: string
+type LanNotification = {
+  kind: 'notification'
+  platform: PushRegistrationInput['platform']
+  provider: PushProvider
+  token: string
+  binding?: string
+  receipt: PushRegistrationResult & { id: string }
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && !!id.trim() && id !== '.' && id !== '..'
+}
+
+function validBinding(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+}
+
+/** Token-only proofs also cover Live Activities and PUTs with lost replies. */
+function isLanNotification(value: unknown): value is LanNotification {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || 'detached' in value) return false
+  const item = value as Partial<LanNotification>
+  return item.kind === 'notification' &&
+    (item.platform === 'ios' || item.platform === 'android') &&
+    (item.provider === 'direct' || item.provider === 'expo' ||
+      (item.provider === 'desktop' && item.platform === 'android')) &&
+    validBinding(item.binding) &&
+    typeof item.token === 'string' && !!item.token &&
+    item.receipt?.registered === true && item.receipt.status === 'registered' && validId(item.receipt.id)
+}
+
+function sameReceipt(left: LanNotification, right: LanNotification) {
+  return left.binding === right.binding && left.platform === right.platform &&
+    left.provider === right.provider && left.token === right.token && left.receipt.id === right.receipt.id
+}
+
+function pairedNotifications(proof: PushRegistrationProofs, binding: string) {
+  return (proof.lanNotifications ?? []).filter(isLanNotification)
+    .filter(item => item.binding === binding && proof.tokens.includes(item.token))
 }
 
 function sameConnection(left: PushClient, right: PushClient) {
@@ -70,7 +110,7 @@ export const pushProofKey = (hostId: string) => `agentmates.push.${hostId}`
 
 /** This record belongs in SecureStore, never the public host metadata or AsyncStorage. */
 export function migratePushProofs(raw: string | null): PushRegistrationProofs {
-  if (!raw) return { version: 1, tokens: [] }
+  if (raw === null) return { version: 1, tokens: [] }
   const value = JSON.parse(raw)
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('通知登记凭据无法读取，原始数据已保留')
@@ -78,13 +118,18 @@ export function migratePushProofs(raw: string | null): PushRegistrationProofs {
     throw new Error('通知登记来自更新版本，请先升级 App')
   if (
     !Array.isArray(value.tokens) ||
+    (value.version === 1 && value.lanNotifications !== undefined && !Array.isArray(value.lanNotifications)) ||
     value.tokens.some(
       (token: unknown) =>
         typeof token !== 'string' || !token || token.length > 4096
     )
   )
     throw new Error('通知登记凭据无法读取，原始数据已保留')
-  return { version: 1, tokens: [...new Set<string>(value.tokens)] }
+  return {
+    ...(value.version === 1 ? value : {}),
+    version: 1,
+    tokens: [...new Set<string>(value.tokens)],
+  }
 }
 
 const cancelled = () => new ApiError('通知登记已取消', 0, 'ABORTED')
@@ -95,8 +140,7 @@ const REMOVE_REVOKE_BUDGET_MS = 3000
  * before PUT, so a restart, timeout or lost response cannot lose the revoke proof. */
 export class PushRegistrationCoordinator {
   private queues = new Map<string, Promise<unknown>>()
-  // A stored token alone may belong to a Live Activity or a PUT with a lost reply.
-  private lanNotifications = new Map<string, LanNotification[]>()
+  private lanNotifications = new Map<string, { client: PushClient; records: LanNotification[] }>()
   private blocked = new Set<string>()
   private removals = new Map<string, Promise<unknown>>()
   private localCleanup = new Map<string, Set<() => Promise<void>>>()
@@ -114,7 +158,9 @@ export class PushRegistrationCoordinator {
     client: PushClient,
     input: PushRegistrationInput,
     signal?: AbortSignal,
-    deferRetirement?: (retire: RetirePreviousChannel) => void
+    deferRetirement?: (retire: RetirePreviousChannel) => void,
+    /** Omitted for connection-local callers. Null means ownership is ambiguous. */
+    lanBinding?: string | null
   ): Promise<PushRegistrationResult> {
     const hostId = client.host.id
     if (hostId !== input.hostId)
@@ -122,26 +168,28 @@ export class PushRegistrationCoordinator {
     if (this.blocked.has(hostId) || signal?.aborted)
       return Promise.reject(cancelled())
     return this.serial(hostId, async () => {
-      const check = () => {
-        if (this.blocked.has(hostId) || signal?.aborted) throw cancelled()
-      }
+      const stopped = () => this.blocked.has(hostId) || signal?.aborted
+      const check = () => { if (stopped()) throw cancelled() }
       check()
       const deviceToken =
         input.kind === 'liveActivity' ? input.deviceToken : input.token
       if (!deviceToken) throw new Error('锁屏活动缺少设备通知凭据')
-      let raw = await this.secrets.getItem(pushProofKey(hostId))
-      if (raw === null) {
-        const legacy = await this.secrets.getItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(hostId))
-        if (legacy !== null) {
-          await this.secrets.setItem(pushProofKey(hostId), legacy)
-          raw = legacy
-        }
-      }
-      const previous = migratePushProofs(raw)
+      const raw = await this.secrets.getItem(pushProofKey(hostId))
+      const previous = migratePushProofs(raw ?? await this.secrets.getItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(hostId)))
       check()
+      const lan = client.host.auth === 'lan' && !client.host.page && hostId !== phoneId && input.kind !== 'liveActivity'
+      const binding = lanBinding === undefined || validBinding(lanBinding) ? lanBinding : null
+      // Re-pairing can overwrite the same token-derived ID even if the PUT reply
+      // is lost. Keep the old proof, but stop using it for automatic retirement.
+      const entries = previous.lanNotifications
       const next = JSON.stringify({
-        version: 1,
+        ...previous,
         tokens: [...new Set([...previous.tokens, deviceToken])],
+        lanNotifications: lan && binding !== undefined && entries
+          ? entries.map(item => isLanNotification(item) && item.binding !== binding
+              ? { ...item, detached: true }
+              : item)
+          : entries,
       })
       const changed = raw !== next
       if (changed) await this.secrets.setItem(pushProofKey(hostId), next)
@@ -173,54 +221,125 @@ export class PushRegistrationCoordinator {
         const { delivery: _delivery, ...legacy } = input
         result = await put(legacy)
       }
-      if (result.registered && (typeof result.id !== 'string' || !result.id.trim()))
+      if (result.registered && !validId(result.id))
         throw new ApiError('服务器未返回通知登记编号', 0, 'INVALID_RESPONSE')
-      if (signal?.aborted || this.blocked.has(hostId)) {
-        if (result.registered && result.id)
-          await this.deleteOne(client, result.id, input.token)
+      if (result.registered !== true || result.status !== 'registered' || !result.id) {
+        check()
+        return result
+      }
+      const { id } = result
+      const current: LanNotification | undefined = lan && binding !== null
+        ? {
+            kind: 'notification', platform: input.platform, provider: input.provider ?? 'direct',
+            token: input.token, receipt: { ...result, id }, binding,
+          }
+        : undefined
+      if (!current && input.kind !== 'liveActivity') this.lanNotifications.delete(hostId)
+      const known = current ? this.knownNotifications(client, previous, current.binding) : []
+      const retire = current && !stopped()
+        ? await this.confirmChannel(client, current, known, check)
+        : undefined
+      // Receipt persistence is also asynchronous. Cancellation there still owns
+      // just the accepted PUT, never its predecessor.
+      if (stopped()) {
+        const renewal = current && known.some(item => sameReceipt(item, current))
+        if (!renewal && !(lan && binding === null))
+          await this.deleteOne(client, id, input.token)
         throw cancelled()
       }
-      if (result.registered === true && result.status === 'registered' && result.id && input.kind !== 'liveActivity') {
-        const retire = this.confirmChannel(client, input, result.id, previous.tokens, check)
-        // A phone that still needs to start or stop duty confirms the local handoff first.
-        if (retire && deferRetirement) {
-          deferRetirement(attempt => this.serial(hostId, () => retire(attempt)))
-        } else if (retire) await retire()
-      }
+      // A phone that still needs to start or stop duty confirms the local handoff first.
+      if (retire && deferRetirement) {
+        deferRetirement(attempt => this.serial(hostId, () => retire(attempt)))
+      } else if (retire) await retire()
       return result
     })
   }
 
-  private confirmChannel(
-    client: PushClient,
-    input: PushRegistrationInput,
-    id: string,
-    proofs: string[],
-    check: () => void
-  ) {
-    const { hostId, platform, provider, token } = input
-    if (client.host.auth !== 'lan' || client.host.page || hostId === phoneId) {
-      this.lanNotifications.delete(hostId)
-      return
-    }
-    const prior = (this.lanNotifications.get(hostId) ?? []).filter(item =>
-      sameConnection(item.client, client) && proofs.includes(item.token) &&
-      item.id !== id && item.token !== token)
-    const current = { client, id, platform, provider, token }
-    const records = [...prior, current]
-    this.lanNotifications.set(hostId, records)
-    const previous = prior.filter(item => item.platform === platform && item.provider !== provider)
-    if (!previous.length) return
+  private knownNotifications(client: PushClient, proof: PushRegistrationProofs, binding?: string) {
+    // Only the native pairing can carry receipts across a registry reload. Other
+    // callers must still share the exact in-memory connection.
+    if (binding) return pairedNotifications(proof, binding)
+    const live = this.lanNotifications.get(client.host.id)
+    if (!live || !sameConnection(live.client, client)) return []
+    return live.records.filter(item => proof.tokens.includes(item.token))
+  }
 
-    return async (signal?: AbortSignal) => {
-      for (const item of previous) {
-        check()
-        // Each confirmed PUT replaces the array, even if a switch back reuses the same ID.
-        if (signal?.aborted || this.lanNotifications.get(hostId) !== records || !records.includes(current))
-          throw cancelled()
-        if (records.includes(item)) await this.deleteOne(client, item.id, item.token)
+  private async confirmChannel(
+    client: PushClient, current: LanNotification, known: LanNotification[], check: () => void
+  ) {
+    const hostId = client.host.id
+    const { platform, provider, token, receipt, binding } = current
+    const prior = known.filter(item => item.receipt.id !== receipt.id && item.token !== token)
+    const records = [...prior, current]
+    this.lanNotifications.set(hostId, { client, records })
+    const previous = prior.filter(item => item.platform === platform && item.provider !== provider)
+    let pendingSave = false
+    if (binding) {
+      try {
+        await this.saveNotification(hostId, current)
+      } catch (error) {
+        if (error instanceof ApiError) throw error
+        // PUT already succeeded. Complete the local write at handoff without replaying it.
+        pendingSave = true
       }
     }
+    if (!previous.length && !pendingSave) return
+
+    return async (signal?: AbortSignal) => {
+      const checkOwner = () => {
+        check()
+        // Each confirmed PUT replaces the array, even if a switch back reuses the same ID.
+        if (signal?.aborted || this.lanNotifications.get(hostId)?.records !== records || !records.includes(current))
+          throw cancelled()
+      }
+      checkOwner()
+      if (pendingSave) {
+        await this.saveNotification(hostId, current)
+        pendingSave = false
+      }
+      for (const item of previous) {
+        if (!records.includes(item)) {
+          // The computer already acknowledged this DELETE. Only the local write may remain.
+          if (binding) await this.forgetNotification(hostId, item)
+          continue
+        }
+        if (binding) {
+          const proof = migratePushProofs(await this.secrets.getItem(pushProofKey(hostId)))
+          const saved = pairedNotifications(proof, binding)
+          const latest = saved.findLast(row => row.platform === platform)
+          if (!latest || !sameReceipt(latest, current)) throw cancelled()
+          if (!saved.some(row => sameReceipt(row, item))) continue
+        }
+        checkOwner()
+        await this.deleteOne(client, item.receipt.id, item.token)
+      }
+    }
+  }
+
+  private async saveNotification(hostId: string, current: LanNotification) {
+    const key = pushProofKey(hostId)
+    const raw = await this.secrets.getItem(key)
+    const proof = migratePushProofs(raw)
+    if (!proof.tokens.includes(current.token)) throw cancelled()
+    const entries = proof.lanNotifications ?? []
+    const existing = entries.find((item): item is LanNotification => isLanNotification(item) && sameReceipt(item, current))
+    const next = JSON.stringify({
+      ...proof,
+      lanNotifications: [
+        ...entries.filter(item => item !== existing),
+        { ...existing, ...current, receipt: { ...existing?.receipt, ...current.receipt } },
+      ],
+    })
+    if (next !== raw) await this.secrets.setItem(key, next)
+  }
+
+  private async forgetNotification(hostId: string, removed: LanNotification) {
+    const key = pushProofKey(hostId)
+    const proof = migratePushProofs(await this.secrets.getItem(key))
+    const entries = proof.lanNotifications ?? []
+    const remaining = entries.filter(item => !isLanNotification(item) || !sameReceipt(item, removed))
+    if (remaining.length !== entries.length)
+      await this.secrets.setItem(key, JSON.stringify({ ...proof, lanNotifications: remaining }))
   }
 
   unregister(client: PushClient, id: string, token: string) {
@@ -230,10 +349,11 @@ export class PushRegistrationCoordinator {
   /** Also used after OS notification permission is revoked. */
   clearRegistrations(client: PushClient) {
     return this.serial(client.host.id, async () => {
-      await this.revokeAll(client)
       this.lanNotifications.delete(client.host.id)
+      const { proof, legacy } = await this.revocationProof(client.host.id)
+      await this.revokeTokens(client, proof.tokens)
+      if (legacy !== null) await this.secrets.removeItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(client.host.id))
       await this.secrets.removeItem(pushProofKey(client.host.id))
-      await this.secrets.removeItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(client.host.id))
     })
   }
 
@@ -268,11 +388,11 @@ export class PushRegistrationCoordinator {
       const savedProof = await this.serial(hostId, async () => {
         if (client && client.host.id !== hostId)
           throw new Error('通知注销的电脑不匹配')
-        const raw = await this.secrets.getItem(proofKey)
-        const proof = migratePushProofs(raw)
+        const saved = await this.revocationProof(hostId)
+        const { proof } = saved
         if (client && proof.tokens.length)
           await this.revokeWithinBudget(client, proof.tokens)
-        return raw
+        return saved
       })
       // These callbacks only end the native UI. When the computer answered, the
       // collection DELETE already retired every associated Live Activity,
@@ -280,14 +400,17 @@ export class PushRegistrationCoordinator {
       for (const cleanup of this.localCleanup.get(hostId) ?? []) await cleanup()
       return this.serial(hostId, async () => {
         if (stopDuty?.() === false) throw new Error('无法停止这台电脑的后台连接，请重试。')
+        const legacyKey = LEGACY_MOBILE_STORAGE_KEYS.pushProof(hostId)
         try {
+          if (savedProof.legacy !== null) await this.secrets.removeItem(legacyKey)
           await this.secrets.removeItem(proofKey)
           const removed = await removeLocal()
           this.lanNotifications.delete(hostId)
           return removed
         } catch (error) {
           // HostRepository retains the pairing on failure. Keep its exact proof for the next attempt.
-          if (savedProof !== null) await this.secrets.setItem(proofKey, savedProof)
+          if (savedProof.raw !== null) await this.secrets.setItem(proofKey, savedProof.raw)
+          if (savedProof.legacy !== null) await this.secrets.setItem(legacyKey, savedProof.legacy)
           throw error
         }
       })
@@ -320,11 +443,13 @@ export class PushRegistrationCoordinator {
     }
   }
 
-  private async revokeAll(client: PushClient) {
-    const proof = migratePushProofs(
-      await this.secrets.getItem(pushProofKey(client.host.id))
-    )
-    await this.revokeTokens(client, proof.tokens)
+  private async revocationProof(hostId: string) {
+    const raw = await this.secrets.getItem(pushProofKey(hostId))
+    const legacy = await this.secrets.getItem(LEGACY_MOBILE_STORAGE_KEYS.pushProof(hostId))
+    // The current record takes precedence, but neither copy can be discarded
+    // when it belongs to a newer app.
+    if (raw !== null && legacy !== null) migratePushProofs(legacy)
+    return { raw, legacy, proof: migratePushProofs(raw ?? legacy) }
   }
   private async revokeTokens(
     client: PushClient,
@@ -356,11 +481,12 @@ export class PushRegistrationCoordinator {
     } catch (error) {
       if (!(error instanceof ApiError && error.status === 404)) throw error
     }
-    const records = this.lanNotifications.get(client.host.id)
-    if (!records) return
-    const index = records.findIndex(item =>
-      item.id === id && item.token === token && sameConnection(item.client, client))
-    if (index >= 0) records.splice(index, 1)
+    const live = this.lanNotifications.get(client.host.id)
+    if (!live || !sameConnection(live.client, client)) return
+    const index = live.records.findIndex(item => item.receipt.id === id && item.token === token)
+    if (index < 0) return
+    const [removed] = live.records.splice(index, 1)
+    if (removed?.binding) await this.forgetNotification(client.host.id, removed)
   }
   private serial<T>(hostId: string, task: () => Promise<T>): Promise<T> {
     const result = (this.queues.get(hostId) ?? Promise.resolve()).then(task)

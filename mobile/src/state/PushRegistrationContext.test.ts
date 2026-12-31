@@ -7,6 +7,7 @@ function runCase(body: string) {
   const script = `
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
+    import { createHash } from 'node:crypto'
     const React = await import(${JSON.stringify(import.meta.resolve('react'))})
     const { ApiError } = await import(${JSON.stringify(import.meta.resolve('../core/client'))})
     let slots = [], cursor = 0, effects = []
@@ -46,6 +47,13 @@ function runCase(body: string) {
     const emit = state => { AppState.currentState = state; appListeners.forEach(callback => callback(state)) }
     let platformOS = 'android'
     mock.module('react-native', () => ({ Platform: { get OS() { return platformOS } }, AppState }))
+    mock.module('expo-crypto', () => ({
+      CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
+      digestStringAsync: async (algorithm, value) => {
+        assert.equal(algorithm, 'SHA-256')
+        return createHash('sha256').update(value).digest('hex')
+      },
+    }))
     let permission = true, tokenListener, permissionListener
     mock.module('expo-notifications', () => ({
       getPermissionsAsync: async () => ({ granted: permission }),
@@ -76,10 +84,12 @@ function runCase(body: string) {
     let registerImpl = async () => ({ registered: true, status: 'registered', id: 'fixture-registration' })
     let revokeImpl = async () => {}
     const inputs = [], signals = []
-    const client = {
+    let client = {
       host: { id: 'fixture-host', name: 'Fixture Mac', url: 'http://192.168.1.8:3456', auth: 'lan' },
       get: async (_path, options) => { hostCalls++; signals.push(options.signal); return hostImpl() },
     }
+    let registryHost = client.host, credential = 'fixture-credential'
+    const otherHosts = []
     const preferences = {
       notifications: { decisions: true, completed: true, errors: true },
       quietHours: { enabled: false, start: '23:00', end: '08:00' },
@@ -87,8 +97,8 @@ function runCase(body: string) {
     }
     let preferencesError = '', connected = true, connectionError = ''
     mock.module(${JSON.stringify(import.meta.resolve('./AppContext'))}, () => ({
-      useApp: () => ({ registry: { hosts: [{ id: 'fixture-host' }] } }),
-      useConnection: () => ({ client: connected ? client : null, error: connectionError, credential: 'fixture-credential' }),
+      useApp: () => ({ registry: { hosts: [registryHost, ...otherHosts] } }),
+      useConnection: () => ({ host: registryHost, client: connected ? client : null, error: connectionError, credential }),
       pushRegistrations: {
         isBlocked: () => removing,
         register: async (_client, input, signal) => { registerCalls++; inputs.push(input); return registerImpl(signal) },
@@ -122,8 +132,11 @@ function runCase(body: string) {
     const unmount = () => { hostSlots.forEach(slot => slot?.cleanup?.()); effects = [] }
     const retry = () => module.useRetryPushRegistration('fixture-host')()
     const status = () => history.at(-1)
-    ${body}
-    unmount()
+    try {
+      ${body}
+    } finally {
+      unmount()
+    }
   `
   execFileSync(process.execPath, ['--no-env-file', '--no-install', '-'], {
     cwd: new URL('../', import.meta.url),
@@ -506,6 +519,285 @@ test('a LAN switch waits for Android duty, then retries only the old channel rev
     assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct', 'delete-direct'])
     assert.equal(duty.length, installed)
     assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.equal(timers.size, 0)
+  `)
+})
+
+// A process restart keeps only SecureStore and the computer's registrations.
+const restartLan = `
+  const { ApiClient } = await import(${JSON.stringify(import.meta.resolve('../core/client'))})
+  const { PushRegistrationCoordinator, pushProofKey } = await import(${JSON.stringify(import.meta.resolve('./pushRegistrations'))})
+  const { pushRegistrations } = await import(${JSON.stringify(import.meta.resolve('./AppContext'))})
+  const values = new Map()
+  const store = {
+    getItem: async key => values.get(key) ?? null,
+    setItem: async (key, value) => { values.set(key, value) },
+    removeItem: async key => { values.delete(key) },
+  }
+  let pull = false, revokeFailures = 0, beforeReceipt
+  const requests = [], records = new Map()
+  tokenImpl = async provider => provider === 'desktop' ? 'p'.repeat(43) : 'f'.repeat(60)
+  const transport = async (url, { method, body }) => {
+    const data = body && JSON.parse(body)
+    const reply = value => ({ url, status: 200, ok: true, text: async () => JSON.stringify(value) })
+    if (method === 'GET') return reply({ platforms: { android: true }, providers: { desktop: pull } })
+    if (method === 'PUT') {
+      const id = data.provider ?? 'direct'
+      requests.push('put-' + id)
+      records.set(id, data.token)
+      assert.equal('binding' in data || 'lanNotifications' in data, false)
+      if (beforeReceipt) await beforeReceipt()
+      return reply({ registered: true, status: 'registered', id, expiresAt: 4e12 })
+    }
+    const id = new URL(url).pathname.split('/').at(-1)
+    if (id === 'mobile-push') {
+      assert.equal(data.hostId, registryHost.id)
+      requests.push('clear')
+      for (const [key, token] of records) if (token === data.token) records.delete(key)
+      return reply({ removed: 1 })
+    }
+    requests.push('delete-' + id)
+    if (revokeFailures > 0) {
+      revokeFailures--
+      throw new ApiError('offline', 0, 'NETWORK_ERROR')
+    }
+    assert.deepEqual(data, { token: records.get(id) })
+    records.delete(id)
+    return reply({ removed: true })
+  }
+  const restart = async (fetch = transport) => {
+    unmount()
+    hostSlots.length = 0
+    registryHost = { ...registryHost }
+    client = new ApiClient(registryHost, credential, { fetch })
+    const coordinator = new PushRegistrationCoordinator(store)
+    pushRegistrations.register = coordinator.register.bind(coordinator)
+    pushRegistrations.clearRegistrations = coordinator.clearRegistrations.bind(coordinator)
+    await render()
+    await flush()
+  }
+`
+
+test('a scheduled run reaches one channel after a cold LAN switch through the production push API', () => {
+  runCase(restartLan + `
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    globalThis.fetch = () => { throw Error('network disabled') }
+    mock.module('../../src/server/services/mobilePushRuntime', () => ({
+      getMobilePushService() { throw Error('unexpected server runtime') },
+    }))
+    const { MobilePushService } = await import('../../src/server/services/mobilePushService')
+    const { handleMobilePushApi } = await import('../../src/server/api/mobilePush')
+    const directory = mkdtempSync(join(tmpdir(), 'lan-switch-'))
+    const runs = [], delivered = []
+    const service = new MobilePushService({
+      directory, now: () => 1000, pull: async () => [], summary: async () => null,
+      activities: () => [{ id: 'session', activityState: 'idle', scheduledRuns: runs }],
+      transport: {
+        configured: (platform, provider) => platform === 'android' && (!provider || (pull && provider === 'desktop')),
+        send: async row => {
+          delivered.push([row.provider ?? 'direct', row.payload.data.runId])
+          return 'sent'
+        },
+      },
+    })
+    const route = (url, options) => handleMobilePushApi(
+      new Request(url, options), new URL(url).pathname.split('/').filter(Boolean), {}, service
+    )
+    try {
+      await restart(route)
+      assert.equal(status().provider, 'direct')
+      pull = true
+      await restart(route)
+      assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+      await service.tick()
+      runs.push({ runId: 'first', notify: true, status: 'completed', completedAt: 1000 })
+      runs.push({ runId: 'second', notify: true, status: 'timeout', completedAt: 1000 })
+      await service.tick()
+      await service.tick()
+      assert.deepEqual(delivered, [['desktop', 'first'], ['desktop', 'second']])
+    } finally {
+      await service.stop()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  `)
+})
+
+test('re-pairing the same phone with another credential, origin or duplicate LAN profile cannot reuse a receipt', () => {
+  for (const change of [
+    "credential = 'new-credential'",
+    "registryHost.url = 'http://192.168.1.9:3456'",
+    "otherHosts.push({ ...registryHost, id: 'another-pairing' })",
+  ]) {
+    runCase(restartLan + `
+      await restart()
+      const raw = values.get(pushProofKey('fixture-host'))
+      assert.equal(raw.includes(credential), false)
+      assert.deepEqual(JSON.parse(raw).lanNotifications[0].receipt, {
+        registered: true, status: 'registered', id: 'direct', expiresAt: 4e12,
+      })
+      ${change}
+      pull = true
+      await restart()
+      assert.equal(status().provider, 'desktop')
+      assert.deepEqual(requests, ['put-direct', 'put-desktop'])
+      assert.equal(records.has('direct'), true)
+    `)
+  }
+})
+
+test('a late accepted LAN switch after unmount compensates only the new channel', () => {
+  runCase(restartLan + `
+    await restart()
+    let release
+    beforeReceipt = () => new Promise(resolve => { release = resolve })
+    pull = true
+    await restart()
+    const updates = history.length
+    unmount()
+    release()
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-desktop'])
+    assert.deepEqual([...records.keys()], ['direct'])
+    assert.equal(history.length, updates)
+    assert.equal(duty.length, 1)
+    assert.equal(timers.size, 0)
+    assert.equal(appListeners.size, 0)
+    assert.equal(tokenListener, undefined)
+    assert.equal(permissionListener, undefined)
+    beforeReceipt = undefined
+    await restart()
+    assert.deepEqual(requests.slice(3), ['put-desktop', 'delete-direct'])
+  `)
+})
+
+test('unmount during a late LAN renewal cannot delete the already working registration', () => {
+  runCase(restartLan + `
+    await restart()
+    const saved = values.get(pushProofKey('fixture-host'))
+    let release
+    beforeReceipt = () => new Promise(resolve => { release = resolve })
+    await restart()
+    unmount()
+    release()
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-direct'])
+    assert.deepEqual([...records.keys()], ['direct'])
+    assert.equal(values.get(pushProofKey('fixture-host')), saved)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('a failed LAN receipt save keeps both channels until local recovery without replaying the PUT', () => {
+  runCase(restartLan + `
+    await restart()
+    const save = store.setItem
+    let unavailable = true
+    store.setItem = async (key, value) => {
+      if (unavailable && requests.at(-1) === 'put-desktop') throw new Error('locked')
+      await save(key, value)
+    }
+    pull = true
+    await restart()
+    assert.equal(status().issue, 'storage')
+    assert.deepEqual(requests, ['put-direct', 'put-desktop'])
+    unavailable = false
+    await advance(2000)
+    await flush()
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct'])
+    assert.equal(duty.length, 2)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('permission loss cancels a pending LAN handoff and revokes the device proofs', () => {
+  runCase(restartLan + `
+    await restart()
+    pull = true
+    startRefused = true
+    await restart()
+    assert.equal(status().issue, 'deviceUnavailable')
+    permission = false
+    await advance(2000)
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'clear', 'clear'])
+    assert.equal(status().status, 'permissionRequired')
+    assert.equal(records.size, 0)
+    assert.equal(values.has(pushProofKey('fixture-host')), false)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('permission lost during a LAN switch prevents a late receipt from starting duty', () => {
+  runCase(restartLan + `
+    await restart()
+    pull = true
+    let release
+    beforeReceipt = () => new Promise(resolve => { release = resolve })
+    await restart()
+    permission = false
+    release()
+    await flush()
+    await flush()
+    assert.equal(duty.some(([, host]) => host), false)
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'clear', 'clear'])
+    assert.deepEqual(status(), { status: 'permissionRequired' })
+    assert.equal(records.size, 0)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('a receipt write failure after a LAN handoff retries storage without replaying the PUT or DELETE', () => {
+  runCase(restartLan + `
+    await restart()
+    const save = store.setItem
+    let unavailable = true
+    store.setItem = async (key, value) => {
+      if (unavailable && requests.at(-1) === 'delete-direct') throw new Error('locked')
+      await save(key, value)
+    }
+    pull = true
+    await restart()
+    assert.equal(status().issue, 'storage')
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct'])
+    unavailable = false
+    await advance(2000)
+    await flush()
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct'])
+    assert.equal(duty.length, 2)
+    assert.equal(timers.size, 0)
+    await restart()
+    assert.deepEqual(requests.slice(3), ['put-desktop'])
+  `)
+})
+
+test('after restart LAN retirement waits for duty and retries only the failed single DELETE', () => {
+  runCase(restartLan + `
+    await restart()
+    assert.equal(status().provider, 'direct')
+    pull = true
+    startRefused = true
+    await restart()
+    assert.equal(status().issue, 'deviceUnavailable')
+    assert.deepEqual(requests, ['put-direct', 'put-desktop'])
+    startRefused = false
+    revokeFailures = 1
+    await advance(2000)
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct'])
+    assert.equal(status().issue, 'network')
+    const installs = duty.length
+    await advance(5000)
+    await flush()
+    assert.deepEqual(requests, ['put-direct', 'put-desktop', 'delete-direct', 'delete-direct'])
+    assert.equal(duty.length, installs)
+    assert.deepEqual([...records.keys()], ['desktop'])
+    await restart()
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.deepEqual(requests.slice(4), ['put-desktop'])
     assert.equal(timers.size, 0)
   `)
 })

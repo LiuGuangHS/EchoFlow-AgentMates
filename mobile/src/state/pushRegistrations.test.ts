@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { ApiClient, ApiError, type FetchAdapter } from '../core/client'
 import { HostRepository, type Storage } from './storage'
+import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 import {
   buildDelivery,
   migratePushProofs,
@@ -114,6 +115,205 @@ function server() {
 const expo = input('a', { provider: 'expo', token: 'ExpoPushToken[fixture-phone]' })
 const directAndroid = input('a', { platform: 'android', token: 'f'.repeat(60) })
 const desktop = input('a', { platform: 'android', provider: 'desktop', token: 'p'.repeat(43) })
+const lanBinding = 'e'.repeat(64)
+
+test('a paired LAN restart retires the confirmed notification only, preserving old proofs and extensions', async () => {
+  const api = server()
+  const store = memory()
+  const key = pushProofKey('a')
+  const legacyToken = 'd'.repeat(64)
+  const extra = { reminder: { mode: 'future' } }
+  store.values.set(key, JSON.stringify({ version: 1, tokens: [legacyToken], extra }))
+  const first = new PushRegistrationCoordinator(store)
+  const client = api.client('a')
+  const old = await first.register(client, input('a'), undefined, undefined, lanBinding)
+  const activity = await first.register(client, input('a', {
+    kind: 'liveActivity', token: 'b'.repeat(64), deviceToken: token,
+    sessionId: 's', activityId: 'activity', name: 'AgentMatesTaskActivity',
+  }))
+  const second = new PushRegistrationCoordinator(store)
+  const active = await second.register(api.client('a'), expo, undefined, undefined, lanBinding)
+  expect([...api.records.keys()]).toEqual([activity.id!, active.id!])
+  expect(api.log.filter(line => line.startsWith('DELETE'))).toEqual([
+    'DELETE:single:/api/sessions/mobile-push/' + old.id,
+  ])
+  const saved = JSON.parse(store.values.get(key)!)
+  expect(saved.extra).toEqual(extra)
+  expect(saved.tokens).toEqual([legacyToken, token, expo.token])
+  expect(saved.lanNotifications).toHaveLength(1)
+  expect(saved.lanNotifications[0].receipt).toEqual(active)
+  expect(store.values.get(key)).not.toContain(activity.id!)
+  expect(api.records.get(active.id!)).toEqual(expo)
+  await new PushRegistrationCoordinator(store).clearRegistrations(api.client('a'))
+  expect(api.records.size).toBe(0)
+  expect(store.values.has(key)).toBe(false)
+})
+
+test('a cancelled LAN switch during receipt storage compensates the new PUT and retains its predecessor', async () => {
+  const api = server()
+  const store = memory()
+  const client = api.client('a')
+  const old = await new PushRegistrationCoordinator(store).register(client, directAndroid, undefined, undefined, lanBinding)
+  const owner = new AbortController()
+  const save = store.setItem
+  store.setItem = async (key, value) => {
+    await save(key, value)
+    if (JSON.parse(value).lanNotifications?.length === 2) owner.abort()
+  }
+  let deferred = false
+  await expect(new PushRegistrationCoordinator(store).register(
+    client, desktop, owner.signal, () => { deferred = true }, lanBinding
+  )).rejects.toMatchObject({ code: 'ABORTED' })
+  expect(deferred).toBe(false)
+  expect([...api.records.keys()]).toEqual([old.id!])
+  expect(JSON.parse(store.values.get(pushProofKey('a'))!).lanNotifications.map(
+    (item: { receipt: unknown }) => item.receipt
+  )).toEqual([old])
+})
+
+test('a restarted pending LAN handoff cannot retire a later switch back or a revoked registration', async () => {
+  for (const change of ['reverse', 'clear', 'missing proof', 'future']) {
+    const api = server()
+    const store = memory()
+    const client = api.client('a')
+    const key = pushProofKey('a')
+    const register = new PushRegistrationCoordinator(store)
+    await register.register(client, directAndroid, undefined, undefined, lanBinding)
+    let retire!: RetirePreviousChannel
+    await register.register(client, desktop, undefined, cleanup => { retire = cleanup }, lanBinding)
+    const restarted = new PushRegistrationCoordinator(store)
+    if (change === 'reverse') await restarted.register(client, directAndroid, undefined, undefined, lanBinding)
+    if (change === 'clear') await restarted.clearRegistrations(client)
+    if (change === 'missing proof') store.values.delete(key)
+    if (change === 'future') store.values.set(key, JSON.stringify({ version: 2, tokens: [token] }))
+    const before = store.values.get(key)
+    const requests = [...api.log]
+    await expect(retire(new AbortController().signal)).rejects.toThrow()
+    expect(store.values.get(key)).toBe(before)
+    expect(api.log).toEqual(requests)
+  }
+})
+
+test('missing, mismatched and unconfirmed receipts never authorize a single revoke across restarts', async () => {
+  for (const change of ['proof', 'binding', 'activity', 'status', 'platform', 'lost reply']) {
+    const api = server()
+    const store = memory()
+    const key = pushProofKey('a')
+    const client = api.client('a')
+    const first = new PushRegistrationCoordinator(store)
+    if (change === 'lost reply') {
+      api.before(async (_method, body) => {
+        api.records.set('lost', body)
+        throw new ApiError('timeout', 0, 'TIMEOUT')
+      })
+      await expect(first.register(client, expo, undefined, undefined, lanBinding)).rejects.toThrow('timeout')
+      api.before()
+    } else {
+      await first.register(client, expo, undefined, undefined, lanBinding)
+      const proof = JSON.parse(store.values.get(key)!)
+      const row = proof.lanNotifications[0]
+      if (change === 'proof') proof.tokens = []
+      if (change === 'binding') row.binding = 'b'.repeat(64)
+      if (change === 'activity') row.kind = 'liveActivity'
+      if (change === 'status') row.receipt.status = 'notConfigured'
+      if (change === 'platform') row.platform = 'android'
+      store.values.set(key, JSON.stringify(proof))
+    }
+    await new PushRegistrationCoordinator(store).register(client, input('a'), undefined, undefined, lanBinding)
+    expect(api.records.size).toBe(2)
+    expect(api.log.some(line => line.startsWith('DELETE'))).toBe(false)
+  }
+})
+
+test('reusing a LAN token and receipt ID after re-pairing invalidates the earlier pairing for retirement', async () => {
+  const api = server()
+  const store = memory()
+  const pair = (binding: string, value: PushRegistrationInput) =>
+    new PushRegistrationCoordinator(store).register(api.client('a'), value, undefined, undefined, binding)
+  const original = await pair(lanBinding, directAndroid)
+  const renewed = await pair('b'.repeat(64), directAndroid)
+  expect(renewed.id).toBe(original.id)
+  await pair(lanBinding, desktop)
+  await pair(lanBinding, desktop)
+  expect(api.records.has(renewed.id!)).toBe(true)
+  expect(api.log.some(line => line.startsWith('DELETE'))).toBe(false)
+})
+
+test('a re-pairing with a lost reply cannot revive a prior LAN receipt when the old credential returns', async () => {
+  const api = server()
+  const store = memory()
+  const pair = (binding: string, value: PushRegistrationInput) =>
+    new PushRegistrationCoordinator(store).register(api.client('a'), value, undefined, undefined, binding)
+  const original = await pair(lanBinding, directAndroid)
+  api.before(async (method, body) => {
+    if (method === 'PUT') {
+      api.records.set(original.id!, body)
+      throw new ApiError('lost after acceptance', 0, 'TIMEOUT')
+    }
+  })
+  await expect(pair('b'.repeat(64), directAndroid)).rejects.toMatchObject({ code: 'TIMEOUT' })
+  api.before()
+  await pair(lanBinding, desktop)
+  await pair(lanBinding, desktop)
+  expect(api.records.has(original.id!)).toBe(true)
+  expect(api.log.some(line => line.startsWith('DELETE'))).toBe(false)
+})
+
+test('a renewal preserves extensions on the stored LAN notification and its receipt', async () => {
+  const api = server()
+  const store = memory()
+  const key = pushProofKey('a')
+  const renew = () => new PushRegistrationCoordinator(store).register(
+    api.client('a'), directAndroid, undefined, undefined, lanBinding
+  )
+  await renew()
+  const saved = JSON.parse(store.values.get(key)!)
+  saved.lanNotifications[0].extension = 'kept'
+  saved.lanNotifications[0].receipt.additional = { original: true }
+  store.values.set(key, JSON.stringify(saved))
+  await renew()
+  expect(JSON.parse(store.values.get(key)!)).toEqual(saved)
+})
+
+test('legacy-only revocation proofs work before a fresh PUT and future records stay untouched', async () => {
+  const legacy = LEGACY_MOBILE_STORAGE_KEYS.pushProof('a')
+  for (const action of ['clear', 'remove', 'future']) {
+    const store = memory()
+    const api = server()
+    const phone = new PushRegistrationCoordinator(store)
+    const client = api.client('a')
+    const original = JSON.stringify({ version: action === 'future' ? 2 : 0, tokens: [token], extra: 'kept' })
+    store.values.set(legacy, original)
+    if (action === 'future') {
+      await expect(phone.register(client, expo, undefined, undefined, lanBinding)).rejects.toThrow('更新版本')
+      await expect(phone.clearRegistrations(client)).rejects.toThrow('更新版本')
+      expect(store.values.get(legacy)).toBe(original)
+      expect(api.log).toEqual([])
+    } else {
+      if (action === 'clear') await phone.clearRegistrations(client)
+      else await phone.removeHost('a', client, async () => {})
+      expect(api.log).toEqual(['DELETE:a:/api/sessions/mobile-push'])
+      expect(store.values.has(legacy)).toBe(false)
+    }
+    expect(store.values.has(pushProofKey('a'))).toBe(false)
+  }
+})
+
+test('an interrupted local removal restores the exact receipt and both secure proof records', async () => {
+  const store = memory()
+  const client = server().client('a')
+  const phone = new PushRegistrationCoordinator(store)
+  const legacy = LEGACY_MOBILE_STORAGE_KEYS.pushProof('a')
+  const raw = JSON.stringify({ version: 1, tokens: [token], extension: { keep: true } }, null, 2)
+  store.values.set(legacy, raw)
+  await phone.register(client, input('a'), undefined, undefined, lanBinding)
+  const current = store.values.get(pushProofKey('a'))
+  await expect(phone.removeHost('a', client, async () => { throw Error('registry unavailable') }))
+    .rejects.toThrow('registry unavailable')
+  expect(store.values.get(pushProofKey('a'))).toBe(current)
+  expect(store.values.get(legacy)).toBe(raw)
+  expect(phone.isBlocked('a')).toBe(false)
+})
 
 test('a LAN channel switch retires only this phone’s previous notification after the new PUT', async () => {
   const api = server()

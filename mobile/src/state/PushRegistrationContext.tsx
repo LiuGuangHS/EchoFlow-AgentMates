@@ -10,6 +10,7 @@ import {
 import { AppState, Platform } from 'react-native'
 import { isAppForeground } from '../core/appVisibility'
 import { foregroundGate } from '../core/foregroundGate'
+import { CryptoDigestAlgorithm, digestStringAsync } from 'expo-crypto'
 import * as Notifications from 'expo-notifications'
 import { backgroundDuty, pushRegistrations, pushTokens, useApp, useConnection } from './AppContext'
 import type { DutyHost } from './backgroundDuty'
@@ -48,6 +49,11 @@ function RegisterHost({
   retries: RetryRegistry
 }) {
   const { client, error: connectionError, credential } = useConnection(id)
+  const { registry } = useApp()
+  // A LAN registration ID belongs to the device token. Two profiles for the
+  // same endpoint can receive the very same ID, even with distinct local UUIDs.
+  const sharedOrigin = client?.host.auth === 'lan' && registry.hosts.some(host =>
+    host.id !== id && host.auth === 'lan' && host.url === client.host.url)
   const { preferences, ready, error: preferencesError } = usePreferences()
   useEffect(() => {
     if (Platform.OS === 'web') return
@@ -83,31 +89,33 @@ function RegisterHost({
           try {
             await retire(signal)
           } catch (error) {
-            // The new channel is live. Retry only the outstanding single-registration DELETE.
+            // The new channel is live. Retry only its receipt or the outstanding DELETE.
             const failure = pushRegistrationFailure(error, 'registration')
-            if (failure.retry) pendingDuty = { ...next, installed: true }
-            return { info: { ...info, issue: failure.info.issue, error: failure.info.error }, retry: failure.retry }
+            const retry = failure.retry || failure.info.issue === 'storage'
+            if (retry) pendingDuty = { ...next, installed: true }
+            return { info: { ...info, issue: failure.info.issue, error: failure.info.error }, retry }
           }
         }
         return { info }
       }
+      const revoke = async () => {
+        if (pendingDuty?.info.status === 'permissionRequired') return syncDuty(pendingDuty)
+        const stopped = await syncDuty({ info: { status: 'permissionRequired' } })
+        check()
+        // Offline cleanup retains the proofs and must not hide the permission state.
+        try {
+          await pushRegistrations.clearRegistrations(client)
+          return stopped
+        } catch (error) {
+          if (stopped.retry) return stopped
+          const info: PushInfo = { ...pushRegistrationFailure(error, 'registration').info, status: 'permissionRequired' }
+          return { info }
+        }
+      }
       try {
         const permission = await Notifications.getPermissionsAsync()
         check()
-        if (!permission.granted) {
-          if (pendingDuty?.info.status === 'permissionRequired') return syncDuty(pendingDuty)
-          const stopped = await syncDuty({ info: { status: 'permissionRequired' } })
-          check()
-          // Revocation proofs remain durable if the computer is offline. A cleanup
-          // failure must not hide the already-known system permission state.
-          try {
-            await pushRegistrations.clearRegistrations(client)
-            return stopped
-          } catch (error) {
-            if (stopped.retry) return stopped
-            return { info: { ...pushRegistrationFailure(error, 'registration').info, status: 'permissionRequired' } }
-          }
-        }
+        if (!permission.granted) return await revoke()
         // A direct token rotation supersedes the previous accepted registration.
         if (pendingDuty?.info.status === 'permissionRequired' || (nativeToken && pendingDuty?.info.provider === 'direct'))
           pendingDuty = undefined
@@ -134,6 +142,15 @@ function RegisterHost({
           channelsReady = await ensureNotificationChannel().then(() => true, () => false)
         check()
         stage = 'registration'
+        // useConnection restores this credential together with the client. Keep the
+        // pairing fingerprint local, separate from the computer's PUT payload.
+        const lan = client.host.auth === 'lan' && !client.host.page && id !== phoneId
+        const binding = lan && credential && !sharedOrigin
+          ? await digestStringAsync(CryptoDigestAlgorithm.SHA256, JSON.stringify([
+              'EchoFlow/mobile/push/v1', id, client.host.url, credential,
+            ]))
+          : null
+        check()
         let retire: RetirePreviousChannel | undefined
         const result = await pushRegistrations.register(
           client,
@@ -153,7 +170,8 @@ function RegisterHost({
             }),
           },
           signal,
-          cleanup => { retire = cleanup }
+          cleanup => { retire = cleanup },
+          binding
         )
         check()
         if (result.registered === true && result.status === 'registered' && result.id) {
@@ -169,7 +187,16 @@ function RegisterHost({
           const info: PushInfo = failure
             ? { status: 'registered', provider, issue: 'relayFailing', error: failure }
             : { status: 'registered', provider }
-          return syncDuty({ info, host, retire })
+          const next = { info, host, retire }
+          if (lan) {
+            // The OS grant may have changed while the accepted PUT was draining.
+            pendingDuty = next
+            stage = 'permission'
+            const current = await Notifications.getPermissionsAsync()
+            check()
+            if (!current.granted) return await revoke()
+          }
+          return syncDuty(next)
         }
         if (result.registered === false && result.status === 'notConfigured') {
           return syncDuty({ info: { status: 'notConfigured' } })
@@ -202,6 +229,7 @@ function RegisterHost({
   }, [
     client,
     credential,
+    sharedOrigin,
     connectionError,
     retries,
     id,
