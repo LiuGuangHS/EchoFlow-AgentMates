@@ -1,7 +1,9 @@
 import { useId, type ReactNode } from 'react'
 import { ChevronRight, type LucideIcon } from 'lucide-react'
+import { connectionSignal } from '@/api/connectionLifetime'
 import { useToolDisclosure } from '@/components/chat/useToolDisclosure'
 import { Button } from '@/components/ui/Button'
+import { useExpertiseStore } from '@/stores/expertiseStore'
 
 type Props = {
   disclosureKey: string
@@ -14,6 +16,8 @@ type Props = {
 export function ReviewSection({ disclosureKey, label, icon: Icon, warning, children }: Props) {
   const detailsId = useId()
   const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
+  const owner = connectionSignal()
+  const scope = useExpertiseStore.getState().scope
   return (
     <div className="mt-1 w-full min-w-0 text-xs text-[var(--color-text-secondary)] [[data-touch-h5]_&_button]:min-h-11 [[data-touch-h5]_&_button]:min-w-11">
       <Button
@@ -42,6 +46,13 @@ export function ReviewSection({ disclosureKey, label, icon: Icon, warning, child
       {expanded && (
         <div
           id={detailsId}
+          onClickCapture={event => {
+            // The next host can reuse the session ID before React removes these controls.
+            const current = useExpertiseStore.getState()
+            if (!owner.aborted && current.scope === scope && current.status === 'ready') return
+            event.preventDefault()
+            event.stopPropagation()
+          }}
           className="ml-5 mt-1 border-l border-[var(--color-outline)] pl-3 pr-1 leading-5 [overflow-wrap:anywhere]"
         >
           {children}
