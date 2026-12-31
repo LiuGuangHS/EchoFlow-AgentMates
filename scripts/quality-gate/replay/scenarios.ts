@@ -12,6 +12,8 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
+import { z } from 'zod/v4'
+import { teamPlanRecordSchema, type TeamPlanRecord } from '../../../src/shared/teamPlan'
 
 import { LIVE_SCENARIO_RUNNERS, type LiveContext, type LiveScenarioRunner } from '../agent-flow/live'
 import type { SessionSocket } from '../agent-flow/execute'
@@ -422,6 +424,14 @@ const imageAttachment: LiveScenarioRunner = async (ctx) => {
   }
 }
 
+const teamPlanResponse = z.object({ plan: teamPlanRecordSchema.nullable() })
+
+export function readReplayTeamPlan(response: unknown, sessionId: string) {
+  const { plan } = teamPlanResponse.parse(response)
+  if (plan && plan.sessionId !== sessionId) throw new Error('Replay plan belongs to a different session')
+  return plan
+}
+
 /**
  * Agent Teams end to end: the lead plans a two-member team, the plan is
  * approved through the same endpoint the desktop plan card uses, the members
@@ -444,7 +454,7 @@ const agentTeam: LiveScenarioRunner = async (ctx) => {
         'Keep both member prompts short. When both tasks are done, shut both members down, then reply with the total.',
       ].join(' '),
     })
-    let plan: { state?: string; planId?: string; incarnationId?: string; revision?: number; teamName?: string } | null = null
+    let plan: TeamPlanRecord | null = null
     const planDeadline = Date.now() + ctx.stepTimeoutMs
     let cursor = start
     while (Date.now() < planDeadline) {
@@ -455,7 +465,7 @@ const agentTeam: LiveScenarioRunner = async (ctx) => {
       }
       const response = await fetch(`${ctx.baseUrl}/api/teams/session/${encodeURIComponent(sessionId)}/plan`)
       if (response.ok) {
-        plan = (await response.json() as { plan: typeof plan }).plan
+        plan = readReplayTeamPlan(await response.json(), sessionId)
         if (plan?.state === 'review_pending') break
       }
       await Bun.sleep(500)

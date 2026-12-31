@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { ApiClient } from '../../../mobile/src/core/client'
+import type { ChatState } from '../../../mobile/src/core/types'
 import { normalizeHistory } from '../../../mobile/src/core/chat'
 import { startLocalRuntimeTest, type LocalRuntimeConnection } from './mobileScenario'
 import { loadDashboardSnapshot } from '../../../mobile/src/core/dashboardSync'
@@ -51,6 +52,11 @@ async function runPhoneSchedule(client: ApiClient, providerId: string, sessionId
   throw new Error('Phone schedule did not complete')
 }
 
+export function hasResumedReply(chat: Pick<ChatState, 'usageRevision' | 'items'>, baseline: number | undefined, answer: string) {
+  return (chat.usageRevision ?? 0) > (baseline ?? 0)
+    && chat.items.some(item => item.type === 'assistant' && item.text.includes(answer))
+}
+
 async function continueConversation(client: ApiClient, credential: string, sessionId: string) {
   const prompt = '请把计划改为周六出发 ' + crypto.randomUUID()
   const answer = '已记下新的出发日期。'
@@ -73,7 +79,7 @@ async function continueConversation(client: ApiClient, credential: string, sessi
   const outcome = Promise.withResolvers<void>()
   let configuring = false
   let sent = false
-  let baseline = 0
+  let baseline: number | undefined
   const channel = new SessionTransport({
     client, credential, sessionId, platform: 'native',
     newStreamId: () => crypto.randomUUID(),
@@ -85,7 +91,7 @@ async function continueConversation(client: ApiClient, credential: string, sessi
         sent = true
         baseline = chat.usageRevision
         if (!channel.send({ type: 'user_message', content: prompt })) outcome.reject(new Error('Send failed'))
-      } else if (chat.usageRevision !== baseline && chat.items.some(item => item.type === 'assistant' && item.text.includes(answer))) {
+      } else if (hasResumedReply(chat, baseline, answer)) {
         outcome.resolve()
       }
     },

@@ -1,11 +1,23 @@
 import { expect, onTestFinished, test } from 'bun:test'
 import { writeOnce } from './mobileRuntime'
-import { withMobileServer } from './mobileRuntimeSmoke'
+import { hasResumedReply, withMobileServer } from './mobileRuntimeSmoke'
 
 const prompt = '请把待办清单写入 tasks.md'
 const tools = [{ name: 'Write' }]
 const text = (value: string) => ({ type: 'text', text: value })
 const neutral = { stopReason: 'end_turn', content: [text('本机写入测试')] }
+
+test('resumed chat needs a matching assistant answer and a newer usage snapshot', () => {
+  const items = [{ id: 'answer', type: 'assistant' as const, text: '周六出发' }]
+  expect(hasResumedReply({ items }, undefined, '周六')).toBe(false)
+  expect(hasResumedReply({ items, usageRevision: 1 }, undefined, '周六')).toBe(true)
+  for (const usageRevision of [undefined, 0, 2, 3]) {
+    expect(hasResumedReply({ items, usageRevision }, 3, '周六')).toBe(false)
+  }
+  expect(hasResumedReply({ items, usageRevision: 4 }, 3, '周日')).toBe(false)
+  expect(hasResumedReply({ items: [{ ...items[0]!, type: 'user' }], usageRevision: 4 }, 3, '周六')).toBe(false)
+  expect(hasResumedReply({ items, usageRevision: 4 }, 3, '周六')).toBe(true)
+})
 
 test('only the current user prompt can request the phone write, once', () => {
   const reply = writeOnce('/project')

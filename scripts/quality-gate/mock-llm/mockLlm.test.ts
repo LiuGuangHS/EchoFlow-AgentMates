@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { offlineFetch } from '../../../src/server/__tests__/helpers/offlineFetch'
 import { isExpectedRoutingCliExit } from './agentModelRouting'
+import { inventoryToolNames } from './computerUseRefresh'
 import { forwardProvenanceRequest } from './leanSkillProvenance'
 
 import { createMockOnlyRunners, MOCK_AGENT_SCENARIOS, toolResultsSentUpstream } from './scenarios'
@@ -11,6 +12,14 @@ import { decideReply, UPSTREAM_ERROR_MESSAGE, UPSTREAM_ERROR_TRIGGER, UPSTREAM_R
 import { startMockLlmServer, type MockLlmServer, type RecordedRequest } from './server'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
 import { SessionSocket } from '../agent-flow/execute'
+
+test('Computer Use inventory rejects missing declarations and unnamed tools', () => {
+  expect(() => inventoryToolNames(undefined)).toThrow(/declare/)
+  expect(() => inventoryToolNames({})).toThrow(/declare/)
+  expect(() => inventoryToolNames({ tools: [{ name: 'Read' }, {}] })).toThrow(/name/)
+  expect(inventoryToolNames({ tools: [{ name: 'Read' }, { name: 'AskUserQuestion' }] }))
+    .toEqual(['AskUserQuestion', 'Read'])
+})
 
 const AGENT_TOOLS = [{ name: 'Bash' }, { name: 'Write' }, { name: 'Read' }]
 const SYSTEM = [{ type: 'text', text: 'You are an agent.\n - Primary working directory: /tmp/work/project\n' }]

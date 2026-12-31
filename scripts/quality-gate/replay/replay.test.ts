@@ -4,7 +4,26 @@ import { listCassetteIds, loadCassette, queueKey, serializeCassette, sha, type C
 import { expandEvents, expandString, learnVolatileValues, normalizeEvents, normalizeFragments, pathVariants, type PlaceholderTable } from './normalize'
 import { buildCassette, scanForSecrets, startRecorder } from './recorder'
 import { compareRequest, startReplayServer, type ReplayServer } from './replayServer'
+import { readReplayTeamPlan } from './scenarios'
 import { fingerprintRequest, parseSse, responseFeatures, responseToolUseIds, serializeSseEvent, type SseEvent } from './wire'
+
+test('team replay can only approve the current session with a complete plan identity', () => {
+  const plan = {
+    schemaVersion: 1, planId: 'plan-1', sessionId: 'lead', incarnationId: 'generation-2',
+    revision: 3, state: 'review_pending', teamName: 'inventory', workDir: '/fixture',
+    leaderRuntime: { providerId: 'mock', modelId: 'mock-model' }, members: [], tasks: [],
+    createdAt: 1, updatedAt: 2,
+  }
+  expect(readReplayTeamPlan({ plan: null }, 'lead')).toBeNull()
+  expect(readReplayTeamPlan({ plan, control: {} }, 'lead')).toEqual(plan)
+  for (const missing of ['sessionId', 'teamName', 'planId', 'incarnationId', 'revision']) {
+    expect(() => readReplayTeamPlan({ plan: { ...plan, [missing]: undefined } }, 'lead')).toThrow()
+  }
+  for (const revision of [0, -1, 1.25, '3']) {
+    expect(() => readReplayTeamPlan({ plan: { ...plan, revision } }, 'lead')).toThrow()
+  }
+  expect(() => readReplayTeamPlan({ plan }, 'different')).toThrow(/session/)
+})
 
 const stops: Array<() => Promise<void>> = []
 afterEach(async () => {

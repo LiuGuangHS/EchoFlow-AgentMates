@@ -13,6 +13,14 @@ const textReply = (text: string): MockReply => ({
 })
 const COMPUTER_PREFIX = 'mcp__computer-use__'
 
+export function inventoryToolNames(request: MockRequest | undefined): string[] {
+  assert.ok(request?.tools, 'Model request must declare its tools')
+  return request.tools.map(tool => {
+    assert.ok(tool.name, 'Each declared tool needs a name')
+    return tool.name
+  }).sort()
+}
+
 /** Real CLI, real MCP transports, scripted model; only the native boundary is a fixture. */
 export async function runComputerUseRefreshScenario(rootDir: string, artifactDir: string): Promise<'passed' | 'skipped'> {
   mkdirSync(artifactDir, { recursive: true })
@@ -210,7 +218,7 @@ export async function runComputerUseRefreshScenario(rootDir: string, artifactDir
       assert.equal((await submit(phase, content)).is_error, false)
       const request = agentRequests.slice(before).at(-1)
       assert.ok(request, `${phase} never reached the model`)
-      const tools = request.tools!.map(tool => tool.name!).sort()
+      const tools = inventoryToolNames(request)
       const workflowLoaded = Boolean(skillProbe?.messages?.includes(
         process.platform === 'win32' ? 'Operating Windows and Linux apps' : 'Operating Mac apps',
       ))
@@ -273,9 +281,9 @@ export async function runComputerUseRefreshScenario(rootDir: string, artifactDir
         shellProbe = { issued: false }
         const before = agentRequests.length
         assert.equal((await submit('explicit-method-enabled', explicitRequest)).is_error, false)
-        const request = agentRequests[before]
-        assert.ok(request?.tools?.some(tool => tool.name?.startsWith(COMPUTER_PREFIX)))
-        assert.ok(request.tools.every(tool => tool.name?.startsWith(COMPUTER_PREFIX) || tool.name === 'AskUserQuestion'))
+        const tools = inventoryToolNames(agentRequests[before])
+        assert.ok(tools.some(name => name.startsWith(COMPUTER_PREFIX)))
+        assert.ok(tools.every(name => name.startsWith(COMPUTER_PREFIX) || name === 'AskUserQuestion'))
         assert.ok(shellProbe.rejected, 'CLI executed a Bash fallback on an explicit Computer Use turn')
         shellProbe = undefined
       }
