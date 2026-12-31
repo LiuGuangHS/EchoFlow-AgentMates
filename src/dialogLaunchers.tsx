@@ -35,7 +35,7 @@ function requireSnapshotDialog(source: MissingDialog | {
     onComplete(choice: SnapshotChoice): void
     onCancel(): void
   }>
-  buildMergePrompt(agentType: string, scope: AgentMemoryScope): string
+  buildMergePrompt(agentType: string, scope: AgentMemoryScope): string | Promise<string>
 }) {
   if (
     '__stubMissing' in source ||
@@ -51,16 +51,25 @@ function requireSnapshotDialog(source: MissingDialog | {
 export async function launchSnapshotUpdateDialog(
   root: Root,
   props: SnapshotUpdateProps,
-  onMergePrompt?: (prompt: string) => void,
+  onMergePrompt?: (prompt: string) => void | Promise<void>,
 ): Promise<SnapshotChoice> {
   const { SnapshotUpdateDialog, buildMergePrompt } = requireSnapshotDialog(
     await import('./components/agents/SnapshotUpdateDialog.js'),
   )
-  const choice = await showSetupDialog<SnapshotChoice>(root, done =>
+  const choice = await showSetupDialog<unknown>(root, done =>
     <SnapshotUpdateDialog {...props} onComplete={done} onCancel={() => done('keep')} />
   )
+  if (choice !== 'merge' && choice !== 'keep' && choice !== 'replace') {
+    throw new Error('Invalid snapshot update choice.')
+  }
   // Two-argument callers build their own prompt after receiving the choice.
-  if (choice === 'merge') onMergePrompt?.(buildMergePrompt(props.agentType, props.scope))
+  if (choice === 'merge' && onMergePrompt) {
+    const prompt = await buildMergePrompt(props.agentType, props.scope)
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+      throw new Error('Invalid snapshot merge prompt.')
+    }
+    await onMergePrompt(prompt)
+  }
   return choice
 }
 
@@ -133,6 +142,9 @@ export async function launchAssistantInstallWizard(root: Root): Promise<string |
     await import('./commands/assistant/assistant.js'),
   )
   const defaultDir = await computeDefaultInstallDir()
+  if (typeof defaultDir !== 'string' || !defaultDir.trim()) {
+    throw new Error('Invalid default installation directory.')
+  }
   const result = await showSetupDialog<string | null | Error>(root, done =>
     <NewInstallWizard
       defaultDir={defaultDir}
