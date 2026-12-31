@@ -256,6 +256,33 @@ test('independent resumes with reused envelope IDs and differing nested tool res
   expect((await transcript()).ownerAgentIds).toEqual(['a', 'b'])
 })
 
+test('an empty archive replaces a repeated frame and retains the previous roster after departure', async () => {
+  const base = await service.getWorkbench(roster.name)
+  const name = createHash('sha256').update(roster.leadSessionId).digest('hex')
+  const path = join(getEchoFlowInternalDir(), 'agent-teams', name + '.json')
+  const archive = JSON.parse(await readFile(path, 'utf8'))
+  archive.teams[0].snapshots = []
+  await writeFile(path, JSON.stringify(archive))
+
+  await service.archiveWorkbenchSnapshot(base)
+  const generatedAt = new Date(Date.parse(base.generatedAt) + 1).toISOString()
+  await service.archiveWorkbenchSnapshot({ ...base, generatedAt })
+  const departedAt = new Date(Date.parse(base.generatedAt) + 2).toISOString()
+  await service.archiveWorkbenchSnapshot({ ...base, generatedAt: departedAt, team: { ...base.team, members: [] } })
+  const saved = JSON.parse(await readFile(path, 'utf8'))
+  expect(saved.teams).toMatchObject([{
+    incarnationId: base.team.incarnationId,
+    snapshots: [{
+      version: base.version, generatedAt,
+      team: { members: [{ name: 'worker', sessionId: 'child' }] },
+    }, {
+      generatedAt: departedAt,
+      team: { members: [{ name: 'worker', sessionId: 'child', activity: 'exited' }] },
+    }],
+  }])
+  expect(saved.teams[0].snapshots[1].version).not.toBe(base.version)
+})
+
 test('a rename collision cleans only the newly staged archive and keeps the original readable', async () => {
   const base = await service.getWorkbench('recovery')
   const directory = join(getEchoFlowInternalDir(), 'agent-teams')

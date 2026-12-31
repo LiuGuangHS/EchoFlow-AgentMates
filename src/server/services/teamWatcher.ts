@@ -217,7 +217,7 @@ export class TeamWatcher {
             continue
           }
           this.broadcast(
-            { type: 'team_deleted', teamName, ...previousIdentity },
+            { type: 'team_deleted', ...previousIdentity },
             previousIdentity.leadSessionId,
           )
           this.lastSnapshots.set(teamName, content)
@@ -228,7 +228,7 @@ export class TeamWatcher {
             this.lastLeadSessionIds.delete(teamName)
           }
           this.broadcast(
-            { type: 'team_created', teamName, ...currentIdentity },
+            { type: 'team_created', ...currentIdentity },
             currentIdentity.leadSessionId,
           )
           await this.captureWorkbench(teamName, workbenchFingerprint)

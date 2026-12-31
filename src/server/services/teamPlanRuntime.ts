@@ -719,7 +719,7 @@ async function approvedShutdown(launch: TeamLaunch, worker: WorkerRuntime): Prom
   if (since === undefined) return false
   // A later exit without a new request is a crash again.
   worker.shutdownRequestedAt = undefined
-  const approved = async () => (await readMailboxHistory(TEAM_LEAD_NAME, launch.plan.teamName).catch(() => []))
+  const approved = async () => (await readMailboxHistory(TEAM_LEAD_NAME, launch.plan.teamName).catch((): TeammateMessage[] => []))
     .some(message => message.from === worker.member.name && Date.parse(message.timestamp) >= since && isShutdownApproval(message.text))
   if (await approved()) return true
   // The lead may be archiving its inbox at this very moment.

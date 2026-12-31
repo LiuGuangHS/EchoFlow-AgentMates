@@ -2434,11 +2434,9 @@ export class TeamService {
         const creation = options.migration.find(item => item.teamName === name && item.startedAt === createdAt)
         if (creation?.confirmed && archiveForCreation(teams, options.migration, creation) !== undefined) return
       }
-      const snapshotWithRoster = carryForwardArchivedMembers(
-        normalizedSnapshot,
-        existing?.snapshots.at(-1),
-      )
-      const latest = existing?.snapshots.at(-1)
+      const pastSnapshots = existing?.snapshots ?? []
+      const latest = pastSnapshots.at(-1)
+      const snapshotWithRoster = carryForwardArchivedMembers(normalizedSnapshot, latest)
       const incomingAt = Date.parse(snapshotWithRoster.generatedAt)
       const latestAt = latest ? Date.parse(latest.generatedAt) : Number.NEGATIVE_INFINITY
       const incomingRevision = snapshotWithRoster.taskListRevision
@@ -2472,8 +2470,8 @@ export class TeamService {
         )
       ) return
       const snapshots = boundedSnapshots(latest?.version === snapshotWithRoster.version
-        ? [...existing.snapshots.slice(0, -1), snapshotWithRoster]
-        : [...(existing?.snapshots ?? []), snapshotWithRoster])
+        ? [...pastSnapshots.slice(0, -1), snapshotWithRoster]
+        : [...pastSnapshots, snapshotWithRoster])
       const nextEntry: TeamWorkbenchArchiveEntry = {
         ...(existing ?? {}),
         teamName: snapshotWithRoster.team.name,

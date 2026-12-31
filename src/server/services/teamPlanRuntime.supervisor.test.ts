@@ -4,6 +4,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { teamStopTarget, type TeamStopTarget } from '../../shared/stopTarget.js'
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 
 type CliRuntime = 'bundled' | 'installed' | 'legacy'
@@ -233,9 +234,19 @@ async function planRequest(h: Harness, action?: 'pause' | 'resume' | 'recover' |
   const response = await handleTeamsApi(new Request(url, action
     ? { method: 'POST', body: JSON.stringify(body) } : {}), url, url.pathname.slice(1).split('/'))
   return { status: response.status, ...await response.json() as {
-    plan: import('../../shared/teamPlan.js').TeamPlanRecord
-    control: ReturnType<typeof import('./teamPlanRuntime.js').teamRuntimeView>
+    plan: TeamPlanRecord
+    control?: ReturnType<typeof import('./teamPlanRuntime.js').teamRuntimeView>
   } }
+}
+
+function requireControl({ status, control }: Awaited<ReturnType<typeof planRequest>>) {
+  if (!control) throw new Error(`Expected team runtime control (HTTP ${status})`)
+  return control
+}
+
+function requireApprovedSnapshot(plan: TeamPlanRecord) {
+  if (!plan.approvedSnapshot) throw new Error(`Expected approved snapshot for plan ${plan.planId}`)
+  return plan.approvedSnapshot
 }
 
 async function interruptTeam(harness: Harness) {
@@ -326,7 +337,7 @@ test('interrupted recovery keeps an archived parent dormant until the whole rost
     const { plan } = await planRequest(harness)
     const parentPlanId = crypto.randomUUID()
     const directory = getTeamDir(harness.teamName)
-    const snapshot = plan.approvedSnapshot!
+    const snapshot = requireApprovedSnapshot(plan)
     await writeFile(join(directory, 'plan-' + parentPlanId + '.json'), JSON.stringify({
       ...plan, planId: parentPlanId, state: 'running', approvedSnapshot: { ...snapshot, members: snapshot.members.slice(0, 1) },
     }))
@@ -352,7 +363,10 @@ test('interrupted recovery refuses a missing approved member before changing the
     await mutateTeamFileAsync(harness.teamName, team => {
       team.members = team.members.filter(entry => entry.name !== 'writer')
     })
-    expect((await planRequest(harness, 'recover', action)).status).toBe(409)
+    const refused = await planRequest(harness, 'recover', action)
+    expect(refused.status).toBe(409)
+    expect(refused.control).toBeUndefined()
+    expect(() => requireControl(refused)).toThrow('Expected team runtime control (HTTP 409)')
     expect((await planRequest(harness)).plan).toMatchObject({ state: 'interrupted', revision: action.expectedRevision })
   } finally {
     await harness.cleanup()
@@ -412,9 +426,9 @@ test('a late worker exit releases only the pending pause, never an unrelated unk
     const writer = { id: 'writer', sessionId: h.memberIds.writer! }
     await h.service.stopSessionAndWait(writer.sessionId, undefined, { requireExit: true })
     await h.service.stopSessionAndWait(reader.sessionId, undefined, { requireExit: true })
-    await h.waitFor(async () => (await planRequest(h)).control.members.some(member =>
+    await h.waitFor(async () => requireControl(await planRequest(h)).members.some(member =>
       member.id === reader.id && member.selectable), 'late exit reconciled')
-    const { control } = await planRequest(h)
+    const control = requireControl(await planRequest(h))
     expect(control.members).toMatchObject([
       { ...reader, state: 'paused', selectable: true },
       { ...writer, state: 'unknown', selectable: false },
@@ -494,7 +508,7 @@ test('a stale approval for the same plan cannot stop its current worker', async 
   const h = await startHarness(['reader'])
   try {
     const { plan } = await planRequest(h)
-    const previous = { ...plan, approvedSnapshot: { ...plan.approvedSnapshot!, requestId: 'previous' } }
+    const previous = { ...plan, approvedSnapshot: { ...requireApprovedSnapshot(plan), requestId: 'previous' } }
     h.service.sendInterrupt(h.parentId, previous)
     await h.service.waitForTeamWorkersStopped(h.parentId)
     expect(h.service.hasSession(h.memberIds.reader!)).toBe(true)
@@ -767,6 +781,8 @@ test('pause and cold recovery only restart a selected pre-delivery failure, keep
     await messageMember(h, 'reader', 'user', 'Unsent instruction')
     await h.waitFor(async () => !!(await h.teamMember('reader'))?.lastError?.includes('Restart failed'), 'failed startup')
     const [unsent] = await readUnreadMessages('reader', h.teamName)
+    if (!unsent?.id) throw new Error('Expected the queued instruction with its mailbox ID')
+    expect(unsent).toMatchObject({ from: 'user', text: 'Unsent instruction' })
     const { plan } = await planRequest(h)
     const identity = { sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId, expectedRevision: plan.revision }
     const pause = await planRequest(h, 'pause', { ...identity, requestId: 'freeze-1', controlRevision: 0 })
@@ -786,7 +802,7 @@ test('pause and cold recovery only restart a selected pre-delivery failure, keep
       expect(restored.control).toEqual(pause.control)
       await Bun.sleep(600)
       expect(starts).not.toHaveBeenCalled()
-      const resume = { ...identity, controlRevision: restored.control.revision, requestId: 'continue-1',
+      const resume = { ...identity, controlRevision: requireControl(restored).revision, requestId: 'continue-1',
         members: [{ id: 'reader', sessionId: h.memberIds.reader, runtime: { providerId: h.providerId, modelId: 'opus' } }] }
       const wrong = await planRequest(h, 'resume', { ...resume, members: [{ id: 'review', sessionId: h.memberIds.review }] })
       expect(wrong.status).toBe(409)
@@ -797,17 +813,18 @@ test('pause and cold recovery only restart a selected pre-delivery failure, keep
       expect((await planRequest(h)).plan).toEqual(plan)
       const result = await planRequest(h, 'resume', resume)
       expect(result.status).toBe(200)
-      expect(result.control.state).toBe('partial')
-      expect(result.plan.approvedSnapshot.requestId).toBe('approve')
-      expect(result.plan.approvedSnapshot.members.map(member => member.runtime.modelId)).toEqual(['cheap', 'cheap', 'capable'])
+      expect(requireControl(result).state).toBe('partial')
+      const approvedSnapshot = requireApprovedSnapshot(result.plan)
+      expect(approvedSnapshot.requestId).toBe('approve')
+      expect(approvedSnapshot.members.map(member => member.runtime.modelId)).toEqual(['cheap', 'cheap', 'capable'])
       expect((await planRequest(h, 'resume', resume)).status).toBe(200)
       expect((await planRequest(h, 'resume', { ...resume, members: [{ id: 'review', sessionId: h.memberIds.review }] })).status).toBe(409)
       await h.waitFor(async () => h.requests.length > 3 && !(await readUnreadMessages('reader', h.teamName)).length, 'one accepted instruction')
       expect(starts.mock.calls.map(([id]) => id)).toEqual([h.memberIds.reader])
       expect(h.requests.slice(3)).toMatchObject([{ agent: 'reader', model: 'capable', resumed: h.memberIds.reader, prompt: expect.stringContaining('Unsent instruction') }])
-      expect((await readMailboxHistory('reader', h.teamName)).filter(message => message.id === unsent!.id)).toMatchObject([{ read: true }])
+      expect((await readMailboxHistory('reader', h.teamName)).filter(message => message.id === unsent.id)).toMatchObject([{ read: true }])
       expect((await listTasks(list)).find(task => task.id === done.id)?.status).toBe('completed')
-      expect((await planRequest(h)).control.members[1]).toMatchObject({ state: 'waiting_approval', requestIds: ['approval-1'] })
+      expect(requireControl(await planRequest(h)).members[1]).toMatchObject({ state: 'waiting_approval', requestIds: ['approval-1'] })
     } finally { starts.mockRestore() }
   } finally { await h.cleanup() }
 }, 30_000)
@@ -844,7 +861,7 @@ test('cold recovery without a pause freezes finished work and unresolved approva
     const starts = spyOn(h.service, 'startSession')
     try {
       const restored = await planRequest(h)
-      expect(restored.control.members).toMatchObject([
+      expect(requireControl(restored).members).toMatchObject([
         { state: 'completed', selectable: false },
         { state: 'waiting_approval', requestIds: ['pending-tool'], selectable: false },
         { state: 'stopped', selectable: false },
@@ -869,7 +886,9 @@ test('each selected restart settles independently and a rejected model keeps its
     await mutateTeamFileAsync(h.teamName, team => ({
       ...team, members: team.members.map(entry => ({ ...entry, hold: 'start_failed', terminated: true })),
     }))
-    const { plan, control } = await planRequest(h)
+    const current = await planRequest(h)
+    const { plan } = current
+    const control = requireControl(current)
     const identity = { sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
       expectedRevision: plan.revision, controlRevision: control.revision, requestId: 'two-at-once' }
     const request = { ...identity, members: ['reader', 'writer'].map(id => ({
@@ -886,7 +905,7 @@ test('each selected restart settles independently and a rejected model keeps its
     const applying = planRequest(h, 'resume', request)
     try {
       await h.waitFor(async () => (await h.teamMember('reader'))?.model === 'capable', 'independent successful restart')
-      const during = (await planRequest(h)).control
+      const during = requireControl(await planRequest(h))
       expect(during.state).toBe('resuming')
       expect(during.members[0]?.finishedAt).toBeNumber()
       expect(during.members[1]?.finishedAt).toBeUndefined()
@@ -899,10 +918,17 @@ test('each selected restart settles independently and a rejected model keeps its
         { id: 'writer', state: 'start_failed', selectable: true, runtime: { modelId: 'cheap' } },
         { id: 'later', state: 'start_failed', selectable: true, runtime: { modelId: 'cheap' } },
       ] })
-      expect(result.control.members[1]!.finishedAt!).toBeGreaterThanOrEqual(result.control.members[0]!.finishedAt!)
-      expect(result.control.members[2]!.startedAt).toBeUndefined()
-      expect(result.plan.approvedSnapshot?.members[1]).toEqual(plan.approvedSnapshot?.members[1])
-      expect(result.plan.approvedSnapshot?.tasks).toEqual(plan.approvedSnapshot?.tasks)
+      const [reader, writer, later] = requireControl(result).members
+      if (reader?.finishedAt === undefined || writer?.finishedAt === undefined || !later) {
+        throw new Error('Expected reader and writer completion times and the deferred member')
+      }
+      expect(writer.finishedAt).toBeGreaterThanOrEqual(reader.finishedAt)
+      expect(later.startedAt).toBeUndefined()
+      const original = requireApprovedSnapshot(plan)
+      const resumed = requireApprovedSnapshot(result.plan)
+      expect(original.members[1]?.id).toBe('writer')
+      expect(resumed.members[1]).toEqual(original.members[1])
+      expect(resumed.tasks).toEqual(original.tasks)
       expect((await planRequest(h, 'resume', request)).status).toBe(200)
       expect(starts.mock.calls.map(([id]) => id).sort()).toEqual([h.memberIds.reader, h.memberIds.writer].sort())
       expect(h.requests).toHaveLength(3)
@@ -985,7 +1011,7 @@ test('an in-flight direct model change excludes another edit and pause and clear
       await applying
       request.mockRestore()
     }
-    expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'idle', requestIds: [], runtime: { modelId: 'capable' } })
+    expect(requireControl(await planRequest(h)).members[0]).toMatchObject({ state: 'idle', requestIds: [], runtime: { modelId: 'capable' } })
   } finally { await h.cleanup() }
 }, 30_000)
 
@@ -1122,7 +1148,7 @@ test('an older inbox acknowledgement cannot clear a different admission with the
       await h.waitFor(() => replaced && h.requests.length === 2, 'first receipt')
       await Bun.sleep(550)
       expect(await h.teamMember('reader')).toMatchObject({ mailDelivery: { id: 'new-admission', state: 'sending' } })
-      expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'unknown', selectable: false })
+      expect(requireControl(await planRequest(h)).members[0]).toMatchObject({ state: 'unknown', selectable: false })
     } finally { acknowledge.mockRestore() }
   } finally { await h.cleanup() }
 }, 30_000)
@@ -1210,7 +1236,7 @@ test.each(['accepted', 'uncertain'])('a cold restart never replays %s mail after
       expect(memberControl(member).mailDelivery).toBeUndefined()
     } else {
       expect(memberControl(member).mailDelivery?.state).toBe('sending')
-      expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'unknown', selectable: false })
+      expect(requireControl(await planRequest(h)).members[0]).toMatchObject({ state: 'unknown', selectable: false })
     }
   } finally { await h.cleanup() }
 }, 30_000)
@@ -1323,6 +1349,8 @@ test.each(['Review once', '/compact'])('a lost inbox acknowledgement retries onl
 
 test('rehydration checks archived receipts before waking a member on a stale live inbox', async () => {
   const runtime = await import('./teamPlanRuntime.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const { memberControl } = await import('./teamRuntimeControl.js')
   const { getInboxPath, readUnreadMessages, readMailboxHistory } = await import('../../utils/teammateMailbox.js')
   const h = await startHarness(['reader'])
   try {
@@ -1330,10 +1358,18 @@ test('rehydration checks archived receipts before waking a member on a stale liv
     const inbox = getInboxPath('reader', h.teamName)
     await messageMember(h, 'reader', 'user', 'Already accepted')
     await h.waitFor(async () => (await h.leadNotifications()).length === 2 && !(await readUnreadMessages('reader', h.teamName)).length, 'archived delivery')
+    // The inbox clears before the roster drops the accepted delivery. The
+    // legacy repair fixture below requires an idle member with no live receipt.
+    await migrationMaintenance.drain()
+    const reader = await h.teamMember('reader')
+    if (!reader) throw new Error('Missing reader after delivery')
+    expect(reader.isActive).toBe(false)
+    expect(memberControl(reader).mailDelivery).toBeUndefined()
     runtime.forgetTeamPlanRuntimesForTests()
     await h.service.stopSessionAndWait(h.memberIds.reader!)
     // A crash after history append and before the atomic inbox replacement leaves both copies.
     const [archived] = await readMailboxHistory('reader', h.teamName)
+    expect(archived).toMatchObject({ text: 'Already accepted', read: true })
     await writeFile(inbox, JSON.stringify([{ ...archived, read: false }]))
     await messageMember(h, 'reader', 'user', 'New work after restart')
     expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
@@ -1635,7 +1671,7 @@ test('an unreadable inbox at Stop holds even clock-skewed mail for review', asyn
     runtime.forgetTeamPlanRuntimesForTests()
     await writeFile(inbox, original)
     initial.resolve()
-    const { control } = await planRequest(h)
+    const control = requireControl(await planRequest(h))
     await Bun.sleep(700)
     expect(h.requests).toHaveLength(1)
     expect(control.members).toMatchObject([{ state: 'paused', selectable: true }])
@@ -1709,7 +1745,9 @@ test.each(['busy', 'idle'])('an interrupted Stop write leaves %s legacy mail ava
     await messageMember(h, 'reader', 'user', 'Wait for my review')
     await interruptWithoutRosterWrite(h)
     initial.resolve()
-    const { plan, control } = await planRequest(h)
+    const current = await planRequest(h)
+    const { plan } = current
+    const control = requireControl(current)
     await Bun.sleep(700)
     expect(h.requests).toHaveLength(1)
     expect(control.members).toMatchObject([{ state: 'paused', selectable: true }])
@@ -1932,7 +1970,7 @@ test('Stop during reservation releases only the unsent mail before cold recovery
       write.mockRestore()
     }
     runtime.forgetTeamPlanRuntimesForTests()
-    const { control } = await planRequest(h)
+    const control = requireControl(await planRequest(h))
     expect(control.members).toMatchObject([{ state: 'stopped' }])
     await Bun.sleep(600)
     expect(h.requests).toHaveLength(1)
@@ -1968,7 +2006,7 @@ test.each(['idle', 'terminated'])('legacy Stop recovery separates pending mail f
     await Bun.sleep(650)
     expect(h.requests).toHaveLength(2)
     expect((await readUnreadMessages('writer', h.teamName)).map(mail => mail.text)).toEqual(['Queued before Stop'])
-    expect((await planRequest(h)).control.members).toMatchObject([
+    expect(requireControl(await planRequest(h)).members).toMatchObject([
       { state: 'paused', selectable: true }, { state: 'paused', selectable: true },
     ])
   } finally { await h.cleanup() }
@@ -2080,7 +2118,7 @@ test.each(['model', 'stop'])('an unconfirmed restart shutdown keeps its process 
       await h.service.waitForTeamWorkersStopped(h.parentId)
       expect(h.service.hasSession(id)).toBe(true)
       expect(await h.teamMember('reader')).toMatchObject({ sessionId: id, terminated: false, hold: 'unknown' })
-      expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'unknown', selectable: false })
+      expect(requireControl(await planRequest(h)).members[0]).toMatchObject({ state: 'unknown', selectable: false })
       expect(h.memberRequests('reader')).toHaveLength(1)
     } finally {
       shutdown.mockRestore()
@@ -2773,16 +2811,18 @@ test('an interrupted Stop write holds queued user mail for a member waiting on d
     await messageMember(h, 'analyst', 'user', 'Start the review now')
     await interruptWithoutRosterWrite(h)
 
-    const { plan, control } = await planRequest(h)
+    const current = await planRequest(h)
+    const { plan } = current
+    const control = requireControl(current)
     await Bun.sleep(700)
     expect(h.service.hasSession(h.memberIds.analyst!)).toBe(false)
     expect(h.memberRequests('analyst')).toHaveLength(0)
-    expect(control?.members.find(member => member.id === 'analyst')).toMatchObject({ state: 'paused', selectable: true })
+    expect(control.members.find(member => member.id === 'analyst')).toMatchObject({ state: 'paused', selectable: true })
     expect(await readUnreadMessages('analyst', h.teamName)).toMatchObject([{ text: 'Start the review now' }])
 
     const resume = await planRequest(h, 'resume', {
       sessionId: h.parentId, planId: h.planId, incarnationId: plan.incarnationId,
-      expectedRevision: plan.revision, controlRevision: control!.revision, requestId: 'reviewed',
+      expectedRevision: plan.revision, controlRevision: control.revision, requestId: 'reviewed',
       members: [{ id: 'analyst', sessionId: h.memberIds.analyst }],
     })
     expect(resume.status).toBe(200)
@@ -2925,6 +2965,36 @@ test('the release-review plan that started its second layer first now runs layer
     await h.cleanup()
   }
 }, 60_000)
+
+test('a transient lead mailbox read failure still requires a real shutdown approval', async () => {
+  const mailbox = await import('../../utils/teammateMailbox.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial turn report')
+    const history = mailbox.readMailboxHistory
+    let attempts = 0
+    using reads = spyOn(mailbox, 'readMailboxHistory').mockImplementation(async (name, team) => {
+      if (name === 'team-lead' && team === h.teamName) {
+        attempts++
+        if (attempts === 1) throw new Error('Mailbox busy')
+      }
+      return history(name, team)
+    })
+    const request = mailbox.createShutdownRequestMessage({
+      requestId: 'retry-read', from: 'team-lead', reason: 'FIXTURE_APPROVE_SHUTDOWN',
+    })
+    await messageMember(h, 'reader', 'team-lead', JSON.stringify(request))
+    await h.waitFor(() => attempts > 0, 'lead inbox read')
+    await migrationMaintenance.drain()
+    expect(attempts).toBe(2)
+    expect((await h.teamMember('reader'))?.terminated).toBe(true)
+    expect((await h.teamMember('reader'))?.lastError).toBeUndefined()
+    expect(await h.leadNotifications()).toContainEqual(expect.objectContaining({ from: 'reader', type: 'shutdown_approved' }))
+  } finally {
+    await h.cleanup()
+  }
+})
 
 test('a member that leaves after approving a shutdown request is not reported as a failure', async () => {
   const h = await startHarness(['reader', 'writer'])
