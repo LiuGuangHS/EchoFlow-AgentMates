@@ -1176,6 +1176,7 @@ test.skipIf(process.platform === 'win32')('the sidecar starts a default project 
 
   // Emulate only the compiled entry point. ConversationService supplies the command,
   // cwd and credentials, and the child uses the real CLI transport.
+  const resumeDelayMs = 3_400
   await writeFile(executable, '#!/bin/sh\nexec "$FIXTURE_BUN" --no-env-file --no-install "$CLAUDE_APP_ROOT/cli.ts" "$@"\n', { mode: 0o700 })
   await writeFile(join(sandbox.home, 'cli.ts'), `
     import assert from 'node:assert/strict'
@@ -1191,16 +1192,21 @@ test.skipIf(process.platform === 'win32')('the sidecar starts a default project 
     process.execPath = join(root, 'libagentmates-sidecar.so')
     Bun.embeddedFiles = [new Blob(['compiled fixture'])]
     const { RemoteIO } = await import(${JSON.stringify(new URL('../../cli/remoteIO.ts', import.meta.url).href)})
+    if (resume) await Bun.sleep(${resumeDelayMs})
     new RemoteIO(process.argv[process.argv.indexOf('--sdk-url') + 1])
   `)
   // Each startup can finish its grace period before the SDK connection arrives.
   const connected = Promise.withResolvers<boolean>()
   const reconnected = Promise.withResolvers<boolean>()
+  let resumedAt = 0
   const attach = conversationService.attachSdkConnection.bind(conversationService)
   const attached = spyOn(conversationService, 'attachSdkConnection').mockImplementation((id, socket) => {
     const accepted = attach(id, socket)
     if (id === sessionId) connected.resolve(accepted)
-    if (id === resumed.sessionId) reconnected.resolve(accepted)
+    if (id === resumed.sessionId) {
+      resumedAt = performance.now()
+      reconnected.resolve(accepted)
+    }
     return accepted
   })
   try {
@@ -1208,8 +1214,10 @@ test.skipIf(process.platform === 'win32')('the sidecar starts a default project 
     await conversationService.startSession(sessionId, project, sdk, { cliRuntimeId: 'bundled' })
     expect(await withTimeout(connected.promise, 7_000, 'Mobile CLI did not attach to its SDK session')).toBe(true)
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId])
+    const resumeStartedAt = performance.now()
     await ensureCliSessionStartedForControl(resumed.sessionId, new URL(base))
     expect(await withTimeout(reconnected.promise, 7_000, 'Resumed CLI did not attach to its SDK session')).toBe(true)
+    expect(resumedAt - resumeStartedAt).toBeGreaterThanOrEqual(resumeDelayMs)
     expect(attached.mock.calls.map(([id]) => id)).toEqual([sessionId, resumed.sessionId])
     expect(conversationService.getSessionWorkDir(resumed.sessionId)).toBe(named)
   } finally {

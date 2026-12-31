@@ -21,6 +21,9 @@ function loopback(decisions: DecisionWrite[]) {
   const frames: Array<() => void> = []
   return class Socket implements SocketLike {
     static desktop: Socket
+    static phone: Socket
+    readonly incoming: Array<{ type: string; approvalOutcome?: string }> = []
+    syncStart = 0
     static readonly submissionIds: string[] = []
     static readonly responses: DecisionResponse[] = []
     static readonly CONNECTING = 0
@@ -53,6 +56,7 @@ function loopback(decisions: DecisionWrite[]) {
           serverPort: 0, serverHost: '127.0.0.1', resume: parseResumeRequest(url.searchParams),
         },
         send: data => {
+          if (typeof data === 'string') this.incoming.push(JSON.parse(data))
           frames.push(() => {
             if (this.readyState === Socket.OPEN) this.onmessage?.({ data })
           })
@@ -60,7 +64,8 @@ function loopback(decisions: DecisionWrite[]) {
         },
         close: () => this.close(),
       }
-      if (!this.peer.data.resume) Socket.desktop = this
+      if (this.peer.data.resume) Socket.phone = this
+      else Socket.desktop = this
       queueMicrotask(() => {
         if (this.readyState !== Socket.CONNECTING) return
         this.readyState = Socket.OPEN
@@ -71,6 +76,7 @@ function loopback(decisions: DecisionWrite[]) {
 
     send(raw: string) {
       const frame = JSON.parse(raw)
+      if (frame.type === 'sync_state') this.syncStart = this.incoming.length
       if (frame.type === 'permission_response') {
         Socket.submissionIds.push(frame.inputAttemptId)
         Socket.responses.push(frame)
@@ -256,13 +262,17 @@ function createHandoff({ outcome, pending = new Map<string, unknown>(), permissi
   const plan = spyOn(useTeamPlanStore.getState(), 'refresh').mockResolvedValue()
   const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected HTTP request'))
 
-  async function start() {
+  function startDesktop() {
     sessions.set(sessionId, {
       pendingPermissionRequests: pending, sdkSocket, sdkMessages: [], outputCallbacks: [],
       cliRuntime: { cliRuntimeId: 'bundled' }, permissionMode,
     })
     globalThis.WebSocket = Socket as unknown as typeof WebSocket
     connect()
+  }
+
+  async function start() {
+    startDesktop()
     phone.start()
     await Socket.flush()
   }
@@ -302,7 +312,7 @@ function createHandoff({ outcome, pending = new Map<string, unknown>(), permissi
   return {
     sessionId, Socket, desktop,
     get phone() { return phone },
-    decisions, attempts, received, launch, network, connect, start, reopenClients, dispose,
+    decisions, attempts, received, launch, network, connect, startDesktop, start, reopenClients, dispose,
   }
 }
 
@@ -420,6 +430,114 @@ for (const { toolName, input, execution, planUpdates, requestInstanceId, scenari
     },
   )
 }
+
+test.each([
+  ['Read', 'ready', 'fresh'],
+  ['Read', 'before receipt', 'uncertain'],
+  ['Read', 'after receipt', 'uncertain'],
+  ['AskUserQuestion', 'prepare', 'rejected'],
+  ['AskUserQuestion', 'before receipt', 'uncertain'],
+  ['AskUserQuestion', 'after receipt', 'uncertain'],
+] as const)('cold phone replays a desktop %s decision at %s', async (toolName, stage, expectedOutcome) => {
+  const requestId = 'fixture-question'
+  const question = toolName === 'AskUserQuestion'
+  const input = question
+    ? { questions: [{ question: 'Which?', options: [{ label: 'Blue' }], multiSelect: false }] }
+    : { file_path: 'fixture.txt' }
+  const answer = {
+    type: 'permission_response', requestId, allowed: true,
+    ...(question && { updatedInput: { answers: { 'Which?': 'Blue' } } }),
+  } as const
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } }
+  const attachments = [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }]
+  const uncertain = stage === 'before receipt' || stage === 'after receipt'
+  const handoff = createHandoff({
+    outcome: uncertain ? stage : 'delivered',
+    pending: new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]]),
+  })
+  const { sessionId, desktop, phone, Socket, attempts, received, decisions } = handoff
+  const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([image])
+  if (stage === 'prepare') prepare.mockRejectedValueOnce(new Error('fixture image preparation'))
+  try {
+    handoff.startDesktop()
+    await Socket.flush()
+    if (stage !== 'ready') {
+      Socket.desktop.send(JSON.stringify({
+        ...answer,
+        ...(question && { attachmentAttemptId: 'image-one', attachments }),
+      }))
+      await Socket.flush()
+    }
+    const receipt = Socket.desktop.incoming.find(frame => frame.approvalOutcome)
+    expect(receipt?.approvalOutcome ?? 'fresh').toBe(expectedOutcome)
+    if (stage === 'prepare') {
+      expect(receipt).toMatchObject({ code: 'ATTACHMENT_PROCESSING_FAILED', attachmentAttemptId: 'image-one' })
+    }
+    expect(prepare).toHaveBeenCalledTimes(question ? 1 : 0)
+    if (question) expect(prepare).toHaveBeenCalledWith(sessionId, attachments)
+    expect(attempts).toHaveLength(uncertain ? 1 : 0)
+
+    // The phone missed the first decision. Inspect the sync_state reply separately from open.
+    phone.start()
+    await Socket.flush()
+    expect(phone.connection).toBe('ready')
+    expect(Socket.phone.syncStart).toBeGreaterThan(0)
+    const replay = Socket.phone.incoming.slice(Socket.phone.syncStart)
+    const requests = replay.filter(frame => frame.type === 'permission_request')
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({ requestId, toolName })
+    expect(replay.find(frame => frame.type === 'permission_requests_snapshot')).toMatchObject({ toolRequestIds: [requestId] })
+    expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input }])
+    expect(Boolean(phone.state.permissions[0]?.submitting)).toBe(uncertain)
+    expect(Boolean(notificationPermissionResponse(phone.state, 'allow', requestId))).toBe(!question && !uncertain)
+    expect(phone.send(answer)).toBe(!uncertain)
+    expect(phone.send(answer)).toBe(false)
+    await Socket.flush()
+    expect(decisions.filter(write => write.source === 'phone')).toHaveLength(uncertain ? 0 : 1)
+    expect(attempts).toHaveLength(1)
+    expect(received).toHaveLength(stage === 'before receipt' ? 0 : 1)
+    expect(attempts).toMatchObject([{
+      type: 'control_response',
+      response: {
+        request_id: requestId,
+        response: {
+          behavior: 'allow',
+          ...(question && { updatedInput: { answers: { 'Which?': 'Blue' } } }),
+          ...(question && uncertain && { contentBlocks: [image] }),
+        },
+      },
+    }])
+    if (stage === 'prepare') expect(attempts[0]).not.toHaveProperty('response.response.contentBlocks')
+    expect(conversationService.getPendingPermissionRequests(sessionId)).toHaveLength(uncertain ? 1 : 0)
+    if (uncertain) {
+      expect(phone.state.permissions).toMatchObject([{ requestId, submitting: true }])
+      expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
+      conversationService.handleSdkPayload(sessionId, JSON.stringify({
+        type: 'control_response', response: { request_id: requestId, response: { behavior: 'allow' } },
+      }))
+      await Socket.flush()
+    }
+    expect(phone.state.permissions).toEqual([])
+    expect(phone.send({ type: 'sync_state' })).toBe(true)
+    await Socket.flush()
+    expect(conversationService.getPendingPermissionRequests(sessionId)).toEqual([])
+    for (let i = 0; i < 2; i++) {
+      const reopened = await handoff.reopenClients()
+      expect(reopened.connection).toBe('ready')
+      expect(reopened.state.permissions).toEqual([])
+      expect(desktop.getSession(sessionId).pendingPermissions).toEqual({})
+    }
+    expect(decisions.map(write => write.source)).toEqual(
+      uncertain ? ['desktop'] : question ? ['desktop', 'phone'] : ['phone'],
+    )
+    expect(attempts).toHaveLength(1)
+    expect(received).toHaveLength(stage === 'before receipt' ? 0 : 1)
+    expect(handoff.network).not.toHaveBeenCalled()
+  } finally {
+    prepare.mockRestore()
+    await handoff.dispose()
+  }
+})
 
 type FileApproval = {
   requestId: string

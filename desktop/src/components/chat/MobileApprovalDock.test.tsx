@@ -791,6 +791,25 @@ describe('MobileApprovalDock', () => {
     expect(within(screen.getByTestId('mobile-approval-sheet')).getByText('Stable')).toBeInTheDocument()
   })
 
+  it('keeps a long plan identity out of the scrolling feedback and actions in the shared sheet', () => {
+    const actor = 'reviewer-'.repeat(50)
+    seed([{ ...plan, agentId: actor }])
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    const trigger = screen.getByRole('button', { name: 'Review the plan' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    const sheet = screen.getByRole('dialog')
+    expect(sheet).toHaveAccessibleName(expect.stringContaining(actor))
+    expect(sheet.querySelector('.line-clamp-2')).toHaveTextContent(actor)
+    const body = within(sheet).getByRole('textbox').closest('.overflow-y-auto')
+    if (!body) throw new Error('Missing scrollable plan feedback')
+    expect(body).toHaveClass('min-h-0', 'overscroll-contain', '[&_.workbench-multiline]:h-auto')
+    expect(body).toContainElement(within(sheet).getByRole('button', { name: t('permission.planKeepPlanning') }))
+    fireEvent.keyDown(sheet, { key: 'Escape' })
+    expect(trigger).toHaveFocus()
+    expect(respondToPermission).not.toHaveBeenCalled()
+  })
+
   it('sends a plan to a full-height sheet to review', () => {
     seed([plan])
     render(<MobileApprovalDock sessionId={SESSION} />)
