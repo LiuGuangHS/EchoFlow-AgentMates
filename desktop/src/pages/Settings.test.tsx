@@ -20,7 +20,7 @@ import { settingsApi } from '@/api/settings'
 import { api } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { computerUseApi } from '@/api/computerUse'
-import { composerReferencesApi } from '@/api/composerReferences'
+import type { composerReferencesApi } from '@/api/composerReferences'
 import type { VoiceCatalog } from '@/api/voice'
 import { useUIStore } from '@/stores/uiStore'
 import type { SavedProvider } from '@/types/provider'
@@ -175,13 +175,15 @@ it.each([true, false])('saves automatic answer timing through the desktop settin
 })
 
 it.each(['lan', 'remote'])('uses the installed reference catalog for both extension tabs on %s', async host => {
-  Reflect.deleteProperty(window, 'desktopHost')
-  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
-  workspace.remote = host === 'remote'
-  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
-  vi.spyOn(composerReferencesApi, 'list').mockResolvedValue({
+  const { workspace } = connectSettings(host)
+  const catalog: Awaited<ReturnType<typeof composerReferencesApi.list>> = {
     skills: [{ kind: 'skill', id: 'notes', name: 'notes', displayName: 'Notes', source: 'user', modelText: 'Notes', description: '' }],
     plugins: [{ kind: 'plugin', id: 'docs', name: 'docs', displayName: 'Docs', source: 'plugin', modelText: 'Docs', description: '' }],
+  }
+  const request = vi.spyOn(workspace, 'request').mockImplementation(async (method, path) => {
+    if (method === 'GET' && path === '/api/settings/user') return Response.json({})
+    if (method === 'GET' && path === '/api/skills/mentions') return Response.json(catalog)
+    return new Response(null, { status: 403 })
   })
   useUIStore.setState({ activeSettingsTab: 'skills' })
   await act(async () => { render(<Settings />) })
@@ -191,6 +193,14 @@ it.each(['lan', 'remote'])('uses the installed reference catalog for both extens
   await search('插件')
   expect(frame.getByText('Docs')).toBeVisible()
   expect(frame.queryByText('Notes')).toBeNull()
+  act(() => {
+    workspace.connected = false
+    endConnection()
+  })
+  expect(frame.queryByText('Docs')).toBeNull()
+  expect(request.mock.calls.map(([method, path]) => `${method} ${path}`).sort()).toEqual([
+    'GET /api/settings/user', 'GET /api/skills/mentions', 'GET /api/skills/mentions',
+  ])
   expect(globalThis.fetch).not.toHaveBeenCalled()
 })
 
