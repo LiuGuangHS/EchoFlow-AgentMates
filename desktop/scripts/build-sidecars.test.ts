@@ -1,10 +1,14 @@
 // @vitest-environment node
 
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { copyFile, cp, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import path, { join as joinPath } from 'node:path'
+import { text } from 'node:stream/consumers'
 import { promisify } from 'node:util'
 
 import { describe, expect, it, vi } from 'vitest'
@@ -617,6 +621,80 @@ it.skipIf(!compiledSidecarSmokeEnabled || process.platform !== 'win32')('emits a
 }, 25_000)
 
 describe.skipIf(!compiledSidecarSmokeEnabled)('compiled sidecar CLI mode', () => {
+  it('sends the selected expertise and persists the turn outside the build environment', async () => {
+    const executable = resolveSidecarExecutable(path.resolve(import.meta.dirname, '..'), resolveHostTriple())
+    const home = await mkdtemp(joinPath(await realpath(tmpdir()), 'agentmates-compiled-turn-'))
+    const config = joinPath(home, 'storage')
+    const sessionId = randomUUID()
+    const model = 'claude-sonnet-4-5'
+    const requests: string[] = []
+    const upstream = createServer(async (req, res) => {
+      if (req.method !== 'POST' || req.url?.split('?')[0] !== '/v1/messages') return res.writeHead(404).end()
+      requests.push(await text(req))
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const events = [
+        { type: 'message_start', message: {
+          id: 'msg_fixture', role: 'assistant', type: 'message', model, content: [], stop_reason: null,
+          usage: { input_tokens: 1, output_tokens: 0 },
+        } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Fixture answer' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
+        { type: 'message_stop' },
+      ]
+      res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
+    })
+    try {
+      upstream.listen(0, '127.0.0.1')
+      await once(upstream, 'listening')
+      const address = upstream.address()
+      if (!address || typeof address === 'string') throw new Error('Missing fixture port')
+      await mkdir(config)
+      await writeFile(joinPath(config, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      const env = createSandboxedTestEnvironment(home, {
+        CLAUDE_CONFIG_DIR: config, NODE_ENV: 'production', ECHOFLOW_SKIP_DOTENV: '1',
+        ECHOFLOW_SESSION_ID: sessionId, ECHOFLOW_TRANSCRIPT_ENTRYPOINT: 'claude-desktop',
+        ANTHROPIC_API_KEY: 'fixture-key', ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+        CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0', DISABLE_AUTOUPDATER: '1',
+      })
+      const run = promisify(execFile)(executable, [
+        'cli', '--app-root', home, '--print', '--verbose', '--strict-mcp-config',
+        '--input-format', 'stream-json', '--output-format', 'stream-json',
+        '--session-id', sessionId, '--agent-profile', 'standard', '--model', model,
+      ], { cwd: home, env, timeout: 30_000 })
+      run.child.stdin?.end(JSON.stringify({
+        type: 'user', uuid: randomUUID(), session_id: sessionId, parent_tool_use_id: null,
+        message: { role: 'user', content: 'Verify this calculation.' },
+        expertise: { version: 1, ids: ['data-analysis'] },
+      }) + '\n')
+      const { stdout } = await run
+      expect(stdout).toContain('Fixture answer')
+      const turns = requests.filter(body => body.includes('Verify this calculation.'))
+      expect(turns).toHaveLength(1)
+      expect(turns[0]).toContain('# expertise')
+      expect(turns[0]).toContain('[data-analysis]')
+      const projects = joinPath(config, 'projects')
+      const files = await readdir(projects, { recursive: true })
+      const transcripts = files.filter(file => path.basename(file) === `${sessionId}.jsonl`)
+      expect(transcripts).toHaveLength(1)
+      const transcript = readFileSync(joinPath(projects, transcripts[0]!), 'utf8')
+      const entries = transcript.trim().split('\n').map(line => JSON.parse(line))
+      expect(entries.find(entry => entry.type === 'user')).toMatchObject({
+        message: { content: 'Verify this calculation.' },
+        expertise: { version: 1, ids: ['data-analysis'] },
+      })
+      expect(entries.find(entry => entry.type === 'assistant')?.message.content).toContainEqual({
+        type: 'text', text: 'Fixture answer',
+      })
+    } finally {
+      upstream.close()
+      upstream.closeAllConnections()
+      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    }
+  }, 45_000)
+
   it('installs a local plugin into a ZIP cache without external modules', async () => {
     const executable = resolveSidecarExecutable(path.resolve(import.meta.dirname, '..'), resolveHostTriple())
     const fixture = await mkdtemp(joinPath(await realpath(tmpdir()), 'echoflow-cli-zip-'))
