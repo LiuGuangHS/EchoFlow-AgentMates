@@ -157,7 +157,12 @@ spyOn(launcher, 'launchRepl').mockImplementation(async (root, app, props) => {
     } else {
       stdin.write('new question')
     }
+    // Ink can yield before committing the edit, even after one event loop turn.
+    const deadline = performance.now() + 1_500
     await setImmediate()
+    while (field.mock.calls.at(-1)?.[0].value !== 'new question' && performance.now() < deadline) {
+      await Bun.sleep(5)
+    }
     const draft = field.mock.calls.at(-1)?.[0].value
     root.unmount()
     await root.waitUntilExit()
