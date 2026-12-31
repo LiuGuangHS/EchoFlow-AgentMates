@@ -85,10 +85,19 @@ jobs:
               echo "::error::Prepare the draft and approve its receipt in separate runs."
               exit 1
             fi
-            git show "$EXPECTED_SHA:desktop/package.json" | jq -e '.version == (env.RELEASE_TAG | ltrimstr("v"))' >/dev/null
+            # Check candidate files before creating the tag or draft.
+            git show "$EXPECTED_SHA:desktop/package.json" | jq -se 'length == 1 and .[0].version == (env.RELEASE_TAG | ltrimstr("v"))' >/dev/null
+            git show "$EXPECTED_SHA:.release-please-manifest.json" | jq -se 'length == 1 and .[0].desktop == (env.RELEASE_TAG | ltrimstr("v"))' >/dev/null || {
+              echo "::error::Desktop release manifest does not match $RELEASE_TAG."
+              exit 1
+            }
             notes="$RUNNER_TEMP/$RELEASE_TAG.md"
             git show "$EXPECTED_SHA:release-notes/$RELEASE_TAG.md" > "$notes"
-            test -s "$notes"
+            title=$(head -n 1 "$notes")
+            if [[ "${title%$'\r'}" != "# EchoFlow AgentMates $RELEASE_TAG" ]] || ! awk 'NR > 1 && /[^[:space:]]/ { body = 1 } END { exit !body }' "$notes"; then
+              echo "::error::Release notes require the exact product and version title followed by a nonempty body."
+              exit 1
+            fi
           fi
           read_draft_id() {
             gh api "$api/releases?per_page=100" --paginate --slurp |

@@ -559,7 +559,8 @@ case "$*" in
   'merge-base '*) exit 0 ;;
   'show-ref '*) [[ "$TAG_EXISTS" == true ]] ;;
   'show '*:desktop/package.json) echo '{"version":"1.2.3"}' ;;
-  'show '*:release-notes/v1.2.3.md) echo fixture ;;
+  'show '*:.release-please-manifest.json) echo "$MANIFEST" ;;
+  'show '*:release-notes/v1.2.3.md) printf '%s\\n' "$NOTES" ;;
   'rev-parse '*) echo "$EXPECTED_SHA" ;;
   *) exit 88 ;;
 esac
@@ -574,7 +575,7 @@ case "$1 $2" in
 esac
 `, { mode: 0o700 })
     const pages = '[[{"tag_name":"v1.2.3","id":42,"draft":true}]]'
-    const run = (attempt: string, initial: string, created = pages, tagExists = true) => {
+    const run = (attempt: string, initial: string, created = pages, tagExists = true, files: { MANIFEST?: string; NOTES?: string } = {}) => {
       writeFileSync(writes, '')
       writeFileSync(output, '')
       return Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', script], {
@@ -583,8 +584,21 @@ esac
           GITHUB_REPOSITORY: 'fixture/release', GITHUB_RUN_ATTEMPT: attempt, PREPARE_DRAFT: 'true', RELEASE_TAG: 'v1.2.3',
           EXPECTED_SHA: '1'.repeat(40), EVENT_NAME: 'workflow_dispatch', WORKFLOW_REF: 'refs/heads/main', STAGED_ARTIFACT_ID: '',
           DRAFTS: initial, CREATED: created, TAG_EXISTS: String(tagExists),
+          MANIFEST: '{"desktop":"1.2.3"}', NOTES: '# EchoFlow AgentMates v1.2.3\r\n\r\nFixture notes', ...files,
         },
       })
+    }
+    for (const files of [
+      { MANIFEST: '{"desktop":"1.2.2"}' },
+      { MANIFEST: '{}' },
+      { NOTES: '# EchoFlow AgentMates v1.2.30\n\nFixture notes' },
+      { NOTES: 'Wrong title\n# EchoFlow AgentMates v1.2.3\nFixture notes' },
+      { NOTES: '# EchoFlow AgentMates v1.2.3\n\n  ' },
+    ]) {
+      const result = run('1', '[[]]', pages, false, files)
+      expect(result.exitCode, JSON.stringify(files)).not.toBe(0)
+      expect(readFileSync(writes, 'utf8')).toBe('')
+      expect(readFileSync(output, 'utf8')).toBe('')
     }
     const retry = run('2', '[[]]')
     expect(readFileSync(writes, 'utf8')).toBe('')
@@ -621,8 +635,9 @@ test('release recovery rejects wrong refs, tag identity, off-main commits and in
     mkdirSync(join(directory, 'desktop'))
     mkdirSync(join(directory, 'release-notes'))
     writeFileSync(join(directory, 'desktop/package.json'), JSON.stringify({ version: '1.2.3' }))
-    writeFileSync(join(directory, 'release-notes/v1.2.3.md'), 'Fixture notes')
-    git('add', 'desktop', 'release-notes')
+    writeFileSync(join(directory, '.release-please-manifest.json'), JSON.stringify({ desktop: '1.2.3' }))
+    writeFileSync(join(directory, 'release-notes/v1.2.3.md'), '# EchoFlow AgentMates v1.2.3\n\nFixture notes')
+    git('add', 'desktop', 'release-notes', '.release-please-manifest.json')
     git('commit', '-qm', 'release')
     const sha = git('rev-parse', 'HEAD')
     git('tag', '-a', 'v1.2.3', '-m', 'release')

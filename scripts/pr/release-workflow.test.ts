@@ -2326,7 +2326,8 @@ fi
     for (const [lane, expectedChecks] of Object.entries(laneChecks)) {
       const job = jobs[lane]
       expect(job, lane).toBeDefined()
-      expect([job.needs].flat()).toEqual(['release-contract'])
+      expect([job.needs].flat()).toEqual(['release-contract', 'signing-preflight'])
+      expect(job.if).toBeUndefined()
       const runs = (job.steps ?? []).map((step) => step.run ?? '').join('\n')
       const checks = [...runs.matchAll(/bun run (check:[A-Za-z0-9:_-]+)/g)].map((match) => match[1])
       for (const check of checks) {
@@ -2392,7 +2393,7 @@ fi
     expect(contract.outputs.release_sha).toBe('${{ steps.checkout.outputs.commit }}')
     expect(contract.steps.find((step: { id?: string }) => step.id === 'checkout').with.ref).toBe('${{ inputs.release_sha || github.sha }}')
     expect(jobs['verify-full-quality']).toEqual({
-      needs: 'release-contract', permissions: { contents: 'read' },
+      needs: ['release-contract', 'signing-preflight'], permissions: { contents: 'read' },
       uses: './.github/workflows/nightly-quality.yml',
       with: { release_sha: '${{ needs.release-contract.outputs.release_sha }}' },
     })

@@ -324,7 +324,7 @@ bun run quality:gate --mode release --allow-live --provider-model <selector>:mai
 
 `quality:release` 是 release 模式的别名，真实调用仍需显式 `--allow-live` 和维护者额度授权。release 模式会组合 PR checks、baseline catalog、live baseline、native checks，并用当前平台 canonical release artifact 跑 `package-smoke --package-kind release`，但不等于运行全量层的全部检查。发版报告同样写入 `artifacts/quality-runs/<timestamp>/`。发布 workflow 另有下列确定性门禁，不自动调用手动 live release gate。
 
-`release-desktop.yml` 将同一候选提交交给 `verify-governance`（含 `check:product-identity` 和 `check:upstream-content`）、`verify-runtime` 和 `verify-desktop`。`verify-full-quality` 补跑其余确定性检查，包括覆盖率和 macOS Swift。恢复旧版本时，覆盖率对比候选第一父系上的前一版本。四组检查全部通过 `release-verify-gate`，且构建和签名前置检查成功后，`publish-release` 才会暂存正式桌面草稿并生成校验回执。
+`release-desktop.yml` 先核对发布契约、公开状态和签名配置。前置检查通过后，四组检查并行验证同一候选提交。`verify-governance` 包含 `check:product-identity` 和 `check:upstream-content`，`verify-runtime` 和 `verify-desktop` 分别覆盖运行时与桌面，`verify-full-quality` 补跑其余确定性检查，包括覆盖率和 macOS Swift。恢复旧版本时，覆盖率对比候选第一父系上的前一版本。四组检查全部通过 `release-verify-gate` 且构建成功后，`publish-release` 才会暂存正式桌面草稿并生成校验回执。
 
 六个目标从构建前锁定的上一稳定桌面版升级，v0.8.0 使用固定摘要的 v0.7.7 安装包。重启后读取旧会话并核对消息。正式暂存后，按工作流摘要中的制品 ID 下载校验回执包，保留其中的 `desktop-release-receipt.json`、`evidence/previous.json`、`evidence/comparison.json` 和六份 `evidence/upgrade-<目标>.json`。单目标重跑时，使用回执包收录的报告，不按同名制品自行拼接。按 `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --help` 补齐安装包和更新清单，用 `--phase smoke` 核对两版摘要、候选提交、运行编号及会话读回结果。
 
@@ -416,7 +416,7 @@ bun run check:policy
 `Main delivery` 明列的维护者可以快进直推 `main`；其他贡献须走 PR 并通过审核和 `pr-quality-gate`。合入主线不代表获准发布。正式暂存须从可信的 `Release Please` 工作流发起。它验证 tag 和 commit 后，以 `official_release: true` 调用 `Release Desktop` 暂存草稿。不要把直接推送 tag 当作正式发布流程。
 
 1. 选定版本并准备 `release-notes/vX.Y.Z.md`。使用版本分支时，运行 `bun run scripts/release.ts X.Y.Z` 创建分支。将 `.release-please-manifest.json` 的 `desktop` 同步到该版本，按主线交付规则合入 `main`。
-2. 确认候选提交后，在 Actions 从 `main` 手动运行 `Release Please`。填入 `release_tag`（如 `vX.Y.Z`）和完整提交 `release_sha`，勾选 `prepare_draft`，留空 `staged_artifact_id`。工作流核对版本、提交及发行说明，按需创建标签和草稿，再调用 `Release Desktop` 执行门禁、构建、签名和资产上传。运行摘要提供 checksum 回执和 artifact ID。回执记录 release ID、tag、候选 SHA 及所有资产名称和 SHA-256。
+2. 确认候选提交后，在 Actions 从 `main` 手动运行 `Release Please`。填入 `release_tag`（如 `vX.Y.Z`）和完整提交 `release_sha`，勾选 `prepare_draft`，留空 `staged_artifact_id`。工作流先核对该提交中的桌面包版本、`.release-please-manifest.json`、同版发行说明标题和非空正文，再按需创建标签和草稿，调用 `Release Desktop` 执行门禁、构建、签名和资产上传。运行摘要提供 checksum 回执和 artifact ID。回执记录 release ID、tag、候选 SHA 及所有资产名称和 SHA-256。
 3. 下载草稿资产并用回执校验 SHA-256，按目标记录[发布前证据](#release-门禁)。证据齐全且获授权后，在 Actions 选择 `Release Please`，从 `main` 手动运行，填入回执对应的 `release_tag`、`release_sha`、`staged_artifact_id`，关闭 `prepare_draft`。工作流校验成功暂存运行的来源、tag 指向、草稿 ID 和远端资产完整性，只放行这批资产，无需重建。公开后启动站点同步。默认模式下，仅当 `MOBILE_RELEASE_ENABLED=true` 时才另行启动移动交付。
 4. 如果正式草稿已传完附件但回执上传失败，重跑原运行中失败的暂存任务。仅当标签、草稿身份、说明、六份报告及全部附件名称、状态和摘要均通过复核时，才可不改动草稿补发回执。部分上传或证据不符时先保留现场，核对后按授权处理。回执过期或需要重建时，获授权后准备空草稿，从 `main` 手动运行 `Release Please`，提供原 `release_tag`、`release_sha` 并留空 `staged_artifact_id`。新回执生成后重新校验证据。`bun run scripts/release.ts --tag <version>` 只会在本地创建 tag，不会发布正式版本。已发布版本禁止覆盖；独立 `Release Desktop` 手动草稿不生成正式回执。
 

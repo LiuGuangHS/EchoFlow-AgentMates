@@ -352,9 +352,11 @@ jobs:
             echo "windows_signed=true" >> "$GITHUB_OUTPUT"
           fi
 
+  # Keep all four checks parallel once the release can actually be built.
   verify-governance:
     needs:
       - release-contract
+      - signing-preflight
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -385,6 +387,7 @@ jobs:
   verify-runtime:
     needs:
       - release-contract
+      - signing-preflight
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -439,6 +442,7 @@ jobs:
   verify-desktop:
     needs:
       - release-contract
+      - signing-preflight
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -477,7 +481,9 @@ jobs:
         run: bun run check:persistence-upgrade
 
   verify-full-quality:
-    needs: release-contract
+    needs:
+      - release-contract
+      - signing-preflight
     permissions:
       contents: read
     uses: ./.github/workflows/nightly-quality.yml
