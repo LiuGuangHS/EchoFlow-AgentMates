@@ -95,7 +95,7 @@ export function FolderStep({
           />
           {pathError && (
             <Box marginTop={1}>
-              <Text color="red">{pathError}</Text>
+              <Text color="error">{pathError}</Text>
             </Box>
           )}
         </Box>

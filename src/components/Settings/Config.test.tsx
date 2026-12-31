@@ -36,9 +36,12 @@ test('list Escape belongs to Config and restores project instructions', async ()
   const memoryPromise = Promise.resolve([])
   const store = { getState: () => state }
   spies.push(
-    spyOn(ink, 'Box').mockImplementation((props: any) => { if (props.onKeyDown) keyDown = props.onKeyDown; return null }),
-    spyOn(ink, 'useTheme').mockReturnValue([{}, () => {}] as any),
-    spyOn(ink, 'useThemeSetting').mockReturnValue('dark' as any),
+    spyOn(ink, 'Box').mockImplementation(props => {
+      if (props.onKeyDown) keyDown = props.onKeyDown
+      return <></>
+    }),
+    spyOn(ink, 'useTheme').mockReturnValue(['dark', () => {}]),
+    spyOn(ink, 'useThemeSetting').mockReturnValue('dark'),
     spyOn(ink, 'useTerminalFocus').mockReturnValue(true),
     spyOn(appState, 'useAppState').mockImplementation((selector: any) => selector(state)),
     spyOn(appState, 'useSetAppState').mockReturnValue((updater: any) => { state = updater(state) }),

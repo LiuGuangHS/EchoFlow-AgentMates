@@ -76,7 +76,7 @@ export function ScheduleStep({
             onSubmit={handleTimeSubmit}
             placeholder="09:00"
           />
-          {invalidTime && <Text color="red">Enter a valid time from 00:00 to 23:59.</Text>}
+          {invalidTime && <Text color="error">Enter a valid time from 00:00 to 23:59.</Text>}
           <Box marginTop={1}>
             <Text dimColor>
               Scheduled tasks use a randomized delay of several minutes for

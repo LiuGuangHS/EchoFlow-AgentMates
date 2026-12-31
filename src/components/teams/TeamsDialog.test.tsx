@@ -106,8 +106,8 @@ function setup(): Handlers {
   }
 
   spies = [
-    spyOn(ink, 'Box').mockImplementation(() => null),
-    spyOn(ink, 'Text').mockImplementation(() => null),
+    spyOn(ink, 'Box').mockImplementation(() => <></>),
+    spyOn(ink, 'Text').mockImplementation(() => <></>),
     spyOn(ink, 'useInput').mockImplementation((handler: any) => {
       // TeamsDialog's own handler takes (input, key) and closes over the current
       // dialog level; its detail view hooks a second, key-less input handler.

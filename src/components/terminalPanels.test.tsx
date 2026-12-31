@@ -51,6 +51,7 @@ import * as select from './CustomSelect/select.js'
 import { PromptInputFooterSuggestions } from './PromptInput/PromptInputFooterSuggestions.js'
 import { ScheduledTaskWizard } from './scheduled-tasks/ScheduledTaskWizard.js'
 import { NameStep } from './scheduled-tasks/steps/NameStep.js'
+import { MCPListPanel } from './mcp/MCPListPanel.js'
 import type { ScheduledTaskWizardData } from './scheduled-tasks/types.js'
 import { Config } from './Settings/Config.js'
 import { BriefIdleStatus, SpinnerWithVerb } from './Spinner.js'
@@ -287,6 +288,7 @@ test('manual creation saves the reviewed agent only after confirmation', async (
 })
 
 test('editing an older scheduled task keeps metadata and requires a valid time before review', async () => {
+  using text = spyOn(ink, 'Text')
   using project = spyOn(bootstrap, 'getProjectRoot').mockReturnValue('/fixture')
   const original = Object.freeze({
     name: 'report', description: 'digest', prompt: '  review changes  ',
@@ -307,6 +309,9 @@ test('editing an older scheduled task keeps metadata and requires a valid time b
   }
   await panel.press('4', 'Schedule time')
   expect(await panel.press('\r', 'Enter a valid time')).toContain('Schedule time')
+  expect(text.mock.calls.some(([props]) =>
+    props.children === 'Enter a valid time from 00:00 to 23:59.' && props.color === 'error',
+  )).toBe(true)
   expect(done).not.toHaveBeenCalled()
   expect(await panel.press('\x7f', '08:6\n')).not.toContain('Enter a valid time')
   await panel.press('\x7f', '08:\n')
@@ -318,6 +323,22 @@ test('editing an older scheduled task keeps metadata and requires a valid time b
     ...original, prompt: 'review changes', permissionMode: 'ask', folder: '/fixture',
     frequency: 'weekdays', scheduledTime: '08:15', cron: '15 8 * * 1-5',
   }]])
+})
+
+test('an agent MCP shared by two owners is listed under each, then selected once', async () => {
+  const entry = {
+    name: 'notes', transport: 'stdio' as const, sourceAgents: ['reviewer', 'editor'],
+    command: 'fixture', needsAuth: false as const,
+  }
+  const select = mock()
+  await using panel = await interactivePanel(
+    <MCPListPanel servers={[]} agentServers={[entry]} onSelectServer={mock()} onSelectAgentServer={select} onComplete={mock()} />,
+  )
+  const frame = await panel.press('', '@editor')
+  expect(frame).toContain('@reviewer')
+  expect(frame.match(/notes/g)).toHaveLength(2)
+  await panel.press('\r')
+  expect(select.mock.calls).toEqual([[entry]])
 })
 
 test('tree navigation expands and collapses a focused node with numeric ID zero', async () => {

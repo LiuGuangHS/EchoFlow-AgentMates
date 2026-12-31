@@ -52,7 +52,7 @@ export function NameStep({
         />
         {error && (
           <Box marginTop={1}>
-            <Text color="red">{error}</Text>
+            <Text color="error">{error}</Text>
           </Box>
         )}
       </Box>
