@@ -1,13 +1,37 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import type { UUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { PDF_EXTRACT_SIZE_THRESHOLD } from '../../constants/apiLimits.js'
 import * as analytics from '../../services/analytics/index.js'
 import { getEmptyToolPermissionContext, type ToolUseContext } from '../../Tool.js'
+import { asSessionId } from '../../types/ids.js'
+import type { AssistantMessage, UserMessage } from '../../types/message.js'
 import { getChangedFiles } from '../../utils/attachments.js'
+import { loadMessagesFromJsonlPath } from '../../utils/conversationRecovery.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
+import { parseJSONL } from '../../utils/json.js'
+import {
+  createAssistantMessage,
+  createCompactBoundaryMessage,
+  createUserMessage,
+  normalizeMessagesForAPI,
+} from '../../utils/messages.js'
 import * as pdf from '../../utils/pdf.js'
+import { createSessionBranch } from '../../utils/sessionBranching.js'
+import {
+  adoptResumedSessionFile,
+  clearSessionMessagesCache,
+  flushSessionStorage,
+  getLastSessionLog,
+  loadTranscriptFile,
+  loadTranscriptFromFile,
+  recordTranscript,
+  resetProjectForTesting,
+} from '../../utils/sessionStorage.js'
+import { SKIP_PRECOMPACT_THRESHOLD } from '../../utils/sessionStoragePortable.js'
 import { FileWriteTool } from '../FileWriteTool/FileWriteTool.js'
 import { FileReadTool } from './FileReadTool.js'
 import { getImageCreator } from './imageProcessor.js'
@@ -86,6 +110,142 @@ test('full PDF Read authorizes exact ASCII PDF replacement and keeps later Reads
   }
   expect((await FileReadTool.call({ file_path: filePath }, ctx)).data.type).toBe('pdf')
   expect(await FileWriteTool.validateInput(input, context())).toMatchObject({ result: false, errorCode: 2 })
+})
+
+async function appendAfterResume(root: string, sessionId: UUID, expected: UUID[]) {
+  const previousSession = getSessionId()
+  const previousDir = getSessionProjectDir()
+  const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+  const previousPersistence = process.env.TEST_ENABLE_SESSION_PERSISTENCE
+  try {
+    process.env.CLAUDE_CONFIG_DIR = root
+    process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
+    resetProjectForTesting()
+    switchSession(asSessionId(sessionId), root)
+    const log = await getLastSessionLog(sessionId)
+    if (!log) throw new Error('Missing PDF session')
+    expect(log.leafUuid).toBe(expected.at(-1))
+    expect(log.messages.map(row => row.uuid)).toEqual(expected)
+    adoptResumedSessionFile()
+    const followUp = createUserMessage({ content: 'Next question' })
+    const answer = createAssistantMessage({ content: 'Later answer' })
+    await recordTranscript([...log.messages, followUp, answer])
+    await flushSessionStorage()
+    return { followUp, answer }
+  } finally {
+    clearSessionMessagesCache()
+    resetProjectForTesting()
+    switchSession(previousSession, previousDir)
+    if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+    if (previousPersistence === undefined) delete process.env.TEST_ENABLE_SESSION_PERSISTENCE
+    else process.env.TEST_ENABLE_SESSION_PERSISTENCE = previousPersistence
+  }
+}
+
+test.each(['normal', 'compacted', 'large'])('parallel Read keeps the PDF paired through %s JSONL resume, append and historical fork', async kind => {
+  const { root, filePath, original } = await fixture()
+  const notesPath = join(root, 'notes.txt')
+  await writeFile(notesPath, 'notes')
+  const ctx = context()
+  const [report, notes] = await Promise.all([
+    FileReadTool.call({ file_path: filePath }, ctx),
+    FileReadTool.call({ file_path: notesPath }, ctx),
+  ])
+  const document = report.newMessages?.[0]
+  if (report.data.type !== 'pdf' || document?.type !== 'user') throw new Error('Missing PDF supplement')
+  expect(notes.data.type).toBe('text')
+  const prompt = createUserMessage({ content: 'Read both files' })
+  const call = (id: string, path: string) => createAssistantMessage({
+    content: [{ type: 'tool_use', id, name: FileReadTool.name, input: { file_path: path } }],
+  })
+  const first = call('report', filePath)
+  const second = call('notes', notesPath)
+  second.message.id = first.message.id
+  const pdfBlock = FileReadTool.mapToolResultToToolResultBlockParam(report.data, 'report')
+  const notesBlock = FileReadTool.mapToolResultToToolResultBlockParam(notes.data, 'notes')
+  expect([pdfBlock.tool_use_id, notesBlock.tool_use_id]).toEqual(['report', 'notes'])
+  const pdfResult = createUserMessage({ content: [pdfBlock], sourceToolAssistantUUID: first.uuid })
+  const notesResult = createUserMessage({ content: [notesBlock], sourceToolAssistantUUID: second.uuid })
+  const reply = createAssistantMessage({ content: 'Done' })
+  const abandoned = createUserMessage({ content: kind === 'large' ? 'x'.repeat(SKIP_PRECOMPACT_THRESHOLD) : 'abandoned' })
+  const compacted = kind === 'compacted'
+  const boundary = createCompactBoundaryMessage('auto', 180000, notesResult.uuid)
+  const summary = createUserMessage({ content: 'Summary', isCompactSummary: true })
+  boundary.compactMetadata.preservedSegment = {
+    headUuid: first.uuid, tailUuid: notesResult.uuid, anchorUuid: summary.uuid,
+  }
+  const sessionId = crypto.randomUUID()
+  const file = join(root, sessionId + '.jsonl')
+  // Each result points to its own call. The document is off the final reply's parent chain.
+  const rows = [
+    { parentUuid: null, ...prompt },
+    { parentUuid: prompt.uuid, ...abandoned },
+    { parentUuid: prompt.uuid, ...first },
+    { parentUuid: first.uuid, ...second },
+    { parentUuid: first.uuid, ...pdfResult },
+    { parentUuid: pdfResult.uuid, ...document },
+    { parentUuid: pdfResult.uuid, ...createUserMessage({ content: 'other turn' }) },
+    { parentUuid: pdfResult.uuid, ...createUserMessage({ content: 'unrelated', isMeta: true }) },
+    { parentUuid: pdfResult.uuid, ...document, uuid: crypto.randomUUID(), isSidechain: true },
+    { parentUuid: pdfResult.uuid, ...document, uuid: crypto.randomUUID(), sourceToolUseID: 'notes' },
+    { parentUuid: second.uuid, ...notesResult },
+    ...(compacted ? [{ parentUuid: null, ...boundary }, { parentUuid: boundary.uuid, ...summary }] : []),
+    { parentUuid: compacted ? summary.uuid : notesResult.uuid, ...reply, metadata: { isSidechain: true } },
+  ]
+  const bytes = Buffer.from(rows.map(({ parentUuid, ...row }, index) => JSON.stringify({
+    parentUuid, isSidechain: false, sessionId, cwd: root, userType: 'external', version: '1.0.0',
+    ...row, timestamp: new Date(1_700_000_000_000 + index).toISOString(),
+  })).join('\n') + '\n')
+  await writeFile(file, bytes)
+  if (kind === 'large') {
+    for (const keepAllLeaves of [true, false]) {
+      const { messages } = await loadTranscriptFile(file, { keepAllLeaves })
+      expect(messages.has(abandoned.uuid)).toBe(keepAllLeaves)
+    }
+  }
+
+  const expected = [
+    ...(compacted ? [boundary.uuid, summary.uuid] : [prompt.uuid]),
+    first.uuid, second.uuid, pdfResult.uuid, document.uuid, notesResult.uuid, reply.uuid,
+  ]
+  async function checkReaders(path: string, id: UUID, later: (UserMessage | AssistantMessage)[] = []) {
+    const ids = [...expected, ...later.map(row => row.uuid)]
+    const log = await loadTranscriptFromFile(path)
+    const resumed = await loadMessagesFromJsonlPath(path)
+    expect(log.leafUuid).toBe(ids.at(-1))
+    expect(resumed.sessionId).toBe(id)
+    for (const messages of [log.messages, resumed.messages]) {
+      expect(messages.map(row => row.uuid)).toEqual(ids)
+      expect(normalizeMessagesForAPI(messages).map(row => row.message.content)).toEqual([
+        compacted ? summary.message.content : prompt.message.content,
+        [...first.message.content, ...second.message.content],
+        [pdfBlock, notesBlock, { type: 'document', source: {
+          type: 'base64', media_type: 'application/pdf', data: Buffer.from(original).toString('base64'),
+        } }],
+        reply.message.content,
+        ...later.map(row => row.message.content),
+      ])
+    }
+  }
+  await checkReaders(file, sessionId)
+  expect(await readFile(file)).toEqual(bytes)
+  const { followUp, answer } = await appendAfterResume(root, sessionId, expected)
+  const written = await readFile(file)
+  expect(written.subarray(0, bytes.length)).toEqual(bytes)
+  const appended = parseJSONL<{ uuid?: string; parentUuid?: string }>(written.subarray(bytes.length))
+  expect(appended.filter(row => row.uuid).map(row => [row.uuid, row.parentUuid])).toEqual([
+    [followUp.uuid, reply.uuid], [answer.uuid, followUp.uuid],
+  ])
+  await checkReaders(file, sessionId, [followUp, answer])
+  const fork = await createSessionBranch({
+    sourceSessionId: sessionId, sourceTranscriptPath: file, sourceWorkDir: root, targetMessageId: reply.uuid,
+  })
+  expect(fork.serializedMessages.map(row => row.uuid)).toEqual(expected)
+  const forkBytes = await readFile(fork.forkPath)
+  await checkReaders(fork.forkPath, fork.sessionId)
+  expect(await readFile(fork.forkPath)).toEqual(forkBytes)
+  expect(await readFile(file)).toEqual(written)
 })
 
 test('PDF authorization fits the file-state budget without retaining a binary text snapshot', async () => {

@@ -884,6 +884,34 @@ describe('sessionStorage flush', () => {
       expect(await fs.readFile(file, 'utf8')).toBe(bytes)
     })
 
+    it.each(['both', 'head', 'tail'])('keeps the original chain for missing compact segment endpoints (%s)', async missing => {
+      const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+      const prompt = user(null, 'before')
+      const reply = answer(prompt.uuid)
+      const boundary = crypto.randomUUID()
+      const preservedSegment = missing === 'both' ? {} : {
+        anchorUuid: boundary,
+        ...(missing === 'head' ? { tailUuid: reply.uuid } : { headUuid: reply.uuid }),
+      }
+      const { file, bytes } = await fixture([
+        prompt, reply,
+        {
+          parentUuid: null, uuid: boundary, type: 'system', subtype: 'compact_boundary',
+          compactMetadata: { trigger: 'auto', preTokens: 1000, preservedSegment },
+        },
+      ])
+      const { messages, leafUuids } = await loadTranscriptFile(file)
+      expect(messages.get(reply.uuid)?.parentUuid).toBe(prompt.uuid)
+      expect(leafUuids).toEqual(new Set([reply.uuid]))
+      const log = await loadTranscriptFromFile(file)
+      expect(log.leafUuid).toBe(reply.uuid)
+      const resumed = await loadMessagesFromJsonlPath(file)
+      for (const history of [log, resumed]) {
+        expect(history.messages.map(row => row.uuid)).toEqual([prompt.uuid, reply.uuid])
+      }
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    })
+
     it.each(['missing', 'pruned', 'self'])('keeps pre-compact history for a %s anchor', async kind => {
       const prompt = user(null, 'read')
       const reply = answer(prompt.uuid)
