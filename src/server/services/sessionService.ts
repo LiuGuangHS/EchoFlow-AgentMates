@@ -5841,25 +5841,30 @@ export class SessionService {
       // deletion can retire an archived session, unlike retention cleanup.
       const legacy = file && resolveSessionArchive(this.mutationArchive(scope), sessionId) === null
       if (legacy) await this.legacyArchiveChoice(file.filePath)
+      const { reservePendingSessionDeletion } = await import('../../services/storageMigration.js')
       let committed = false
       try {
         await withSessionArchiveLock(scope, async () => {
-          const current = await this.mutationSource(sessionId, scope)
-          if (current?.filePath !== file?.filePath) throw ApiError.conflict('Session transcript changed; retry')
-          const archive = this.mutationArchive(scope)
-          if (file) {
-            if (!legacy && resolveSessionArchive(archive, sessionId) === null) throw ApiError.conflict('Session archives changed; retry')
-            this.assertCurrentTranscript(file, 'delete')
-          }
-          assertHeld()
-          const rollback = reserve?.(sessionId)
+          const cancelExclusion = await reservePendingSessionDeletion(scope, sessionId)
+          let rollback: (() => void) | undefined
+          let archive: SessionArchiveSnapshot
           try {
+            const current = await this.mutationSource(sessionId, scope)
+            if (current?.filePath !== file?.filePath) throw ApiError.conflict('Session transcript changed; retry')
+            archive = this.mutationArchive(scope)
+            if (file) {
+              if (!legacy && resolveSessionArchive(archive, sessionId) === null) throw ApiError.conflict('Session archives changed; retry')
+              this.assertCurrentTranscript(file, 'delete')
+            }
+            assertHeld()
+            rollback = reserve?.(sessionId)
             if (file) {
               assertHeld()
               await fs.unlink(file.filePath)
             }
           } catch (error) {
             rollback?.()
+            await cancelExclusion?.()
             throw error
           }
           committed = true

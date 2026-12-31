@@ -1379,6 +1379,10 @@ async function migrationLock(binding: StorageBinding, approvalOnly: boolean): Pr
   } catch (error) { await lease.release(); throw error }
 }
 
+// The writer lease keeps this optional recovery pending until all writers drain.
+// Retain only the verified transaction directory, never the index or journal.
+const pendingSessionWriters = new Set<{ root: string; directory: string; identity: MigrationDirectoryIdentity }>()
+
 export async function acquireStorageWriter(binding: StorageBinding): Promise<{ release(): Promise<void> }> {
   const lock = path.join(transactionHome(binding), 'lock.json')
   // Refuse an unowned root before creating per-user coordination files.
@@ -1407,11 +1411,13 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     // Register before reading readiness: maintenance could finish and release
     // its lock between an earlier journal read and this writer's registration.
     await assertNoSourceHandoff(binding.root)
-    for (const journal of await readJournals(binding)) {
+    const journals = await readJournals(binding)
+    for (const journal of journals) {
       if (journal.state !== 'ready') throw new Error(`Storage migration is ${journal.state}`)
       if (journal.phase !== 'completed') throw new Error('Incomplete storage migration journal')
       await assertNoFork(journal)
     }
+    const pending = (await pendingSessionIndex(binding, journals))?.evidence.journal
     if (await present(lock)) {
       const current = stoppedLock && await stoppedReceipt(lock, false)
       if (!stoppedLock || !current || !sameFile(stoppedLock, current)) throw new Error('Storage migration maintenance barrier is active')
@@ -1420,7 +1426,14 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     await assertNoSourceHandoff(binding.root)
     await ensureEchoFlowConfigRoot(binding.root)
     await lease.assertHeld()
-    return { release: lease.release }
+    if (!pending) return { release: lease.release }
+    const writer = { root: binding.root, directory: transactionPath(binding, pending.id), identity: pending.transactionIdentity }
+    pendingSessionWriters.add(writer)
+    return {
+      async release() {
+        try { await lease.release() } finally { pendingSessionWriters.delete(writer) }
+      },
+    }
   } catch (error) { await lease.release(); throw error }
 }
 
@@ -3435,6 +3448,44 @@ function completedSessionIndex(journal: StorageJournal, owner = journal, moved?:
 type SessionIndexEvidence = NonNullable<ReturnType<typeof completedSessionIndex>>
 type MovedSessionFile = (relative: string, original?: FileIdentity) => { file: string; identity: FileIdentity }
 
+const sessionDeletionName = 'deleted-sessions-v1.json'
+
+function sessionDeletionKey(sessionId: string): string {
+  return createHash('sha256').update(sessionId.toLowerCase()).digest('hex')
+}
+
+async function readSessionDeletions(file: string, expected?: FileIdentity) {
+  if (expected) await checkFile(file, expected)
+  const identity = expected ?? (await present(file) ? await regularIdentity(file) : null)
+  const keys = identity ? await readManagedJson(file, identity.digest) : []
+  if (!Array.isArray(keys) || !keys.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key))) {
+    throw new Error('Invalid session deletion record')
+  }
+  return { file, identity, keys: new Set<string>(keys) }
+}
+
+async function removeSessionDeletions(file: string, identity: FileIdentity) {
+  await checkFile(file, identity)
+  await fs.unlink(file)
+  await syncDirectory(path.dirname(file))
+}
+
+// The archive lock serializes explicit deletes across processes. Save the
+// exclusion before unlink, and undo only this addition if deletion fails.
+export async function reservePendingSessionDeletion(root: string, sessionId: string) {
+  const writer = [...pendingSessionWriters].find(item => item.root === root)
+  if (!writer) return
+  await assertMigrationDirectory(writer.directory, writer.identity)
+  const { file, identity, keys } = await readSessionDeletions(path.join(writer.directory, sessionDeletionName))
+  const key = sessionDeletionKey(sessionId)
+  if (keys.has(key)) return
+  const receipt = await writeTrackedJson(file, [...keys, key], identity)
+  return async () => {
+    if (identity) await writeTrackedJson(file, [...keys], receipt)
+    else await removeSessionDeletions(file, receipt)
+  }
+}
+
 function sameReceiptDirectory(actual: MigrationDirectoryIdentity, expected: MigrationDirectoryIdentity) {
   return actual.canonical === expected.canonical && actual.dev === expected.dev && actual.ino === expected.ino
 }
@@ -3453,6 +3504,7 @@ function mayCarrySessionIndex({ relative }: { relative: string }) {
 async function sessionIndexHistory(binding: StorageBinding, journals: StorageJournal[], digest?: string) {
   let damaged: unknown
   const receipts: StorageJournal[] = []
+  const exclusions = new Set<string>()
   const parents: SessionIndexEvidence[] = []
   const transactions = path.join(INTERNAL_DIR, 'migrations')
   async function visit(journal: StorageJournal, owner: StorageJournal, moved?: MovedSessionFile) {
@@ -3500,6 +3552,14 @@ async function sessionIndexHistory(binding: StorageBinding, journals: StorageJou
           }
           journalFiles.set(receipt, identity)
           await visit(receipt, owner, published)
+          // A signed deletion must survive every hop, even if its final copy
+          // disappears. A loose file alone cannot establish an exclusion.
+          const relative = path.join(directory.relative, sessionDeletionName)
+          if (!digest && (files.has(relative) || await present(path.join(path.dirname(file), sessionDeletionName)))) {
+            const record = published(relative)
+            const { keys } = await readSessionDeletions(record.file, record.identity)
+            for (const key of keys) exclusions.add(key)
+          }
         } catch (error) {
           // Never authorize a copy when a possible deletion claim is unreadable.
           damaged = error
@@ -3508,7 +3568,7 @@ async function sessionIndexHistory(binding: StorageBinding, journals: StorageJou
     }
   }
   for (const journal of journals) await visit(journal, journal)
-  return { receipts, parents, damaged }
+  return { receipts, parents, damaged, exclusions }
 }
 
 async function sessionIndexParent(binding: StorageBinding, journals: StorageJournal[], digest: string): Promise<SessionIndexEvidence> {
@@ -3530,11 +3590,11 @@ async function pendingSessionIndex(binding: StorageBinding, journals: StorageJou
     journal.sources.some(source => source.layout === 'indexed-sessions')
   if (journals.some(journal => journal.phase !== 'completed' || journal.state !== 'ready' || finished(journal))) return
   if (!journals.some(journal => completedSessionIndex(journal) || journal.entries.some(mayCarrySessionIndex))) return
-  const { receipts, parents, damaged } = await sessionIndexHistory(binding, journals)
+  const { receipts, parents, damaged, exclusions } = await sessionIndexHistory(binding, journals)
   if (!parents.length || receipts.some(finished)) return
   if (damaged) throw damaged
   if (parents.length > 1) throw new Error('Ambiguous original session index receipts')
-  return { evidence: parents[0]!, receipts }
+  return { evidence: parents[0]!, receipts, exclusions }
 }
 
 // Desktop preview checks retained bytes before handoff. Only the destination
@@ -3544,7 +3604,10 @@ async function preflightMovingSessionIndex(binding: StorageBinding) {
     const journals = await readJournals(binding)
     if (journals.some(item => item.phase !== 'completed' || item.state !== 'ready')) throw new Error('Incomplete previous storage migration')
     const pending = await pendingSessionIndex(binding, journals)
-    if (pending) await retainedIndexFiles(binding, pending.evidence)
+    if (pending) {
+      await retainedIndexFiles(binding, pending.evidence)
+      await readSessionDeletions(path.join(transactionPath(binding, pending.evidence.journal.id), sessionDeletionName))
+    }
   } catch (error) {
     throw new Error(`Restore the original migration receipts and backups in ${transactionHome(binding)}, then retry: ${issue(error)}`)
   }
@@ -3629,16 +3692,20 @@ async function occupiedSessionIds(root: string, signal?: AbortSignal, recovery?:
 }
 
 async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMigrationHooks, lock: ProcessLease,
-  journals: StorageJournal[], evidence: SessionIndexEvidence): Promise<StorageMigrationResult> {
+  pending: NonNullable<Awaited<ReturnType<typeof pendingSessionIndex>>>): Promise<StorageMigrationResult> {
+  const { evidence, receipts, exclusions } = pending
   const { journal, shared } = evidence
   let retained: CollectedSource | undefined
+  let deleted: Awaited<ReturnType<typeof readSessionDeletions>>
   try {
     if (await splitReceiptState(splitHistory(binding)) || await present(path.join(shared, 'app.json'))) return resultOf(journal)
     const indexed = await retainedSessionIndex(binding, evidence)
+    deleted = await readSessionDeletions(path.join(transactionPath(binding, journal.id), sessionDeletionName))
+    for (const key of deleted.keys) exclusions.add(key)
     // A complete profile could have imported the same session in this or
     // another transaction. A missing destination can be an intentional deletion.
     const claimed = indexed.size ? await occupiedSessionIds(binding.root, hooks.signal) : new Set<string>()
-    for (const previous of journals) {
+    for (const previous of receipts) {
       for (const { destination } of previous.entries) {
         const [root, , name] = destination.split(path.sep)
         if (root?.toLowerCase() === 'projects' && name) claimed.add(name.toLowerCase().replace(/\.jsonl$/, ''))
@@ -3646,7 +3713,8 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
     }
     if (indexed.size) {
       for (const relative of indexed.keys()) {
-        if (claimed.has(path.basename(relative, '.jsonl').toLowerCase()) ||
+        const id = path.basename(relative, '.jsonl').toLowerCase()
+        if (claimed.has(id) || (exclusions.size > 0 && exclusions.has(sessionDeletionKey(id))) ||
           await present(path.join(binding.root, relative.slice(0, -'.jsonl'.length)))) indexed.delete(relative)
       }
     }
@@ -3668,7 +3736,15 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
   }
   await lock.assertHeld()
   await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
-  return startStorageTransaction({ binding, hooks, sources: [] }, lock, { parent: journalIdentity(evidence.parent).digest, retained })
+  const result = await startStorageTransaction({ binding, hooks, sources: [] }, lock, { parent: journalIdentity(evidence.parent).digest, retained })
+  // The durable child journal fixes the selection, including an empty one.
+  if (deleted.identity && (result.state === 'ready' || result.state === 'validation-required')) {
+    try {
+      await lock.assertHeld()
+      await removeSessionDeletions(deleted.file, deleted.identity)
+    } catch (error) { result.issues.push(issue(error)) }
+  }
+  return result
 }
 
 /** Only ordinary desktop startup may initiate this optional copy. */
@@ -3688,7 +3764,7 @@ export async function recoverDesktopSessionIndex(binding: StorageBinding, hooks:
       await assertNoFork(journal)
     }
     const pending = await pendingSessionIndex(binding, journals)
-    if (pending) return await recoverRetainedSessions(binding, hooks, lock, pending.receipts, pending.evidence)
+    if (pending) return await recoverRetainedSessions(binding, hooks, lock, pending)
     return { state: 'ready', issues: [] }
   } finally { await lock.release() }
 }

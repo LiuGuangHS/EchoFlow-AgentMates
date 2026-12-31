@@ -546,16 +546,189 @@ async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'c
     getPath: (name: 'home' | 'exe' | 'userData') => name === 'home' ? home : name === 'exe' ? join(home, 'bin', 'app') : root,
     commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
   }
-  const start = async (validate = async () => {}, startupHooks: StorageMigrationHooks = hooks, selected = root) => {
+  const open = (validate = async () => {}, startupHooks: StorageMigrationHooks = hooks, selected = root) => {
     const launch = discoverDesktopStorage(app, {
       CLAUDE_CONFIG_DIR: selected, XDG_CONFIG_HOME: join(home, '.config'),
       ...(selected !== root ? { XDG_DATA_HOME: installerEnv.XDG_DATA_HOME } : {}),
     }, 'linux', home)
-    const lease = await initializeDesktopStorage(launch, startupHooks, validate)
+    return initializeDesktopStorage(launch, startupHooks, validate)
+  }
+  const start = async (...options: Parameters<typeof open>) => {
+    const lease = await open(...options)
     await lease.release()
   }
-  return { ...f, ...history, journal, start, installerEnv, backup: join(backups, 'db', 'index-v1.sqlite'), target: join(root, transcript) }
+  return { ...f, ...history, journal, open, start, installerEnv, backup: join(backups, 'db', 'index-v1.sqlite'), target: join(root, transcript) }
 }
+
+async function deletePublishedSession(root: string) {
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = root
+  try {
+    const { SessionService } = await import('../server/services/sessionService.js')
+    await new SessionService().deleteSession(session)
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+}
+
+test.each(['first writer', 'existing writer', 'busy'] as const)('0.8.0 deferred recovery respects explicit deletion: %s', async kind => {
+  const f = await published080('completed', 'mixed')
+  const original = await fs.readFile(f.journal)
+  const backup = await regularIdentity(f.backup)
+  const sibling = await fs.readFile(join(f.shared, other))
+  const record = join(dirname(f.journal), 'deleted-sessions-v1.json')
+  await fs.mkdir(dirname(f.target), { recursive: true })
+  await fs.writeFile(f.target, f.message.replace('Read', 'Edit'))
+  let busy = 0
+  const unavailable = {
+    ...hooks,
+    assertQuiescent: async () => {
+      busy++
+      throw new Error('shared scope in use')
+    },
+  }
+  const existing = kind === 'existing writer' ? await acquireStorageWriter(f.binding) : undefined
+  try {
+    const writer = kind === 'first writer' ? await acquireStorageWriter(f.binding)
+      : await f.open(async () => { throw new Error('unexpected publication') }, unavailable)
+    try {
+      expect(busy).toBe(kind === 'busy' ? 1 : 0)
+      expect((await readStorageMigrationStatus(f.binding))?.sessionIndexPending).toBe(true)
+      await deletePublishedSession(f.binding.root)
+      expect(await fs.exists(f.target)).toBe(false)
+      expect(await fs.exists(join(f.binding.root, other))).toBe(false)
+    } finally { await writer.release() }
+  } finally { await existing?.release() }
+  if (kind === 'busy') await f.start(undefined, unavailable)
+  expect(JSON.parse(await fs.readFile(record, 'utf8'))).toEqual([createHash('sha256').update(session).digest('hex')])
+  for (let boot = 0; boot < 2; boot++) {
+    await f.start()
+    expect(await fs.exists(f.target)).toBe(false)
+    expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+    expect(await fs.readFile(join(f.binding.root, other))).toEqual(sibling)
+    expect((await readStorageMigrationStatus(f.binding))?.sessionIndexPending).toBeUndefined()
+  }
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.readFile(join(f.shared, other))).toEqual(sibling)
+  expect(await fs.exists(record)).toBe(false)
+  expect(await fs.readFile(f.journal)).toEqual(original)
+  expect(await regularIdentity(f.backup)).toEqual(backup)
+})
+
+test('0.8.0 cannot commit deletion with an unsupported pending exclusion record', async () => {
+  const f = await published080('completed')
+  const record = join(dirname(f.journal), 'deleted-sessions-v1.json')
+  const unknown = '{"version":42,"future":true}'
+  await fs.writeFile(record, unknown)
+  await fs.mkdir(dirname(f.target), { recursive: true })
+  await fs.writeFile(f.target, f.message)
+  const writer = await f.open()
+  try {
+    expect((await readStorageMigrationStatus(f.binding))?.sessionIndexPending).toBe(true)
+    await expect(deletePublishedSession(f.binding.root)).rejects.toThrow('Invalid session deletion record')
+    expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+    expect(await fs.readFile(record, 'utf8')).toBe(unknown)
+  } finally { await writer.release() }
+  await expect(f.start(undefined, hooks, join(home, 'selected'))).rejects.toThrow('Invalid session deletion record')
+  expect(await fs.exists(join(f.binding.internalDir, 'storage-handoffs'))).toBe(false)
+  expect(await fs.readFile(record, 'utf8')).toBe(unknown)
+})
+
+test('0.8.0 refused unlink leaves recovery eligible and settled writers need no deletion record', async () => {
+  const f = await published080('completed')
+  await fs.mkdir(dirname(f.target), { recursive: true })
+  await fs.writeFile(f.target, f.message)
+  const record = join(dirname(f.journal), 'deleted-sessions-v1.json')
+  const writer = await acquireStorageWriter(f.binding)
+  const files = await import('node:fs/promises')
+  const unlink = files.unlink
+  const refused = spyOn(files, 'unlink').mockImplementation(async file => {
+    if (file === f.target) throw new Error('fixture busy')
+    return unlink(file)
+  })
+  try {
+    await expect(deletePublishedSession(f.binding.root)).rejects.toThrow('fixture busy')
+    expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+    expect(await fs.exists(record)).toBe(false)
+  } finally {
+    refused.mockRestore()
+    await writer.release()
+  }
+  await fs.unlink(f.target)
+  const settled = await f.open()
+  try {
+    expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+    await deletePublishedSession(f.binding.root)
+    expect(await fs.exists(f.target)).toBe(false)
+    expect(await fs.exists(record)).toBe(false)
+  } finally { await settled.release() }
+})
+
+test('0.8.0 pending deletion survives a profile move and two desktop starts', async () => {
+  const f = await published080('completed', 'mixed')
+  const root = join(home, 'selected')
+  const original = await fs.readFile(f.journal)
+  const sibling = await fs.readFile(join(f.shared, other))
+  await fs.mkdir(dirname(f.target), { recursive: true })
+  await fs.writeFile(f.target, f.message.replace('Read', 'Edit'))
+  const writer = await acquireStorageWriter(f.binding)
+  try {
+    await deletePublishedSession(f.binding.root)
+    expect(await fs.exists(f.target)).toBe(false)
+  } finally { await writer.release() }
+  const deletion = await fs.readFile(join(dirname(f.journal), 'deleted-sessions-v1.json'))
+  for (let boot = 0; boot < 2; boot++) {
+    await f.start(undefined, hooks, root)
+    expect(await fs.readFile(join(root, other))).toEqual(sibling)
+    expect(await fs.exists(join(root, transcript))).toBe(false)
+    expect(await fs.exists(join(root, subagent))).toBe(false)
+  }
+  expect(await fs.exists(f.binding.root)).toBe(false)
+  const scope = createHash('sha256').update(f.binding.root).update('\0echoflow-code').digest('hex')
+  const archived = join(root, 'echoflow-code', 'migration-history', scope, 'migrations', JSON.parse(original.toString()).id)
+  expect(await fs.readFile(join(archived, 'journal.json'))).toEqual(original)
+  expect(await fs.readFile(join(archived, 'deleted-sessions-v1.json'))).toEqual(deletion)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.readFile(join(f.shared, other))).toEqual(sibling)
+}, 60_000)
+
+test('0.8.0 pending deletion on an intermediate owner requires its signed copy on the next root', async () => {
+  const f = await published080('completed', 'mixed')
+  const move = async (directory: string, root: string) => {
+    const binding = resolveStorageBinding({ env: {}, roots: [root] })
+    const result = await executeStorageMigration({ binding, hooks, sources: [{ directory, markerRoot: directory }] })
+    expect(result.state, result.issues.join(' ')).toBe('validation-required')
+    expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
+    return { binding, owner: join(binding.internalDir, 'migrations', result.id!) }
+  }
+  const middle = await move(f.binding.root, join(home, 'middle'))
+  const target = join(middle.binding.root, transcript)
+  await fs.mkdir(dirname(target), { recursive: true })
+  await fs.writeFile(target, f.message)
+  const writer = await acquireStorageWriter(middle.binding)
+  try { await deletePublishedSession(middle.binding.root) } finally { await writer.release() }
+  const record = join(middle.owner, 'deleted-sessions-v1.json')
+  const bytes = await fs.readFile(record)
+  const root = join(home, 'selected')
+  const last = await move(middle.binding.root, root)
+  const receipt = JSON.parse(await fs.readFile(join(last.owner, 'journal.json'), 'utf8'))
+  const entry = receipt.entries.find((item: { relative: string }) => join(middle.binding.root, item.relative) === record)
+  const signed = join(root, entry.destination)
+  await fs.rename(signed, join(home, 'held'))
+  await expect(f.start(undefined, hooks, root)).rejects.toThrow(/ENOENT|missing/i)
+  await fs.rename(join(home, 'held'), signed)
+  await fs.writeFile(signed, '[]')
+  await expect(f.start(undefined, hooks, root)).rejects.toThrow(/changed/i)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  await fs.writeFile(signed, bytes)
+  await f.start(undefined, hooks, root)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  expect(await fs.readFile(join(root, other))).toEqual(await fs.readFile(join(f.shared, other)))
+  expect(await fs.readFile(signed)).toEqual(bytes)
+}, 60_000)
 
 test('0.8.0 cross-root recovery binds the archived parent and its backups through acceptance', async () => {
   const f = await published080('completed')
