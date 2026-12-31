@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import type { NonSharedBuffer } from 'node:buffer'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
 import { dirname, join } from 'node:path'
+import { discoverDesktopStorage, initializeDesktopStorage } from '../../desktop/electron/services/desktopStorageStartup'
 import { migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
 import { migrateScheduledRunIndexDatabase } from '../server/services/localIndex/scheduledRunMigrations'
 import { migrateSearchContentDatabase } from '../server/services/localIndex/searchContentMigrations'
@@ -13,7 +14,7 @@ import { captureSourceFingerprint, serializeSourceFingerprint } from '../server/
 import { LEGACY_FINGERPRINT_PREFIXES, LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../shared/brandCompatibility'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
-import { acquireStorageWriter, completeStorageMigration, executeStorageMigration, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
+import { acquireStorageWriter, completeStorageMigration, executeStorageMigration, migrateStartupStorage, migrationDirectoryIdentity, prepareStorageMigration, readStorageMigrationStatus, regularIdentity, type StorageMigrationHooks } from './storageMigration'
 import { validateStorageSQLite } from './storageMigrationValidation'
 import { discoverHeadlessStorageSources } from './storageStartup'
 
@@ -209,20 +210,24 @@ async function sharedCollaboration(shared: string, state: unknown = stopped) {
   return { directory, file }
 }
 
+async function indexTranscript(index: string, file: string, id: string, message: string) {
+  await fs.writeFile(file, message)
+  const fingerprint = await captureSourceFingerprint({ path: file, indexedBytes: message.length, parserVersion: 13 })
+  const encoded = serializeSourceFingerprint(fingerprint).replace(/^.*:v2:/, LEGACY_FINGERPRINT_PREFIXES.source)
+  const db = new Database(index)
+  try {
+    db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, ?, 13, 'ready', 1)", [file, message.length, encoded])
+    db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'saved-project', 'saved', '', '', 1, 1)", [file, id])
+  } finally { db.close() }
+}
+
 async function indexedHistory(f: Awaited<ReturnType<typeof fixture>>) {
   const message = JSON.stringify({ sessionId: session, type: 'user', message: { role: 'user', content: 'Read @file.md' } }) + '\n'
   await fs.mkdir(dirname(join(f.shared, subagent)), { recursive: true })
   const file = join(f.shared, transcript)
-  await fs.writeFile(file, message)
   await fs.writeFile(join(f.shared, subagent), 'child transcript')
   await fs.writeFile(join(f.shared, other), 'not indexed')
-  const fingerprint = await captureSourceFingerprint({ path: file, indexedBytes: message.length, parserVersion: 13 })
-  const encoded = serializeSourceFingerprint(fingerprint).replace(/^.*:v2:/, LEGACY_FINGERPRINT_PREFIXES.source)
-  const db = new Database(f.index)
-  try {
-    db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, ?, 13, 'ready', 1)", [file, message.length, encoded])
-    db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'saved-project', 'saved', '', '', 1, 1)", [file, session])
-  } finally { db.close() }
+  await indexTranscript(f.index, file, session, message)
   return { message, file }
 }
 
@@ -422,6 +427,214 @@ test('0.7.7 indexed history is copied once with its children and leaves shared o
   expect(await discoverHeadlessStorageSources(f.binding)).toEqual([])
   const writer = await acquireStorageWriter(f.binding)
   try { expect(await fs.exists(copy)).toBe(false) } finally { await writer.release() }
+})
+
+// v0.8.0 published the two databases and host log, but never put the
+// shared projects tree in its v2 journal. Keep this fixture independent
+// of the current source discovery and receipt writer.
+async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'completed', variant?: 'empty' | 'profile' | 'mixed') {
+  const f = await fixture()
+  const installerEnv = { HOME: home, USERPROFILE: home, XDG_DATA_HOME: join(home, 'data'), LOCALAPPDATA: join(home, 'Local'), APPDATA: join(home, 'Roaming') }
+  f.binding = resolveStorageBinding({ env: installerEnv, homeDir: home })
+  const history = await indexedHistory(f)
+  if (variant === 'empty') {
+    const db = new Database(f.index)
+    try { db.exec('DELETE FROM sessions') } finally { db.close() }
+  }
+  if (variant === 'mixed') {
+    const id = 'b17cd7ef-d217-4bae-8488-222222222222'
+    await indexTranscript(f.index, join(f.shared, other), id, history.message.replace(session, id))
+  }
+  const { root, internalDir } = f.binding
+  const id = randomUUID()
+  const attempt = randomUUID()
+  const transaction = join(internalDir, 'migrations', id)
+  const backups = join(transaction, 'sources', '0')
+  await fs.mkdir(backups, { recursive: true })
+  await fs.writeFile(join(root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+  const directories: object[] = []
+  const published: object[] = []
+  for (const relative of ['db', 'diagnostics']) {
+    const source = join(f.directory, relative)
+    const target = join(internalDir, relative)
+    const mode = (await fs.stat(source)).mode
+    await fs.mkdir(target)
+    await fs.mkdir(join(transaction, 'staged', attempt, '0', 'echoflow-code', relative), { recursive: true })
+    await fs.mkdir(join(backups, relative))
+    directories.push({ relative, mode, identity: await migrationDirectoryIdentity(source) })
+    published.push({ relative: join('echoflow-code', relative), source, mode, created: true, identity: await migrationDirectoryIdentity(target) })
+  }
+  const entries: object[] = []
+  for (const relative of [join('db', 'index-v1.sqlite'), join('db', 'search-index-v1.sqlite'), join('diagnostics', 'electron-host.log')]) {
+    const source = join(f.directory, relative)
+    const destination = join('echoflow-code', relative)
+    const original = await regularIdentity(source)
+    await fs.copyFile(source, join(backups, relative))
+    await fs.copyFile(source, join(root, destination))
+    const receipt = await regularIdentity(join(root, destination))
+    entries.push({ source: 0, relative, destination, original, baseline: null, stagedDigest: original.digest,
+      publicationIntent: receipt, published: receipt, ...(phase === 'completed' ? { cleaned: true } : {}) })
+  }
+  const sources: object[] = [{ ...f.sources[0]!, identity: await migrationDirectoryIdentity(f.directory), directories }]
+  if (variant === 'profile') {
+    const profile = join(home, 'retired-profile')
+    await fs.mkdir(dirname(join(profile, transcript)), { recursive: true })
+    const snapshot = { directory: profile, markerRoot: profile, identity: await migrationDirectoryIdentity(profile), directories: [] }
+    const source = join(profile, transcript)
+    const backup = join(transaction, 'sources', '1', transcript)
+    await fs.mkdir(dirname(backup), { recursive: true })
+    await fs.copyFile(history.file, source)
+    await fs.copyFile(source, backup)
+    const original = await regularIdentity(source)
+    const receipt = await regularIdentity(backup)
+    entries.push({ source: 1, relative: transcript, destination: transcript, original, baseline: null, stagedDigest: original.digest,
+      publicationIntent: receipt, published: receipt, cleaned: true })
+    sources.push(snapshot)
+    await fs.rm(profile, { recursive: true })
+  }
+  const relocations = join(internalDir, 'storage-relocations.json')
+  await fs.writeFile(relocations, JSON.stringify({ version: 2, previousRoots: [], mappings: [{ from: f.directory, to: 'echoflow-code' }] }))
+  const intent = await regularIdentity(relocations)
+  const journal = join(transaction, 'journal.json')
+  const state = { publishing: 'blocked', validating: 'validation-required', accepted: 'cleanup-pending', completed: 'ready' }[phase]
+  await fs.writeFile(journal, JSON.stringify({
+    version: 2, id, root, rootIdentity: await migrationDirectoryIdentity(root), transactionIdentity: await migrationDirectoryIdentity(transaction),
+    globalConfigDestination: '.claude.json', attempt, phase, state, entries, directories: published, issues: [],
+    sources,
+    archiveFiles: [], relocation: { baseline: null, intent, published: intent },
+  }))
+  if (phase === 'completed') await fs.rm(f.directory, { recursive: true })
+  const app = {
+    getPath: (name: 'home' | 'exe' | 'userData') => name === 'home' ? home : name === 'exe' ? join(home, 'bin', 'app') : root,
+    commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+  }
+  const start = async (validate = async () => {}, startupHooks: StorageMigrationHooks = hooks) => {
+    const launch = discoverDesktopStorage(app, { CLAUDE_CONFIG_DIR: root, XDG_CONFIG_HOME: join(home, '.config') }, 'linux', home)
+    const lease = await initializeDesktopStorage(launch, startupHooks, validate)
+    await lease.release()
+  }
+  return { ...f, ...history, journal, start, installerEnv, backup: join(backups, 'db', 'index-v1.sqlite'), target: join(root, transcript) }
+}
+
+test('0.8.0 completed receipt admits the installer before optional desktop recovery', async () => {
+  const { recoverInstallerStorage } = await import('../../desktop/sidecars/installerStorageRecovery')
+  const f = await published080('completed')
+  const before = await fs.readFile(f.journal)
+  const request = { env: f.installerEnv, profile: f.binding.root, installDirs: [join(home, 'install')] }
+  expect(await recoverInstallerStorage(request)).toEqual({ root: f.binding.root, state: 'ready' })
+  expect(await readStorageMigrationStatus(f.binding)).toMatchObject({
+    state: 'ready', id: JSON.parse(before.toString()).id, sources: [f.directory], files: 3, sessionIndexPending: true,
+  })
+  expect(await fs.readFile(f.journal)).toEqual(before)
+  expect(await fs.exists(f.target)).toBe(false)
+  await f.start()
+  expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+})
+
+test.each(['publishing', 'validating', 'accepted', 'completed'] as const)('0.8.0 %s index recovers shared history once on desktop startup', async phase => {
+  const f = await published080(phase)
+  const before = await fs.readFile(f.journal)
+  const backup = await regularIdentity(f.backup)
+  if (phase === 'completed') {
+    // The active index may have been rebuilt since the original acceptance.
+    const db = new Database(join(f.binding.internalDir, 'db', 'index-v1.sqlite'))
+    try { db.exec('DELETE FROM sessions') } finally { db.close() }
+  }
+  await f.start()
+  expect(await fs.exists(f.target)).toBe(true)
+  expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.binding.root, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.exists(join(f.binding.root, other))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+  expect(await regularIdentity(f.backup)).toEqual(backup)
+  if (phase === 'completed') expect(await fs.readFile(f.journal)).toEqual(before)
+  expect((await readStorageMigrationStatus(f.binding))?.state).toBe('ready')
+  await fs.unlink(f.target)
+  await f.start(async () => { throw new Error('accepted history was replayed') })
+  expect(await fs.exists(f.target)).toBe(false)
+})
+
+test.each(['empty', 'profile'] as const)('0.8.0 %s has no unclaimed sessions and needs no shared writer exclusion', async kind => {
+  const f = await published080('completed', kind)
+  const original = await fs.readFile(f.journal)
+  let checks = 0
+  await f.start(async () => { throw new Error('unexpected import') }, { ...hooks, assertQuiescent: async () => {
+    checks++
+    throw new Error('another app has settings.json open')
+  } })
+  expect(checks).toBe(0)
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(f.journal)).toEqual(original)
+})
+
+test.each(['moved', 'cleared', 'missing backup', 'changed backup', 'changed session', 'grown', 'conflict', 'busy', 'writer'])(
+  '0.8.0 completed profile stays usable when session recovery is unsafe: %s', async kind => {
+    const f = await published080('completed')
+    const original = await fs.readFile(f.journal)
+    const moved = join(home, 'moved')
+    if (kind === 'moved') await fs.rename(f.shared, moved)
+    if (kind === 'cleared') await fs.unlink(f.file)
+    if (kind === 'missing backup') await fs.unlink(f.backup)
+    if (kind === 'changed backup') await fs.appendFile(f.backup, 'changed')
+    if (kind === 'changed session') await fs.writeFile(f.file, f.message.replace('Read', 'Edit'))
+    if (kind === 'grown') await fs.appendFile(f.file, f.message)
+    if (kind === 'conflict') {
+      await fs.mkdir(dirname(f.target), { recursive: true })
+      await fs.writeFile(f.target, 'newer conversation')
+    }
+    const writer = kind === 'writer' ? await acquireStorageWriter(f.binding) : undefined
+    const busy = { ...hooks, assertQuiescent: async () => { throw new Error('another app is open') } }
+    try {
+      await f.start(async () => { throw new Error('unexpected publication') }, kind === 'busy' ? busy : hooks)
+    } finally { await writer?.release() }
+    expect(await fs.readFile(f.journal)).toEqual(original)
+    expect(await fs.readFile(join(kind === 'moved' ? moved : f.shared, subagent), 'utf8')).toBe('child transcript')
+    expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+    if (kind === 'conflict') expect(await fs.readFile(f.target, 'utf8')).toBe('newer conversation')
+    else expect(await fs.exists(f.target)).toBe(false)
+    expect((await readStorageMigrationStatus(f.binding))?.state).toBe('ready')
+    if (kind === 'busy' || kind === 'writer') {
+      await f.start()
+      expect(await fs.readFile(f.target, 'utf8')).toBe(f.message)
+    }
+  },
+)
+
+test('0.8.0 selects the unchanged conversation independently of a changed sibling', async () => {
+  const f = await published080('completed', 'mixed')
+  await fs.appendFile(f.file, f.message)
+  await f.start()
+  expect(await fs.readFile(join(f.binding.root, other))).toEqual(await fs.readFile(join(f.shared, other)))
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message + f.message)
+})
+
+test('0.8.0 interrupted session recovery keeps its own transaction and validates again', async () => {
+  const f = await published080('completed')
+  const original = await fs.readFile(f.journal)
+  await expect(f.start(async () => { throw new Error('interrupted validation') })).rejects.toThrow('interrupted validation')
+  const pending = await readStorageMigrationStatus(f.binding)
+  expect(pending?.state).toBe('validation-required')
+  await expect(acquireStorageWriter(f.binding)).rejects.toThrow('validation-required')
+  const copy = await regularIdentity(f.target)
+  await f.start()
+  expect(await regularIdentity(f.target)).toEqual(copy)
+  expect(await fs.readFile(f.journal)).toEqual(original)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+})
+
+test.each(['source', 'target', 'index'])('0.8.0 active recovery blocks a changed %s before acceptance', async kind => {
+  const f = await published080('completed')
+  const original = await fs.readFile(f.journal)
+  const changed = kind === 'source' ? f.file : kind === 'target' ? f.target : f.backup
+  await expect(f.start(async () => { await fs.appendFile(changed, 'later bytes') })).rejects.toThrow(/changed/i)
+  await expect(acquireStorageWriter(f.binding)).rejects.toThrow()
+  expect(await fs.readFile(f.journal)).toEqual(original)
+  expect((await fs.readFile(changed)).subarray(-11).toString()).toBe('later bytes')
 })
 
 test.each(['rewrite', 'link', 'conflict'])('0.7.7 indexed history preserves both sides on %s', async kind => {

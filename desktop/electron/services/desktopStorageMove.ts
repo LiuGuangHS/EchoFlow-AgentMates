@@ -1,15 +1,18 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
-import { hostname } from 'node:os'
 import path from 'node:path'
-import { assertMigrationDirectory, assertUnlinkedDirectoryPath, inspectStorageCopyLink, isWithin, readStorageMigrationStatus, type MigrationDirectoryIdentity, type StorageHandoffLaunch, type StorageHandoffPreview, type StorageHandoffRequest } from '../../../src/services/storageMigration'
+import {
+  assertMigrationDirectory, assertUnlinkedDirectoryPath, inspectStorageCopyLink, isWithin,
+  processReceipt, readStorageMigrationStatus, stoppedReceipt,
+  type MigrationDirectoryIdentity, type StorageHandoffLaunch, type StorageHandoffPreview, type StorageHandoffRequest,
+} from '../../../src/services/storageMigration'
 export { prepareStorageHandoff as desktopMovePreview, assertStorageHandoffPreview as assertDesktopMovePreview, armStorageHandoff as armDesktopMove, cancelStorageHandoff as cancelDesktopMove } from '../../../src/services/storageMigration'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const proofPattern = /^[a-f0-9]{64}:\d+:\d+$/
 const names = ['echoflow-move-source', 'echoflow-move-request', 'echoflow-move-proof'] as const
-const ownedSourceLocks = new Map<string, string>()
+const ownedSourceLocks = new Map<string, Awaited<ReturnType<typeof processReceipt>>>()
 const relativeRequest = (id: string) => path.join('echoflow-code', 'storage-handoffs', `${id}.json`)
 export type DesktopMoveLaunch = StorageHandoffLaunch
 type Request = StorageHandoffRequest
@@ -132,33 +135,29 @@ export async function lockDesktopMoveSource(source: string): Promise<() => Promi
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   })
   await assertUnlinkedDirectoryPath(directory)
-  const stopped = async (file: string) => {
-    const evidence = await read(file)
-    const receipt = JSON.parse(evidence.bytes) as { version: number; host: string; pid: number; token: string }
-    if (!receipt || Object.keys(receipt).sort().join(',') !== 'host,pid,token,version' || receipt.version !== 1 || receipt.host !== hostname() || !Number.isSafeInteger(receipt.pid) || receipt.pid <= 0 || typeof receipt.token !== 'string') throw new Error('Unknown storage process receipt; manual recovery required')
-    if (ownedSourceLocks.get(file) === evidence.proof) return evidence
-    try { process.kill(receipt.pid, 0); throw new Error('Active storage writer; close it before the cold move') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
-    return evidence
+  const assertStopped = async (file: string, writer: boolean) => {
+    if (!await stoppedReceipt(file, writer)) throw new Error('Active storage writer; close it before the cold move')
   }
   const lock = path.join(directory, 'lock.json')
   if (await exists(lock)) {
-    const prior = await stopped(lock)
-    if ((await read(lock)).proof !== prior.proof) throw new Error('Storage source lock was replaced')
-    // The durable handoff blocks headless admission; only known coordination is renewable.
-    await fs.unlink(lock)
+    const owned = ownedSourceLocks.get(lock)
+    if (owned) {
+      // Same-host retries can renew only the exact lease acquired by this process.
+      await owned.release()
+    } else {
+      await assertStopped(lock, false)
+      await fs.unlink(lock)
+    }
   }
-  if (!await exists(lock)) {
-    const handle = await fs.open(lock, 'wx', 0o600)
-    try { await handle.writeFile(JSON.stringify({ version: 1, host: hostname(), pid: process.pid, token: randomUUID() })); await handle.sync() } finally { await handle.close() }
-    await syncDirectory(directory)
-    ownedSourceLocks.set(lock, (await read(lock)).proof)
-  }
+  const lease = await processReceipt(lock)
+  ownedSourceLocks.set(lock, lease)
+  await syncDirectory(directory)
   const writers = path.join(directory, 'writers')
   if (await exists(writers)) {
     await assertUnlinkedDirectoryPath(writers)
-    for (const name of await fs.readdir(writers)) await stopped(path.join(writers, name))
+    for (const name of await fs.readdir(writers)) await assertStopped(path.join(writers, name), true)
   }
-  const proof = (await read(lock)).proof
+  await lease.assertHeld()
   // Kept until core cleanup retires the source, or reaped after this process exits.
-  return async () => { if ((await read(lock)).proof !== proof) throw new Error('Storage source lock was replaced') }
+  return lease.assertHeld
 }

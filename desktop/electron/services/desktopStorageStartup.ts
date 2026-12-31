@@ -395,12 +395,21 @@ export async function initializeDesktopStorage(
     await originalHooks.assertQuiescent(roots)
     await assertSelection()
   } } : originalHooks
-  const { readStorageMigrationStatus, recoverStorageMigration, migrateStartupStorage, completeStorageMigration, acquireStorageWriter } = await import('../../../src/services/storageMigration')
-  const admit = async () => ({ binding: launch.binding, ...await acquireStorageWriter(launch.binding) })
+  const { readStorageMigrationStatus, recoverStorageMigration, recoverDesktopSessionIndex, migrateStartupStorage, completeStorageMigration, acquireStorageWriter } = await import('../../../src/services/storageMigration')
+  const admit = async (sessionIndexPending?: boolean) => {
+    if (sessionIndexPending) {
+      let recovery = await recoverDesktopSessionIndex(launch.binding, hooks)
+      if (recovery.state === 'validation-required') {
+        recovery = await completeStorageMigration(launch.binding, recovery.id!, hooks, validateRestrictedStartup)
+      }
+      if (recovery.state !== 'ready') throw new Error(recovery.issues.join('; ') || `Storage migration is ${recovery.state}`)
+    }
+    return { binding: launch.binding, ...await acquireStorageWriter(launch.binding) }
+  }
   if (!launch.sources.length && !plans.length) {
     const status = await readStorageMigrationStatus(launch.binding)
     // Ordinary startup shares R with other leased writers; only recovery needs exclusion.
-    if (!status || status.state === 'ready') return await admit()
+    if (!status || status.state === 'ready') return await admit(status?.sessionIndexPending)
   }
   let result = await recoverStorageMigration(launch.binding, hooks)
   if (result.state === 'validation-required') {
@@ -421,7 +430,7 @@ export async function initializeDesktopStorage(
     result = await completeStorageMigration(launch.binding, result.id!, hooks, validateRestrictedStartup)
   }
   if (result.state !== 'ready') throw new Error(result.issues.join('; ') || `Storage migration is ${result.state}`)
-  return await admit()
+  return await admit((await readStorageMigrationStatus(launch.binding))?.sessionIndexPending)
 }
 
 export function desktopStorageRelaunchArgs(argv: readonly string[], launch: Pick<DesktopStorageLaunch, 'move' | 'adoption'>): string[] {
