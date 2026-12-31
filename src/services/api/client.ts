@@ -2,7 +2,7 @@ import type { OpenAICodexTurnState } from '../openaiAuth/turnState.js'
 import Anthropic, { type ClientOptions } from '@anthropic-ai/sdk'
 import { normalizeAnthropicBaseUrl } from './anthropicBaseUrl.js'
 import { randomUUID } from 'crypto'
-import type { GoogleAuth } from 'google-auth-library'
+import type { ProjectIdCallback } from 'google-auth-library'
 import {
   checkAndRefreshOAuthTokenIfNeeded,
   getAnthropicApiKey,
@@ -380,7 +380,7 @@ export async function getAnthropicClient({
     let azureADTokenProvider: (() => Promise<string>) | undefined
     if (!process.env.ANTHROPIC_FOUNDRY_API_KEY) {
       if (isEnvTruthy(process.env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH)) {
-        // Mock token provider for testing/proxy scenarios (similar to Vertex mock GoogleAuth)
+        // Mock token provider for testing/proxy scenarios
         azureADTokenProvider = () => Promise.resolve('')
       } else {
         // Use real Azure AD authentication with DefaultAzureCredential
@@ -406,11 +406,12 @@ export async function getAnthropicClient({
   if (isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX)) {
     // Refresh GCP credentials if gcpAuthRefresh is configured and credentials are expired
     // This is similar to how we handle AWS credential refresh for Bedrock
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)) {
+    const skipAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)
+    if (!skipAuth) {
       await refreshGcpCredentialsIfNeeded()
     }
 
-    const [{ AnthropicVertex }, { GoogleAuth }] = await Promise.all([
+    const [{ AnthropicVertex }, { GoogleAuth, PassThroughClient }] = await Promise.all([
       import('@anthropic-ai/vertex-sdk'),
       import('google-auth-library'),
     ])
@@ -435,7 +436,7 @@ export async function getAnthropicClient({
 
     // Check project environment variables in same order as google-auth-library
     // See: https://github.com/googleapis/google-auth-library-nodejs/blob/main/src/auth/googleauth.ts
-    const hasProjectEnvVar =
+    const projectFromEnv =
       process.env['GCLOUD_PROJECT'] ||
       process.env['GOOGLE_CLOUD_PROJECT'] ||
       process.env['gcloud_project'] ||
@@ -448,13 +449,12 @@ export async function getAnthropicClient({
       process.env['GOOGLE_APPLICATION_CREDENTIALS'] ||
       process.env['google_application_credentials']
 
-    const googleAuth = isEnvTruthy(process.env.CLAUDE_CODE_SKIP_VERTEX_AUTH)
-      ? ({
-          // Mock GoogleAuth for testing/proxy scenarios
-          getClient: () => ({
-            getRequestHeaders: () => ({}),
-          }),
-        } as unknown as GoogleAuth)
+    const proxyProjectId = process.env.ANTHROPIC_VERTEX_PROJECT_ID || projectFromEnv
+    const googleAuth = skipAuth
+      ? new GoogleAuth({
+          authClient: new PassThroughClient(),
+          projectId: proxyProjectId,
+        })
       : new GoogleAuth({
           scopes: ['https://www.googleapis.com/auth/cloud-platform'],
           // Only use ANTHROPIC_VERTEX_PROJECT_ID as last resort fallback
@@ -465,12 +465,17 @@ export async function getAnthropicClient({
           //
           // Risk: If auth project != API target project, this could cause billing/audit issues
           // Mitigation: Users can set GOOGLE_CLOUD_PROJECT to override
-          ...(hasProjectEnvVar || hasKeyFile
+          ...(projectFromEnv || hasKeyFile
             ? {}
             : {
                 projectId: process.env.ANTHROPIC_VERTEX_PROJECT_ID,
               }),
         })
+    // PassThroughClient skips credentials, but GoogleAuth can still probe gcloud
+    // and the metadata server if the SDK asks for an unconfigured project.
+    if (skipAuth && !proxyProjectId) {
+      googleAuth.getProjectId = missingVertexProxyProject
+    }
 
     const vertexArgs: ConstructorParameters<typeof AnthropicVertex>[0] = {
       ...ARGS,
@@ -493,6 +498,19 @@ export async function getAnthropicClient({
   }
 
   return new Anthropic(clientConfig)
+}
+
+function missingVertexProxyProject(): Promise<string>
+function missingVertexProxyProject(callback: ProjectIdCallback): void
+function missingVertexProxyProject(callback?: ProjectIdCallback): Promise<string> | void {
+  const error = new Error(
+    'Set ANTHROPIC_VERTEX_PROJECT_ID or a Google Cloud project ID for the Vertex proxy.',
+  )
+  if (callback) {
+    queueMicrotask(() => callback(error))
+    return
+  }
+  return Promise.reject(error)
 }
 
 function createProviderRouteClient(

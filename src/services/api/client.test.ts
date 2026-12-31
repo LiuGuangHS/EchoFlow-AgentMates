@@ -143,6 +143,34 @@ describe('shouldUseOpenAICodexTransport', () => {
 })
 
 describe('getAnthropicClient', () => {
+  test.each(['proxy', 'missing project', 'standard auth'])('Vertex %s', async scenario => {
+    // Keep the optional Vertex SDK mock out of other providers' module cache.
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'vertex-client-'))
+    try {
+      const child = Bun.spawnSync([
+        process.execPath, '--no-env-file', '--no-install',
+        '--preload', path.join(import.meta.dir, '../../../preload.ts'),
+        path.join(import.meta.dir, 'client.vertex.fixture.ts'), scenario,
+      ], {
+        cwd: home,
+        env: createSandboxedTestEnvironment(home, {
+          PATH: process.env.PATH ?? '',
+          CLAUDE_CODE_SIMPLE: '1',
+          CLAUDE_CODE_USE_VERTEX: '1',
+          CLAUDE_CODE_SKIP_VERTEX_AUTH: scenario === 'standard auth' ? '0' : '1',
+          ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
+          GOOGLE_APPLICATION_CREDENTIALS: path.join(home, 'absent.json'),
+          VERTEX_REGION_CLAUDE_4_6_SONNET: 'us-central1',
+          CLOUD_ML_REGION: 'us-east5',
+        }),
+        timeout: 15_000,
+      })
+      expect(child.exitCode, child.stderr.toString() + child.stdout.toString()).toBe(0)
+    } finally {
+      await fs.rm(home, { recursive: true, force: true })
+    }
+  }, 20_000)
+
   test.each(['api_key', 'auth_token'] as const)('uploads large DeepSeek images through the SDK using %s authentication', async authStrategy => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'deepseek-client-media-'))
     const previousEnv = { ...process.env }
