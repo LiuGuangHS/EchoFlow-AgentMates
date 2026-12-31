@@ -3188,7 +3188,7 @@ foreach ($item in @($shared, $local)) {
   $entry = [IO.File]::ReadAllText($item.file) | ConvertFrom-Json
   $entries[$entry.sessionId] = @{ type = $entry.type; id = $entry.uuid; content = $entry.message.content }
 }
-$stats = @{ polls = 0; writes = 0; reads = 0; cleaned = 0; disposed = 0; stopped = 0 }
+$stats = @{ polls = 0; writes = 0; reads = 0; cleaned = 0; disposed = 0; stopped = 0; groupStops = 0; groupReads = 0 }
 $profileData = @{ displayName = '' }
 $scenario = 'normal'
 $env:${legacyEnvName('LOCAL_INDEX')} = 'off'
@@ -3236,6 +3236,23 @@ function Invoke-RestMethod([switch]$UseBasicParsing, $Uri, $TimeoutSec, $Maximum
       if (!$old) { $sessions += @{ id = $local.id } }
       return @{ sessions = $sessions; index = @{ indexed = $count } }
     }
+    "$base/api/session-collaboration/$($shared.id)/stop" {
+      if (!$old -or $Method -ne 'Post' -or $ContentType -ne 'application/json' -or $Body -ne '{}') {
+        throw 'Unexpected group stop request'
+      }
+      $stats.groupStops++
+      if ($scenario -eq 'badStop') { return @{ ok = 'true' } }
+      return @{ ok = $true }
+    }
+    "$base/api/session-collaboration/$($shared.id)/status" {
+      if ($Method -and $Method -ne 'Get') { throw 'Unexpected group mutation' }
+      $stats.groupReads++
+      $member = @{ sessionId = $shared.id; rootSessionId = $shared.id; state = 'stopped'; stopped = $true }
+      if ($scenario -eq 'wrongGroup') { $member.sessionId = $local.id }
+      if ($scenario -eq 'resumed') { $member.state = 'running'; $member.stopped = $false }
+      if ($scenario -eq 'missingStop') { $member.stopped = 'true' }
+      return @{ members = @($member); messages = @() }
+    }
     "$base/api/desktop-ui/preferences/profile" {
       if ($old) {
         if ($Method -ne 'Put' -or $ContentType -ne 'application/json') { throw 'Invalid profile write' }
@@ -3265,10 +3282,12 @@ function Assert-Rejected([scriptblock]$Probe, $reason) {
 $launch = @{ InstallDirectory = $testRoot; IsolatedUserProfile = $userProfile; ConfigDir = $profileDir; TimeoutSeconds = 3 }
 $previous = Invoke-InstalledApplicationSmoke @launch -FilePath 'old.exe' -PreviousVersion -ExpectedVersion '0.7.7' -Session $shared
 if ($previous -isnot [string] -or $previous -cne '999.0.0-local' -or $stats.polls -lt 2 -or $stats.writes -ne 1 -or
+    $stats.groupStops -ne 1 -or $stats.groupReads -ne 1 -or
     $profileData.displayName -cne $shared.sharedProfileName) { throw 'Invalid indexed legacy receipt' }
 $start = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session $shared
 $again = Invoke-InstalledApplicationSmoke @launch -FilePath 'new.exe' -ExpectedVersion '0.9.1' -Session @($shared, $local)
 if ($start -isnot [string] -or $start -cne '0.9.1' -or $again -isnot [string] -or $again -cne $start -or
+    $stats.groupStops -ne 1 -or $stats.groupReads -ne 3 -or
     $stats.reads -ne 2 -or $local.relaunchVersion -cne $start -or !$local.sessionReopened -or !$local.contentVerified) {
   throw 'Missing upgraded profile or Local history evidence'
 }
@@ -3277,6 +3296,11 @@ $scenario = 'badIndex'
 Assert-Rejected $original '*indexed*'
 $scenario = 'badWrite'
 Assert-Rejected $original '*save*preference*'
+$scenario = 'badStop'
+Assert-Rejected $original '*stop*collaboration*'
+foreach ($scenario in @('resumed', 'wrongGroup', 'missingStop')) {
+  Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $shared } '*stopped*collaboration*'
+}
 $scenario = 'wrongVersion'
 Assert-Rejected { Assert-UpgradeLaunch -Port 34567 -ExpectedVersion '0.9.1' -Session $shared } '*installed version*'
 $scenario = 'lostProfile'

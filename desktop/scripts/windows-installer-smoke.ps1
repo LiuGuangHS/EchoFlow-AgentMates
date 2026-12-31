@@ -557,13 +557,25 @@ function Assert-UpgradeLaunch {
           $updated.preferences.profile.displayName -cne $fixture.sharedProfileName) {
         throw 'Original v0.7.7 could not save the shared UI preference'
       }
+      # The published host writes collaboration in a second namespace on first use.
+      $stop = Invoke-RestMethod @options -Method Post -Uri "$base/api/session-collaboration/$($fixture.id)/stop" -ContentType 'application/json' -Body '{}'
+      if ($stop.ok -isnot [bool] -or -not $stop.ok) {
+        throw 'Original v0.7.7 could not stop collaboration'
+      }
     } else {
       $saved = Invoke-RestMethod @options -Uri "$base/api/desktop-ui/preferences/profile"
       if ($saved.profile.displayName -isnot [string] -or $saved.profile.displayName -cne $fixture.sharedProfileName) {
         throw 'Upgraded application did not load the original shared UI preference'
       }
     }
-    Write-SmokeDiagnostic "Verified shared v0.7.7 history $($fixture.id) and UI preference on v$ExpectedVersion"
+    $group = Invoke-RestMethod @options -Uri "$base/api/session-collaboration/$($fixture.id)/status"
+    if ($group.members -isnot [array] -or $group.members.Count -ne 1 -or
+        $group.members[0].sessionId -cne $fixture.id -or $group.members[0].rootSessionId -cne $fixture.id -or
+        $group.members[0].state -cne 'stopped' -or $group.members[0].stopped -isnot [bool] -or -not $group.members[0].stopped -or
+        $group.messages -isnot [array] -or $group.messages.Count -ne 0) {
+      throw 'Expected stopped collaboration for the original shared session'
+    }
+    Write-SmokeDiagnostic "Verified shared v0.7.7 history $($fixture.id), stopped collaboration and UI preference on v$ExpectedVersion"
   }
   return $status.version
 }
