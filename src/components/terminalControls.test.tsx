@@ -14,6 +14,7 @@ import * as setup from '../commands/terminalSetup/terminalSetup.js'
 import * as review from '../commands/review/ultrareviewEnabled.js'
 import * as notifications from '../context/notifications.js'
 import { TEARDROP_ASTERISK } from '../constants/figures.js'
+import { Text, useInput } from '../ink.js'
 import StdinContext from '../ink/components/StdinContext.js'
 import { TerminalSizeContext } from '../ink/components/TerminalSizeContext.js'
 import { createNode } from '../ink/dom.js'
@@ -128,22 +129,25 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
     reconciler.updateContainerSync(element, container, null, noop)
     reconciler.flushSyncWork()
   }
-  update(
-    <TerminalSizeContext.Provider value={{ columns, rows: 48 }}>
-      <TerminalWriteProvider value={noop}>
-        <AppStoreContext.Provider value={store}>
-          <StdinContext.Provider value={stdin}>
-            <KeybindingProvider bindings={parseBindings(DEFAULT_BINDINGS)}
-              pendingChordRef={{ current: null }} pendingChord={null} setPendingChord={noop}
-              activeContexts={new Set()} registerActiveContext={noop} unregisterActiveContext={noop}
-              handlerRegistryRef={{ current: new Map() }}>
-              {node}
-            </KeybindingProvider>
-          </StdinContext.Provider>
-        </AppStoreContext.Provider>
-      </TerminalWriteProvider>
-    </TerminalSizeContext.Provider>,
+  const content = (
+    <TerminalWriteProvider value={noop}>
+      <AppStoreContext.Provider value={store}>
+        <StdinContext.Provider value={stdin}>
+          <KeybindingProvider bindings={parseBindings(DEFAULT_BINDINGS)}
+            pendingChordRef={{ current: null }} pendingChord={null} setPendingChord={noop}
+            activeContexts={new Set()} registerActiveContext={noop} unregisterActiveContext={noop}
+            handlerRegistryRef={{ current: new Map() }}>
+            {node}
+          </KeybindingProvider>
+        </StdinContext.Provider>
+      </AppStoreContext.Provider>
+    </TerminalWriteProvider>
   )
+  function resize(width: number) {
+    columns = width
+    update(<TerminalSizeContext.Provider value={{ columns, rows: 48 }}>{content}</TerminalSizeContext.Provider>)
+  }
+  resize(columns)
 
   function text() {
     reconciler.flushSyncWork()
@@ -156,7 +160,7 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
     const output = new Output({ width: columns, height, stylePool, screen })
     renderNodeToOutput(root, output, { prevScreen: undefined })
     const painted = output.get()
-    const lines = []
+    const lines: string[] = []
     for (let row = 0; row < height; row++) {
       let line = ''
       for (let col = 0; col < columns; col++) {
@@ -191,7 +195,7 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
     expect(text()).toContain(label)
   }
 
-  return { text, press, waitFor, [Symbol.dispose]: () => update(null) }
+  return { text, press, resize, waitFor, [Symbol.dispose]: () => update(null) }
 }
 
 test('copying a navigable API error falls back to the error only when text is missing', () => {
@@ -395,6 +399,101 @@ test('stdio servers expose the command, connection state and available tools', a
   expect(enable.mock.calls).toEqual([['example']])
 })
 
+test('agent-only MCP keeps Unicode details and hands input back once after resizing', async () => {
+  const server = {
+    name: '长中文工作区验证🧭末尾', transport: 'stdio', command: 'fixture-only',
+    sourceAgents: ['中文协作员🚀尾'], needsAuth: false,
+  } satisfies AgentMcpServerInfo
+  const cancel = mock()
+  const input = mock()
+  function Prompt() {
+    useInput(key => input(key))
+    return <Text>next</Text>
+  }
+  function Menu() {
+    const [open, setOpen] = React.useState(true)
+    return open ? <MCPAgentServerMenu agentServer={server} onCancel={() => {
+      cancel()
+      setOpen(false)
+    }} /> : <Prompt />
+  }
+  using view = terminal(<Menu />, undefined, 40)
+  for (const width of [40, 20, 6, 18, 80]) {
+    view.resize(width)
+    const frame = view.text().replace(/\s/g, '')
+    expect(frame).toContain(server.name + 'MCPServer')
+    expect(frame).toContain('Type:stdio')
+    expect(frame).toContain('Command:fixture-only')
+    expect(frame).toContain('Usedby:中文协作员🚀尾')
+    expect(frame).toContain('Status:' + figures.radioOff + 'notconnected(agent-only)')
+    expect(frame).toContain('Thisserverconnectsonlywhenrunningtheagent.')
+    expect(frame).toContain('Back')
+    expect(frame).toContain('Esctogoback')
+  }
+  await view.press('\x1b')
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(view.text()).toContain('next')
+  await view.press('x')
+  expect(input.mock.calls).toEqual([['x']])
+})
+
+test('agent-only MCP keeps the URL and the focused Back option across narrow widths', async () => {
+  const server = {
+    name: 'fixture', transport: 'http', url: 'https://example.invalid/long-path/mcp',
+    sourceAgents: ['reviewer'], needsAuth: true, isAuthenticated: true,
+  } satisfies AgentMcpServerInfo
+  using authFlow = spyOn(mcpAuth, 'performMCPOAuthFlow').mockResolvedValue(undefined)
+  const cancel = mock()
+  using view = terminal(<MCPAgentServerMenu agentServer={server} onCancel={cancel} />)
+  await view.press('\x1b[B')
+  for (let width = 6; width <= 40; width++) {
+    view.resize(width)
+    const frame = view.text().replace(/\s/g, '')
+    expect(frame).toContain('URL:' + server.url)
+    expect(frame).toContain('Auth:' + figures.tick + 'authenticated')
+    expect(frame).toContain('Re-authenticate')
+    expect(frame).toContain('Back')
+  }
+  await view.press('\r')
+  expect(cancel).toHaveBeenCalledTimes(1)
+  expect(authFlow).not.toHaveBeenCalled()
+})
+
+test('agent-only MCP keeps the pending authentication URL and cancel hint readable on resize', async () => {
+  const server = {
+    name: '协作员🚀', transport: 'sse', url: 'https://example.invalid/mcp',
+    sourceAgents: ['reviewer'], needsAuth: true,
+  } satisfies AgentMcpServerInfo
+  const pending = Promise.withResolvers<void>()
+  const url = 'https://example.invalid/authorize'
+  using authFlow = spyOn(mcpAuth, 'performMCPOAuthFlow').mockImplementation((_name, _config, showUrl) => {
+    showUrl(url)
+    return pending.promise
+  })
+  const cancel = mock()
+  const done = mock()
+  using view = terminal(<MCPAgentServerMenu agentServer={server} onCancel={cancel} onComplete={done} />)
+  await view.press('\r')
+  try {
+    for (const width of [40, 20, 6, 40]) {
+      view.resize(width)
+      const frame = view.text().replace(/\s/g, '')
+      expect(frame).toContain('Authenticatingwith' + server.name)
+      expect(frame).toContain('Abrowserwindowwillopenforauthentication')
+      expect(frame).toContain(url)
+      expect(frame).toContain('Returnhereafterauthenticatinginyourbrowser.Esctogoback')
+    }
+    await view.press('\x1b')
+    expect(authFlow).toHaveBeenCalledTimes(1)
+    expect(authFlow.mock.calls[0]?.[3]?.aborted).toBe(true)
+  } finally {
+    pending.resolve()
+  }
+  await view.waitFor('Authenticate')
+  expect(cancel).not.toHaveBeenCalled()
+  expect(done).not.toHaveBeenCalled()
+})
+
 test('agent-only MCP authentication does not imply a live connection', () => {
   const server = {
     name: 'example', transport: 'http', url: 'https://example.invalid/mcp',
@@ -562,7 +661,7 @@ test('unavailable guest passes cannot copy a link received before the ticket cou
   })
   const tickets = Promise.withResolvers<never>()
   using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockReturnValue(tickets.promise)
-  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue(undefined)
+  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue('')
   const done = mock()
   using view = terminal(<Passes onDone={done} />)
   await Bun.sleep(0)
@@ -582,7 +681,7 @@ test('unavailable guest passes cannot copy a link received before the ticket cou
 test('guest passes without a link only offer cancellation', async () => {
   using eligibility = spyOn(referral, 'getCachedOrFetchPassesEligibility').mockResolvedValue({ eligible: true })
   using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockResolvedValue({ limit: 3, redemptions: [] })
-  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue(undefined)
+  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue('')
   const done = mock()
   using view = terminal(<Passes onDone={done} />)
   await view.waitFor('Guest passes · 3 left')
@@ -601,7 +700,7 @@ test.each(['standard', 'reward'])('%s guest passes show remaining tickets and co
     referrer_reward: reward ? { amount_minor_units: 1250, currency: 'USD' } : null,
   })
   using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockResolvedValue({ limit: 3, redemptions: [{}] })
-  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue(undefined)
+  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue('')
   const done = mock()
   using view = terminal(<Passes onDone={done} />)
   await view.waitFor('Guest passes · 2 left')
@@ -653,7 +752,7 @@ test.each([
 
 test.each(['Enter', 'Esc'])('local onboarding shows security advice and honors %s at terminal setup', async key => {
   using offer = spyOn(setup, 'shouldOfferTerminalSetup').mockReturnValue(true)
-  using install = spyOn(setup, 'setupTerminal').mockResolvedValue(undefined)
+  using install = spyOn(setup, 'setupTerminal').mockResolvedValue('')
   using save = spyOn(config, 'saveGlobalConfig').mockImplementation(noop)
   const done = mock()
   using view = terminal(<Onboarding onDone={done} />)
@@ -686,12 +785,11 @@ test('channel notice names the source, the injection risk and the matching resta
     subscriptionType: 'pro',
     rateLimitTier: null,
   })
-  using servers = spyOn(mcpConfig, 'getMcpConfigsByScope').mockImplementation(scope => ({
-    servers: scope === 'project'
-      ? { inbox: { type: 'stdio', command: 'fixture-channel', args: [], scope } }
-      : {},
-    errors: [],
-  }))
+  using servers = spyOn(mcpConfig, 'getMcpConfigsByScope').mockImplementation(scope => {
+    const configs: Record<string, ScopedMcpServerConfig> = {}
+    if (scope === 'project') configs.inbox = { type: 'stdio', command: 'fixture-channel', args: [], scope }
+    return { servers: configs, errors: [] }
+  })
   using view = terminal(<ChannelsNotice />)
   const frame = view.text().replace(/\s+/g, ' ')
   expect(frame).toContain('Listening for channel messages from: server:inbox')
