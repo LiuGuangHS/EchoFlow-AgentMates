@@ -1,7 +1,7 @@
 import { lstat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { bindStorageRoot, retainedWindowsProfile, retainedWindowsBrowserProfile, resolveStorageBinding, type StorageBinding } from '../utils/echoFlowConfigRoot.js'
+import { bindStorageRoot, desktopStorageProfileNames, retainedWindowsProfile, resolveStorageBinding, type StorageBinding } from '../utils/echoFlowConfigRoot.js'
 import { PRODUCT_IDENTITY, PRODUCT_NAME } from '../utils/productIdentity.generated.js'
 import type { StorageMigrationHooks, StorageMigrationResult, StorageMigrationSource } from './storageMigration.js'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility.js'
@@ -27,11 +27,9 @@ export async function discoverHeadlessStorageSources(binding: StorageBinding): P
     : process.platform === 'darwin'
       ? [join(home, 'Library', 'Application Support')]
       : [process.env.XDG_CONFIG_HOME || join(home, '.config')]
-  const profiles = new Set(parents.flatMap(parent =>
-    [PRODUCT_IDENTITY.storageName, ...PRODUCT_IDENTITY.legacyDesktopNames, ...PRODUCT_IDENTITY.legacyDesktopPackageNames].map(name => join(parent, name))))
+  const profileNames = desktopStorageProfileNames(process.platform)
+  const profiles = new Set(parents.flatMap(parent => profileNames.map(name => join(parent, name))))
   const retained = retainedWindowsProfile(binding.root)
-  const browser = retainedWindowsBrowserProfile(binding.root)
-  if (browser) profiles.delete(browser)
   for (const directory of profiles) {
     if (directory === retained?.roaming) {
       const names = await readdir(directory)

@@ -68,7 +68,7 @@ describe('headless storage startup', () => {
     expect(result).toEqual({ code: 0, stdout: '', stderr: '' })
   })
 
-  test('admits the server beside a v0.7.7 Windows dual profile without importing the retained root', async () => {
+  test.each([PRODUCT_IDENTITY.legacyDesktopPackageNames[0], PRODUCT_IDENTITY.storageName])('admits the server beside v0.7.7 Windows Local and Roaming %s without importing the retained root', async name => {
     const { env } = fixture()
     delete env.CLAUDE_CONFIG_DIR
     const result = await child(['--eval', prelude + `
@@ -81,32 +81,55 @@ describe('headless storage startup', () => {
       import { resolveStorageBinding } from './src/utils/echoFlowConfigRoot.ts'
       Object.defineProperty(process, 'platform', { value: 'win32' })
       const local = join(process.env.LOCALAPPDATA, product.storageName)
-      const roaming = join(process.env.APPDATA, product.legacyDesktopPackageNames[0])
+      const roaming = join(process.env.APPDATA, ${JSON.stringify(name)})
       const marker = JSON.stringify({ owner: product.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, previousVersion: '0.7.7' })
       const sentinel = join(product.configDir, 'previous-version.json')
-      for (const directory of [local, roaming]) {
+      async function seed(directory) {
         await fs.mkdir(join(directory, product.configDir), { recursive: true })
         await fs.writeFile(join(directory, 'app.json'), marker)
         await fs.writeFile(join(directory, sentinel), JSON.stringify({ root: directory }))
       }
-      const legacy = join(process.env.HOME, '.claude', LEGACY_INTERNAL_DIRNAMES[0])
+      await seed(local)
+      const shared = join(process.env.HOME, '.claude')
+      const legacy = join(shared, LEGACY_INTERNAL_DIRNAMES[0])
       await fs.mkdir(join(legacy, 'diagnostics'), { recursive: true })
       await fs.writeFile(join(legacy, 'diagnostics', 'electron-host.log'), 'saved')
-      await fs.writeFile(join(process.env.HOME, '.claude', 'appearance-state.json'), '{"isDark":false,"followSystem":true,"background":"#FFFFFF","lightBackground":"#FFFFFF"}')
+      await fs.writeFile(join(shared, 'appearance-state.json'), '{"isDark":false,"followSystem":true,"background":"#FFFFFF","lightBackground":"#FFFFFF"}')
+      await fs.mkdir(join(legacy, 'db'))
+      await fs.writeFile(join(legacy, 'db', 'index-v1.sqlite'), 'index')
+      await fs.writeFile(join(legacy, 'db', 'search-index-v1.sqlite'), 'search')
       const binding = resolveStorageBinding()
       assert.equal(binding.root, local)
-      const sources = await discoverHeadlessStorageSources(binding)
+      assert.deepEqual(await discoverHeadlessStorageSources(binding), [])
+      await seed(roaming)
+      assert.deepEqual(await discoverHeadlessStorageSources(binding), [])
+      const third = join(process.env.APPDATA, product.slug)
+      await fs.mkdir(third)
+      await fs.writeFile(join(third, 'settings.json'), '{}')
+      assert.deepEqual(await discoverHeadlessStorageSources(binding), [{ directory: third, markerRoot: third }])
+      await fs.rm(third, { recursive: true })
       const desktop = await acquireStorageWriter(binding)
       try {
         process.env.CLAUDE_CONFIG_DIR = local
         await initializeProcessStorage()
-        assert.deepEqual(sources, [])
         assert.equal(getEchoFlowConfigDir(), local)
         assert.equal((await readdir(join(getEchoFlowInternalDir(), 'migrations', 'writers'))).length, 2)
         await releaseProcessStorage()
         assert.equal(await fs.readFile(join(roaming, 'app.json'), 'utf8'), marker)
         for (const root of [local, roaming]) assert.equal(await fs.readFile(join(root, sentinel), 'utf8'), JSON.stringify({ root }))
         assert.equal(await fs.readFile(join(legacy, 'diagnostics', 'electron-host.log'), 'utf8'), 'saved')
+        const snapshot = [
+          { directory: legacy, markerRoot: shared, ownership: 'legacy-internal', destination: product.configDir },
+          { directory: shared, markerRoot: shared, layout: 'desktop-state' },
+        ]
+        await fs.mkdir(join(shared, 'projects', 'example'), { recursive: true })
+        await fs.writeFile(join(shared, 'projects', 'example', 'session.jsonl'), '{}')
+        assert.deepEqual(await discoverHeadlessStorageSources(binding), snapshot)
+        await fs.unlink(join(legacy, 'db', 'search-index-v1.sqlite'))
+        assert.deepEqual(await discoverHeadlessStorageSources(binding), snapshot)
+        await fs.rm(join(shared, 'projects'), { recursive: true })
+        await fs.writeFile(join(legacy, 'desktop-ui.json'), '{"schemaVersion":7}')
+        assert.deepEqual(await discoverHeadlessStorageSources(binding), snapshot)
         await fs.writeFile(join(roaming, 'data-migration-v1.json'), '{"version":99}')
         await assert.rejects(discoverHeadlessStorageSources(binding), /cold desktop inspection/)
       } finally { await desktop.release() }

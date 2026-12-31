@@ -3,7 +3,8 @@ import { cp, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writ
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { relocateManagedData } from './storageMigrationMetadata.js'
-import { buildEchoFlowOwnershipMarker } from './echoFlowConfigRoot.js'
+import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from './echoFlowConfigRoot.js'
+import { PRODUCT_IDENTITY } from './productIdentity.generated.js'
 import { loadInstalledPluginsFromDisk } from './plugins/installedPluginsManager.js'
 import { loadKnownMarketplacesConfig } from './plugins/marketplaceManager.js'
 
@@ -299,6 +300,41 @@ describe('copied storage metadata migration', () => {
     expect(await readFile(file, 'utf8')).toBe(registry(legacy))
     await relocateManagedData(legacy, target, stage, internal)
     expect(await readFile(file, 'utf8')).toBe(registry(join(target, 'echoflow-code')))
+  })
+
+  test('only a selected v0.7.7 custom desktop can rebase its in-place plugin override', async () => {
+    const { source, target, stage, put } = await fixture()
+    const legacy = join(source, 'cc-haha')
+    const selected = resolveStorageBinding({ env: {}, roots: [source] })
+    const internal = { internalDirectory: 'echoflow-code', internalOnly: true, writeRelocations: false } as const
+    const registry = (root: string) => JSON.stringify({
+      version: 1, plugins: { 'tool@market': { installPath: join(root, 'tools/cache/tool') } },
+    })
+    const marker = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1 })
+    await put('app.json', marker)
+    await put('settings.json', { env: { CLAUDE_CODE_PLUGIN_CACHE_DIR: join(legacy, 'tools') } })
+    await put('cc-haha/tools/installed_plugins.json', registry(legacy))
+    await cp(legacy, join(stage, 'echoflow-code'), { recursive: true })
+    const staged = join(stage, 'echoflow-code/tools/installed_plugins.json')
+    await relocateManagedData(legacy, source, stage, { ...internal, selected })
+    expect(await readFile(staged, 'utf8')).toBe(registry(legacy))
+
+    await put('desktop-server-state.json', { lastPort: 46827 })
+    await put('cc-haha/diagnostics/electron-host.log', 'host')
+    await put('cc-haha/db/index-v1.sqlite', 'index')
+    await put('cc-haha/db/search-index-v1.sqlite', 'search')
+    for (const binding of [undefined, { ...selected, selection: 'default' as const }, resolveStorageBinding({ env: {}, roots: [target] })]) {
+      await relocateManagedData(legacy, source, stage, { ...internal, selected: binding })
+      expect(await readFile(staged, 'utf8')).toBe(registry(legacy))
+    }
+    await cp(join(source, 'app.json'), join(stage, 'app.json'))
+    await cp(join(source, 'settings.json'), join(stage, 'settings.json'))
+    await relocateManagedData(source, target, stage, { ...wholeRoot, selected })
+    expect(await readFile(staged, 'utf8')).toBe(registry(legacy))
+    await relocateManagedData(legacy, source, stage, { ...internal, selected })
+    expect(await readFile(staged, 'utf8')).toBe(registry(selected.internalDir))
+    expect(await readFile(join(legacy, 'tools/installed_plugins.json'), 'utf8')).toBe(registry(legacy))
+    expect(await readFile(join(source, 'app.json'), 'utf8')).toBe(marker)
   })
 
   test('rejects unsupported schemas and overlapping previous roots', async () => {

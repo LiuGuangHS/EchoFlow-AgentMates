@@ -1,5 +1,6 @@
 // @vitest-environment node
 import * as fs from 'node:fs/promises'
+import nativeFs from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
@@ -65,6 +66,48 @@ function damagedMarker() {
 }
 
 describe('released v1 migration recovery fixtures', () => {
+  it.each(['copying', 'restarting', 'completed'])('recognizes only the original v0.7.7 custom desktop selected by a %s receipt', async stage => {
+    const f = await fixture()
+    const source = path.join(f.home, '原始 portable')
+    await fs.mkdir(source)
+    await fs.mkdir(f.target)
+    await fs.mkdir(f.userData)
+    const selected = stage === 'copying' ? source : f.target
+    const other = selected === source ? f.target : source
+    const marker = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: '保留' })
+    await fs.writeFile(path.join(selected, 'app.json'), marker)
+    const file = path.join(f.userData, MIGRATION_JOURNAL_FILE)
+    const oldMode = JSON.stringify({ mode: 'portable', portable_dir: source, extra: 42 })
+    const journal = {
+      version: 1, status: { id: 'custom', stage, sourceDir: source, targetDir: f.target },
+      stagingDir: path.join(f.target, '.cc-haha-migration-custom'), oldMode,
+      directories: { source: await migrationDirectoryIdentity(source), target: await migrationDirectoryIdentity(f.target) },
+      manifest: await migrationManifest(f.target), createdCredentials: [], credentials: [],
+    }
+    const inspect = () => inspectLegacyDataMigrationRecovery(f.userData, { homeDir: f.home, platform: 'win32' })
+    await fs.writeFile(file, JSON.stringify(journal))
+    await expect(inspect()).rejects.toThrow('ownership marker')
+
+    await fs.mkdir(path.join(selected, 'cc-haha/diagnostics'), { recursive: true })
+    await fs.mkdir(path.join(selected, 'cc-haha/db'))
+    await fs.writeFile(path.join(selected, 'desktop-server-state.json'), '{"lastPort":46827}')
+    await fs.writeFile(path.join(selected, 'cc-haha/diagnostics/electron-host.log'), 'host')
+    await fs.writeFile(path.join(selected, 'cc-haha/db/index-v1.sqlite'), 'index')
+    await fs.writeFile(path.join(selected, 'cc-haha/db/search-index-v1.sqlite'), 'search')
+    journal.manifest = await migrationManifest(f.target)
+    await fs.writeFile(file, JSON.stringify({ ...journal, directories: undefined }))
+    await expect(inspect()).rejects.toThrow('ownership marker')
+
+    const raw = JSON.stringify(journal)
+    await fs.writeFile(file, raw)
+    expect(await inspect()).toMatchObject({ requiredRoot: selected, protectedSources: [other], rawJournal: raw })
+    await fs.cp(selected, other, { recursive: true })
+    await expect(inspect()).rejects.toThrow('ownership marker')
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    expect(await fs.readFile(path.join(selected, 'app.json'), 'utf8')).toBe(marker)
+    expect(await fs.readFile(path.join(other, 'app.json'), 'utf8')).toBe(marker)
+  })
+
   it('accepts the previous appId for rollback only at its independent Local source', async () => {
     const f = await restartingFixture()
     const local = path.join(f.home, 'Local')
@@ -146,6 +189,31 @@ describe('released v1 migration recovery fixtures', () => {
     expect(await fs.readFile(path.join(f.userData, MIGRATION_JOURNAL_FILE), 'utf8')).toBe(f.receipt)
     expect(await fs.readFile(path.join(f.userData, 'app-mode.json'), 'utf8')).toBe(f.pointer)
     expect(f.hooks.resume).not.toHaveBeenCalled()
+  })
+
+  it('rejects a byte-identical replacement during the first v1 directory identity check', async () => {
+    const f = await restartingFixture()
+    const journal = JSON.parse(f.receipt)
+    journal.status.stage = 'completed'
+    journal.directories = { source: await migrationDirectoryIdentity(f.source), target: await migrationDirectoryIdentity(f.target) }
+    const raw = JSON.stringify(journal)
+    const file = path.join(f.userData, MIGRATION_JOURNAL_FILE)
+    await fs.writeFile(file, raw)
+    const stat = nativeFs.stat
+    let replaced = false
+    vi.spyOn(nativeFs, 'stat').mockImplementation(async (directory, options) => {
+      const info = await stat(directory, options)
+      if (directory === f.target && !replaced) {
+        replaced = true
+        await fs.rename(f.target, `${f.target}-original`)
+        await fs.cp(`${f.target}-original`, f.target, { recursive: true })
+      }
+      return info
+    })
+    syncBuiltinESMExports()
+    await expect(f.migration.recover()).rejects.toThrow('replaced')
+    expect(f.hooks.restart).not.toHaveBeenCalled()
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
   })
 
   it('blocks a replaced restarting target even if all copied bytes still match', async () => {

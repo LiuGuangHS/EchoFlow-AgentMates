@@ -38,7 +38,37 @@ function isPreviousMarker(value: unknown): value is PreviousMarker {
   return isRecord(value) && value.owner === PRODUCT_IDENTITY.storageName && value.appId === 'com.echoflow.code.desktop' && value.schemaVersion === 1
 }
 
-export function isEchoFlowOwnershipMarker(value: unknown, directory?: string): value is EchoFlowOwnershipMarker | PreviousMarker {
+// An old app.json could have been copied by a cancelled move. Only accept a
+// selected, used desktop root. Cold migration verifies both database schemas
+// before this marker can be replaced, while the original namespace is intact.
+function selectedPreviousDesktop(directory: string, selected: StorageBinding, home: string): boolean {
+  if (selected.selection !== 'explicit' || selected.root !== directory ||
+    selected.internalDir !== path.join(directory, ECHOFLOW_INTERNAL_DIR) || realpathSync.native(directory) !== directory) return false
+  const shared = path.join(home, '.claude')
+  const overlaps = (parent: string, child: string) => {
+    const relative = path.relative(parent, child)
+    return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+  }
+  if (overlaps(directory, shared) || overlaps(shared, directory) ||
+    directory === path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), PRODUCT_NAME) ||
+    directory === path.join(home, 'Library', 'Application Support', PRODUCT_NAME)) return false
+  const internal = path.join(directory, LEGACY_INTERNAL_DIRNAMES[0])
+  const db = path.join(internal, 'db')
+  const logs = path.join(internal, 'diagnostics')
+  for (const folder of [internal, db, logs]) {
+    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return false
+  }
+  const stateFile = path.join(directory, 'desktop-server-state.json')
+  for (const file of [stateFile, path.join(logs, 'electron-host.log'), path.join(db, 'index-v1.sqlite'), path.join(db, 'search-index-v1.sqlite')]) {
+    const stat = lstatSync(file, { throwIfNoEntry: false })
+    if (!stat?.isFile() || stat.nlink !== 1 || !stat.size || (file === stateFile && stat.size > 4096)) return false
+  }
+  const state = parseStoredJson(decodeJsonText(readFileSync(stateFile)))
+  return isRecord(state) && !('version' in state) && !('schemaVersion' in state) &&
+    typeof state.lastPort === 'number' && Number.isInteger(state.lastPort) && state.lastPort > 0 && state.lastPort <= 65535
+}
+
+export function isEchoFlowOwnershipMarker(value: unknown, directory?: string, selected?: StorageBinding): value is EchoFlowOwnershipMarker | PreviousMarker {
   if (directory && isPreviousMarker(value)) {
     const home = os.homedir()
     const previousRoots = [
@@ -49,7 +79,7 @@ export function isEchoFlowOwnershipMarker(value: unknown, directory?: string): v
     if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return false
     const canonical = realpathSync.native(directory)
     return previousRoots.some(root => lstatSync(root, { throwIfNoEntry: false })?.isDirectory()
-      && realpathSync.native(root) === canonical)
+      && realpathSync.native(root) === canonical) || (!!selected && selectedPreviousDesktop(directory, selected, home))
   }
   return isRecord(value)
     && typeof value.owner === 'string'
@@ -111,44 +141,109 @@ export function retainedWindowsBrowserProfile(root: string, options: ResolveOpti
   if (!required.size) return browser
 }
 
+/** Match the Windows installer's profile candidates, including competing current names. */
+export function desktopStorageProfileNames(platform: NodeJS.Platform): string[] {
+  const names = new Set([...LEGACY_OWNERSHIP_NAMES, ...PRODUCT_IDENTITY.legacyDesktopPackageNames])
+  if (platform === 'win32') {
+    names.add(PRODUCT_NAME)
+    names.add(PRODUCT_IDENTITY.slug)
+  }
+  return [...names]
+}
+
 function readWindowsProfileMarker(root: string): unknown {
   const directory = lstatSync(root, { throwIfNoEntry: false })
   if (!directory) return
-  if (!directory.isDirectory()) throw new Error('Linked or invalid previous Windows profile')
+  if (!directory.isDirectory() || realpathSync.native(root) !== root) throw new Error('Linked or invalid previous Windows profile')
   const marker = getEchoFlowMarkerPath(root)
   const file = lstatSync(marker, { throwIfNoEntry: false })
-  if (!file) return
+  // An unmarked populated profile still participates in conflict detection.
+  if (!file) return readdirSync(root).length ? null : undefined
   if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid previous Windows marker')
   return parseStoredJson(decodeJsonText(readFileSync(marker)))
 }
 
-/** v0.7.7 used Local for storage. Its separate Roaming profile is never proof of ownership elsewhere. */
-export function retainedWindowsProfile(root: string, options: ResolveOptions = {}): { roaming: string; sharedHost?: string } | undefined {
+/** v0.7.7 used Local with or without a separate Roaming profile. Never merge the two. */
+export function retainedWindowsProfile(root: string, options: ResolveOptions = {}): { roaming?: string; sharedHost?: string } | undefined {
   if ((options.platform ?? process.platform) !== 'win32') return
   const env = options.env ?? process.env
   const home = options.homeDir ?? os.homedir()
-  const local = path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), PRODUCT_IDENTITY.storageName)
-  if (root !== local) return
-  const roaming = path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
-  if (!path.isAbsolute(roaming) || !isPreviousMarker(readWindowsProfileMarker(roaming))) return
+  const localParent = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+  const roamingParent = env.APPDATA || path.join(home, 'AppData', 'Roaming')
+  const local = path.join(localParent, PRODUCT_IDENTITY.storageName)
+  if (root !== local || !path.isAbsolute(local) || !path.isAbsolute(roamingParent)) return
+  if (lstatSync(path.join(localParent, PRODUCT_NAME), { throwIfNoEntry: false })) return
   const marker = readWindowsProfileMarker(local)
   if (!isPreviousMarker(marker) && !(isEchoFlowOwnershipMarker(marker, local) && marker.owner === PRODUCT_NAME)) return
-  if (realpathSync.native(local) !== local || realpathSync.native(roaming) !== roaming) return
+  let roaming: string | undefined
+  for (const name of [PRODUCT_IDENTITY.legacyDesktopPackageNames[0], PRODUCT_IDENTITY.storageName]) {
+    const candidate = path.join(roamingParent, name)
+    const previous = readWindowsProfileMarker(candidate)
+    if (previous === undefined) continue
+    if (roaming || candidate === local || candidate.startsWith(local + path.sep) || local.startsWith(candidate + path.sep)) return
+    if (!isPreviousMarker(previous) && retainedWindowsBrowserProfile(root, options) !== candidate) return
+    roaming = candidate
+  }
   const shared = path.join(home, '.claude')
   return { roaming, sharedHost: hasOnlyLegacyHostState(shared) ? shared : undefined }
 }
 
-/** The old host left window state, diagnostics and disposable indexes in the shared home. */
+function knownDesktopState(shared: string, name: string): boolean {
+  const file = path.join(shared, name)
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return true
+  if (stat.isSymbolicLink()) throw new Error(`Linked legacy storage requires explicit resolution: ${file}`)
+  if (!stat.isFile() || stat.nlink !== 1) return false
+  const state = parseStoredJson(decodeJsonText(readFileSync(file)))
+  if (!isRecord(state) || 'version' in state || 'schemaVersion' in state) return false
+  if (name === 'window-state.json') {
+    return ['x', 'y', 'width', 'height'].every(key => Number.isFinite(state[key])) &&
+      Number(state.width) > 0 && Number(state.height) > 0 && typeof state.maximized === 'boolean'
+  }
+  if (name === 'appearance-state.json') {
+    return typeof state.isDark === 'boolean' && typeof state.followSystem === 'boolean' &&
+      [state.background, state.lightBackground].every(color => typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color))
+  }
+  return name === 'terminal-config.json' && (state.bash_path === null || typeof state.bash_path === 'string')
+}
+
+const hostLogs = new Set(['diagnostics.jsonl', 'cli-diagnostics.jsonl', 'runtime-errors.log', 'electron-host.log'])
+
+function hasOnlyHostFiles(directory: string, name: 'diagnostics' | 'db'): boolean {
+  const files = readdirSync(directory)
+  return files.every(file => {
+    const item = path.join(directory, file)
+    const stat = lstatSync(item)
+    if (name === 'diagnostics' && file === 'exports') return stat.isDirectory() && !readdirSync(item).length
+    if (!stat.isFile() || stat.nlink !== 1) return false
+    if (name === 'diagnostics') return hostLogs.has(file)
+    const index = /^((?:index-v1|search-index-v1|trace-index-v1)\.sqlite)(?:-(?:wal|shm|journal))?$/.exec(file)
+    return !!index && files.includes(index[1]!)
+  })
+}
+
+function populatedOrInvalid(directory: string): boolean {
+  const stat = lstatSync(directory, { throwIfNoEntry: false })
+  return !!stat && (!stat.isDirectory() || readdirSync(directory).length > 0)
+}
+
+/** Leave only host residue in place. Migration needs the whole snapshot, including
+ * desktop state, whenever the session index can identify shared transcripts. */
 function hasOnlyLegacyHostState(shared: string): boolean {
   if (!lstatSync(shared, { throwIfNoEntry: false })?.isDirectory() || realpathSync.native(shared) !== shared) return false
-  if (lstatSync(getEchoFlowMarkerPath(shared), { throwIfNoEntry: false }) ||
-    lstatSync(path.join(shared, PRODUCT_CONFIG_DIR, 'providers.json'), { throwIfNoEntry: false })) return false
+  if (lstatSync(getEchoFlowMarkerPath(shared), { throwIfNoEntry: false }) || populatedOrInvalid(path.join(shared, PRODUCT_CONFIG_DIR))) return false
   const directory = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0])
   const stat = lstatSync(directory, { throwIfNoEntry: false })
-  if (!stat) return true
-  if (!stat.isDirectory()) return false
-  return readdirSync(directory, { withFileTypes: true }).every(entry =>
-    entry.isDirectory() && (entry.name === 'diagnostics' || entry.name === 'db'))
+  if (stat) {
+    if (!stat.isDirectory()) return false
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory() || (entry.name !== 'diagnostics' && entry.name !== 'db')) return false
+      if (!hasOnlyHostFiles(path.join(directory, entry.name), entry.name)) return false
+    }
+    if (lstatSync(path.join(directory, 'db', 'index-v1.sqlite'), { throwIfNoEntry: false }) &&
+      populatedOrInvalid(path.join(shared, 'projects'))) return false
+  }
+  return ['window-state.json', 'appearance-state.json', 'terminal-config.json'].every(name => knownDesktopState(shared, name))
 }
 
 export function getDefaultEchoFlowConfigDir(options: ResolveOptions = {}): string {
@@ -225,8 +320,8 @@ export function buildEchoFlowOwnershipMarker(): EchoFlowOwnershipMarker {
   }
 }
 
-export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string): EchoFlowOwnershipMarker {
-  if (!isEchoFlowOwnershipMarker(value, directory)) {
+export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string, selected?: StorageBinding): EchoFlowOwnershipMarker {
+  if (!isEchoFlowOwnershipMarker(value, directory, selected)) {
     throw new Error('Storage ownership marker is foreign, invalid, or from a future version')
   }
   return { ...value, ...buildEchoFlowOwnershipMarker() }
@@ -236,15 +331,15 @@ export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string
 // inode another consumer is validating. A later startup always checks again.
 const pendingRootChecks = new Map<string, Promise<void>>()
 
-export async function ensureEchoFlowConfigRoot(configDir = getEchoFlowConfigDir()): Promise<void> {
+export async function ensureEchoFlowConfigRoot(configDir = getEchoFlowConfigDir(), selected?: StorageBinding): Promise<void> {
   const active = pendingRootChecks.get(configDir)
   if (active) return active
-  const check = ensureOwnershipMarker(configDir).finally(() => pendingRootChecks.delete(configDir))
+  const check = ensureOwnershipMarker(configDir, selected).finally(() => pendingRootChecks.delete(configDir))
   pendingRootChecks.set(configDir, check)
   return check
 }
 
-async function ensureOwnershipMarker(configDir: string): Promise<void> {
+async function ensureOwnershipMarker(configDir: string, selected?: StorageBinding): Promise<void> {
   await fs.mkdir(configDir, { recursive: true })
   const markerPath = getEchoFlowMarkerPath(configDir)
   const file = await fs.lstat(markerPath, { bigint: true }).catch(error => {
@@ -257,7 +352,7 @@ async function ensureOwnershipMarker(configDir: string): Promise<void> {
   if (!file.isFile() || file.nlink !== 1n) throw new Error('Linked or invalid storage ownership marker')
   const raw = await fs.readFile(markerPath)
   const existing = parseStoredJson(decodeJsonText(raw))
-  const next = upgradeEchoFlowOwnershipMarker(existing, configDir)
+  const next = upgradeEchoFlowOwnershipMarker(existing, configDir, selected)
   if (JSON.stringify(existing) === JSON.stringify(next)) return
   const bytes = Buffer.from(stringifyJsonUpdate(next, raw) + '\n')
   const temporary = `${markerPath}.${randomUUID()}.tmp`

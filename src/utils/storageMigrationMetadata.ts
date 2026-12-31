@@ -8,7 +8,7 @@ import type { ConnectorInstallation } from '../services/connectors/types.js'
 import { renderNativeConnectorSkill } from '../services/connectors/nativeConnectorSkill.js'
 import { LEGACY_CONNECTOR_MARKETPLACE, connectorPluginName } from '../services/connectors/pluginIdentity.js'
 import { parseStorageRelocations } from './storageRelocations.js'
-import { ECHOFLOW_INTERNAL_DIR, ECHOFLOW_MARKER_FILE, isEchoFlowOwnershipMarker } from './echoFlowConfigRoot.js'
+import { ECHOFLOW_INTERNAL_DIR, ECHOFLOW_MARKER_FILE, isEchoFlowOwnershipMarker, type StorageBinding } from './echoFlowConfigRoot.js'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility.js'
 import { decodeJsonText, parseStoredJson, preserveStoredNumber, stripBOM } from './jsonRead.js'
 
@@ -112,6 +112,7 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
   internalDirectory: 'echoflow-code'
   sourceInternalDirectory?: (typeof LEGACY_INTERNAL_DIRNAMES)[number]
   internalOnly?: boolean
+  selected?: StorageBinding
   writeRelocations?: boolean
 }): Promise<void> {
   const source = resolve(sourceDir)
@@ -196,7 +197,8 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
   const profile = options?.internalOnly ? target : stage
   const sameProfile = !options?.internalOnly || source === join(target, LEGACY_INTERNAL_DIRNAMES[0])
   const marker = sameProfile && await readRegistry(profile, join(profile, ECHOFLOW_MARKER_FILE))
-  if (marker && isEchoFlowOwnershipMarker(marker.value, options?.internalOnly ? target : source)) {
+  const selected = options?.internalOnly ? options.selected : undefined
+  if (marker && isEchoFlowOwnershipMarker(marker.value, options?.internalOnly ? target : source, selected)) {
     const overrides = [
       process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR,
       await readPluginCacheOverride(profile, 'settings.json'),

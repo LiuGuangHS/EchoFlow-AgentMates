@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
+import type { NonSharedBuffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
 import { migrateScheduledRunIndexDatabase } from '../server/services/localIndex/scheduledRunMigrations'
 import { migrateSearchContentDatabase } from '../server/services/localIndex/searchContentMigrations'
-import { LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../shared/brandCompatibility'
+import { migrateTraceIndexDatabase } from '../server/services/localIndex/traceMigrations'
+import { captureSourceFingerprint, serializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
+import { LEGACY_FINGERPRINT_PREFIXES, LEGACY_INTERNAL_DIRNAMES, LEGACY_SESSION_PARTITIONS } from '../shared/brandCompatibility'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
-import { completeStorageMigration, executeStorageMigration, prepareStorageMigration } from './storageMigration'
+import { acquireStorageWriter, completeStorageMigration, executeStorageMigration, migrateStartupStorage, prepareStorageMigration, type StorageMigrationHooks } from './storageMigration'
 import { validateStorageSQLite } from './storageMigrationValidation'
 import { discoverHeadlessStorageSources } from './storageStartup'
 
@@ -105,6 +109,250 @@ test('cold JSON migration preserves BOM and extensions in a published 0.7.7 devi
   expect(await fs.readFile(join(f.binding.internalDir, 'public-access-devices.json'))).toEqual(raw)
 })
 
+const desktopPreferences = {
+  schemaVersion: 7,
+  sidebar: { projectOrder: [], pinnedProjects: [], hiddenProjects: [] },
+  profile: { displayName: PRODUCT_IDENTITY.storageName, avatarFile: null },
+  pet: { enabled: false, selectedPetId: 'dada-code', lastSessionId: 'saved-session' },
+  voiceInput: { enabled: true, providerId: 'sensevoice-local' },
+  extension: { unknown: true },
+}
+
+test.each(['opened history', 'atlas', 'single image', 'traces'])('0.7.7 desktop after use preserves %s and unknown preference fields', async kind => {
+  const f = await fixture()
+  const files = new Map<string, string | Buffer>()
+  const preferences = JSON.stringify(desktopPreferences).replace('"unknown":true', '"unknown":90071992547409931')
+  files.set('desktop-ui.json', '\uFEFF' + preferences + '\r\n')
+  if (kind === 'atlas' || kind === 'single image') {
+    const image = await fs.readFile(new URL('../../desktop/src/assets/pets/bubu-fix/spritesheet.webp', import.meta.url))
+    const pet = kind === 'atlas'
+      ? { spriteVersionNumber: 2, spritesheetPath: 'spritesheet.webp' }
+      : { manifestVersion: 1, renderer: { kind: 'single-image', version: 1, imagePath: 'assets/pet.webp' } }
+    files.set('pets/saved-pet/pet.json', JSON.stringify({ displayName: 'Saved pet', description: 'Old pet', ...pet }))
+    files.set('pets/saved-pet/' + (kind === 'atlas' ? 'spritesheet.webp' : 'assets/pet.webp'), image)
+    files.set('profile/avatar.webp', image)
+    files.set('desktop-ui.json', preferences.replace('"avatarFile":null', '"avatarFile":"profile/avatar.webp"'))
+  }
+  if (kind === 'traces') {
+    const file = join(f.directory, 'db/trace-index-v1.sqlite')
+    const trace = new Database(file)
+    try { migrateTraceIndexDatabase(trace) } finally { trace.close() }
+    files.set('db/trace-index-v1.sqlite', await fs.readFile(file))
+    const event = { id: 'ev', sessionId: 'session-1', timestamp: '2026-10-10', phase: 'request', severity: 'info' }
+    files.set('traces/session-1.jsonl', JSON.stringify({ type: 'event', event }) + '\n')
+  }
+  for (const [name, bytes] of files) {
+    await fs.mkdir(dirname(join(f.directory, name)), { recursive: true })
+    await fs.writeFile(join(f.directory, name), bytes)
+  }
+  const result = await executeStorageMigration(f)
+  expect(result.state, result.issues.join('\n')).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  for (const [name, bytes] of files) {
+    expect((await fs.readFile(join(f.binding.internalDir, name))).equals(Buffer.from(bytes))).toBe(true)
+  }
+  expect(await fs.readdir(f.shared)).toEqual(['settings.json'])
+})
+
+test.each(['future preferences', 'foreign preferences', 'unbound avatar', 'foreign pet', 'escaped image', 'unbound image',
+  'extra pet file', 'invalid image', 'unknown renderer', 'trace mismatch', 'future trace schema'])('retains unproven 0.7.7 desktop data for %s', async kind => {
+  const f = await fixture()
+  const preference = kind === 'future preferences' ? { ...desktopPreferences, schemaVersion: 8 }
+    : kind === 'foreign preferences' ? { schemaVersion: 7 } : desktopPreferences
+  const bytes = JSON.stringify(preference)
+  await fs.writeFile(join(f.directory, 'desktop-ui.json'), bytes)
+  if (kind === 'unbound avatar') {
+    await fs.mkdir(join(f.directory, 'profile'))
+    await fs.writeFile(join(f.directory, 'profile/avatar.jpg'), 'unclaimed')
+  } else if (kind === 'trace mismatch') {
+    await fs.mkdir(join(f.directory, 'traces'))
+    await fs.writeFile(join(f.directory, 'traces/fake.jsonl'), '{"type":"event","event":{"sessionId":"other"}}\n')
+  } else if (kind === 'future trace schema') {
+    const db = new Database(join(f.directory, 'db/trace-index-v1.sqlite'))
+    try {
+      migrateTraceIndexDatabase(db)
+      db.exec('PRAGMA user_version = 7')
+    } finally { db.close() }
+  } else if (!kind.endsWith('preferences')) {
+    const folder = join(f.directory, 'pets', 'custom')
+    await fs.mkdir(folder, { recursive: true })
+    const manifest = { displayName: 'Buddy', spriteVersionNumber: 2, spritesheetPath: kind === 'escaped image' ? '../other.webp' : 'pet.webp' }
+    if (kind !== 'unbound image') await fs.writeFile(join(folder, 'pet.json'), JSON.stringify(
+      kind === 'foreign pet' ? {} : kind === 'unknown renderer' ? { ...manifest, manifestVersion: 2 } : manifest,
+    ))
+    if (kind === 'extra pet file') await fs.writeFile(join(folder, 'foreign.bin'), 'other')
+    await fs.writeFile(join(folder, 'pet.webp'), kind === 'invalid image' ? 'foreign' :
+      await fs.readFile(new URL('../../desktop/src/assets/pets/bubu-fix/spritesheet.webp', import.meta.url)))
+  }
+  await expect(prepareStorageMigration(f)).rejects.toThrow()
+  expect(await fs.readFile(join(f.directory, 'desktop-ui.json'), 'utf8')).toBe(bytes)
+  expect(await fs.exists(f.binding.root)).toBe(false)
+})
+
+const session = 'c38ea77f-18d9-41f2-80e6-b272776fb5c0'
+const transcript = join('projects', 'saved-project', session + '.jsonl')
+const subagent = join('projects', 'saved-project', session, 'subagents', 'agent-saved.jsonl')
+const other = join('projects', 'saved-project', 'b17cd7ef-d217-4bae-8488-222222222222.jsonl')
+const workbench = join('agent-teams', createHash('sha256').update(session).digest('hex') + '.json')
+
+async function indexedHistory(f: Awaited<ReturnType<typeof fixture>>) {
+  const message = JSON.stringify({ sessionId: session, type: 'user', message: { role: 'user', content: 'Read @file.md' } }) + '\n'
+  await fs.mkdir(dirname(join(f.shared, subagent)), { recursive: true })
+  const file = join(f.shared, transcript)
+  await fs.writeFile(file, message)
+  await fs.writeFile(join(f.shared, subagent), 'child transcript')
+  await fs.writeFile(join(f.shared, other), 'not indexed')
+  const fingerprint = await captureSourceFingerprint({ path: file, indexedBytes: message.length, parserVersion: 13 })
+  const encoded = serializeSourceFingerprint(fingerprint).replace(/^.*:v2:/, LEGACY_FINGERPRINT_PREFIXES.source)
+  const db = new Database(f.index)
+  try {
+    db.run("INSERT INTO source_files (path, kind, size_bytes, mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, 'transcript', ?, 1, ?, 13, 'ready', 1)", [file, message.length, encoded])
+    db.run("INSERT INTO sessions (transcript_path, session_id, project_path, title, created_at, modified_at, modified_at_ms, message_count) VALUES (?, ?, 'saved-project', 'saved', '', '', 1, 1)", [file, session])
+  } finally { db.close() }
+  return { message, file }
+}
+
+test('0.7.7 desktop keeps its own account files and leaves the shared configuration untouched', async () => {
+  const f = await fixture()
+  const fake = { accessToken: 'fixture-access', refreshToken: 'fixture-refresh', expiresAt: 1723456789000, futureFlag: false }
+  const accounts = {
+    'openai-oauth.json': { ...fake, accountId: 'fixture-account' },
+    'grok-oauth.json': { ...fake, email: null, clientId: null },
+    'oauth.json': { ...fake, refreshToken: null, scopes: ['demo'], subscriptionType: null },
+    'deepseek-oauth.json': { token: 'fixture', issuer: 'https://platform.deepseek.com', deviceId: session },
+    'deepseek-device.json': { id: session },
+  }
+  for (const [name, value] of Object.entries(accounts)) {
+    await fs.writeFile(join(f.directory, name), JSON.stringify(value), { mode: 0o600 })
+  }
+  const outside = join(f.shared, 'oauth.json')
+  await fs.writeFile(outside, 'other client')
+  const result = await migrateStartupStorage(f)
+  expect(result.state, result.issues.join(' ')).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  for (const [name, value] of Object.entries(accounts)) {
+    const file = join(f.binding.internalDir, name)
+    expect(await fs.readFile(file, 'utf8')).toBe(JSON.stringify(value))
+    if (process.platform !== 'win32') expect((await fs.stat(file)).mode & 0o777).toBe(0o600)
+  }
+  expect(await fs.readFile(outside, 'utf8')).toBe('other client')
+})
+
+test('0.7.7 archive, pet position, team history and push registration retain their original fields', async () => {
+  const f = await fixture()
+  await indexedHistory(f)
+  const archive = { schemaVersion: 1, sessions: { [session]: { archived: true, extension: true } } }
+  const files = new Map([
+    ['session-archives.json', JSON.stringify(archive)],
+    ['pet-window.json', JSON.stringify({ x: -530, y: 72, region: { x: 2, y: 1, width: 84, height: 110 } })],
+    [workbench, JSON.stringify({ schemaVersion: 1, sessionId: session, teams: [], updatedAt: '2026-01-01' })],
+    ['mobile-push.json', JSON.stringify({ version: 1, registrations: [], retained: true })],
+    ['mobile-push.json.key', 'x'.repeat(32)],
+    [join('diagnostics', 'cli-diagnostics.jsonl'), '{"event":"offline"}\n'],
+  ])
+  for (const [relative, bytes] of files) {
+    const file = join(f.directory, relative)
+    await fs.mkdir(dirname(file), { recursive: true })
+    await fs.writeFile(file, bytes)
+  }
+  const result = await migrateStartupStorage(f)
+  expect(result.state, result.issues.join(' ')).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  for (const [relative, bytes] of files) {
+    const copy = await fs.readFile(join(f.binding.internalDir, relative), 'utf8')
+    if (relative === 'session-archives.json') expect(JSON.parse(copy)).toEqual(archive)
+    else expect(copy).toBe(bytes)
+  }
+})
+
+test.each([
+  ['session-archives.json', '{"schemaVersion":2,"sessions":{}}'],
+  ['session-archives.json', '{"schemaVersion":1,"sessions":{"old":{"archived":0}}}'],
+  ['pet-window.json', '{"x":1,"y":2,"region":{"width":0}}'],
+  ['pet-window.json', '{"x":0,"y":2,"schemaVersion":1}'],
+  [workbench, '{"schemaVersion":1,"sessionId":"different","teams":[]}'],
+  ['mobile-push.json', '{"version":2,"registrations":[]}'],
+  ['mobile-push.json', '{"version":1,"registrations":[{}]}'],
+  ['mobile-push.json.key', 'orphan'],
+  ['openai-oauth.json', '{"accessToken":"unproven"}'],
+  ['oauth.json', '{"accessToken":"fixture","scopes":[],"schemaVersion":2}'],
+  ['deepseek-oauth.json', '{"issuer":"https://example.invalid","deviceId":"other","token":"fake"}'],
+  ['deepseek-device.json', '{"id":"unfinished"}'],
+  ['grok-oauth.json', '{"accessToken":"fixture","expiresAt":0}'],
+])('0.7.7 keeps invalid or unrelated %s in place', async (relative, bytes) => {
+  const f = await fixture()
+  const file = join(f.directory, relative!)
+  await fs.mkdir(dirname(file), { recursive: true })
+  await fs.writeFile(file, bytes!)
+  await expect(prepareStorageMigration(f)).rejects.toThrow()
+  expect(await fs.readFile(file, 'utf8')).toBe(bytes!)
+  expect(await fs.exists(f.binding.root)).toBe(false)
+})
+
+test('0.7.7 indexed history is copied once with its children and leaves shared originals intact', async () => {
+  const f = await fixture()
+  const { message, file } = await indexedHistory(f)
+  expect((await prepareStorageMigration(f)).files).toBe(5)
+  expect(await fs.exists(f.binding.root)).toBe(false)
+  const result = await executeStorageMigration(f)
+  expect(result.state, result.issues.join('\n')).toBe('validation-required')
+  const copy = join(f.binding.root, transcript)
+  expect(await fs.readFile(copy, 'utf8')).toBe(message)
+  const done = await completeStorageMigration(f.binding, result.id!, hooks)
+  expect(done.state, done.issues.join('\n')).toBe('ready')
+  expect(await fs.readFile(join(f.binding.root, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.readFile(file, 'utf8')).toBe(message)
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.readFile(join(f.shared, other), 'utf8')).toBe('not indexed')
+  expect(await fs.exists(join(f.binding.root, other))).toBe(false)
+  expect(await fs.exists(join(f.binding.root, 'settings.json'))).toBe(false)
+  await fs.unlink(copy)
+  expect(await discoverHeadlessStorageSources(f.binding)).toEqual([])
+  const writer = await acquireStorageWriter(f.binding)
+  try { expect(await fs.exists(copy)).toBe(false) } finally { await writer.release() }
+})
+
+test.each(['rewrite', 'link', 'conflict'])('0.7.7 indexed history preserves both sides on %s', async kind => {
+  const f = await fixture()
+  const { file, message } = await indexedHistory(f)
+  const target = join(f.binding.root, transcript)
+  if (kind === 'rewrite') await fs.writeFile(file, message.replace('Read', 'Edit'))
+  if (kind === 'link') await fs.link(file, join(home, 'alias'))
+  if (kind === 'conflict') {
+    await fs.mkdir(dirname(target), { recursive: true })
+    await fs.writeFile(join(f.binding.root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+    await fs.writeFile(target, 'existing conversation')
+  }
+  const result = await executeStorageMigration(f)
+  expect(result.state).toBe('blocked')
+  expect(await fs.readFile(file, 'utf8')).toBe(kind === 'rewrite' ? message.replace('Read', 'Edit') : message)
+  expect(await fs.exists(f.index)).toBe(true)
+  if (kind === 'conflict') expect(await fs.readFile(target, 'utf8')).toBe('existing conversation')
+  else expect(await fs.exists(target)).toBe(false)
+})
+
+test.each(['rewrite', 'new subagent', 'replaced subagent'])('0.7.7 history changed before acceptance: %s', async kind => {
+  const f = await fixture()
+  const { file, message } = await indexedHistory(f)
+  const staging = await executeStorageMigration(f)
+  expect(staging.state).toBe('validation-required')
+  const child = join(f.shared, subagent)
+  const result = await completeStorageMigration(f.binding, staging.id!, hooks, async () => {
+    if (kind === 'rewrite') await fs.writeFile(file, message.replace('Read', 'Edit'))
+    if (kind === 'new subagent') await fs.writeFile(join(dirname(child), 'agent-new.jsonl'), 'new data')
+    if (kind === 'replaced subagent') {
+      await fs.rename(child, join(home, 'saved-child'))
+      await fs.writeFile(child, 'child transcript')
+    }
+  })
+  expect(result.state).toBe('blocked')
+  expect(result.issues.join(' ')).toMatch(/indexed session/i)
+  expect(await fs.exists(f.index)).toBe(true)
+  expect(await fs.readFile(join(f.binding.root, transcript), 'utf8')).toBe(message)
+  expect(await fs.readFile(file, 'utf8')).toBe(kind === 'rewrite' ? message.replace('Read', 'Edit') : message)
+  expect(await fs.readFile(join(f.shared, other), 'utf8')).toBe('not indexed')
+})
+
 async function checkpointedPair(file: string) {
   const db = new Database(file)
   let wal: Buffer
@@ -119,6 +367,258 @@ async function checkpointedPair(file: string) {
   await fs.writeFile(file + '-wal', wal)
   await fs.writeFile(file + '-shm', shm)
 }
+
+// Restore the bytes from just before close to simulate a killed 0.7.7 sidecar.
+async function interruptedHistory(f: Awaited<ReturnType<typeof fixture>>) {
+  const held = new Database(f.index)
+  const files = [f.index, f.index + '-wal', f.index + '-shm']
+  let originals: NonSharedBuffer[]
+  try {
+    held.exec('PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE)')
+    await indexedHistory(f)
+    originals = await Promise.all(files.map(file => fs.readFile(file)))
+  } finally { held.close() }
+  expect(originals[1]!.length).toBeGreaterThan(32)
+  await Promise.all(files.map((file, i) => fs.writeFile(file, originals[i]!)))
+  return { files, originals }
+}
+
+test.each(['valid', 'damaged frame', 'stale header', 'incomplete frame'])('interrupted 0.7.7 session index with %s WAL', async kind => {
+  const f = await fixture()
+  const { files, originals } = await interruptedHistory(f)
+  const wal = originals[1]!
+  if (kind === 'damaged frame') wal[wal.length - 1] = wal[wal.length - 1]! ^ 1
+  if (kind === 'stale header') originals[2]!.fill(0, 16, 40)
+  if (kind === 'incomplete frame') originals[1] = wal.subarray(0, -1)
+  if (kind !== 'valid') {
+    await Promise.all(files.map((file, i) => fs.writeFile(file, originals[i]!)))
+    await expect(prepareStorageMigration(f)).rejects.toThrow(/SQLite|WAL/)
+    expect(await fs.exists(f.binding.root)).toBe(false)
+  } else {
+    expect((await prepareStorageMigration(f)).files).toBe(7)
+    const result = await migrateStartupStorage(f)
+    expect(result.state, result.issues.join(' ')).toBe('validation-required')
+    expect(await fs.readFile(join(f.binding.root, transcript))).toEqual(await fs.readFile(join(f.shared, transcript)))
+  }
+  for (const [i, file] of files.entries()) {
+    expect(await fs.readFile(file)).toEqual(originals[i]!)
+  }
+})
+
+async function selectedDesktop() {
+  const f = await fixture('My Projects 工作区')
+  const binding = resolveStorageBinding({ env: { CLAUDE_CONFIG_DIR: f.shared } })
+  const previous = { owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: '旧标记' }
+  const marker = join(binding.root, 'app.json')
+  await fs.writeFile(marker, JSON.stringify(previous))
+  await fs.writeFile(join(binding.root, 'desktop-server-state.json'), '{"lastPort":46827}')
+  return { ...f, binding, marker, previous }
+}
+
+const windows: StorageMigrationHooks = {
+  platform: 'win32',
+  assertQuiescent: async () => { throw new Error('generic Windows migration unavailable') },
+  validateSQLite: validateStorageSQLite,
+  lockWindowsSnapshot: async () => ({ check: async () => {}, release: async () => {} }),
+  permissions: { preflight: async () => {}, preserve: async () => {}, restrictStaging: async () => {} },
+}
+
+test('Windows 0.7.7 with only indexes has no Local publications to lock', async () => {
+  const f = await selectedDesktop()
+  const result = await migrateStartupStorage({ ...f, hooks: { ...windows,
+    lockWindowsSnapshot: async () => ({
+      check: async files => {
+        if (files && !files.length) throw new Error('No snapshot entries')
+      },
+      release: async () => {},
+    }),
+  } })
+  expect(result.state).toBe('ready')
+  expect(JSON.parse(await fs.readFile(f.marker, 'utf8'))).toMatchObject(buildEchoFlowOwnershipMarker())
+})
+
+test('Windows 0.7.7 replays interrupted WAL and preserves both history and archive on relaunch', async () => {
+  const oldLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = join(home, 'Local')
+  try {
+    const f = await fixture()
+    const binding = resolveStorageBinding({ env: {}, roots: [join(home, 'Local', PRODUCT_IDENTITY.storageName)] })
+    await fs.mkdir(binding.root, { recursive: true })
+    await fs.writeFile(join(binding.root, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+    const { files, originals } = await interruptedHistory(f)
+    const archive = JSON.stringify({ schemaVersion: 1, sessions: { [session]: { archived: true } } })
+    await fs.writeFile(join(f.directory, 'session-archives.json'), archive)
+    const input = { ...f, binding, hooks: windows }
+    expect((await migrateStartupStorage(input)).state).toBe('ready')
+    expect(await fs.readFile(join(binding.internalDir, 'session-archives.json'), 'utf8')).toBe(archive)
+    expect(await fs.readFile(join(binding.root, transcript))).toEqual(await fs.readFile(join(f.shared, transcript)))
+    expect((await migrateStartupStorage(input)).state).toBe('ready')
+    for (const [i, file] of files.entries()) expect(await fs.readFile(file)).toEqual(originals[i]!)
+  } finally {
+    if (oldLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = oldLocal
+  }
+})
+
+async function publishedWindowsDesktop() {
+  const f = await fixture()
+  const binding = resolveStorageBinding({ env: { LOCALAPPDATA: join(home, 'Local') }, roots: [join(home, 'Local', PRODUCT_IDENTITY.storageName)] })
+  await fs.mkdir(binding.root, { recursive: true })
+  await fs.writeFile(join(binding.root, 'app.json'), JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1 }))
+  await fs.writeFile(join(f.directory, 'desktop-ui.json'), JSON.stringify(desktopPreferences))
+  await fs.writeFile(join(f.directory, 'public-access-devices.json'), '{"version":1,"devices":[]}')
+  await fs.writeFile(join(f.shared, 'window-state.json'), '{"x":10,"y":10,"width":1024,"height":768,"maximized":false}')
+  const sources = await discoverHeadlessStorageSources(binding)
+  const { message, file } = await indexedHistory(f)
+  return { ...f, binding, sources, hooks: windows, message, file }
+}
+
+test.each(['Local', 'custom'])('Windows snapshots one published 0.7.7 namespace from %s and preserves later edits', async kind => {
+  const oldLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = join(home, 'Local')
+  try {
+    const f = kind === 'Local' ? await publishedWindowsDesktop() : await selectedDesktop()
+    const raw = JSON.stringify(desktopPreferences)
+    await fs.writeFile(join(f.directory, 'desktop-ui.json'), raw)
+    const frozen = new Set<string>()
+    const input = { ...f, hooks: { ...windows, lockWindowsSnapshot: async (files: readonly string[]) => {
+      files.forEach(file => frozen.add(file))
+      return { check: async () => {}, release: async () => {} }
+    } } }
+    expect((await migrateStartupStorage(input)).state).toBe('ready')
+    expect(frozen.has(f.index)).toBe(true)
+    const ui = join(f.binding.internalDir, 'desktop-ui.json')
+    expect(await fs.readFile(ui, 'utf8')).toBe(raw)
+    expect(await fs.readFile(join(f.directory, 'desktop-ui.json'), 'utf8')).toBe(raw)
+    if ('message' in f) {
+      expect(frozen.has(f.file)).toBe(true)
+      expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+      expect(await fs.readFile(join(f.binding.root, transcript), 'utf8')).toBe(f.message)
+      expect(await fs.readFile(join(f.binding.root, subagent), 'utf8')).toBe('child transcript')
+      expect(await fs.exists(join(f.binding.root, other))).toBe(false)
+      expect(await fs.exists(join(f.binding.internalDir, 'public-access-devices.json'))).toBe(true)
+      expect(await fs.exists(join(f.binding.root, 'window-state.json'))).toBe(true)
+      await fs.unlink(join(f.binding.root, transcript))
+    }
+    await fs.writeFile(ui, 'newer local edits')
+    const writer = await acquireStorageWriter(f.binding)
+    await writer.release()
+    expect((await migrateStartupStorage(input)).state).toBe('ready')
+    expect(await fs.readFile(ui, 'utf8')).toBe('newer local edits')
+    expect(await fs.exists(join(f.binding.root, transcript))).toBe(false)
+    expect(await fs.exists(f.index)).toBe(true)
+  } finally {
+    if (oldLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = oldLocal
+  }
+})
+
+test.each(['busy', 'changed', 'future', 'conflict', 'interrupted'])('Windows single published snapshot handles %s without losing originals', async kind => {
+  const oldLocal = process.env.LOCALAPPDATA
+  process.env.LOCALAPPDATA = join(home, 'Local')
+  try {
+    const f = await publishedWindowsDesktop()
+    const original = join(f.directory, 'desktop-ui.json')
+    const target = join(f.binding.internalDir, 'desktop-ui.json')
+    if (kind === 'future') await fs.writeFile(original, JSON.stringify({ ...desktopPreferences, schemaVersion: 8 }))
+    if (kind === 'conflict') {
+      await fs.mkdir(f.binding.internalDir)
+      await fs.writeFile(target, 'local edits')
+    }
+    const locked = async () => {
+      if (kind === 'busy') throw new Error('busy')
+      if (kind === 'changed') await fs.appendFile(original, ' ')
+      return {
+        release: async () => {},
+        check: async (published?: readonly string[]) => {
+          if (kind === 'interrupted' && published?.length) throw new Error('interrupted')
+        },
+      }
+    }
+    await expect(migrateStartupStorage({ ...f, hooks: { ...windows, lockWindowsSnapshot: locked } })).rejects.toThrow()
+    expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+    expect(await fs.exists(f.index)).toBe(true)
+    if (kind === 'interrupted') {
+      await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
+      expect((await migrateStartupStorage(f)).state).toBe('ready')
+      expect(await fs.readFile(target, 'utf8')).toBe(await fs.readFile(original, 'utf8'))
+    } else if (kind === 'conflict') expect(await fs.readFile(target, 'utf8')).toBe('local edits')
+    else expect(await fs.exists(target)).toBe(false)
+  } finally {
+    if (oldLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = oldLocal
+  }
+})
+
+test.each(['custom', 'custom with split Chromium'])('0.7.7 selected desktop upgrades in place and restarts: %s', async kind => {
+  if (kind !== 'custom' && process.platform !== 'linux') return
+  const f = await selectedDesktop()
+  const original = await fs.readFile(f.marker)
+  const data = await fs.readFile(f.index)
+  const oldConfig = process.env.XDG_CONFIG_HOME
+  process.env.XDG_CONFIG_HOME = join(home, 'config')
+  try {
+    if (kind !== 'custom') {
+      const profile = join(process.env.XDG_CONFIG_HOME, PRODUCT_IDENTITY.storageName)
+      await fs.mkdir(profile, { recursive: true })
+      await fs.writeFile(join(profile, 'Preferences'), '{"setting":77}')
+      await expect(prepareStorageMigration({ binding: f.binding, sources: await discoverHeadlessStorageSources(f.binding) })).rejects.toThrow('ownership')
+      for (const name of [LEGACY_SESSION_PARTITIONS.workspaceBrowser.slice(8), 'echoflow-site-login', 'echoflow-dedicated-login']) {
+        await fs.mkdir(join(profile, 'Partitions', name), { recursive: true })
+      }
+    }
+    const sources = await discoverHeadlessStorageSources(f.binding)
+    expect(sources).toHaveLength(kind === 'custom' ? 1 : 2)
+    const input = { binding: f.binding, sources, hooks }
+    expect((await prepareStorageMigration(input)).files).toBe(kind === 'custom' ? 3 : 4)
+    expect(await fs.readFile(f.marker)).toEqual(original)
+    const result = await executeStorageMigration(input)
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    const completed = await completeStorageMigration(f.binding, result.id!, hooks, async () => {
+      expect(await fs.readFile(f.marker)).toEqual(original)
+    })
+    expect(completed.state, completed.issues.join('\n')).toBe('ready')
+    expect(JSON.parse(await fs.readFile(f.marker, 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), extra: f.previous.extra })
+    expect(await fs.readFile(join(f.binding.internalDir, 'db/index-v1.sqlite'))).toEqual(data)
+    if (kind !== 'custom') expect(await fs.readFile(join(f.binding.root, 'Preferences'), 'utf8')).toBe('{"setting":77}')
+    expect(await discoverHeadlessStorageSources(f.binding)).toEqual([])
+    const writer = await acquireStorageWriter(f.binding)
+    await writer.release()
+    expect(await fs.readFile(join(f.binding.root, 'settings.json'), 'utf8')).toBe(settings)
+  } finally {
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = oldConfig
+  }
+})
+
+test.each(['unselected', 'shared', 'future marker', 'no log', 'bad port', 'foreign database', 'linked host', 'no search index'])(
+  '0.7.7 selected desktop rejects %s and leaves its old marker alone',
+  async kind => {
+    const f = await selectedDesktop()
+    const host = join(f.binding.root, 'desktop-server-state.json')
+    if (kind === 'unselected') f.binding = { ...f.binding, selection: 'default' }
+    if (kind === 'shared') {
+      const root = join(home, '.claude')
+      await fs.rename(f.binding.root, root)
+      f.binding = resolveStorageBinding({ env: { CLAUDE_CONFIG_DIR: root } })
+      f.sources = [{ ...f.sources[0]!, markerRoot: root, directory: join(root, LEGACY_INTERNAL_DIRNAMES[0]) }]
+      f.marker = join(root, 'app.json')
+    }
+    if (kind === 'future marker') await fs.writeFile(f.marker, JSON.stringify({ ...f.previous, schemaVersion: 2 }))
+    if (kind === 'no log') await fs.unlink(join(f.directory, 'diagnostics/electron-host.log'))
+    if (kind === 'bad port') await fs.writeFile(host, '{"lastPort":70000}')
+    if (kind === 'foreign database') {
+      const db = new Database(f.index)
+      try { db.exec('DROP TABLE sessions') } finally { db.close() }
+    }
+    if (kind === 'linked host') await fs.link(host, join(home, 'other'))
+    if (kind === 'no search index') await fs.unlink(f.search)
+    const original = await fs.readFile(f.marker)
+    await expect(prepareStorageMigration(f)).rejects.toThrow()
+    expect(await fs.readFile(f.marker)).toEqual(original)
+    expect(await fs.exists(f.binding.internalDir)).toBe(false)
+  },
+)
 
 test('macOS 0.7.7 checkpointed sidecars survive ownership preview, migration and cleanup', async () => {
   const f = await fixture()

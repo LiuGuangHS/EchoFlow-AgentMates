@@ -47,10 +47,12 @@ function fixture() {
   return { home, env, userData, switches, app, put, owned, discover, launch, hooks }
 }
 
-function previousWindowsProfiles() {
+const roamingNames = [PRODUCT_IDENTITY.legacyDesktopPackageNames[0], PRODUCT_IDENTITY.storageName]
+
+function previousWindowsProfiles(roamingName: string = PRODUCT_IDENTITY.legacyDesktopPackageNames[0]) {
   const f = fixture()
   const local = path.join(f.env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
-  const roaming = path.join(f.env.APPDATA!, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+  const roaming = path.join(f.env.APPDATA!, roamingName)
   const sentinel = path.join(PRODUCT_IDENTITY.configDir, 'previous-version.json')
   function seed(directory: string, root: string) {
     const unknown = { root, nested: { retain: true, values: [0, false, '中文', null] } }
@@ -85,6 +87,8 @@ describe('desktop cold storage discovery', () => {
     const marker = { owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, keep: 42 }
     put(local, 'app.json', JSON.stringify(marker))
     put(local, 'projects/sample.jsonl', 'saved')
+    put(home, '.claude/window-state.json', '{"x":0,"y":0,"width":1200,"height":800,"maximized":true}')
+    put(home, '.claude/cc-haha/diagnostics/electron-host.log', 'saved')
     const files = ['Local State', 'Preferences', '.updaterId', 'Local Storage/leveldb/000001.log', 'Partitions/login/keep', 'DIPS-wal', 'en-US-10-1.bdic']
     for (const name of files) put(browser, name, name)
     const discover = () => discoverDesktopStorage(app, env, 'win32', home)
@@ -112,8 +116,8 @@ describe('desktop cold storage discovery', () => {
     })
   })
 
-  it('admits the v0.7.7 Windows dual profile twice and retains Roaming and shared host data in place', async () => {
-    const f = previousWindowsProfiles()
+  it.each(roamingNames)('admits the v0.7.7 Windows dual profile twice and retains Roaming %s and shared host data in place', async name => {
+    const f = previousWindowsProfiles(name)
     const shared = path.join(f.home, '.claude')
     const oldInternal = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0])
     f.put(shared, 'settings.json', '{"other":true}')
@@ -149,8 +153,8 @@ describe('desktop cold storage discovery', () => {
     })
   })
 
-  it('keeps v0.7.7 Roaming controls visible to portable selection and journal inspection', async () => {
-    const f = previousWindowsProfiles()
+  it.each(roamingNames)('keeps v0.7.7 Roaming %s controls visible to portable selection and journal inspection', async name => {
+    const f = previousWindowsProfiles(name)
     f.env.CLAUDE_CONFIG_DIR = f.local
     f.put(f.roaming, 'app-mode.json', JSON.stringify({ mode: 'portable', portable_dir: path.join(f.home, 'other') }))
     expect(f.discover).toThrow('Conflicting storage root selections')
@@ -158,6 +162,52 @@ describe('desktop cold storage discovery', () => {
     await expect(initializeDesktopStorage(f.discover(), f.hooks, async () => {})).rejects.toThrow('Unsupported migration recovery record')
     expect(readFileSync(path.join(f.local, 'app.json'), 'utf8')).toBe(f.original.marker)
     expect(readFileSync(path.join(f.roaming, 'data-migration-v1.json'), 'utf8')).toBe('{"version":99}')
+  })
+
+  it.each(['projects/example/session.jsonl', 'cc-haha/desktop-ui.json', 'cc-haha/pet-window.json',
+    'cc-haha/public-access-devices.json', 'cc-haha/db/scheduled-runs-v1.sqlite', 'cc-haha/db/unknown.sqlite',
+    'cc-haha/diagnostics/unknown.json'])('keeps the whole Windows snapshot visible for %s', file => {
+    const f = previousWindowsProfiles()
+    const shared = path.join(f.home, '.claude')
+    const legacy = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0])
+    f.put(shared, 'window-state.json', '{"x":0,"y":0,"width":1200,"height":800,"maximized":false}')
+    f.put(legacy, 'diagnostics/electron-host.log', 'saved')
+    f.put(legacy, 'db/index-v1.sqlite', 'index')
+    f.put(legacy, 'db/search-index-v1.sqlite', 'search')
+    f.put(shared, file, '{}')
+    expect(f.discover().sources).toEqual([
+      { directory: legacy, markerRoot: shared, ownership: 'legacy-internal', destination: PRODUCT_IDENTITY.configDir },
+      { directory: shared, markerRoot: shared, layout: 'desktop-state' },
+    ])
+  })
+
+  it('rejects competing Windows Roaming profiles and unrelated storage before adopting Local', async () => {
+    const f = previousWindowsProfiles()
+    const other = path.join(f.env.APPDATA!, PRODUCT_IDENTITY.storageName)
+    f.put(other, 'app.json', f.retained.marker)
+    const hooks = { ...f.hooks, platform: 'win32' as const }
+    await withLocalAppData(f.env.LOCALAPPDATA!, async () => {
+      const conflict = f.discover()
+      expect(conflict.sources.map(source => source.directory).sort()).toEqual([f.roaming, other].sort())
+      await expect(initializeDesktopStorage(conflict, hooks, async () => {})).rejects.toThrow('Unproven or future storage ownership')
+      rmSync(other, { recursive: true })
+      const third = path.join(f.env.APPDATA!, PRODUCT_IDENTITY.slug)
+      f.put(third, 'settings.json', '{}')
+      const unrelated = f.discover()
+      expect(unrelated.sources.map(source => source.directory)).toContain(third)
+      await expect(initializeDesktopStorage(unrelated, hooks, async () => {})).rejects.toThrow('Unproven or future storage ownership')
+      expect(readFileSync(path.join(f.local, 'app.json'), 'utf8')).toBe(f.original.marker)
+      expect(readFileSync(path.join(f.roaming, 'app.json'), 'utf8')).toBe(f.retained.marker)
+      expect(hooks.assertQuiescent).not.toHaveBeenCalled()
+    })
+  })
+
+  it('rejects a linked Windows Roaming alias even when both names resolve to one verified profile', () => {
+    const f = previousWindowsProfiles()
+    symlinkSync(f.roaming, path.join(f.env.APPDATA!, PRODUCT_IDENTITY.storageName), 'junction')
+    expect(f.discover).toThrow('Linked or invalid previous Windows profile')
+    expect(readFileSync(path.join(f.local, 'app.json'), 'utf8')).toBe(f.original.marker)
+    expect(readFileSync(path.join(f.roaming, 'app.json'), 'utf8')).toBe(f.retained.marker)
   })
 
   it('limits v0.7.7 retention to verified Local and Roaming profiles', () => {
@@ -228,6 +278,19 @@ describe('desktop cold storage discovery', () => {
     const sentinel = 'echoflow-code/previous-version.json'
     put(root, 'app.json', JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, unknown }))
     put(root, sentinel, 'unchanged')
+    const shared = path.join(home, '.claude')
+    const host = {
+      'window-state.json': '{"x":-30,"y":10,"width":1280,"height":820,"maximized":false}',
+      'appearance-state.json': '{"isDark":true,"followSystem":false,"background":"#201D17","lightBackground":"#FFFFFF"}',
+      'terminal-config.json': '{"bash_path":null}',
+      'cc-haha/diagnostics/electron-host.log': 'old log',
+      'cc-haha/db/index-v1.sqlite': 'index',
+      'cc-haha/db/index-v1.sqlite-wal': 'wal',
+      'cc-haha/db/index-v1.sqlite-shm': 'shm',
+      'cc-haha/db/search-index-v1.sqlite': 'search',
+      'cc-haha/db/trace-index-v1.sqlite': 'trace',
+    }
+    for (const [name, content] of Object.entries(host)) put(shared, name, content)
     const assertQuiescent = vi.fn(async () => { throw new Error('must not start a migration') })
     const validate = vi.fn(async () => { throw new Error('must not require a migration validation') })
     await withLocalAppData(env.LOCALAPPDATA!, async () => {
@@ -239,6 +302,7 @@ describe('desktop cold storage discovery', () => {
         await lease.release()
         expect(JSON.parse(readFileSync(path.join(root, 'app.json'), 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), unknown })
         expect(readFileSync(path.join(root, sentinel), 'utf8')).toBe('unchanged')
+        for (const [name, content] of Object.entries(host)) expect(readFileSync(path.join(shared, name), 'utf8')).toBe(content)
         expect(existsSync(path.join(env.LOCALAPPDATA!, PRODUCT_IDENTITY.name))).toBe(false)
       }
     })

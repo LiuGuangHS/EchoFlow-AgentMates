@@ -8,7 +8,7 @@ import type { MigrationStatus } from '../../src/lib/desktopHost/types'
 
 import type { AppModeAppLike } from './appMode'
 
-import { isEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { isEchoFlowOwnershipMarker, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 
 import { decodeJsonText, parseStoredJson } from '../../../src/utils/jsonRead'
 
@@ -127,7 +127,7 @@ export type LegacyDataMigrationRecoveryPlan = LegacyDataMigrationReceipt & {
   protectedSources: string[]
 }
 
-async function productOwnedRoot(directory: string, shared: string): Promise<boolean> {
+async function productOwnedRoot(directory: string, shared: string, selected?: StorageBinding): Promise<boolean> {
   const real = await canonicalPath(directory)
   const file = path.join(directory, 'app.json')
   if (!await exists(file)) return false
@@ -135,8 +135,9 @@ async function productOwnedRoot(directory: string, shared: string): Promise<bool
   const stat = await fs.lstat(file)
   if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid legacy product ownership marker')
   const marker = parseStoredJson(decodeJsonText(await fs.readFile(file)))
-  if (!isEchoFlowOwnershipMarker(marker, directory)) throw new Error('Invalid or future legacy product ownership marker')
-  return !isWithin(real, shared) && !isWithin(shared, real)
+  const independent = !isWithin(real, shared) && !isWithin(shared, real)
+  if (!isEchoFlowOwnershipMarker(marker, directory, independent ? selected : undefined)) throw new Error('Invalid or future legacy product ownership marker')
+  return independent
 }
 
 export async function readLegacyDataMigrationReceipt(profileDir: string): Promise<LegacyDataMigrationReceipt | null> {
@@ -168,9 +169,11 @@ export async function inspectLegacyDataMigrationRecovery(
   if (usesKeychain && stage !== 'completed') assertUnambiguousLegacyCredentials(journal, forward ? journal.credentials : journal.createdCredentials)
   const selectedDirectory = forward ? targetDir : sourceDir
   const identity = forward ? journal.directories?.target : journal.directories?.source
-  if (identity) await assertMigrationDirectory(selectedDirectory, identity)
-  else await assertUnlinkedDirectoryPath(selectedDirectory)
+  if (!identity) await assertUnlinkedDirectoryPath(selectedDirectory)
+  // Pin the directory before checking the receipt so a replacement during
+  // that check cannot become the baseline for the rest of recovery.
   const selectedIdentity = await migrationDirectoryIdentity(selectedDirectory)
+  if (identity) await assertMigrationDirectory(selectedDirectory, identity)
   const other = forward ? sourceDir : targetDir
   if (journal.directories && await exists(other)) await assertMigrationDirectory(other, forward ? journal.directories.source : journal.directories.target)
   if (stage === 'restarting') {
@@ -180,9 +183,13 @@ export async function inspectLegacyDataMigrationRecovery(
     else await assertUnlinkedDirectoryPath(targetDir)
   }
   const shared = await canonicalPath(path.join(options.homeDir, '.claude'))
+  // v0.7.7 recorded both identities before copying app.json. Only the verified
+  // original directory selected by this recovery stage can prove a custom host.
+  const selected = identity && resolveStorageBinding({ env: {}, roots: [identity.canonical] })
   const protectedSources: string[] = []
   for (const directory of [sourceDir, targetDir]) {
-    if (!await productOwnedRoot(directory, shared)) protectedSources.push(directory)
+    const binding = directory === selectedDirectory ? selected : undefined
+    if (!await productOwnedRoot(directory, shared, binding)) protectedSources.push(directory)
   }
   await assertMigrationDirectory(selectedDirectory, selectedIdentity)
   return { ...receipt, selectedDirectory, selectedIdentity, requiredRoot: protectedSources.includes(selectedDirectory) ? null : selectedDirectory, protectedSources }

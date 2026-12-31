@@ -4,9 +4,62 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, s
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { PRODUCT_IDENTITY } from './productIdentity.generated'
-import { buildEchoFlowOwnershipMarker, ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, getEchoFlowConfigDir, getEchoFlowInternalDir, retainedWindowsBrowserProfile } from './echoFlowConfigRoot'
+import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility'
+import { buildEchoFlowOwnershipMarker, ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, getEchoFlowConfigDir, getEchoFlowInternalDir, retainedWindowsBrowserProfile, retainedWindowsProfile } from './echoFlowConfigRoot'
 
 describe('central product storage identity', () => {
+  test('limits Windows host retention to verified Local, intact desktop state and disposable files', () => {
+    const homeDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'windows-host-')))
+    const env = { LOCALAPPDATA: path.join(homeDir, 'Local'), APPDATA: path.join(homeDir, 'Roaming') }
+    const local = path.join(env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName)
+    const shared = path.join(homeDir, '.claude')
+    const db = path.join(shared, LEGACY_INTERNAL_DIRNAMES[0], 'db')
+    const state = path.join(shared, 'window-state.json')
+    const previous = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1 })
+    const retained = () => retainedWindowsProfile(local, { platform: 'win32', env, homeDir })
+    try {
+      mkdirSync(local, { recursive: true })
+      mkdirSync(db, { recursive: true })
+      writeFileSync(state, '{"x":1,"y":2,"width":1200,"height":800,"maximized":false}')
+      expect(retained()).toBeUndefined()
+      writeFileSync(path.join(local, 'app.json'), previous)
+      expect(retained()?.sharedHost).toBe(shared)
+      const index = path.join(db, 'index-v1.sqlite')
+      writeFileSync(index + '-wal', 'orphan')
+      expect(retained()?.sharedHost).toBeUndefined()
+      writeFileSync(index, 'index')
+      expect(retained()?.sharedHost).toBe(shared)
+      const alias = path.join(homeDir, 'alias')
+      for (const file of [index, state]) {
+        linkSync(file, alias)
+        expect(retained()?.sharedHost).toBeUndefined()
+        unlinkSync(alias)
+      }
+      const projects = path.join(shared, 'projects')
+      symlinkSync(local, projects, 'junction')
+      expect(retained()?.sharedHost).toBeUndefined()
+      unlinkSync(projects)
+      for (const value of ['{}', '{"x":1,"y":2,"width":1200,"height":800,"maximized":true,"version":2}']) {
+        writeFileSync(state, value)
+        expect(retained()?.sharedHost).toBeUndefined()
+      }
+      unlinkSync(state)
+      const sibling = path.join(shared, PRODUCT_IDENTITY.configDir)
+      mkdirSync(sibling)
+      writeFileSync(path.join(sibling, 'unknown'), 'other namespace')
+      expect(retained()?.sharedHost).toBeUndefined()
+      rmSync(sibling, { recursive: true })
+      const roaming = path.join(env.APPDATA, PRODUCT_IDENTITY.storageName)
+      mkdirSync(roaming, { recursive: true })
+      for (const name of ['Local State', 'Preferences']) writeFileSync(path.join(roaming, name), '{}')
+      expect(retained()?.roaming).toBeUndefined()
+      writeFileSync(path.join(roaming, 'app.json'), previous)
+      expect(retained()?.roaming).toBe(roaming)
+      mkdirSync(path.join(env.LOCALAPPDATA, PRODUCT_IDENTITY.name))
+      expect(retained()).toBeUndefined()
+    } finally { rmSync(homeDir, { recursive: true, force: true }) }
+  })
+
   test('requires verified Windows Local and a known, separate Chromium-only Roaming profile', () => {
     const homeDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'windows-browser-profile-')))
     const env = { LOCALAPPDATA: path.join(homeDir, 'Local'), APPDATA: path.join(homeDir, 'Roaming') }

@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import os from 'node:os'
 import path from 'node:path'
 import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
-import { retainedWindowsProfile, retainedWindowsBrowserProfile, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
+import { desktopStorageProfileNames, retainedWindowsProfile, resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { assertMigrationDirectory, isWithin, legacyControlNames, legacyDesktopStateNames, readConsumedStorageControls, readPendingDesktopStorageHandoff, readStorageLocation, selectStartupStorage, storageLocationFile, type StorageMigrationHooks, type StorageMigrationInput, type StorageMigrationSource } from '../../../src/services/storageMigration'
 import { determineStartupPortableDir, normalizedCustomDir, parseLegacyPortableSelection, type AppModeAppLike } from './appMode'
 import { cleanupLegacyDataMigrationRecovery, inspectLegacyDataMigrationRecovery, readLegacyDataMigrationReceipt, type LegacyDataMigrationRecoveryPlan } from './dataMigrationLegacyRecovery'
@@ -122,8 +122,9 @@ export function discoverDesktopStorage(
   const profileParents = platform === 'win32'
     ? [env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local')]
     : platform === 'darwin' ? [path.join(homeDir, 'Library', 'Application Support')] : [env.XDG_CONFIG_HOME || path.join(homeDir, '.config')]
-  const candidates = new Set([app.getPath('userData'), defaultRoot, ...profileParents.flatMap(parent =>
-    [PRODUCT_IDENTITY.storageName, ...PRODUCT_IDENTITY.legacyDesktopNames, ...PRODUCT_IDENTITY.legacyDesktopPackageNames].map(name => path.join(parent, name))), ...roots].map(desktopStorageIdentity))
+  const names = desktopStorageProfileNames(platform)
+  const profiles = profileParents.flatMap(parent => names.map(name => path.join(parent, name)))
+  const candidates = new Set([app.getPath('userData'), defaultRoot, ...profiles, ...roots].map(desktopStorageIdentity))
   const shared = sharedStorageDirectory(homeDir)
   if (legacyControlNames.some(name => existsSync(path.join(shared, name)))) candidates.add(shared)
   const portable = activeRoot ? [] : [...candidates].flatMap(directory => {
@@ -280,9 +281,7 @@ function discoverDesktopStorageSources(binding: StorageBinding, discovery: NonNu
   const scoped = new Set([shared, ...(recovery?.protectedDirectories ?? [])])
   const retained = retainedWindowsProfile(root, { platform: discovery.platform, homeDir, env: discovery.windowsEnv })
   // Keep the profile in cold discovery for pointers and v1 receipts, but never merge its contents into Local.
-  if (retained) scoped.add(retained.roaming)
-  const browser = retainedWindowsBrowserProfile(root, { platform: discovery.platform, env: discovery.windowsEnv })
-  if (browser) scoped.add(browser)
+  if (retained?.roaming) scoped.add(retained.roaming)
   for (const directory of profileDirectories) {
     if (!existsSync(directory)) continue
     const controls = recovery?.controls.find(snapshot => snapshot.directory === directory)?.values
