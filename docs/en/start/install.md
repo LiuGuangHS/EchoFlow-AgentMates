@@ -9,7 +9,7 @@ order: 1
 
 Install and go. You don't need Node.js, Python, or any external CLI tool — the CLI engine and the ripgrep binary used for file search are both bundled inside the installer.
 
-The product is now called **EchoFlow AgentMates**. An upgrade checks existing data, settings, and sign-in state. Keep the previous directories until migration completes and you have verified your projects and sessions.
+The product is now called **EchoFlow AgentMates**. You can upgrade the desktop app directly from v0.7.7 to v0.9.1. Save your work, quit the app completely and back up important data first. Keep the previous directories until migration completes and you have checked your projects, sessions, model settings and sign-in state.
 
 :::warning
 Desktop v0.8.0 has been withdrawn. If it fails to start, keep the original installation and data directories and back up important files. Quit the app completely, then upgrade in place using the stable v0.9.1 or later installer for your processor. Do not downgrade to v0.7.7. Reopen an existing chat to check its messages, attachments and project directory.
