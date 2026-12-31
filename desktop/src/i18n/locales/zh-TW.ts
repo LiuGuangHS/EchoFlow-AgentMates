@@ -3792,6 +3792,7 @@ export const zh: Record<TranslationKey, string> = {
   'settings.general.notificationsStatus': '許可權',
   'settings.general.notificationsStatusGranted': '已授權',
   'settings.general.notificationsStatusDenied': '已被系統設定阻止',
+  'settings.general.notificationsBrowserDenied': '瀏覽器已封鎖通知。請在此網站的權限設定中允許通知。',
   'settings.general.notificationsStatusDefault': '尚未請求',
   'settings.general.notificationsStatusUnsupported': '當前環境不可用',
   'settings.general.notificationsAuthorize': '授權通知',

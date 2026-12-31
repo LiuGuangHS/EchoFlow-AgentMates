@@ -3793,6 +3793,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'settings.general.notificationsStatus': 'Permission',
   'settings.general.notificationsStatusGranted': 'Granted',
   'settings.general.notificationsStatusDenied': 'Blocked by system settings',
+  'settings.general.notificationsBrowserDenied': 'Blocked. Allow notifications in your browser’s site settings.',
   'settings.general.notificationsStatusDefault': 'Not requested',
   'settings.general.notificationsStatusUnsupported': 'Unavailable in this environment',
   'settings.general.notificationsAuthorize': 'Authorize',

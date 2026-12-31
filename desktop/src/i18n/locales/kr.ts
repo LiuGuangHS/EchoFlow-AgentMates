@@ -3795,6 +3795,7 @@ export const kr: Record<TranslationKey, string> = {
   'settings.general.notificationsStatus': '권한',
   'settings.general.notificationsStatusGranted': '허용됨',
   'settings.general.notificationsStatusDenied': '시스템 설정에 의해 차단됨',
+  'settings.general.notificationsBrowserDenied': '알림이 차단되었습니다. 브라우저의 사이트 설정에서 알림을 허용하세요.',
   'settings.general.notificationsStatusDefault': '요청되지 않음',
   'settings.general.notificationsStatusUnsupported': '이 환경에서는 사용할 수 없습니다',
   'settings.general.notificationsAuthorize': '허용',

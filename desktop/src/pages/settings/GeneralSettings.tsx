@@ -287,9 +287,14 @@ export function GeneralSettings({ phoneAutomation, onBrowserVisibilityChange }: 
     },
   ]
 
+  const notificationPlatform = getDesktopNotificationPlatform()
+  const canOpenNotificationSettings = isDesktopRuntime() &&
+    (notificationPlatform === 'darwin' || notificationPlatform === 'win32')
   const notificationStatusLabel: Record<DesktopNotificationPermission, string> = {
     granted: t('settings.general.notificationsStatusGranted'),
-    denied: t('settings.general.notificationsStatusDenied'),
+    denied: isDesktopRuntime()
+      ? t('settings.general.notificationsStatusDenied')
+      : t('settings.general.notificationsBrowserDenied'),
     default: t('settings.general.notificationsStatusDefault'),
     unsupported: t('settings.general.notificationsStatusUnsupported'),
   }
@@ -314,7 +319,7 @@ export function GeneralSettings({ phoneAutomation, onBrowserVisibilityChange }: 
       if (!canRequest()) return
       const existing = promptAtStart ?? pendingNotificationPrompt
       if (!existing && manual && notificationPermission === 'denied') {
-        await openDesktopNotificationSettings()
+        if (canOpenNotificationSettings) await openDesktopNotificationSettings()
         return
       }
 
@@ -338,13 +343,13 @@ export function GeneralSettings({ phoneAutomation, onBrowserVisibilityChange }: 
       }
       if (!canRequest()) return
       setNotificationPermission(permission)
-      if (permission === 'granted' && (manual || getDesktopNotificationPlatform() !== 'win32')) {
+      if (permission === 'granted' && (manual || notificationPlatform !== 'win32')) {
         await notifyDesktop({
           title: t('settings.general.notificationsTestTitle'),
           body: t('settings.general.notificationsTestBody'),
         }).catch(() => false)
       }
-      if (manual && permission === 'denied') await openDesktopNotificationSettings()
+      if (manual && permission === 'denied' && canOpenNotificationSettings) await openDesktopNotificationSettings()
     } catch {
       // The host may already have received the request. Never retry it implicitly.
       if (isCurrent()) setNotificationPermission('unsupported')
@@ -731,7 +736,7 @@ export function GeneralSettings({ phoneAutomation, onBrowserVisibilityChange }: 
               layout="inline"
               title={<>{t('settings.general.notificationsStatus')}: {notificationStatusLabel[notificationPermission]}</>}
             >
-              {notificationPermission !== 'granted' && notificationPermission !== 'unsupported' && (
+              {(notificationPermission === 'default' || (notificationPermission === 'denied' && canOpenNotificationSettings)) && (
                 <Button
                   size="base"
                   variant="secondary"

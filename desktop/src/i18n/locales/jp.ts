@@ -3793,6 +3793,7 @@ export const jp: Record<TranslationKey, string> = {
   'settings.general.notificationsStatus': '権限',
   'settings.general.notificationsStatusGranted': '許可済み',
   'settings.general.notificationsStatusDenied': 'システム設定でブロックされています',
+  'settings.general.notificationsBrowserDenied': '通知がブロックされています。ブラウザのサイト設定で通知を許可してください。',
   'settings.general.notificationsStatusDefault': '未要求',
   'settings.general.notificationsStatusUnsupported': 'この環境では利用できません',
   'settings.general.notificationsAuthorize': '許可する',

@@ -1765,6 +1765,20 @@ describe('Settings > General tab', () => {
     expect(desktopNotificationsMock.openDesktopNotificationSettings).not.toHaveBeenCalled()
   })
 
+  it.each(['browser', 'linux'] as const)('does not offer an unavailable notification settings action on %s', async host => {
+    if (host === 'browser') window.desktopHost = undefined
+    else desktopNotificationsMock.getDesktopNotificationPlatform.mockReturnValue('linux')
+    useSettingsStore.setState({ desktopNotificationsEnabled: true })
+    desktopNotificationsMock.getDesktopNotificationPermission.mockResolvedValue('denied')
+    render(<Settings />)
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
+    expect(await screen.findByText(/Permission: Blocked/)).toHaveTextContent(
+      host === 'browser' ? 'browser’s site settings' : 'system settings',
+    )
+    expect(screen.queryByRole('button', { name: 'Open Settings' })).not.toBeInTheDocument()
+    expect(desktopNotificationsMock.openDesktopNotificationSettings).not.toHaveBeenCalled()
+  })
+
   it('shows the system settings action when enabling notifications finds system denial', async () => {
     useSettingsStore.setState({ desktopNotificationsEnabled: false })
     desktopNotificationsMock.requestDesktopNotificationPermission.mockResolvedValue('denied')
