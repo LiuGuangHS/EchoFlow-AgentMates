@@ -38,6 +38,26 @@ export type TaskNotificationConfig = {
   channels: ('desktop' | 'telegram' | 'feishu')[]
 }
 
+/** Result metadata for a phone that already has access to the linked session. */
+export type ScheduledRunNotice = {
+  runId: string
+  completedAt: number
+  status: 'completed' | 'failed' | 'timeout'
+  notify: boolean
+}
+
+/** The policy belongs to a run. Each delivery channel still checks its own permissions. */
+export function taskRunNotificationAllowed(
+  policy: unknown,
+  run: { status: string; notificationDecision?: unknown; review?: { outcome?: unknown } | null },
+): boolean {
+  if (run.review?.outcome === 'skipped') return false
+  if (policy === 'failed') return run.status === 'failed' || run.status === 'timeout'
+  if (policy === 'important') return run.status !== 'completed' || run.notificationDecision !== 'silent'
+  // Older tasks had no policy. An unrecognized policy must not enable a delivery.
+  return policy === 'all' || policy === undefined
+}
+
 type ScheduleSnapshot = {
   enabled?: boolean
   scheduleState?: 'active' | 'paused' | 'completed'

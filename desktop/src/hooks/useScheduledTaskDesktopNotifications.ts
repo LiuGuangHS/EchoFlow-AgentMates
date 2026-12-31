@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { taskRunNotificationAllowed } from '../../../src/shared/taskSchedule'
 import { getDefaultBaseUrl } from '../api/client'
 import { subscribeConnection } from '../api/connectionLifetime'
 import { tasksApi } from '../api/tasks'
@@ -251,11 +252,7 @@ function deliverTaskRunNotification(scope: string, run: TaskRun): Promise<boolea
 
 function permitsDelivery(task: CronTask | undefined, run: TaskRun): boolean {
   if (!hasDesktopNotification(task)) return false
-  const policy = run.notificationPolicy ?? task?.notificationPolicy
-  if (policy === 'none') return false
-  if (policy === 'failed') return run.status === 'failed' || run.status === 'timeout'
-  if (policy === 'important' && run.status === 'completed') return run.notificationDecision !== 'silent'
-  return true
+  return taskRunNotificationAllowed(run.notificationPolicy ?? task?.notificationPolicy, run)
 }
 
 export function collectDesktopNotifiableRuns(

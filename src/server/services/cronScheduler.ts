@@ -32,7 +32,7 @@ import {
 } from './scheduledTaskReceipts.js'
 import { SessionService, sessionService } from './sessionService.js'
 import { prepareScheduledReview, reviewRun, sameReviewTarget, scheduledReviewPrompt } from './scheduledReview.js'
-import type { TaskReviewRun } from '../../shared/taskSchedule.js'
+import { taskRunNotificationAllowed, type TaskReviewRun } from '../../shared/taskSchedule.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
 import { captureTaskReminders, sendTaskNotification } from './notificationService.js'
 import { ProviderService } from './providerService.js'
@@ -133,11 +133,7 @@ function prioritizeWaitingCrons(tasks: CronTask[]): void {
 }
 
 export function shouldNotifyScheduledRun(task: CronTask, run: TaskRun): boolean {
-  if (run.review?.outcome === 'skipped') return false
-  if (task.notificationPolicy === 'none') return false
-  if (task.notificationPolicy === 'failed') return run.status === 'failed' || run.status === 'timeout'
-  if (task.notificationPolicy === 'important') return run.status !== 'completed' || run.notificationDecision !== 'silent'
-  return true
+  return taskRunNotificationAllowed(task.notificationPolicy, run)
 }
 
 // ─── Output extraction ────────────────────────────────────────────────────────

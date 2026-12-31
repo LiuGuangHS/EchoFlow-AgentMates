@@ -3,8 +3,19 @@ import { parseCronExpression } from './cron.js'
 import {
   buildCron, dateTimeInZone, hostClockNotes, isReviewBranch, isReviewCommit, isValidCron, parseCron,
   parseTaskCron, pendingTaskRun, phoneTaskBinding, taskIsActive, upcomingTaskRun, validScheduleInstant,
-  validScheduleTimeZone, zonedDateTimeToIso,
+  taskRunNotificationAllowed, validScheduleTimeZone, zonedDateTimeToIso,
 } from './taskSchedule.js'
+
+test('scheduled notifications apply the same policy to success, failure, timeout and a skipped review', () => {
+  const success = { status: 'completed', notificationDecision: 'silent' }
+  const outcomes = [success, { status: 'failed' }, { status: 'timeout' }, { ...success, review: { outcome: 'skipped' } }]
+  expect(outcomes.map(run => taskRunNotificationAllowed('all', run))).toEqual([true, true, true, false])
+  expect(outcomes.map(run => taskRunNotificationAllowed('none', run))).toEqual([false, false, false, false])
+  expect(outcomes.map(run => taskRunNotificationAllowed('failed', run))).toEqual([false, true, true, false])
+  expect(outcomes.map(run => taskRunNotificationAllowed('important', run))).toEqual([false, true, true, false])
+  expect(taskRunNotificationAllowed('important', { status: 'completed' })).toBe(true)
+  expect(taskRunNotificationAllowed(undefined, success)).toBe(true)
+})
 
 test('desktop and mobile only project future, eligible occurrences from the same snapshot', () => {
   const schedule = { kind: 'once' as const, runAt: '2030-12-31T10:00:00Z', timeZone: 'UTC' }
