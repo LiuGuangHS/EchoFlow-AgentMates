@@ -1,4 +1,3 @@
-import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -225,15 +224,15 @@ async function runApproval(history: Message[] = [], permission: PermissionResult
   input.enqueue(JSON.stringify(response('first', permission)) + '\n')
   input.enqueue(JSON.stringify(response('duplicate', permission)) + '\n')
   input.done()
-  const results: Pick<ToolResultBlockParam, 'type' | 'tool_use_id'>[] = []
+  const results: unknown[] = []
   for await (const frame of output) {
     if (frame.type !== 'user') continue
     const { message } = frame
     if (!message || typeof message !== 'object' || !('content' in message)) {
       throw new Error('Expected a user message with content')
     }
-    if (Array.isArray(message.content)) {
-      results.push(...message.content.filter(isToolResultBlock))
+    if (Array.isArray(message.content) && message.content.some(isToolResultBlock)) {
+      results.push(...message.content)
     }
   }
   return {
@@ -265,6 +264,26 @@ test('an SDK denial returns one error result without calling the tool', async ()
   const outcome = await runApproval([], { behavior: 'deny', message: 'declined', toolUseID })
   expect(outcome.executed).toEqual([])
   expect(outcome.results).toMatchObject([{ tool_use_id: toolUseID, is_error: true }])
+})
+
+test.each(['allow', 'deny'] as const)('a replayed %s delivers image feedback once alongside the tool result', async behavior => {
+  transcript(call('original'))
+  const contentBlocks = [
+    { type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/webp' as const, data: 'aGVsbG8=' } },
+    { type: 'text' as const, text: '[Image source: feedback.webp]' },
+  ]
+  const outcome = await runApproval([], behavior === 'allow'
+    ? { ...decision, contentBlocks }
+    : { behavior, toolUseID, message: 'declined', contentBlocks })
+  expect(outcome.executed).toEqual(behavior === 'allow' ? [decision.updatedInput] : [])
+  expect(outcome.results).toMatchObject([
+    {
+      type: 'tool_result', tool_use_id: toolUseID,
+      ...(behavior === 'allow' ? { content: 'completed' } : { is_error: true, content: 'declined' }),
+    },
+    ...contentBlocks,
+  ])
+  expect(outcome.modelCalls).toBe(1)
 })
 
 test('a result in the live conversation closes the call before the transcript flush', async () => {

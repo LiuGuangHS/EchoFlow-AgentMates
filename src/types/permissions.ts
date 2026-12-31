@@ -231,6 +231,7 @@ export type PermissionAskDecision<
 export type PermissionDenyDecision = {
   behavior: 'deny'
   message: string
+  contentBlocks?: ContentBlockParam[]
   decisionReason: PermissionDecisionReason
   toolUseID?: string
 }

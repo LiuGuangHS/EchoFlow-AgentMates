@@ -1065,10 +1065,7 @@ async function checkPermissionsAndCallTool(
     ]
 
     // Add image blocks at top level (not inside tool_result, which rejects non-text with is_error)
-    const rejectContentBlocks =
-      permissionDecision.behavior === 'ask'
-        ? permissionDecision.contentBlocks
-        : undefined
+    const rejectContentBlocks = permissionDecision.contentBlocks
     if (rejectContentBlocks?.length) {
       messageContent.push(...rejectContentBlocks)
     }
@@ -1459,10 +1456,7 @@ async function checkPermissionsAndCallTool(
       }
 
       // Add content blocks (e.g., pasted images) from the permission decision
-      const allowContentBlocks =
-        'contentBlocks' in permissionDecision
-          ? permissionDecision.contentBlocks
-          : undefined
+      const allowContentBlocks = permissionDecision.contentBlocks
       if (allowContentBlocks?.length) {
         contentBlocks.push(...allowContentBlocks)
       }

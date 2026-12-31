@@ -16,6 +16,7 @@ import {
 } from '../../utils/permissions/PermissionRule.js'
 import {
   createPermissionUpdateSchema,
+  permissionContentBlocksSchema,
   permissionSuggestionsSchema as PermissionSuggestionsSchema,
   permissionUpdateDestinationSchema as PermissionUpdateDestinationSchema,
 } from '../../utils/permissions/PermissionUpdateSchema.js'
@@ -307,6 +308,7 @@ export const PermissionResultSchema = lazySchema(() =>
       behavior: z.literal('allow'),
       // Optional - may not be provided if hook sets permission without input modification
       updatedInput: z.record(z.string(), z.unknown()).optional(),
+      contentBlocks: permissionContentBlocksSchema().optional(),
       updatedPermissions: z.array(PermissionUpdateSchema()).optional(),
       toolUseID: z.string().optional(),
       decisionClassification:
@@ -315,6 +317,7 @@ export const PermissionResultSchema = lazySchema(() =>
     z.object({
       behavior: z.literal('deny'),
       message: z.string(),
+      contentBlocks: permissionContentBlocksSchema().optional(),
       interrupt: z.boolean().optional(),
       toolUseID: z.string().optional(),
       decisionClassification:

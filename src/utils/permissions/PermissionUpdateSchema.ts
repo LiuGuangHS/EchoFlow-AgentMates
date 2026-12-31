@@ -22,6 +22,22 @@ import {
 // Re-export for backwards compatibility
 export type { PermissionUpdate, PermissionUpdateDestination }
 
+// Live prompts and replies recovered from the transcript accept the same user
+// feedback. Tool calls and tool results must never come from a prompt response.
+export const permissionContentBlocksSchema = lazySchema(() =>
+  z.array(z.discriminatedUnion('type', [
+    z.object({ type: z.literal('text'), text: z.string() }),
+    z.object({
+      type: z.literal('image'),
+      source: z.object({
+        type: z.literal('base64'),
+        media_type: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+        data: z.base64().min(1),
+      }),
+    }),
+  ])),
+)
+
 /**
  * PermissionUpdateDestination is where a new permission rule should be saved to.
  */

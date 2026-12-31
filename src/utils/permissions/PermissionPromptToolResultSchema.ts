@@ -7,7 +7,7 @@ import type {
   PermissionDecisionReason,
 } from './PermissionResult.js'
 import { persistAndApplyPermissionUpdates } from './PermissionUpdate.js'
-import { permissionUpdateSchema } from './PermissionUpdateSchema.js'
+import { permissionContentBlocksSchema, permissionUpdateSchema } from './PermissionUpdateSchema.js'
 
 export const inputSchema = lazySchema(() =>
   z.object({
@@ -43,6 +43,7 @@ const PermissionAllowResultSchema = lazySchema(() => {
   return z.object({
     behavior: z.literal('allow'),
     updatedInput: z.record(z.string(), z.unknown()),
+    contentBlocks: permissionContentBlocksSchema().optional(),
     updatedPermissions: z.unknown().optional(),
     toolUseID: z.string().optional(),
     decisionClassification: decisionClassificationField(),
@@ -70,6 +71,7 @@ const PermissionDenyResultSchema = lazySchema(() =>
   z.object({
     behavior: z.literal('deny'),
     message: z.string(),
+    contentBlocks: permissionContentBlocksSchema().optional(),
     interrupt: z.boolean().optional(),
     toolUseID: z.string().optional(),
     decisionClassification: decisionClassificationField(),
@@ -107,10 +109,13 @@ export function permissionPromptToolResultToPermissionDecision(
       }
     }
   }
+  // Keep attachment bytes and image source paths out of permission diagnostics.
+  const toolResult = { ...result }
+  delete toolResult.contentBlocks
   const decisionReason: PermissionDecisionReason = {
     type: 'permissionPromptTool',
     permissionPromptToolName: tool.name,
-    toolResult: result,
+    toolResult,
   }
   if (result.behavior === 'allow') {
     // Mobile clients responding from a push notification don't have the
