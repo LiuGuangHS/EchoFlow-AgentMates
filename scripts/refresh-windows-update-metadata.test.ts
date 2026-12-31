@@ -58,7 +58,7 @@ describe('signed Windows update metadata refresh', () => {
 
   // The policy-only lane installs root dependencies. Exercise the locked builder
   // wherever desktop packaging is available, including both native runners.
-  test.skipIf(!existsSync('desktop/node_modules/app-builder-lib/out/util/appBuilder.js'))(
+  test.skipIf(!existsSync('desktop/node_modules/electron-builder/package.json'))(
     'refreshes a real app-builder map and rejects a stale map of the same size', async () => {
       const dir = tempDir()
       const installerName = 'EchoFlow-Code-0.9.0-win-arm64.exe'

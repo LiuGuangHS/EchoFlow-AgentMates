@@ -2282,11 +2282,20 @@ fi
         needs?: string | string[]
         if?: string
         'runs-on'?: string
-        steps?: Array<{ uses?: string, with?: Record<string, unknown>, run?: string, if?: string }>
+        steps?: Array<{ uses?: string, with?: Record<string, unknown>, run?: string, if?: string, 'working-directory'?: string }>
       }>
     }).jobs
     const lanes = ['verify-governance', 'verify-runtime', 'verify-desktop', 'verify-full-quality']
     const packageScripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts as Record<string, string>
+
+    // The root-only policy job cannot exercise the desktop builder.
+    const desktopSteps = jobs['verify-desktop'].steps ?? []
+    const builderTest = desktopSteps.findIndex(step => step.run?.includes('scripts/refresh-windows-update-metadata.test.ts'))
+    const desktopInstall = desktopSteps.findIndex(step =>
+      step['working-directory'] === 'desktop' && step.run?.includes('bun install --frozen-lockfile'))
+    expect(desktopInstall).toBeGreaterThanOrEqual(0)
+    expect(builderTest).toBeGreaterThan(desktopInstall)
+    expect(builderTest).toBeLessThan(desktopSteps.findIndex(step => step.run === 'bun run check:desktop'))
 
     expect(jobs.build.needs).toEqual(['signing-preflight', 'release-contract', 'release-verify-gate'])
     expect(jobs.build.if).toBeUndefined()
@@ -2878,6 +2887,13 @@ fi
     expect(recoveryHelper).toContain('[Console]::Out.WriteLine("Legacy recovery error:')
     expect(recoveryHelper).toContain('reparse point')
     expect(recoveryHelper).toContain('Run-SelfTest')
+  })
+
+  test('Linux launchers keep the installed desktop entry and use an AppImage-safe executable', () => {
+    const { build, desktopName } = JSON.parse(readFileSync('desktop/package.json', 'utf8'))
+    expect(build.linux.executableName).toMatch(/^[a-z0-9][a-z0-9._-]+$/)
+    expect(build.linux.syncDesktopName).toBe(true)
+    expect(desktopName).toBe('@echoflowagentmates-desktop.desktop')
   })
 
   test('Linux package managers upgrade the existing package despite the scoped npm name', () => {

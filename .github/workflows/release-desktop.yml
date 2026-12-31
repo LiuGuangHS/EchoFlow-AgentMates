@@ -476,6 +476,10 @@ jobs:
         working-directory: mobile
         run: bun install --frozen-lockfile
 
+      # The root-only policy lane has no electron-builder installation.
+      - name: Rebuild and verify a sample update blockmap
+        run: bun --no-env-file test ./scripts/refresh-windows-update-metadata.test.ts -t 'refreshes a real app-builder map'
+
       - name: Desktop lint, tests, and build
         run: bun run check:desktop
 

@@ -1,6 +1,7 @@
 {
   "name": "@echoflow/agentmates-desktop",
   "productName": "EchoFlow AgentMates",
+  "desktopName": "@echoflowagentmates-desktop.desktop",
   "private": true,
   "version": "0.9.0",
   "description": "Desktop agent workbench for EchoFlow AgentMates.",
@@ -105,6 +106,8 @@
       "include": "build/installer.nsh"
     },
     "linux": {
+      "executableName": "echoflow-agentmates-desktop",
+      "syncDesktopName": true,
       "target": [
         "AppImage",
         "deb"

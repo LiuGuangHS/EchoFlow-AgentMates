@@ -350,7 +350,7 @@ describe('final macOS package verification', () => {
     expect(snapshot()).toEqual(mismatched)
   })
 
-  test.each(['gzip', 'offset', 'boundaries', 'checksum count'])('rejects invalid macOS blockmap %s', async defect => {
+  test.each(['gzip', 'offset', 'boundaries', 'checksum count', 'empty block checksum'])('rejects invalid macOS blockmap %s', async defect => {
     const { rootDir, resources } = fixture()
     writeFile(rootDir, `${resources}/app-update.yml`)
     const archive = writeMacArchive(rootDir, 'mac-arm64.zip', 1)
@@ -361,6 +361,7 @@ describe('final macOS package verification', () => {
     if (defect === 'offset') entry.offset = 1
     if (defect === 'boundaries') entry.sizes = [32767, 32769, 0]
     if (defect === 'checksum count') entry.checksums.pop()
+    if (defect === 'empty block checksum') entry.checksums[2] = entry.checksums[0]
     writeFileSync(blockmap, defect === 'gzip' ? 'corrupt' : gzipSync(JSON.stringify(map)))
     const report = await inspectPackagedArtifacts(rootDir, { platform: 'macos', arch: 'arm64' })
     expect(report.passed).toBe(false)

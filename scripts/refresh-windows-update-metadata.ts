@@ -39,7 +39,7 @@ export type RefreshWindowsUpdateMetadataResult = {
 }
 
 type AppBuilderModule = {
-  executeAppBuilderAsJson(args: string[]): Promise<{ sha512: string; size: number }>
+  buildBlockMap(input: string, compression: 'gzip', output: string): Promise<{ sha512: string; size: number }>
 }
 
 function usage() {
@@ -103,10 +103,8 @@ export async function sha512File(filePath: string) {
 }
 
 export function findAppBuilder() {
-  return [
-    resolve('desktop/node_modules/app-builder-lib/out/util/appBuilder.js'),
-    resolve('node_modules/app-builder-lib/out/util/appBuilder.js'),
-  ].find(existsSync)
+  const modulePath = 'node_modules/app-builder-lib/out/targets/blockmap/blockmap.js'
+  return [resolve(import.meta.dir, '../desktop', modulePath), resolve(import.meta.dir, '..', modulePath)].find(existsSync)
 }
 
 export async function generateBlockmap(artifactPath: string, outputPath: string) {
@@ -116,14 +114,9 @@ export async function generateBlockmap(artifactPath: string, outputPath: string)
   }
 
   const require = createRequire(import.meta.url)
-  const { executeAppBuilderAsJson } = require(modulePath) as AppBuilderModule
-  return executeAppBuilderAsJson([
-    'blockmap',
-    '--input',
-    resolve(artifactPath),
-    '--output',
-    resolve(outputPath),
-  ])
+  const { buildBlockMap } = require(modulePath) as AppBuilderModule
+  // The locked builder embeds a map in the artifact if the output path is omitted.
+  return buildBlockMap(resolve(artifactPath), 'gzip', resolve(outputPath))
 }
 
 export function rebuildWindowsInstallerBlockmap(installerPath: string, outputPath = `${installerPath}.blockmap`) {
@@ -156,16 +149,22 @@ export function readBlockmap(blockmapPath: string, label = 'Windows installer') 
     throw new Error(`${label} blockmap must contain one supported file entry: ${blockmapPath}`)
   }
   const entry = files[0]
-  // At an exact chunk boundary app-builder emits a final empty v2 block.
-  const allowsEmptyTail = version === '2' && entry?.name === 'file'
   if (!entry || entry.offset !== 0
     || !Array.isArray(entry.sizes)
     || !Array.isArray(entry.checksums)
     || entry.sizes.length === 0
     || entry.sizes.length !== entry.checksums.length
-    || entry.sizes.some((size: number, index: number) => !Number.isSafeInteger(size) || size < 0
-      || (size === 0 && !(allowsEmptyTail && index === entry.sizes.length - 1)))
     || entry.checksums.some((checksum: unknown) => typeof checksum !== 'string' || !checksum)) {
+    throw new Error(`Invalid ${label} blockmap entry: ${blockmapPath}`)
+  }
+  // Older app-builder maps include a trailing zero-length block at an exact
+  // boundary. Only its known empty checksum is equivalent to the new format.
+  if (version === '2' && entry.name === 'file' && entry.sizes.at(-1) === 0
+    && entry.checksums.at(-1) === 'kaGkgagus/PmJi3hHxQtI0lF') {
+    entry.sizes.pop()
+    entry.checksums.pop()
+  }
+  if (!entry.sizes.length || entry.sizes.some((size: number) => !Number.isSafeInteger(size) || size <= 0)) {
     throw new Error(`Invalid ${label} blockmap entry: ${blockmapPath}`)
   }
   return { version, entry: entry as { name: string; sizes: number[]; checksums: string[] } }
