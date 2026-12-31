@@ -69,7 +69,7 @@ class WorkspaceDocument {
       if (file === undefined) continue
       const valid = Number.isSafeInteger(file) && file > 0 && file <= data.sequence && !(native.has(draft) && files.has(file))
       if (!valid && !native.has(draft)) throw new Error('草稿附件记录无效。')
-      let contents = null
+      let contents: string | null = null
       if (valid) {
         try {
           contents = await storage.getItem(this.id + '.' + file)
