@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
+import { assertMigrationQuiescent } from '../server/migrationInventory'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { acquireStorageWriter, armStorageHandoff, cancelStorageHandoff, completeStorageMigration, executeStorageMigration, migrationDirectoryIdentity, prepareStorageHandoff, prepareStorageMigration, readStorageHandoff, recoverStorageMigration } from './storageMigration'
 
@@ -301,4 +302,103 @@ test('a late source fork keeps its data and the handoff barrier rather than allo
   expect((await completeStorageMigration(f.target, moved.id!, f.hooks)).state).toBe('cleanup-pending')
   expect(await fs.readFile(path.join(f.source.root, 'late-writer'), 'utf8')).toBe('must survive')
   await expect(acquireStorageWriter(f.source)).rejects.toThrow('handoff')
+})
+
+test('a target lock replaced during admission cannot start a transfer', async () => {
+  const f = await producerFixture()
+  const lock = path.join(f.target.internalDir, 'migrations/lock.json')
+  const held = path.join(f.root, 'previous')
+  const hooks = { ...f.hooks, assertQuiescent: async () => {
+    if (await fs.exists(held)) return
+    await fs.rename(lock, held)
+    await fs.copyFile(held, lock)
+  } }
+  await expect(executeStorageMigration({ binding: f.target, sources: f.sources, hooks })).rejects.toThrow('identity or bytes changed')
+  expect(await fs.readFile(lock)).toEqual(await fs.readFile(held))
+  expect(await readStorageHandoff(f.source.root, f.target.root)).toBeUndefined()
+  expect(await fs.exists(path.join(f.target.root, 'session.jsonl'))).toBe(false)
+  expect(await fs.readFile(path.join(f.source.root, 'session.jsonl'), 'utf8')).toBe('original')
+})
+
+test.each(['empty lock', 'truncated lock', 'truncated writer'] as const)(
+  'an interrupted source receipt keeps the pending originals through recovery: %s', async kind => {
+    const f = await fixture()
+    const moved = await executeStorageMigration({ binding: f.target, sources: [{ directory: f.source.root, markerRoot: f.source.root }], hooks: f.hooks })
+    expect(moved.state).toBe('validation-required')
+    if (!moved.id) throw new Error('Missing pending transaction')
+    const request = path.join(f.source.root, f.relative)
+    const pending = await fs.readFile(request)
+    const journal = path.join(f.target.internalDir, 'migrations', moved.id, 'journal.json')
+    const before = await fs.readFile(journal)
+    const file = kind === 'truncated writer'
+      ? path.join(f.source.internalDir, 'migrations/writers', `${process.pid}-${randomUUID()}.json`)
+      : f.lock
+    const bytes = kind === 'empty lock' ? '' : '{"version":'
+    await fs.writeFile(file, bytes)
+    const hooks = { ...f.hooks, assertQuiescent: (roots: readonly string[]) => assertMigrationQuiescent(roots, [process.pid], {
+      platform: 'darwin', uid: 501,
+      run: async () => ({ stdout: `501 ${process.pid} 0 fixture\n`, stderr: '' }),
+    }) }
+    const recovery = await recoverStorageMigration(f.target, hooks)
+    const completion = await completeStorageMigration(f.target, moved.id, hooks)
+    expect([recovery.state, completion.state]).toEqual(['blocked', 'blocked'])
+    expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    expect(await fs.readFile(journal)).toEqual(before)
+    expect(await fs.readFile(request)).toEqual(pending)
+    expect(await fs.readFile(path.join(f.source.root, 'session.jsonl'), 'utf8')).toBe('original')
+    await expect(acquireStorageWriter(f.source)).rejects.toThrow('handoff')
+  },
+)
+
+test.each(['lock takeover', 'reopened file'] as const)('validation must retain the pending handoff after %s', async fault => {
+  const f = await fixture()
+  const moved = await executeStorageMigration({ binding: f.target, sources: [{ directory: f.source.root, markerRoot: f.source.root }], hooks: f.hooks })
+  expect(moved.state).toBe('validation-required')
+  if (!moved.id) throw new Error('Missing pending transaction')
+  const journal = path.join(f.target.internalDir, 'migrations', moved.id, 'journal.json')
+  const before = await fs.readFile(journal)
+  const barrier = path.join(f.source.root, f.relative)
+  const pending = await fs.readFile(barrier)
+  const lock = path.join(f.target.internalDir, 'migrations/lock.json')
+  const original = path.join(f.source.root, 'session.jsonl')
+  const holder = process.pid + 1
+  let reopened = false
+  const hooks = {
+    ...f.hooks,
+    assertQuiescent: (roots: readonly string[]) => assertMigrationQuiescent(roots, [process.pid], {
+      platform: 'darwin', uid: 501,
+      run: async program => {
+        if (program === '/bin/ps') return { stdout: `501 ${holder} 0 /usr/bin/sleep\n`, stderr: '' }
+        if (program !== '/usr/sbin/lsof') throw new Error('Unexpected inventory request')
+        const descriptors = ['p' + holder, 'fcwd', 'n/tmp', 'ftxt', 'n/usr/bin/sleep']
+        if (reopened) descriptors.push('f3', 'n' + original)
+        return { stdout: descriptors.join('\0'), stderr: '' }
+      },
+    }),
+    validateResources: async () => {
+      if (fault === 'reopened file') reopened = true
+      else {
+        await fs.rename(lock, path.join(f.root, 'previous'))
+        await fs.writeFile(lock, '{"version":')
+      }
+    },
+  }
+  const completion = completeStorageMigration(f.target, moved.id, hooks)
+  if (fault === 'lock takeover') {
+    await expect(completion).rejects.toThrow('identity or bytes changed')
+    expect(await fs.readFile(lock, 'utf8')).toBe('{"version":')
+    expect((await recoverStorageMigration(f.target, f.hooks)).state).toBe('blocked')
+  } else {
+    const result = await completion
+    expect(result.state).toBe('blocked')
+    expect(result.issues.join(' ')).toContain('holds selected storage')
+  }
+  expect(await fs.readFile(journal)).toEqual(before)
+  expect(await fs.readFile(original, 'utf8')).toBe('original')
+  expect(await fs.readFile(barrier)).toEqual(pending)
+  await expect(acquireStorageWriter(f.source)).rejects.toThrow('handoff')
+  if (fault === 'reopened file') {
+    reopened = false
+    expect((await completeStorageMigration(f.target, moved.id, { ...f.hooks, assertQuiescent: hooks.assertQuiescent })).state).toBe('ready')
+  }
 })

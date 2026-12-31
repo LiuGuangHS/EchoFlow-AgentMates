@@ -319,6 +319,13 @@ CLI 提供 `storage adopt openai-oauth --file /absolute/path/openai-oauth.json`�
 
 WhatsApp 通过「设置 → 数据 → 迁移 WhatsApp 登录」或 `storage adopt whatsapp-auth --directory <绝对目录> [--config <adapters.json 的绝对路径>]` 接管一个完整的已登录账户。确认前会校验认证目录、所需密钥、对应的适配器绑定和目标位置。先停止仍在使用该目录的应用；桌面端确认并重启后执行，验证目标副本后才清理源文件。Trace、plugin、memory 的独立来源仍缺类别限定的批准、停写证明和入口接线。
 
-迁移锁和 writer 回执的空文件、半写文件都缺少可验证的进程身份，继续阻断自动恢复。进程若恰好在创建文件后、写入完成前退出，需要人工核实停写及事务归属。
+### 迁移锁或 writer 回执中断时的人工核证
+
+在源根和目标根各自的 `echoflow-code/migrations/` 下，`lock.json` 是维护锁，`writers/<PID>-<UUID>.json` 是写入者回执。空文件、半写文件、身份歧义或持有期间被替换的回执都须保留。即使进程在独占创建文件后立即退出，也不能凭文件年龄或当前 PID 空缺清理现场。
+
+1. **先维持两端停写。** 记录发现时间、版本、源根、目标根、事务 ID 和报错阶段。正常退出桌面 host、sidecar、CLI 和 adapter，确认自动重启已停止，数据库与 WAL、设置队列、诊断、调度、凭据刷新和后台写入均已排空。无法确认时保持阻断。
+2. **逐机核实占用。** 对照回执的版本、主机、PID、token 完整性和 writer 文件名中的 PID。文件名 UUID 与 token 独立生成。用系统进程启动时间和程序身份核对 PID 复用，检查未登记进程、打开的文件、映射和工作目录。权限不足、占用证据缺失或进程重新出现时重新停写核查。登记列表为空不能证明停写。
+3. **保留原件和归属证据。** 记录两端目录与文件的身份、大小、摘要和核证时间。原位保留锁、writer 回执、两端 `app.json`、源端 `echoflow-code/storage-handoffs/` 和目标端整个 `echoflow-code/migrations/<事务 ID>/`，包括已有的 `journal.json`、`sources/`、`staged/` 和 `target-before/`。核对交接请求、事务记录和实际文件身份，人工核证报告中省略 token 和业务正文。
+4. **按原事务阶段交接。** 签收前保留待验证原件。已签收且清理待完成的事务只能沿同一事务继续核对收尾。交由维护者审查停写、身份和备份证据，恢复前再次核实两端占用。证据不全或身份冲突时保留阻断，禁止删锁、补写回执、手改日志、回退旧根或重放已签收操作。
 
 WSL 本地不默认重复全量验证；完整 PR/全量门禁由对应候选的 Actions 证据证明。本次尚未运行的检查不能记作通过，Linux fixture 也不替代 Windows/macOS 安装、句柄和系统凭据库实机证据。

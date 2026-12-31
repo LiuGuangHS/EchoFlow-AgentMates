@@ -919,7 +919,7 @@ async function recordApprovedFileSource(binding: StorageBinding, id: string, opt
 }
 
 export async function recordColdStorageApproval(binding: StorageBinding, options: ApprovedFileSelection): Promise<StorageMigrationSource> {
-  const release = await lockStorageMigration(binding, true)
+  const { release } = await lockStorageMigration(binding, true)
   try { return await recordApprovedFileSource(binding, randomUUID(), options) } finally { await release() }
 }
 
@@ -932,7 +932,7 @@ function whatsappApprovalProof(account: WhatsAppApproval, files: readonly Approv
 }
 
 export async function armWhatsAppStorageApproval(binding: StorageBinding, preview: WhatsAppAdoptionPreview, cold = false): Promise<WhatsAppAdoptionLaunch> {
-  const release = await lockStorageMigration(binding, cold)
+  const { release } = await lockStorageMigration(binding, cold)
   try {
     const { account, files } = await previewWhatsAppAdoption(binding, preview.account.directory,
       preview.account.config === path.join(binding.root, 'adapters.json') ? undefined : preview.account.config)
@@ -986,7 +986,7 @@ export async function readApprovedFileSource(binding: StorageBinding, id: string
 }
 
 export async function armApprovedFileSource(binding: StorageBinding, id: string, options: ApprovedFileSelection): Promise<StorageMigrationSource> {
-  const release = await lockStorageMigration(binding)
+  const { release } = await lockStorageMigration(binding)
   try { return await recordApprovedFileSource(binding, id, options) } finally { await release() }
 }
 
@@ -1000,7 +1000,7 @@ export function cancelColdStorageApproval(binding: StorageBinding, id: string): 
 
 async function cancelStorageApproval(binding: StorageBinding, id: string, approvalOnly: boolean): Promise<void> {
   if (!approvalName.test(id)) throw new Error('Invalid storage approval id')
-  const release = await lockStorageMigration(binding, approvalOnly)
+  const { release } = await lockStorageMigration(binding, approvalOnly)
   try {
     if ((await readJournals(binding)).some(journal => journal.sources.some(source => source.approval === id))) {
       throw new Error('Transaction-owned storage approval cannot be cancelled; recover it forward')
@@ -1256,28 +1256,38 @@ async function ensureStorageTarget(binding: StorageBinding): Promise<void> {
   await assertUnlinkedDirectoryPath(transactionHome(binding))
 }
 
-type ProcessReceipt = { version: 1; host: string; pid: number; token: string }
-
-function processAlive(receipt: ProcessReceipt): boolean {
-  if (receipt.version !== 1 || receipt.host !== hostname() || !Number.isSafeInteger(receipt.pid) || receipt.pid <= 0 || typeof receipt.token !== 'string') throw new Error('Unknown storage process receipt; manual recovery required')
+function processAlive(receipt: unknown): boolean {
+  if (!storedObject(receipt) || receipt.version !== 1 || receipt.host !== hostname() ||
+    typeof receipt.pid !== 'number' || !Number.isSafeInteger(receipt.pid) || receipt.pid <= 0 ||
+    typeof receipt.token !== 'string' || !receipt.token.trim()) throw new Error('Unknown storage process receipt; manual recovery required')
   try { process.kill(receipt.pid, 0); return true } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
     throw error
   }
 }
 
-async function readProcessReceipt(file: string, writer: boolean): Promise<ProcessReceipt> {
-  const receipt = JSON.parse(await fs.readFile(file, 'utf8')) as ProcessReceipt
+async function readProcessReceipt(file: string, writer: boolean, identity: FileIdentity): Promise<Record<string, unknown>> {
+  const bytes = await fs.readFile(file)
+  if (createHash('sha256').update(bytes).digest('hex') !== identity.digest) throw new Error('Storage process receipt changed during inspection')
+  let receipt: unknown
+  try {
+    // Only the exact UTF-8 receipt can establish which PID to probe.
+    receipt = parseStoredJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), {
+      isVersionField: keys => keys.length === 1 && keys[0] === 'pid',
+    })
+  } catch {
+    throw new Error('Unknown storage process receipt; manual recovery required')
+  }
   const name = path.basename(file)
   const writerName = /^([1-9]\d*)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.json$/.exec(name)
-  if (!receipt || Object.keys(receipt).sort().join(',') !== 'host,pid,token,version' ||
+  if (!storedObject(receipt) || Object.keys(receipt).sort().join(',') !== 'host,pid,token,version' ||
     (writer ? !writerName || Number(writerName[1]) !== receipt.pid : name !== 'lock.json')) throw new Error('Unknown storage process receipt; manual recovery required')
   return receipt
 }
 
 async function stoppedReceipt(file: string, writer: boolean): Promise<FileIdentity | undefined> {
   const identity = await regularIdentity(file)
-  if (processAlive(await readProcessReceipt(file, writer))) return
+  if (processAlive(await readProcessReceipt(file, writer, identity))) return
   await checkFile(file, identity)
   return identity
 }
@@ -1288,12 +1298,30 @@ async function reapStoppedReceipt(file: string, writer: boolean): Promise<boolea
   return true
 }
 
-async function processReceipt(file: string): Promise<() => Promise<void>> {
-  const token = randomUUID()
+type ProcessLease = { assertHeld(): Promise<void>; release(): Promise<void> }
+
+async function processReceipt(file: string): Promise<ProcessLease> {
+  const bytes = Buffer.from(JSON.stringify({ version: 1, host: hostname(), pid: process.pid, token: randomUUID() }))
   const handle = await fs.open(file, 'wx', 0o600)
-  try { await handle.writeFile(JSON.stringify({ version: 1, host: hostname(), pid: process.pid, token })); await handle.sync() } finally { await handle.close() }
-  const identity = await regularIdentity(file)
-  return async () => { await checkFile(file, identity); await fs.unlink(file); await syncDirectory(path.dirname(file)) }
+  let identity: FileIdentity
+  try {
+    await handle.writeFile(bytes)
+    await handle.sync()
+    // A pathname can already refer to another registration by the time we close.
+    const stat = await handle.stat({ bigint: true })
+    identity = { dev: String(stat.dev), ino: String(stat.ino), size: bytes.length,
+      digest: createHash('sha256').update(bytes).digest('hex'), mode: Number(stat.mode) }
+  } finally { await handle.close() }
+  const assertHeld = () => checkFile(file, identity)
+  await assertHeld()
+  return {
+    assertHeld,
+    async release() {
+      await assertHeld()
+      await fs.unlink(file)
+      await syncDirectory(path.dirname(file))
+    },
+  }
 }
 
 async function initializeTarget(binding: StorageBinding): Promise<void> {
@@ -1303,22 +1331,22 @@ async function initializeTarget(binding: StorageBinding): Promise<void> {
   })
 }
 
-async function lockStorageMigration(binding: StorageBinding, approvalOnly = false): Promise<() => Promise<void>> {
-  let release: (() => Promise<void>) | undefined
+async function lockStorageMigration(binding: StorageBinding, approvalOnly = false): Promise<ProcessLease> {
+  let lease: ProcessLease | undefined
   return await withStorageLocation(binding, async database => {
     await assertLocationBinding(binding, database)
     if (approvalOnly) await ownership(binding.root)
     await ensureStorageTarget(binding)
-    release = await migrationLock(binding, approvalOnly)
-    return release
-  }).catch(async error => { await release?.(); throw error })
+    lease = await migrationLock(binding, approvalOnly)
+    return lease
+  }).catch(async error => { await lease?.release(); throw error })
 }
 
-async function migrationLock(binding: StorageBinding, approvalOnly: boolean): Promise<() => Promise<void>> {
+async function migrationLock(binding: StorageBinding, approvalOnly: boolean): Promise<ProcessLease> {
   await assertNoSourceHandoff(binding.root)
   const lock = path.join(transactionHome(binding), 'lock.json')
   if (await present(lock) && !await reapStoppedReceipt(lock, false)) throw new Error('Storage migration already running')
-  const release = await processReceipt(lock)
+  const lease = await processReceipt(lock)
   try {
     const writers = path.join(transactionHome(binding), 'writers')
     if (!approvalOnly && await present(writers)) {
@@ -1327,8 +1355,8 @@ async function migrationLock(binding: StorageBinding, approvalOnly: boolean): Pr
         if (!await reapStoppedReceipt(path.join(writers, name), true)) throw new Error('Active storage writer; close it before migration')
       }
     }
-    return release
-  } catch (error) { await release(); throw error }
+    return lease
+  } catch (error) { await lease.release(); throw error }
 }
 
 export async function acquireStorageWriter(binding: StorageBinding): Promise<{ release(): Promise<void> }> {
@@ -1338,9 +1366,9 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     await assertUnlinkedDirectoryPath(binding.root)
     if ((await fs.readdir(binding.root)).length) await ownership(binding.root)
   }
-  let registered: (() => Promise<void>) | undefined
+  let registered: ProcessLease | undefined
   let stoppedLock: FileIdentity | undefined
-  const release = await withStorageLocation(binding, async database => {
+  const lease = await withStorageLocation(binding, async database => {
     if (binding.location?.moveSource) throw new Error('A cold move cannot admit an ordinary storage writer')
     await assertLocationBinding(binding, database)
     await ensureStorageTarget(binding)
@@ -1353,7 +1381,7 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     await assertUnlinkedDirectoryPath(writers)
     registered = await processReceipt(path.join(writers, `${process.pid}-${randomUUID()}.json`))
     return registered
-  }).catch(async error => { await registered?.(); throw error })
+  }).catch(async error => { await registered?.release(); throw error })
   try {
     await assertNoPendingWindowsImport(binding)
     // Register before reading readiness: maintenance could finish and release
@@ -1371,8 +1399,9 @@ export async function acquireStorageWriter(binding: StorageBinding): Promise<{ r
     // A source maintenance lock can become a durable handoff during registration.
     await assertNoSourceHandoff(binding.root)
     await ensureEchoFlowConfigRoot(binding.root)
-    return { release }
-  } catch (error) { await release(); throw error }
+    await lease.assertHeld()
+    return { release: lease.release }
+  } catch (error) { await lease.release(); throw error }
 }
 
 function transactionPath(binding: StorageBinding, id: string): string {
@@ -1790,7 +1819,7 @@ async function assertLegacyIndex(directory: string, binding: StorageBinding, pub
       if (inspect) await recoverIndexInspection(binding)
       await fs.mkdir(temporary, { mode: 0o700 })
       acquired = true
-      release = await processReceipt(path.join(temporary, inspectionReceipt))
+      release = (await processReceipt(path.join(temporary, inspectionReceipt))).release
       await syncDirectory(temporary)
       await syncDirectory(binding.root)
     })
@@ -1878,7 +1907,7 @@ function legacyInternalScope(source: StorageMigrationSource): boolean {
 
 async function knownSourceCoordination(file: string, writer: boolean): Promise<FileIdentity> {
   const identity = await regularIdentity(file)
-  const receipt = await readProcessReceipt(file, writer)
+  const receipt = await readProcessReceipt(file, writer, identity)
   if (processAlive(receipt) && (writer || receipt.pid !== process.pid)) throw new Error('Active storage writer; close it before migration')
   await checkFile(file, identity)
   return identity
@@ -1910,7 +1939,7 @@ async function armImportSource(source: StorageMigrationSource, target: StorageBi
     if (await present(sourceBinding.internalDir)) await assertUnlinkedDirectoryPath(sourceBinding.internalDir)
     await fs.mkdir(coordination, { recursive: true, mode: 0o700 })
     await assertUnlinkedDirectoryPath(coordination)
-    const release = await migrationLock(sourceBinding, false)
+    const { release } = await migrationLock(sourceBinding, false)
     try {
       await persistStorageHandoff({ version: 1, id: randomUUID(), source: root, target: target.root, sourceIdentity, targetIdentity, state: 'pending', import: true })
     } finally { await release() }
@@ -2137,7 +2166,7 @@ async function runMigrationBatches<T>(items: readonly T[], run: (item: T) => Pro
   }
 }
 
-async function assertBoundary(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks): Promise<void> {
+async function assertBoundary(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks, lock: ProcessLease): Promise<void> {
   hooks.signal?.throwIfAborted()
   await assertMigrationDirectory(binding.root, journal.rootIdentity)
   await assertUnlinkedDirectoryPath(transactionPath(binding, journal.id))
@@ -2147,8 +2176,14 @@ async function assertBoundary(binding: StorageBinding, journal: StorageJournal, 
   await hooks.assertQuiescent([binding.root, ...journal.sources.map(source => source.directory)])
   await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
   for (const source of journal.sources) {
-    if (source.handoff && !['accepted', 'completed'].includes(journal.phase)) await checkFile(path.join(source.directory, source.handoff.relative), source.handoff.identity)
+    if (!source.handoff) continue
+    if (!['accepted', 'completed'].includes(journal.phase)) await checkFile(path.join(source.directory, source.handoff.relative), source.handoff.identity)
+    // Cold recovery can legitimately replace a source lock. Validate its
+    // current owner before acceptance, while the originals are still present.
+    const sourceLock = path.join(source.directory, INTERNAL_DIR, 'migrations', 'lock.json')
+    if (await present(sourceLock)) await knownSourceCoordination(sourceLock, false)
   }
+  await lock.assertHeld()
 }
 
 export async function inspectStorageCopyLink(transaction: string, target: string, digest: string) {
@@ -2606,7 +2641,7 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
   }
   // Sidecars share the accepted root. Never replay a snapshot over subsequent user edits.
   if (await present(accepted)) return verifyAccepted()
-  const release = await lockStorageMigration(binding)
+  const { release } = await lockStorageMigration(binding)
   let snapshot: WindowsSnapshotLock | undefined
   try {
     if (await present(accepted)) return await verifyAccepted()
@@ -2884,11 +2919,11 @@ export async function readStorageMigrationStatus(binding: StorageBinding): Promi
 
 export async function executeStorageMigration(input: StorageMigrationInput): Promise<StorageMigrationResult> {
   const { binding, hooks } = input
-  let release: (() => Promise<void>) | undefined
+  let lock: ProcessLease | undefined
   let journal: StorageJournal | undefined
   try {
     assertImTransactionScope(input.sources)
-    release = await lockStorageMigration(binding)
+    lock = await lockStorageMigration(binding)
     // A split snapshot keeps its shared originals. A changed layout must never
     // turn a retry into a move that retires those directories.
     const shared = path.join(homedir(), '.claude')
@@ -2904,6 +2939,7 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
       await assertNoFork(existing)
     }
     await hooks.assertQuiescent([binding.root, ...input.sources.map(source => source.directory)])
+    await lock.assertHeld()
     const sources: SourceSnapshot[] = []
     const entries: ImportEntry[] = []
     const globalConfigDestination = `.claude${fileSuffixForOauthConfig()}.json`
@@ -2944,6 +2980,7 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
       await assertWhatsAppSource(whatsapp, whatsapp.files)
     }
     hooks.signal?.throwIfAborted()
+    await lock.assertHeld()
     const id = randomUUID()
     const transaction = transactionPath(binding, id)
     const pending = path.join(transactionHome(binding), `.pending-${id}`)
@@ -2962,11 +2999,14 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
     await syncDirectory(transactionHome(binding))
     await assertMigrationDirectory(transaction, initial.transactionIdentity)
     journal = initial
-    return await advanceTransaction(binding, journal, hooks)
+    return await advanceTransaction(binding, journal, hooks, lock)
   } catch (error) {
-    if (journal) return await blockTransaction(binding, journal, error)
+    if (journal && lock) {
+      await lock.assertHeld()
+      return await blockTransaction(binding, journal, error)
+    }
     return { state: 'blocked', issues: [issue(error)] }
-  } finally { await release?.() }
+  } finally { await lock?.release() }
 }
 
 function stagedFile(binding: StorageBinding, journal: StorageJournal, entry: ImportEntry): string {
@@ -3415,10 +3455,10 @@ async function validateWhatsAppPublication(binding: StorageBinding, journal: Sto
   }
 }
 
-async function advanceTransaction(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks): Promise<StorageMigrationResult> {
+async function advanceTransaction(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks, lock: ProcessLease): Promise<StorageMigrationResult> {
   const transaction = transactionPath(binding, journal.id)
   const signal = hooks.signal ?? new AbortController().signal
-  await assertBoundary(binding, journal, hooks)
+  await assertBoundary(binding, journal, hooks, lock)
   const im = assertImTransactionScope(journal.sources, journal)
   const whatsapp = await whatsappTransaction(binding, journal.sources, journal)
   if (journal.phase === 'copying') {
@@ -3528,7 +3568,7 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
       }
       await hooks.permissions!.preserve(permissions, signal)
     }
-    await assertBoundary(binding, journal, hooks)
+    await assertBoundary(binding, journal, hooks, lock)
     for (const entry of journal.entries) await checkFile(path.join(journal.sources[entry.source]!.directory, entry.relative), entry.original)
     journal.phase = 'publishing'
     await saveJournal(binding, journal)
@@ -3561,18 +3601,18 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
     }
     for (const entry of journal.entries) {
       if (mergedDestinations.has(entry.destination)) continue
-      await assertBoundary(binding, journal, hooks)
+      await assertBoundary(binding, journal, hooks, lock)
       await ensurePublishedDirectory(binding, journal, path.dirname(entry.destination), path.dirname(path.join(journal.sources[entry.source]!.directory, entry.relative)), 0o700)
       await publishFile(binding, journal, entry, stagedFile(binding, journal, entry))
     }
     for (const destination of archiveDestinations) {
       for (const entry of journal.entries.filter(entry => entry.destination === destination)) {
-        await assertBoundary(binding, journal, hooks)
+        await assertBoundary(binding, journal, hooks, lock)
         await publishFile(binding, journal, entry, stagedFile(binding, journal, entry))
       }
       const derived = journal.archiveFiles?.find(entry => entry.destination === destination)
       if (derived) {
-        await assertBoundary(binding, journal, hooks)
+        await assertBoundary(binding, journal, hooks, lock)
         await publishFile(binding, journal, derived, archiveStageFile(binding, journal, destination))
       }
     }
@@ -3582,6 +3622,7 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
     }
     if ((hooks.platform ?? process.platform) === 'win32') await hooks.permissions!.preserve(journal.directories.filter(directory => directory.created).map(directory => ({ source: directory.source, target: path.join(binding.root, directory.relative) })), signal)
     await hooks.validateResources?.(transaction)
+    await lock.assertHeld()
     journal.phase = 'validating'
     journal.state = 'validation-required'
     journal.issues = []
@@ -3678,8 +3719,8 @@ async function assertPublishedFiles(binding: StorageBinding, journal: StorageJou
   await checkFile(path.join(binding.internalDir, 'storage-relocations.json'), journal.relocation.published)
 }
 
-async function validatePublished(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks): Promise<void> {
-  await assertBoundary(binding, journal, hooks)
+async function validatePublished(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks, lock: ProcessLease): Promise<void> {
+  await assertBoundary(binding, journal, hooks, lock)
   await assertMigrationInputs(binding, journal)
   await assertPublishedFiles(binding, journal)
   const whatsapp = await whatsappTransaction(binding, journal.sources, journal)
@@ -3691,7 +3732,7 @@ async function validatePublished(binding: StorageBinding, journal: StorageJourna
 }
 
 export async function recoverStorageMigration(binding: StorageBinding, hooks: StorageMigrationHooks, expectedId?: string): Promise<StorageMigrationResult> {
-  let release: (() => Promise<void>) | undefined
+  let lock: ProcessLease | undefined
   try {
     await initializeTarget(binding)
     const journals = await readJournals(binding)
@@ -3715,7 +3756,7 @@ export async function recoverStorageMigration(binding: StorageBinding, hooks: St
         if (ready) return { state: 'ready', issues: [] }
       }
     }
-    release = await lockStorageMigration(binding)
+    lock = await lockStorageMigration(binding)
     const current = await readJournals(binding)
     if (expectedId && (!current.some(journal => journal.id === expectedId) || current.some(journal => journal.state !== 'ready' && journal.id !== expectedId))) {
       throw new Error('Conflicting storage transaction and cold approval')
@@ -3727,17 +3768,18 @@ export async function recoverStorageMigration(binding: StorageBinding, hooks: St
         if (journal.id === expectedId) return resultOf(journal)
         continue
       }
-      if (journal.phase === 'accepted') return await cleanupTransaction(binding, journal, hooks)
+      if (journal.phase === 'accepted') return await cleanupTransaction(binding, journal, hooks, lock)
       if (journal.phase === 'validating') {
-        await validatePublished(binding, journal, hooks)
+        await validatePublished(binding, journal, hooks, lock)
         return resultOf(journal)
       }
-      try { return await advanceTransaction(binding, journal, hooks) } catch (error) {
+      try { return await advanceTransaction(binding, journal, hooks, lock) } catch (error) {
+        await lock.assertHeld()
         return await blockTransaction(binding, journal, error)
       }
     }
     return { state: 'ready', issues: [] }
-  } catch (error) { return { state: 'blocked', issues: [issue(error)] } } finally { await release?.() }
+  } catch (error) { return { state: 'blocked', issues: [issue(error)] } } finally { await lock?.release() }
 }
 
 export async function completeStorageMigration(
@@ -3754,9 +3796,9 @@ export async function completeStorageMigration(
       startupValidated = journalIdentity(journal)
     }
   }
-  let release: (() => Promise<void>) | undefined
+  let lock: ProcessLease | undefined
   try {
-    release = await lockStorageMigration(binding)
+    lock = await lockStorageMigration(binding)
     const journal = (await readJournals(binding)).find(entry => entry.id === id)
     if (!journal) throw new Error('Storage transaction not found')
     if (startupValidated && !sameFile(startupValidated, journalIdentity(journal))) {
@@ -3764,9 +3806,9 @@ export async function completeStorageMigration(
     }
     if (journal.phase === 'completed') { await assertNoFork(journal); return resultOf(journal) }
     if (journal.phase !== 'validating' && journal.phase !== 'accepted') throw new Error('Storage transaction is not ready for validation')
-    await assertBoundary(binding, journal, hooks)
+    await assertBoundary(binding, journal, hooks, lock)
     if (journal.phase === 'validating') {
-      await validatePublished(binding, journal, hooks)
+      await validatePublished(binding, journal, hooks, lock)
       if (assertImTransactionScope(journal.sources, journal)) {
         const relocations = readStorageRelocations(binding.root)
         for (const entry of journal.entries) {
@@ -3779,18 +3821,20 @@ export async function completeStorageMigration(
       } else if (validateStartup && !startupValidated && !journal.sources.some(source => source.approvalCategory === 'whatsapp-auth')) {
         throw new Error('Storage transaction changed before restricted startup validation')
       }
+      // A validator can outlive the initial process and open-file inventory.
+      await assertBoundary(binding, journal, hooks, lock)
       journal.phase = 'accepted'
       journal.state = 'cleanup-pending'
       await saveJournal(binding, journal)
     }
-    return await cleanupTransaction(binding, journal, hooks)
-  } catch (error) { return { state: 'blocked', id, issues: [issue(error)] } } finally { await release?.() }
+    return await cleanupTransaction(binding, journal, hooks, lock)
+  } catch (error) { return { state: 'blocked', id, issues: [issue(error)] } } finally { await lock?.release() }
 }
 
-async function cleanupTransaction(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks): Promise<StorageMigrationResult> {
+async function cleanupTransaction(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks, lock: ProcessLease): Promise<StorageMigrationResult> {
   const transaction = transactionPath(binding, journal.id)
   const issues: string[] = []
-  await assertBoundary(binding, journal, hooks)
+  await assertBoundary(binding, journal, hooks, lock)
   // A restart can find originals already retired. Check their published copies before any further cleanup.
   try { await assertPublishedFiles(binding, journal) } catch (error) {
     journal.issues = [issue(error)]
@@ -3833,7 +3877,7 @@ async function cleanupTransaction(binding: StorageBinding, journal: StorageJourn
     const source = journal.sources[entry.source]!
     const file = path.join(source.directory, entry.relative)
     try {
-      await assertBoundary(binding, journal, hooks)
+      await assertBoundary(binding, journal, hooks, lock)
       const backup = path.join(transaction, 'sources', String(entry.source), entry.relative)
       if ((await regularIdentity(backup)).digest !== entry.original.digest) throw new Error(`Source backup changed: ${entry.relative}`)
       if (await present(file)) {
@@ -3856,7 +3900,7 @@ async function cleanupTransaction(binding: StorageBinding, journal: StorageJourn
   if (whatsapp && !issues.length && await present(whatsapp.whatsapp!.directory)) {
     try {
       const { directory, identity } = whatsapp.whatsapp!
-      await assertBoundary(binding, journal, hooks)
+      await assertBoundary(binding, journal, hooks, lock)
       await assertUnlinkedDirectoryPath(directory)
       await assertMigrationDirectory(directory, identity)
       await fs.rmdir(directory)
@@ -3894,6 +3938,7 @@ async function cleanupTransaction(binding: StorageBinding, journal: StorageJourn
   if (!hasHandoff && !issues.length) {
     try { await hooks.cleanupResources?.(transaction) } catch (error) { issues.push(issue(error)) }
   }
+  await lock.assertHeld()
   journal.issues = issues
   journal.state = issues.length ? 'cleanup-pending' : 'ready'
   if (!issues.length) journal.phase = 'completed'

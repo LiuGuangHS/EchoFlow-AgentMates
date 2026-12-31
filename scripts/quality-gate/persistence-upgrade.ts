@@ -64,8 +64,23 @@ export const checks: Check[] = [
         'precise storage metadata survives both sides of a cold merge and legacy task conversion',
         ...['collision', 'future schema', 'fractional schema'].map(kind => `precise storage metadata refuses a hidden ${kind} in a cold merge`),
       ].map(name => 'single-root storage transaction > ' + name),
+      'src/services/storageMigration.lock.test.ts': [
+        ...['lock', 'writer'].flatMap(kind => [
+          ...['empty', 'truncated', 'same bytes', 'other owner'].map(fault =>
+            `${kind} creation preserves interrupted or replaced receipts: ${fault}`),
+          `${kind} needs unambiguous identity and a confirmed process exit`,
+          `${kind} cannot transfer a stopped PID check to a replacement receipt`,
+        ]),
+        'writer admission rechecks its own registration after final root verification',
+      ],
+      'src/services/storageMigration.handoff.test.ts': [
+        'a target lock replaced during admission cannot start a transfer',
+        ...['empty lock', 'truncated lock', 'truncated writer'].map(kind =>
+          `an interrupted source receipt keeps the pending originals through recovery: ${kind}`),
+        ...['lock takeover', 'reopened file'].map(fault => `validation must retain the pending handoff after ${fault}`),
+      ],
     },
-    command: ['bun', '--no-env-file', 'test', './src/services/storageMigration.test.ts', './src/services/storageMigration.published.test.ts', './src/services/storageMigration.configAdoption.test.ts', './src/services/storageMigration.sqliteCohorts.test.ts', './src/services/storageMigration.inPlace.test.ts', './src/services/storageMigration.legacyNamespaces.test.ts', './src/services/storageMigration.selective.test.ts', './src/services/storageMigration.externalSources.test.ts', './src/services/storageMigration.handoff.test.ts', './src/services/storageStartup.migration.test.ts', './src/services/storageStartup.overrides.test.ts', './src/services/storageStartup.externalSources.test.ts', './src/utils/fsOperations.storage.test.ts', './src/server/__tests__/storage-library-startup.test.ts', './src/server/migrationInventory.test.ts', './src/server/migrationInventoryWindows.test.ts', './src/utils/echoFlowConfigRoot.test.ts', './src/utils/storageRootConvergence.test.ts', './src/utils/managedStoragePath.test.ts', './src/services/storageStartup.test.ts', './src/server/services/storageConsumers.test.ts', './adapters/common/storageConsumers.test.ts', './scripts/quality-gate/sandbox.test.ts'],
+    command: ['bun', '--no-env-file', 'test', './src/services/storageMigration.test.ts', './src/services/storageMigration.published.test.ts', './src/services/storageMigration.configAdoption.test.ts', './src/services/storageMigration.sqliteCohorts.test.ts', './src/services/storageMigration.inPlace.test.ts', './src/services/storageMigration.legacyNamespaces.test.ts', './src/services/storageMigration.selective.test.ts', './src/services/storageMigration.externalSources.test.ts', './src/services/storageMigration.handoff.test.ts', './src/services/storageMigration.lock.test.ts', './src/services/storageStartup.migration.test.ts', './src/services/storageStartup.overrides.test.ts', './src/services/storageStartup.externalSources.test.ts', './src/utils/fsOperations.storage.test.ts', './src/server/__tests__/storage-library-startup.test.ts', './src/server/migrationInventory.test.ts', './src/server/migrationInventoryWindows.test.ts', './src/utils/echoFlowConfigRoot.test.ts', './src/utils/storageRootConvergence.test.ts', './src/utils/managedStoragePath.test.ts', './src/services/storageStartup.test.ts', './src/server/services/storageConsumers.test.ts', './adapters/common/storageConsumers.test.ts', './scripts/quality-gate/sandbox.test.ts'],
   },
   {
     title: 'Exact IM config and complete WhatsApp sign-in adoption',
