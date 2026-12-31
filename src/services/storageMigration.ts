@@ -1603,7 +1603,7 @@ async function readJournals(binding: StorageBinding, onlyId?: string): Promise<S
   }
   for (const journal of journals) {
     if (!journal.sessionIndexFrom) continue
-    sessionIndexParent(journals, journal.sessionIndexFrom)
+    await sessionIndexParent(binding, journals, journal.sessionIndexFrom)
   }
   return journals
 }
@@ -2507,6 +2507,9 @@ async function* collectMigrationSources(binding: StorageBinding, sources: readon
   for (const source of sources) {
     if (arm) await armImportSource(source, binding)
     const collected = await collectSource(source, binding, sources)
+    if (!source.archive && isCompleteSource(source) && collected.files.some(mayCarrySessionIndex)) {
+      await preflightMovingSessionIndex(resolveStorageBinding({ env: {}, roots: [source.directory] }))
+    }
     yield collected
     const { indexed } = collected
     if (!indexed?.size) continue
@@ -3410,7 +3413,7 @@ export async function readConsumedStorageControls(binding: StorageBinding): Prom
 
 // v0.8.0 retired the published legacy internal subtree without selecting its indexed
 // transcripts. Only the exact shared layout and its signed-off backup qualify.
-function completedSessionIndex(journal: StorageJournal) {
+function completedSessionIndex(journal: StorageJournal, owner = journal, moved?: MovedSessionFile) {
   if (journal.phase !== 'completed' || journal.state !== 'ready' || journal.sessionIndexChecked ||
     journal.sources.some(source => source.layout === 'indexed-sessions')) return
   const shared = path.join(homedir(), '.claude')
@@ -3425,48 +3428,157 @@ function completedSessionIndex(journal: StorageJournal) {
   if (entries.some(({ relative }) => relative !== 'public-access-devices.json' &&
     !(path.dirname(relative) === 'diagnostics' && diagnostics.includes(path.basename(relative))) &&
     !(path.dirname(relative) === 'db' && /^(?:index|search-index|scheduled-runs)-v1\.sqlite(?:-wal|-shm)?$/.test(path.basename(relative))))) return
-  return { journal, index, entries, shared }
+  return { journal: owner, parent: journal, index, entries, shared, moved }
 }
 
 type SessionIndexEvidence = NonNullable<ReturnType<typeof completedSessionIndex>>
+type MovedSessionFile = (relative: string, original?: FileIdentity) => { file: string; identity: FileIdentity }
 
-function sessionIndexParent(journals: StorageJournal[], digest: string): SessionIndexEvidence {
-  const parent = journals.find(item => journalIdentity(item).digest === digest)
-  const evidence = parent && completedSessionIndex(parent)
-  if (!evidence) throw new Error('Missing original session index receipt')
-  return evidence
+function sameReceiptDirectory(actual: MigrationDirectoryIdentity, expected: MigrationDirectoryIdentity) {
+  return actual.canonical === expected.canonical && actual.dev === expected.dev && actual.ino === expected.ino
 }
 
-function pendingSessionIndex(journals: StorageJournal[]) {
-  if (journals.some(journal => journal.phase !== 'completed' || journal.state !== 'ready' ||
-    journal.sessionIndexFrom || journal.sessionIndexChecked || journal.sources.some(source => source.layout === 'indexed-sessions'))) return
-  const candidates = journals.map(completedSessionIndex).filter((item): item is SessionIndexEvidence => !!item)
-  if (candidates.length === 1) return candidates[0]
+// A path is only a discovery hint. Ordinary profiles keep opaque history even
+// if some unrelated archived journal is missing or unreadable.
+function mayCarrySessionIndex({ relative }: { relative: string }) {
+  return relative.startsWith(path.join(INTERNAL_DIR, 'migrations') + path.sep) &&
+    relative.includes(path.sep + 'sources' + path.sep) &&
+    (relative.endsWith(path.join('db', 'index-v1.sqlite')) || relative.endsWith(path.join('db', 'search-index-v1.sqlite')))
+}
+
+// Follow only former active transactions carried by completed, owned profile moves.
+// A loose migration-history tree, selective import or archive never grants authority.
+async function sessionIndexHistory(binding: StorageBinding, journals: StorageJournal[], digest?: string) {
+  let damaged: unknown
+  const receipts: StorageJournal[] = []
+  const parents: SessionIndexEvidence[] = []
+  const transactions = path.join(INTERNAL_DIR, 'migrations')
+  async function visit(journal: StorageJournal, owner: StorageJournal, moved?: MovedSessionFile) {
+    if (journal.phase !== 'completed' || journal.state !== 'ready') return
+    receipts.push(journal)
+    const evidence = completedSessionIndex(journal, owner, moved)
+    if (evidence) parents.push(evidence)
+    for (const [index, source] of journal.sources.entries()) {
+      if (source.archive || !isCompleteSource(source)) continue
+      const entries = journal.entries.filter(entry => entry.source === index)
+      // A completed child depends only on its own ancestry. Earlier moves
+      // retain the exact former journal under their transaction's sources/.
+      const required = digest && new Set(entries.filter(entry => entry.original.digest === digest)
+        .map(entry => entry.relative.split(path.sep)[2]))
+      const directories = source.directories.filter(({ relative }) => path.dirname(relative) === transactions &&
+        uuidPattern.test(path.basename(relative)) && (!required || required.has(path.basename(relative))))
+      if (!directories.length) continue
+      const files = new Map(entries.map(entry => [entry.relative, entry]))
+      if (!source.handoff || !files.get('app.json')?.cleaned || source.identity.canonical !== source.directory) {
+        damaged = new Error('Unproven previous storage root')
+        continue
+      }
+      // Across repeated moves the next source must be the exact file published
+      // by this move. Never search by basename, transaction ID or digest alone.
+      const published: MovedSessionFile = (relative, original) => {
+        const entry = files.get(relative)
+        if (!entry?.cleaned || !entry.published || entry.published.digest !== entry.original.digest ||
+          entry.destination !== destinationFor(source, relative) || (original && !sameFile(original, entry.original))) {
+          throw new Error(`Unverified moved storage file: ${relative}`)
+        }
+        return moved ? moved(entry.destination, entry.published) : { file: path.join(binding.root, entry.destination), identity: entry.published }
+      }
+      const previous = resolveStorageBinding({ env: {}, roots: [source.directory] })
+      for (const directory of directories) {
+        try {
+          const id = path.basename(directory.relative)
+          const { file, identity } = published(path.join(directory.relative, journalName))
+          await checkFile(file, identity)
+          const receipt = parseStorageJournal(await readManagedJson(file, identity.digest), previous, id)
+          if (receipt.phase !== 'completed' || receipt.state !== 'ready' ||
+            !sameReceiptDirectory(receipt.rootIdentity, source.identity) ||
+            directory.identity.canonical !== transactionPath(previous, id) ||
+            !sameReceiptDirectory(receipt.transactionIdentity, directory.identity)) {
+            throw new Error(`Unverified previous storage transaction: ${id}`)
+          }
+          journalFiles.set(receipt, identity)
+          await visit(receipt, owner, published)
+        } catch (error) {
+          // Never authorize a copy when a possible deletion claim is unreadable.
+          damaged = error
+        }
+      }
+    }
+  }
+  for (const journal of journals) await visit(journal, journal)
+  return { receipts, parents, damaged }
+}
+
+async function sessionIndexParent(binding: StorageBinding, journals: StorageJournal[], digest: string): Promise<SessionIndexEvidence> {
+  const parent = journals.find(item => journalIdentity(item).digest === digest)
+  if (parent) {
+    const evidence = completedSessionIndex(parent)
+    if (evidence) return evidence
+  } else {
+    const { parents, damaged } = await sessionIndexHistory(binding, journals, digest)
+    if (damaged) throw damaged
+    const matches = parents.filter(item => journalIdentity(item.parent).digest === digest)
+    if (matches.length === 1) return matches[0]!
+  }
+  throw new Error('Missing original session index receipt')
+}
+
+async function pendingSessionIndex(binding: StorageBinding, journals: StorageJournal[]) {
+  const finished = (journal: StorageJournal) => journal.sessionIndexFrom || journal.sessionIndexChecked ||
+    journal.sources.some(source => source.layout === 'indexed-sessions')
+  if (journals.some(journal => journal.phase !== 'completed' || journal.state !== 'ready' || finished(journal))) return
+  if (!journals.some(journal => completedSessionIndex(journal) || journal.entries.some(mayCarrySessionIndex))) return
+  const { receipts, parents, damaged } = await sessionIndexHistory(binding, journals)
+  if (!parents.length || receipts.some(finished)) return
+  if (damaged) throw damaged
+  if (parents.length > 1) throw new Error('Ambiguous original session index receipts')
+  return { evidence: parents[0]!, receipts }
+}
+
+// Desktop preview checks retained bytes before handoff. Only the destination
+// may inspect a private SQLite copy and initiate the session-only transaction.
+async function preflightMovingSessionIndex(binding: StorageBinding) {
+  try {
+    const journals = await readJournals(binding)
+    if (journals.some(item => item.phase !== 'completed' || item.state !== 'ready')) throw new Error('Incomplete previous storage migration')
+    const pending = await pendingSessionIndex(binding, journals)
+    if (pending) await retainedIndexFiles(binding, pending.evidence)
+  } catch (error) {
+    throw new Error(`Restore the original migration receipts and backups in ${transactionHome(binding)}, then retry: ${issue(error)}`)
+  }
 }
 
 async function retainedIndexFiles(binding: StorageBinding, evidence: SessionIndexEvidence) {
-  const { journal, index, entries } = evidence
-  const transaction = transactionPath(binding, journal.id)
+  const { parent, index, entries, moved } = evidence
+  if (moved && await present(parent.sources[index]!.directory)) throw new Error('Retired session index source was recreated')
+  const relativeTransaction = path.join(INTERNAL_DIR, 'migrations', parent.id)
+  const archived = moved?.(path.join(relativeTransaction, journalName))
+  const transaction = archived ? path.dirname(archived.file) : transactionPath(binding, parent.id)
   const backup = path.join(transaction, 'sources', String(index))
   const files: SplitFile[] = []
   for (const entry of entries) {
     const { relative, original } = entry
     if (!entry.cleaned || entry.published?.digest !== original.digest ||
-      entry.destination !== destinationFor(journal.sources[index]!, relative)) throw new Error('Incomplete legacy session index receipt')
-    const identity = await regularIdentity(path.join(backup, relative))
-    if (identity.digest !== original.digest) throw new Error(`Source backup changed: ${relative}`)
+      entry.destination !== destinationFor(parent.sources[index]!, relative)) throw new Error('Incomplete legacy session index receipt')
+    const expected = moved?.(path.join(relativeTransaction, 'sources', String(index), relative))
+    const file = path.join(backup, relative)
+    const identity = await regularIdentity(file)
+    if (identity.digest !== original.digest || (expected && (file !== expected.file || !sameFile(identity, expected.identity)))) {
+      throw new Error(`Source backup changed: ${relative}`)
+    }
     files.push({ relative, identity })
   }
-  return { files, directory: path.join(backup, 'db') }
+  return { files, directory: path.join(backup, 'db'), archived }
 }
 
 async function retainedSessionIndex(binding: StorageBinding, evidence: SessionIndexEvidence) {
   const { journal, shared } = evidence
-  const { files, directory } = await retainedIndexFiles(binding, evidence)
+  const { files, directory, archived } = await retainedIndexFiles(binding, evidence)
   const indexed = new Map<string, SplitTranscriptIndex>()
   await assertLegacyIndex(directory, binding, publishedIndex(files, 'search-index-v1.sqlite'))
   await assertLegacyIndex(directory, binding, publishedIndex(files, 'index-v1.sqlite'), database =>
     addIndexedSessions(database, shared, indexed, true))
+  if (archived) await checkFile(archived.file, archived.identity)
   await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
   // Delete and clear address a session by ID across projects. Never choose a
   // winner between two indexed paths, even if only one still has a file.
@@ -3547,11 +3659,12 @@ async function recoverRetainedSessions(binding: StorageBinding, hooks: StorageMi
     // The old transaction already completed. Unavailable or changed shared
     // data cannot authorize a new import, or revoke an existing profile.
     hooks.signal?.throwIfAborted()
+    if (evidence.moved) throw error
     return { ...resultOf(journal), issues: [issue(error)] }
   }
   await lock.assertHeld()
   await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
-  return startStorageTransaction({ binding, hooks, sources: [] }, lock, { parent: journalIdentity(journal).digest, retained })
+  return startStorageTransaction({ binding, hooks, sources: [] }, lock, { parent: journalIdentity(evidence.parent).digest, retained })
 }
 
 /** Only ordinary desktop startup may initiate this optional copy. */
@@ -3570,8 +3683,8 @@ export async function recoverDesktopSessionIndex(binding: StorageBinding, hooks:
       if (journal.state !== 'ready') return resultOf(journal)
       await assertNoFork(journal)
     }
-    const pending = pendingSessionIndex(journals)
-    if (pending) return await recoverRetainedSessions(binding, hooks, lock, journals, pending)
+    const pending = await pendingSessionIndex(binding, journals)
+    if (pending) return await recoverRetainedSessions(binding, hooks, lock, pending.receipts, pending.evidence)
     return { state: 'ready', issues: [] }
   } finally { await lock.release() }
 }
@@ -3588,7 +3701,7 @@ export async function readStorageMigrationStatus(binding: StorageBinding): Promi
     bytes: journal.entries.reduce((sum, entry) => sum + entry.original.size, 0),
     handoff: journal.sources.some(source => source.handoff && !source.handoff.import),
     ...(journal.legacySelection ? { legacySelection: true as const } : {}),
-    ...(pendingSessionIndex(journals) ? { sessionIndexPending: true as const } : {}),
+    ...(await pendingSessionIndex(binding, journals) ? { sessionIndexPending: true as const } : {}),
   } : null
 }
 
@@ -3754,7 +3867,7 @@ async function assertIndexedSessionSources(binding: StorageBinding, journal: Sto
     const paths = entries.map(entry => entry.relative).filter(splitTranscript)
     let current: SplitFile[]
     if (journal.sessionIndexFrom) {
-      const parent = sessionIndexParent(await readJournals(binding), journal.sessionIndexFrom)
+      const parent = await sessionIndexParent(binding, await readJournals(binding), journal.sessionIndexFrom)
       const indexed = await retainedSessionIndex(binding, parent)
       const selected = new Map<string, SplitTranscriptIndex>()
       for (const relative of paths) {

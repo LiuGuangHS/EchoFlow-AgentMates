@@ -546,13 +546,145 @@ async function published080(phase: 'publishing' | 'validating' | 'accepted' | 'c
     getPath: (name: 'home' | 'exe' | 'userData') => name === 'home' ? home : name === 'exe' ? join(home, 'bin', 'app') : root,
     commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
   }
-  const start = async (validate = async () => {}, startupHooks: StorageMigrationHooks = hooks) => {
-    const launch = discoverDesktopStorage(app, { CLAUDE_CONFIG_DIR: root, XDG_CONFIG_HOME: join(home, '.config') }, 'linux', home)
+  const start = async (validate = async () => {}, startupHooks: StorageMigrationHooks = hooks, selected = root) => {
+    const launch = discoverDesktopStorage(app, {
+      CLAUDE_CONFIG_DIR: selected, XDG_CONFIG_HOME: join(home, '.config'),
+      ...(selected !== root ? { XDG_DATA_HOME: installerEnv.XDG_DATA_HOME } : {}),
+    }, 'linux', home)
     const lease = await initializeDesktopStorage(launch, startupHooks, validate)
     await lease.release()
   }
   return { ...f, ...history, journal, start, installerEnv, backup: join(backups, 'db', 'index-v1.sqlite'), target: join(root, transcript) }
 }
+
+test('0.8.0 cross-root recovery binds the archived parent and its backups through acceptance', async () => {
+  const f = await published080('completed')
+  const root = join(home, 'selected')
+  const target = join(root, transcript)
+  const parent = await fs.readFile(f.journal)
+  const backup = await fs.readFile(f.backup)
+  const scope = createHash('sha256').update(f.binding.root).update('\0echoflow-code').digest('hex')
+  const archived = join(root, 'echoflow-code', 'migration-history', scope, 'migrations', JSON.parse(parent.toString()).id)
+  const index = join(archived, 'sources', '0', 'db', 'index-v1.sqlite')
+  await expect(f.start(async () => {
+    if (await fs.exists(target)) await fs.appendFile(index, 'changed during validation')
+  }, hooks, root)).rejects.toThrow(/changed/i)
+  const binding = resolveStorageBinding({ env: {}, roots: [root] })
+  await expect(acquireStorageWriter(binding)).rejects.toThrow()
+  const journal = join(archived, 'journal.json')
+  expect(await fs.readFile(journal)).toEqual(parent)
+  await fs.writeFile(index, backup)
+  await f.start(undefined, hooks, root)
+  expect(await fs.readFile(target, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(root, subagent), 'utf8')).toBe('child transcript')
+  expect(await fs.exists(join(root, other))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  expect(await fs.readFile(join(f.shared, subagent), 'utf8')).toBe('child transcript')
+  await fs.appendFile(journal, ' ')
+  await expect(acquireStorageWriter(binding)).rejects.toThrow(/changed/i)
+  await fs.writeFile(journal, parent)
+  await fs.unlink(target)
+  await f.start(async () => { throw new Error('replayed deleted session') }, hooks, root)
+  expect(await fs.exists(target)).toBe(false)
+}, 60_000)
+
+test('0.8.0 cross-root claims keep a deleted ID retired without losing unrelated sessions', async () => {
+  const f = await published080('completed', 'mixed')
+  const directory = join(home, 'retired')
+  const root = join(home, '.config', PRODUCT_IDENTITY.legacyDesktopPackageNames[0]!)
+  const binding = resolveStorageBinding({ env: {}, roots: [root] })
+  const claimed = join('projects', 'another-project', session.toUpperCase() + '.jsonl')
+  await fs.mkdir(dirname(join(directory, claimed)), { recursive: true })
+  await fs.writeFile(join(directory, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+  await fs.writeFile(join(directory, claimed), f.message.replace('Read', 'Edit'))
+  const result = await executeStorageMigration({ binding, hooks, sources: [{ directory, markerRoot: directory }] })
+  expect(result.state).toBe('validation-required')
+  expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
+  const writer = await acquireStorageWriter(binding)
+  try { await fs.unlink(join(root, claimed)) } finally { await writer.release() }
+  await f.start()
+  await f.start()
+  expect(await fs.exists(root)).toBe(false)
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.exists(join(f.binding.root, subagent))).toBe(false)
+  expect(await fs.readFile(join(f.binding.root, other))).toEqual(await fs.readFile(join(f.shared, other)))
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+}, 60_000)
+
+test('0.8.0 cross-root missing backup stops before handoff and can be restored', async () => {
+  const f = await published080('completed')
+  const original = await fs.readFile(f.journal)
+  const backup = await fs.readFile(f.backup)
+  await fs.unlink(f.backup)
+  const selected = join(home, 'selected')
+  await expect(f.start(undefined, hooks, selected)).rejects.toThrow(/restore.*backup.*retry/i)
+  expect(await fs.readFile(f.journal)).toEqual(original)
+  expect(await fs.exists(join(f.binding.internalDir, 'storage-handoffs'))).toBe(false)
+  expect(await fs.exists(f.target)).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  await fs.writeFile(f.backup, backup)
+  await f.start(undefined, hooks, selected)
+  expect(await fs.readFile(join(selected, transcript), 'utf8')).toBe(f.message)
+}, 60_000)
+
+test('0.8.0 cross-root foreign migration-history cannot supply a parent', async () => {
+  const f = await published080('completed')
+  const scope = createHash('sha256').update(f.binding.root).update('\0echoflow-code').digest('hex')
+  const archive = join(f.binding.internalDir, 'migration-history', scope)
+  await fs.mkdir(archive, { recursive: true })
+  await fs.rename(join(f.binding.internalDir, 'migrations'), join(archive, 'migrations'))
+  const selected = join(home, 'selected')
+  await f.start(undefined, hooks, selected)
+  expect(await fs.exists(join(selected, transcript))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+}, 60_000)
+
+test('0.8.0 cross-root startup ignores unrelated damaged history after a normal profile move', async () => {
+  const directory = join(home, 'old')
+  await fs.mkdir(directory)
+  await fs.writeFile(join(directory, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+  const previous = resolveStorageBinding({ env: {}, roots: [join(home, 'previous')] })
+  const root = join(home, 'selected')
+  const binding = resolveStorageBinding({ env: {}, roots: [root] })
+  const first = await executeStorageMigration({ binding: previous, hooks, sources: [{ directory, markerRoot: directory }] })
+  expect(first.state).toBe('validation-required')
+  expect((await completeStorageMigration(previous, first.id!, hooks)).state).toBe('ready')
+  const moved = await executeStorageMigration({ binding, hooks, sources: [{ directory: previous.root, markerRoot: previous.root }] })
+  expect(moved.state).toBe('validation-required')
+  expect((await completeStorageMigration(binding, moved.id!, hooks)).state).toBe('ready')
+  const scope = createHash('sha256').update(previous.root).update('\0echoflow-code').digest('hex')
+  const archived = join(binding.internalDir, 'migration-history', scope, 'migrations', first.id!, 'journal.json')
+  await fs.appendFile(archived, 'damaged')
+  expect((await readStorageMigrationStatus(binding))?.sessionIndexPending).toBeUndefined()
+  const lease = await initializeDesktopStorage({ binding, sources: [], issues: [] }, hooks, async () => {
+    throw new Error('unexpected session recovery')
+  })
+  await lease.release()
+  expect(await fs.readFile(archived, 'utf8')).toEndWith('damaged')
+}, 60_000)
+
+test('0.8.0 cross-root recovery rejects a backup omitted from the active move receipt', async () => {
+  const f = await published080('completed')
+  const root = join(home, 'selected')
+  const binding = resolveStorageBinding({ env: {}, roots: [root] })
+  const directory = f.binding.root
+  const move = await executeStorageMigration({ binding, hooks, sources: [{ directory, markerRoot: directory }] })
+  expect(move.state).toBe('validation-required')
+  expect((await completeStorageMigration(binding, move.id!, hooks)).state).toBe('ready')
+  const journal = join(binding.internalDir, 'migrations', move.id!, 'journal.json')
+  const original = await fs.readFile(journal)
+  const receipt = JSON.parse(original.toString())
+  const backup = receipt.entries.find((entry: { relative: string }) => join(directory, entry.relative) === f.backup)
+  expect(await fs.exists(join(root, backup.destination))).toBe(true)
+  receipt.entries.splice(receipt.entries.indexOf(backup), 1)
+  await fs.writeFile(journal, JSON.stringify(receipt))
+  await expect(f.start(undefined, hooks, root)).rejects.toThrow(/unverified moved storage file/i)
+  expect(await fs.exists(join(root, transcript))).toBe(false)
+  expect(await fs.readFile(f.file, 'utf8')).toBe(f.message)
+  await fs.writeFile(journal, original)
+  await f.start(undefined, hooks, root)
+  expect(await fs.readFile(join(root, transcript), 'utf8')).toBe(f.message)
+}, 60_000)
 
 test('0.8.0 completed receipt admits the installer before optional desktop recovery', async () => {
   const { recoverInstallerStorage } = await import('../../desktop/sidecars/installerStorageRecovery')
