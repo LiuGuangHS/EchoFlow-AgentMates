@@ -136,12 +136,24 @@ if (!mode) {
     using notes = spyOn(await import('./releaseNotes.js'), 'checkForReleaseNotes')
       .mockResolvedValue({ hasReleaseNotes: false, releaseNotes: [] })
     using errors = spyOn(log, 'logError')
+    // setup launches the session hooks import in the background. Wait for the
+    // real registration, which can finish after a separate import in this test.
+    const registered = Promise.withResolvers<void>()
+    const registerHooks = state.registerHookCallbacks
+    using registrations = spyOn(state, 'registerHookCallbacks').mockImplementation(hooks => {
+      registerHooks(hooks)
+      if (hooks.PostToolUse) registered.resolve()
+    })
     await setup(project, 'default', false, false, undefined, false)
-    await setImmediate()
-    if (feature('COMMIT_ATTRIBUTION') && mode !== 'load-error') await import('./attributionHooks.js')
-    await import('./sessionFileAccessHooks.js')
-    await setImmediate()
+    await registered.promise
+    if (feature('COMMIT_ATTRIBUTION')) {
+      // Attribution runs separately on setup's setImmediate.
+      await setImmediate()
+      if (mode !== 'load-error') await import('./attributionHooks.js')
+      await setImmediate()
+    }
     expect(notes).toHaveBeenCalled()
+    expect(registrations).toHaveBeenCalled()
     expect(state.getRegisteredHooks()?.PostToolUse?.map(hook => hook.matcher))
       .toEqual(expect.arrayContaining(['Read', 'Grep', 'Glob', 'Edit', 'Write']))
     expect(register).toHaveBeenCalledTimes(available ? 1 : 0)
