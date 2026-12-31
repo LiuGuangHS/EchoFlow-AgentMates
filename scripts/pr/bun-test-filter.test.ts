@@ -57,12 +57,15 @@ test('the native storage opt-in reaches the GUI process and rejects a skipped re
   const root = mkdtempSync(join(tmpdir(), 'native-gate-'))
   const dir = join(root, 'desktop')
   const previous = process.env.ECHOFLOW_RUN_NATIVE_STORAGE_VALIDATION
+  const previousAuthority = process.env.XAUTHORITY
   try {
+    process.env.XAUTHORITY = 'fixture display/Xauthority'
     mkdirSync(dir)
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'bun report.ts' } }))
     writeFileSync(join(dir, 'report.ts'), `
       const report = process.argv.find(value => value.startsWith('--outputFile.junit=')).split('=')[1]
       if (process.env.ECHOFLOW_RUN_NATIVE_STORAGE_VALIDATION !== '1') process.exit(2)
+      if (process.env.XAUTHORITY !== ${JSON.stringify(join(process.cwd(), 'fixture display/Xauthority'))}) process.exit(3)
       const result = await Bun.file('status').text()
       await Bun.write(report, '<testsuites tests="1"><testsuite name="${file}" tests="1"><testcase name="profile">' + result + '</testcase></testsuite></testsuites>')
     `)
@@ -76,6 +79,8 @@ test('the native storage opt-in reaches the GUI process and rejects a skipped re
   } finally {
     if (previous === undefined) delete process.env.ECHOFLOW_RUN_NATIVE_STORAGE_VALIDATION
     else process.env.ECHOFLOW_RUN_NATIVE_STORAGE_VALIDATION = previous
+    if (previousAuthority === undefined) delete process.env.XAUTHORITY
+    else process.env.XAUTHORITY = previousAuthority
     rmSync(root, { recursive: true, force: true })
   }
 })

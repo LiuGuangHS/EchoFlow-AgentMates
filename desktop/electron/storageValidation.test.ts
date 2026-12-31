@@ -130,6 +130,7 @@ app.whenReady().then(async()=>{
   await fs.mkdir(isolatedHome)
   const env: NodeJS.ProcessEnv = { HOME: isolatedHome, USERPROFILE: isolatedHome, XDG_CONFIG_HOME: isolatedHome, XDG_CACHE_HOME: isolatedHome, XDG_DATA_HOME: isolatedHome, APPDATA: isolatedHome, LOCALAPPDATA: isolatedHome, TMPDIR: directory }
   for (const name of ['PATH', 'SystemRoot', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) if (process.env[name]) env[name] = process.env[name]
+  if (env.DISPLAY && process.env.XAUTHORITY) env.XAUTHORITY = path.resolve(process.env.XAUTHORITY)
   const previous = process.env.ELECTRON_RENDERER_URL
   let seedStopped = false
   try {

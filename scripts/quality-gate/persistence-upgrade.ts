@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { resolve } from 'node:path'
 import { rootBunTestFilter, TEST_FILE_PATTERN } from '../pr/bun-test-filter'
 import { contractSuites, runReportedTests, type RequiredTests } from '../pr/contract-tests'
 
@@ -669,9 +670,11 @@ export async function runCheck(check: Check, rootDir = process.cwd()): Promise<n
       return 0
     }
     environment.ECHOFLOW_RUN_NATIVE_STORAGE_VALIDATION = '1'
-    for (const name of ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS']) {
+    for (const name of ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) {
       if (process.env[name]) environment[name] = process.env[name]!
     }
+    // The native suite runs from desktop/ with its own temporary home.
+    if (process.env.XAUTHORITY) environment.XAUTHORITY = resolve(process.env.XAUTHORITY)
   }
   console.log(`$ ${check.command.join(' ')}`)
   const files = check.command.filter(arg => TEST_FILE_PATTERN.test(arg)).map(file => file.replace(/^\.\//, ''))
