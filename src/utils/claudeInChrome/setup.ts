@@ -4,6 +4,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { fileURLToPath } from 'url'
 import {
+  getChromeFlagOverride,
   getIsInteractive,
   getIsNonInteractiveSession,
   getSessionBypassPermissionsMode,
@@ -36,51 +37,40 @@ const CHROME_EXTENSION_RECONNECT_URL = 'https://clau.de/chrome/reconnect'
 const NATIVE_HOST_IDENTIFIER = 'com.anthropic.claude_code_browser_extension'
 const NATIVE_HOST_MANIFEST_NAME = `${NATIVE_HOST_IDENTIFIER}.json`
 
-export function shouldEnableClaudeInChrome(chromeFlag?: boolean): boolean {
-  // Disable by default in non-interactive sessions (e.g., SDK, CI)
-  if (getIsNonInteractiveSession() && chromeFlag !== true) {
-    return false
-  }
-
-  // Check CLI flags
-  if (chromeFlag === true) {
-    return true
-  }
-  if (chromeFlag === false) {
-    return false
-  }
-
-  // Check environment variables
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_CFC)) {
-    return true
-  }
-  if (isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_CFC)) {
-    return false
-  }
-
-  // Check default config settings
-  const config = getGlobalConfig()
-  if (config.claudeInChromeDefaultEnabled !== undefined) {
-    return config.claudeInChromeDefaultEnabled
-  }
-
-  return false
+// An unset preference leaves automatic discovery available. An explicit
+// opt-out at the highest applicable priority also blocks the bundled skill.
+function getChromePreference(chromeFlag?: boolean): boolean | undefined {
+  // Commander resolves repeated flags in order. The notification hook also
+  // passes a raw argv hint, which is only needed before CLI parsing.
+  const override = getChromeFlagOverride() ?? chromeFlag
+  if (override !== undefined) return override
+  const env = process.env.CLAUDE_CODE_ENABLE_CFC
+  if (isEnvTruthy(env)) return true
+  if (isEnvDefinedFalsy(env)) return false
+  return getGlobalConfig().claudeInChromeDefaultEnabled
 }
 
-let shouldAutoEnable: boolean | undefined = undefined
+export function shouldEnableClaudeInChrome(chromeFlag?: boolean): boolean {
+  // SDK and print sessions require an explicit --chrome.
+  if (getIsNonInteractiveSession()) return chromeFlag === true
+  return getChromePreference(chromeFlag) ?? false
+}
+
+let cachedAutoEligibility: boolean | undefined
 
 export function shouldAutoEnableClaudeInChrome(): boolean {
-  if (shouldAutoEnable !== undefined) {
-    return shouldAutoEnable
+  // The skill rechecks this after startup. Cache extension detection and
+  // rollout only, so a later opt-out takes effect even after a positive hit.
+  if (!getIsInteractive() || getChromePreference() === false) {
+    return false
   }
 
-  shouldAutoEnable =
-    getIsInteractive() &&
+  cachedAutoEligibility ??=
     isChromeExtensionInstalled_CACHED_MAY_BE_STALE() &&
     (process.env.USER_TYPE === 'ant' ||
       getFeatureValue_CACHED_MAY_BE_STALE('tengu_chrome_auto_enable', false))
 
-  return shouldAutoEnable
+  return cachedAutoEligibility
 }
 
 /**
