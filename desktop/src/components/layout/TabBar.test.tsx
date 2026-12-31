@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import type { PerSessionState } from '../../stores/chatStore'
@@ -9,6 +9,7 @@ import type { TeamWorkbenchSessionTimeline, TeamWorkbenchTask, TeamWorkbenchTime
 import type { WorkflowRun } from '../../types/workflow'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
+import { LONG_PRESS_DELAY_MS } from '@/hooks/useLongPress'
 import { tabChipClass } from '@/components/ui/tabChip'
 
 type ToolUseMessage = Extract<UIMessage, { type: 'tool_use' }>
@@ -3736,6 +3737,109 @@ describe('TabBar', () => {
       expect(title.closest('[data-session-tab]')).toHaveAttribute('data-active', 'true')
     })
 
+    it.each([
+      { title: 'Anchor', neighbor: 'Right', running: false },
+      { title: 'Right', neighbor: 'Anchor', running: true },
+    ])('returns to the adjacent title after closing background $title from its menu', async ({ title, neighbor, running }) => {
+      const { ids, user, stopGeneration } = await openStrip(running)
+      screen.getByRole('button', { name: title }).focus()
+      await user.keyboard('{ArrowDown}')
+      expect(screen.getByRole('menuitem', { name: 'Close' })).toHaveFocus()
+      await user.keyboard('{Enter}')
+      if (running) await user.click(screen.getByRole('button', { name: 'Keep Running' }))
+      expect(ids()).toEqual(['Left', neighbor])
+      expect(stopGeneration).not.toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: 'Left', pressed: true })).toBeVisible()
+      expect(screen.getByRole('button', { name: neighbor, pressed: false })).toHaveFocus()
+    })
+
+    it.each([false, true])('keeps direct keyboard close next to the removed tab (running: %s)', async running => {
+      const { ids, user } = await openStrip(running)
+      screen.getByRole('button', { name: 'Close Right' }).focus()
+      await user.keyboard('{Enter}')
+      if (running) await user.click(screen.getByRole('button', { name: 'Keep Running' }))
+      expect(ids()).toEqual(['Left', 'Anchor'])
+      expect(screen.getByRole('button', { name: 'Anchor', pressed: false })).toHaveFocus()
+    })
+
+    it('retires a menu command when focus moves outside before repaint', async () => {
+      const { ids, disconnectSession } = await openStrip()
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      const close = screen.getByRole('menuitem', { name: 'Close' })
+      const other = screen.getByRole('button', { name: 'Right' })
+      act(() => {
+        other.focus()
+        fireEvent.click(close)
+      })
+      expect(other).toHaveFocus()
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+    })
+
+    it('does not reuse the old menu command for a new target', async () => {
+      const { ids, disconnectSession } = await openStrip()
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      const stale = screen.getByRole('menuitem', { name: 'Close' })
+      fireEvent.contextMenu(screen.getByText('Right'))
+      fireEvent.click(stale)
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      const current = screen.getByRole('menuitem', { name: 'Close' })
+      expect(current).toHaveFocus()
+      fireEvent.click(current)
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Right')
+    })
+
+    it('does not close a replacement through the retired tab button before paint', async () => {
+      const { store, ids, disconnectSession } = await openStrip()
+      const close = screen.getByRole('button', { name: 'Close Anchor' })
+      act(() => {
+        store.closeTab('Anchor')
+        store.openTab('Anchor', 'New instance')
+        fireEvent.click(close)
+      })
+      expect(ids()).toEqual(['Left', 'Right', 'Anchor'])
+      expect(disconnectSession).not.toHaveBeenCalled()
+    })
+
+    it('ignores a late activation of a removed title before paint', async () => {
+      const { store, ids } = await openStrip()
+      const { useTabStore } = await import('../../stores/tabStore')
+      const title = screen.getByRole('button', { name: 'Anchor' })
+      act(() => {
+        store.closeTab('Anchor')
+        fireEvent.click(title)
+      })
+      expect(ids()).toEqual(['Left', 'Right'])
+      expect(useTabStore.getState().activeTabId).toBe('Left')
+    })
+
+    it.each(['before', 'after'])('cancels the gesture when its source closes %s drag starts', async phase => {
+      const { store, ids } = await openStrip()
+      const chips = screen.getByTestId('tab-bar-scroll-region').querySelectorAll('[data-session-tab]')
+      chips.forEach((chip, index) => stubRect(chip, index * 100, index * 100 + 100))
+      fireEvent.mouseDown(chips[0]!, { button: 0, clientX: 10 })
+      if (phase === 'after') fireEvent.mouseMove(window, { clientX: 140 })
+      act(() => store.closeTab('Left'))
+      fireEvent.mouseMove(window, { clientX: 140 })
+      fireEvent.mouseUp(window)
+      expect(ids()).toEqual(['Anchor', 'Right'])
+      expect(document.body.style.cursor).not.toBe('grabbing')
+    })
+
+    it('keeps menu ranges live when a tab appears to the right before paint', async () => {
+      const { store, ids, disconnectSession } = await openStrip()
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      const closeRight = screen.getByRole('menuitem', { name: 'Close Right' })
+      act(() => {
+        store.openTab('Extra', 'Extra')
+        fireEvent.click(closeRight)
+      })
+      expect(ids()).toEqual(['Left', 'Anchor'])
+      expect(disconnectSession.mock.calls.map(([id]) => id)).toEqual(['Right', 'Extra'])
+    })
+
     it('returns from the running confirmation to its keyboard trigger and can reopen safely', async () => {
       const { user, ids, stopGeneration } = await openStrip(true)
       const title = screen.getByRole('button', { name: 'Anchor' })
@@ -3749,6 +3853,96 @@ describe('TabBar', () => {
       await user.click(screen.getByRole('menuitem', { name: 'Close Left' }))
       expect(ids()).toEqual(['Anchor', 'Right'])
       expect(stopGeneration).not.toHaveBeenCalled()
+    })
+
+    async function openTouchStrip() {
+      window.desktopHost = browserHost
+      const root = document.documentElement
+      const previous = root.getAttribute(TOUCH_H5_ATTRIBUTE)
+      root.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+      onTestFinished(() => {
+        vi.useRealTimers()
+        if (previous === null) root.removeAttribute(TOUCH_H5_ATTRIBUTE)
+        else root.setAttribute(TOUCH_H5_ATTRIBUTE, previous)
+      })
+      const strip = await openStrip()
+      const title = screen.getByRole('button', { name: 'Anchor' })
+      const touch = (type: string, clientX = 20) =>
+        fireEvent(title, Object.assign(new MouseEvent(type, { bubbles: true, clientX }), { pointerType: 'touch' }))
+      return { ...strip, title, touch }
+    }
+
+    it('opens a background title on hold without treating a swipe or the release as a tap', async () => {
+      const { ids, disconnectSession, title, touch } = await openTouchStrip()
+      vi.useFakeTimers()
+      touch('pointerdown')
+      touch('pointermove', 65)
+      act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+      expect(screen.queryByRole('menu')).toBeNull()
+      touch('pointerup')
+      touch('pointerdown')
+      act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+      const menu = screen.getByRole('menu', { name: 'Tab actions' })
+      fireEvent.contextMenu(title)
+      expect(screen.getByRole('menu')).toBe(menu)
+      touch('pointerup')
+      expect(fireEvent.touchEnd(title)).toBe(false)
+      fireEvent.click(title, { detail: 1 })
+      expect(title).toHaveAttribute('aria-pressed', 'false')
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      fireEvent.keyDown(menu, { key: 'Escape' })
+      expect(title).toHaveFocus()
+      touch('pointerdown')
+      touch('pointerup')
+      fireEvent.click(title)
+      expect(title).toHaveAttribute('aria-pressed', 'true')
+    })
+
+    it.each([
+      ['rename', false], ['reopen', false], ['disconnect', false],
+      ['rename', true], ['reopen', true], ['disconnect', true],
+    ] as const)('binds a pending hold to its original tab across %s (native: %s)', async (change, native) => {
+      const { store, title, touch, disconnectSession } = await openTouchStrip()
+      const { endConnection } = await import('../../api/connectionLifetime')
+      vi.useFakeTimers()
+      touch('pointerdown')
+      act(() => {
+        if (change === 'rename') store.updateTabTitle('Anchor', 'Renamed')
+        if (change === 'disconnect') endConnection()
+        if (change === 'reopen') {
+          store.closeTab('Anchor')
+          store.openTab('Anchor', 'New instance')
+        }
+      })
+      if (native) fireEvent.contextMenu(title)
+      act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+      touch('pointerup')
+      if (change === 'rename') {
+        expect(screen.getByRole('menuitem', { name: 'Close' })).toHaveFocus()
+        expect(screen.getByRole('button', { name: 'Tab actions · Renamed' })).toHaveAttribute('aria-expanded', 'true')
+      } else {
+        expect(screen.queryByRole('menu')).toBeNull()
+      }
+      expect(disconnectSession).not.toHaveBeenCalled()
+    })
+
+    it('requires a new touch to close a tab when the hold ends over its menu', async () => {
+      const { ids, user, disconnectSession, title } = await openTouchStrip()
+      const right = screen.getByRole('button', { name: 'Right' })
+      fireEvent.pointerDown(right, { pointerType: 'touch' })
+      fireEvent.pointerCancel(right)
+      fireEvent.contextMenu(title)
+      expect(screen.getByRole('button', { name: 'Tab actions · Anchor' })).toHaveAttribute('aria-expanded', 'true')
+      const close = screen.getByRole('menuitem', { name: 'Close' })
+      expect(screen.getByRole('menu')).toHaveClass('[[data-touch-h5]_&>button]:min-h-11')
+      fireEvent.click(close, { detail: 1 })
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      await user.pointer({ keys: '[TouchA]', target: close })
+      expect(ids()).toEqual(['Left', 'Right'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Anchor')
+      expect(screen.getByRole('button', { name: 'Right' })).toHaveFocus()
     })
 
     it('opens the touch control for a background tab without activating or closing it', async () => {
@@ -3988,6 +4182,24 @@ describe('TabBar', () => {
       expect(liveStatus).toHaveBeenCalledOnce()
       return () => act(async () => finish())
     }
+
+    it.each([true, false])('follows a removed idle tab only if focus stayed there (moved: %s)', async moved => {
+      const { openIds, disconnectSession } = await renderSessions({
+        Left: makeChatSession('streaming'), Current: makeChatSession('idle'), Right: makeChatSession('streaming'),
+      })
+      const current = screen.getByRole('button', { name: 'Current' })
+      current.focus()
+      const finish = holdSnapshot()
+      expect(current).toHaveFocus()
+      const left = screen.getByRole('button', { name: 'Left' })
+      const right = screen.getByRole('button', { name: 'Right' })
+      if (moved) left.focus()
+      await finish()
+      expect(openIds()).toEqual(['Left', 'Right'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+      expect(moved ? left : right).toHaveFocus()
+      expect(left).toHaveAttribute('aria-pressed', 'true')
+    })
 
     it('close idle sessions includes the active and clicked tabs, protects local and remote work and allows reopening', async () => {
       const { SETTINGS_TAB_ID } = await import('../../stores/tabStore')

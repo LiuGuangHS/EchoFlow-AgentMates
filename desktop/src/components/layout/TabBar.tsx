@@ -34,6 +34,7 @@ import { isTouchH5Document } from '@/lib/touchH5'
 import { isImeComposing } from '@/lib/ime'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
+import { useLongPress } from '@/hooks/useLongPress'
 import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
@@ -306,7 +307,6 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     idleRequest.current = null
   }, [])
   const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.tab.sessionId) : -1
-  const phoneMenu = usePhoneMenuBack(contextIndex >= 0)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [draggingSessionId, setDraggingSessionId] = useState<string | null>(null)
   const [dragOffsetX, setDragOffsetX] = useState(0)
@@ -317,7 +317,8 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   const suppressClickRef = useRef(false)
   const tabRefs = useRef(new Map<string, HTMLDivElement | null>())
   const priorFocusRef = useRef<HTMLElement | null>(null)
-  const contextMenuRef = useRef<HTMLDivElement>(null)
+  const priorFocusIndex = useRef(-1)
+  const pressedTitle = useRef<{ tab: Tab | undefined; trigger: HTMLButtonElement; owner: AbortSignal }>()
   const t = useTranslation()
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>()
@@ -462,11 +463,49 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     if (currentAction.current?.kind === 'menu') changeAction(null)
   }, [changeAction])
 
+  const finalizeDrag = useCallback((targetIndex: number | null) => {
+    const from = dragIndexRef.current
+    dragIndexRef.current = null
+    dragOverIndexRef.current = null
+    dragTabCentersRef.current = []
+    pendingDragRef.current = null
+    setDraggingSessionId(null)
+    setDragOffsetX(0)
+    setDragOverIndex(null)
+    if (from !== null && targetIndex !== null && from !== targetIndex) moveTab(from, targetIndex)
+  }, [moveTab])
+
   useLayoutEffect(() => {
     // Observe the first removal even if the same ID reopens before React paints.
     const unsubscribe = useTabStore.subscribe((state, previous) => {
+      if (state.tabs === previous.tabs) return
+      // An idle check may finish after the menu closes. Only follow a tab
+      // still holding focus, or the opener of the current menu or dialog.
+      const origin = priorFocusRef.current ?? document.activeElement
+      const chip = origin?.closest<HTMLElement>('[data-session-tab]')
+      const id = chip?.dataset.sessionTab
+      if (origin instanceof HTMLElement && chip && scrollRef.current?.contains(chip) &&
+          id && !state.tabs.some(tab => tab.sessionId === id)) {
+        const index = previous.tabs.findIndex(tab => tab.sessionId === id)
+        if (index >= 0) {
+          priorFocusRef.current = origin
+          priorFocusIndex.current = index
+        }
+      }
+      const pressed = pressedTitle.current
+      if (pressed?.tab) {
+        const original = pressed.tab
+        const current = state.tabs.find(tab => tab.sessionId === original.sessionId)
+        // Keep a retired gesture distinct from a fresh native context menu.
+        pressed.tab = sameTab(original, current) ? current : undefined
+      }
+      // Drag hit boxes belong to the strip measured at pointer-down.
+      if (pendingDragRef.current && (state.tabs.length !== previous.tabs.length ||
+          previous.tabs.some((tab, index) => !sameTab(tab, state.tabs[index])))) {
+        finalizeDrag(null)
+      }
       const pending = currentAction.current
-      if (!pending || state.tabs === previous.tabs) return
+      if (!pending) return
       // Menu ranges follow the current order. A confirmation owns an exact set.
       if (pending.kind === 'menu') {
         const anchor = state.tabs.find(tab => tab.sessionId === pending.tab.sessionId)
@@ -476,48 +515,37 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
       const live = new Map(state.tabs.map(tab => [tab.sessionId, tab]))
       if (!pending.tabs.every(tab => sameTab(tab, live.get(tab.sessionId)))) changeAction(null)
     })
-    const disconnect = subscribeConnection(() => changeAction(null))
+    const disconnect = subscribeConnection(() => {
+      if (pendingDragRef.current) finalizeDrag(null)
+      changeAction(null)
+    })
     return () => {
       unsubscribe()
       disconnect()
     }
-  }, [changeAction])
+  }, [changeAction, finalizeDrag])
 
   useLayoutEffect(() => {
-    if (contextIndex >= 0) return
+    if (action) return
     const previous = priorFocusRef.current
     if (!previous || (previous.isConnected && previous !== document.body && !previous.matches(':disabled'))) return
+    // The opener can disappear either directly or after the running-tab dialog.
+    // Keep keyboard navigation local without activating the neighboring tab.
     const strip = scrollRef.current
-    priorFocusRef.current = strip?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+    const neighbor = tabs[Math.min(priorFocusIndex.current, tabs.length - 1)]
+    const chip = neighbor && tabRefs.current.get(neighbor.sessionId)
+    priorFocusRef.current = chip?.querySelector<HTMLButtonElement>('button[aria-pressed]')
+      ?? strip?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
       ?? strip?.querySelector<HTMLButtonElement>('button[aria-pressed]')
       ?? strip
-  }, [contextIndex])
+    if (document.activeElement === document.body) priorFocusRef.current?.focus()
+  }, [action, tabs])
 
-  const menuPosition = useAnchoredPosition({
-    open: contextIndex >= 0,
-    floatingRef: contextMenuRef,
-    anchorRect: contextMenu?.anchor ?? { top: 0, bottom: 0, left: 0, right: 0 },
-    offset: 0,
-    clampHeight: true,
-  })
-
-  const handleMenuKeyDown = useMenuKeyboard({
-    open: contextIndex >= 0 && menuPosition.ready,
-    menuRef: contextMenuRef,
-    triggerRef: priorFocusRef,
-    onClose: closeContextMenu,
-  })
-
-  // Every item in the menu clears `contextMenu` itself, so excluding the menu
-  // from "outside" keeps the previous behavior while dropping the hand-rolled
-  // document listener.
-  useDismissable({
-    open: contextIndex >= 0,
-    refs: [contextMenuRef],
-    onDismiss: closeContextMenu,
-    stopEscapePropagation: true,
-    closeOnViewportChange: true,
-  })
+  useEffect(() => {
+    if (action) return
+    priorFocusRef.current = null
+    priorFocusIndex.current = -1
+  }, [action, tabs])
 
   const scroll = (direction: 'left' | 'right') => {
     const el = scrollRef.current
@@ -533,6 +561,8 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     const runningSessionIds = getRunningSessionIds(targetTabs)
 
     if (runningSessionIds.length > 0) {
+      const focused = document.activeElement
+      if (focused instanceof HTMLElement && scrollRef.current?.contains(focused)) priorFocusRef.current = focused
       const stopTargets = captureTabStopTargets(runningSessionIds)
       changeAction({ kind: 'confirm', tabs: targetTabs, runningSessionIds, stopTargets })
       return
@@ -548,9 +578,8 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     closeTabsWithPolicy(tabs, runningSessionIds, stopRunning, stopTargets)
   }
 
-  const handleClose = (sessionId: string) => {
-    const tab = useTabStore.getState().tabs.find(tab => tab.sessionId === sessionId)
-    if (!tab) return
+  const handleClose = (tab: Tab | undefined) => {
+    if (!tab || !useTabStore.getState().tabs.includes(tab)) return
     requestCloseTabs([tab])
   }
 
@@ -563,6 +592,40 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     }
     changeAction({ kind: 'menu', tab, owner: connectionSignal(), anchor: point ?? trigger.getBoundingClientRect() })
   }
+
+  const hold = useLongPress({
+    disabled: !!action,
+    onLongPress: () => {
+      const pressed = pressedTitle.current
+      pressedTitle.current = undefined
+      if (touch && pressed?.tab && !pressed.owner.aborted) openTabMenu(pressed.tab, pressed.trigger)
+    },
+  })
+
+  const endTitlePress = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.isPrimary === false) return
+    pressedTitle.current = undefined
+    hold.onPointerUp()
+  }
+
+  const titleGestures = (tab: Tab): React.HTMLAttributes<HTMLButtonElement> => ({
+    ...hold,
+    onPointerDown: event => {
+      if (event.isPrimary === false) return
+      pressedTitle.current = { tab, trigger: event.currentTarget, owner: connectionSignal() }
+      hold.onPointerDown(event)
+    },
+    onPointerUp: endTitlePress,
+    onPointerLeave: endTitlePress,
+    onPointerCancel: endTitlePress,
+    onContextMenu: event => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (action) return
+      pressedTitle.current ??= { tab, trigger: event.currentTarget, owner: connectionSignal() }
+      hold.onContextMenu(event)
+    },
+  })
 
   const canCloseIdle = contextMenu && !checkingIdle && getIdleSessionTabs(tabs).length > 0
 
@@ -639,19 +702,6 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     setDragOverIndex(index)
   }, [])
 
-  const finalizeDrag = useCallback((targetIndex: number | null) => {
-    if (dragIndexRef.current !== null && targetIndex !== null && dragIndexRef.current !== targetIndex) {
-      moveTab(dragIndexRef.current, targetIndex)
-    }
-    dragIndexRef.current = null
-    dragOverIndexRef.current = null
-    dragTabCentersRef.current = []
-    pendingDragRef.current = null
-    setDraggingSessionId(null)
-    setDragOffsetX(0)
-    setDragOverIndex(null)
-  }, [moveTab])
-
   const handlePointerMove = useCallback((event: MouseEvent) => {
     const strip = scrollRef.current
     if (pan.current && strip) {
@@ -685,7 +735,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     }
 
     updateDragOverIndex(targetIndex)
-  }, [getTargetIndexFromClientX, updateDragOverIndex])
+  }, [getTargetIndexFromClientX, tabs, updateDragOverIndex])
 
   const handlePointerUp = useCallback((event: Event) => {
     pan.current = null
@@ -731,12 +781,12 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     pendingDragRef.current = { index, startX: event.clientX, startY: event.clientY }
   }
 
-  const handleTabClick = (sessionId: string) => {
+  const handleTabClick = (tab: Tab) => {
     if (suppressClickRef.current) {
       suppressClickRef.current = false
       return
     }
-    setActiveTab(sessionId)
+    if (useTabStore.getState().tabs.includes(tab)) setActiveTab(tab.sessionId)
   }
 
   // Activation does the rest: the effect on `activeTabId` above scrolls the tab
@@ -774,6 +824,9 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   return (
     <div
       data-testid="tab-bar"
+      onClickCapture={touch && contextMenu ? hold.onClickCapture : undefined}
+      onKeyDownCapture={touch && contextMenu ? hold.onKeyDownCapture : undefined}
+      onPointerDown={touch && contextMenu ? hold.onPointerDown : undefined}
       data-desktop-drag-region={isDesktopRuntime ? true : undefined}
       /*
         The strip is frame, not paper: it sits on the sidebar's ground so the
@@ -826,7 +879,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
             return
           }
           const tab = (event.target as Element).closest<HTMLElement>('[data-session-tab]')
-          if (tab?.dataset.sessionTab) handleClose(tab.dataset.sessionTab)
+          if (tab?.dataset.sessionTab) handleClose(tabs.find(item => item.sessionId === tab.dataset.sessionTab))
         }}
         data-desktop-drag-region={isDesktopRuntime ? true : undefined}
         /*
@@ -848,6 +901,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
               ref={(node) => { tabRefs.current.set(tab.sessionId, node) }}
               tab={tab}
               touch={touch}
+              titleGestures={touch ? titleGestures(tab) : undefined}
               displayTitle={displayTitle}
               closeLabel={t('tabs.closeTab', { title: displayTitle })}
               menuLabel={t('workspace.tabMenu')}
@@ -860,8 +914,8 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
               dragOffsetX={tab.sessionId === draggingSessionId ? dragOffsetX : 0}
               runningLabel={t('tabs.sessionRunning')}
               attentionLabel={t('sidebar.sessionNeedsAttention')}
-              onClick={() => handleTabClick(tab.sessionId)}
-              onClose={() => handleClose(tab.sessionId)}
+              onClick={() => handleTabClick(tab)}
+              onClose={() => handleClose(tab)}
               onOpenMenu={(trigger, point) => openTabMenu(tab, trigger, point)}
               onMouseDown={(event) => handleTabMouseDown(event, index)}
             />
@@ -993,16 +1047,11 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
       </div>
 
       {contextMenu && contextIndex >= 0 && (
-        <div
-          ref={contextMenuRef}
-          role="menu"
-          data-phone-menu={phoneMenu}
-          aria-label={t('workspace.tabMenu')}
-          onKeyDown={event => {
-            if (!event.defaultPrevented && !isImeComposing(event.nativeEvent)) handleMenuKeyDown(event)
-          }}
-          className="z-[var(--z-dropdown)] min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
-          style={menuPosition.style}
+        <TabContextMenu
+          key={contextMenu.tab.sessionId}
+          anchor={contextMenu.anchor}
+          triggerRef={priorFocusRef}
+          onClose={() => { if (currentAction.current === contextMenu) closeContextMenu() }}
         >
           <WorkspaceMenuItem label={t('tabs.close')} onSelect={() => handleMenuAction('close')} />
           <WorkspaceMenuItem label={t('tabs.closeOthers')} disabled={tabs.length === 1} onSelect={() => handleMenuAction('others')} />
@@ -1017,7 +1066,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
             disabled={!canReopenClosedTab}
             onSelect={() => handleMenuAction('reopen')}
           />
-        </div>
+        </TabContextMenu>
       )}
 
       <ModalCloseLabelContext.Provider value={t('common.close')}>
@@ -1055,9 +1104,46 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   )
 }
 
+function TabContextMenu({ anchor, triggerRef, onClose, children }: {
+  anchor: DOMRect
+  triggerRef: React.RefObject<HTMLElement | null>
+  onClose: () => void
+  children: React.ReactNode
+}) {
+  const t = useTranslation()
+  const menuRef = useRef<HTMLDivElement>(null)
+  const phoneMenu = usePhoneMenuBack(true)
+  const position = useAnchoredPosition({
+    open: true, floatingRef: menuRef, anchorRect: anchor, offset: 0, clampHeight: true,
+  })
+  const handleKey = useMenuKeyboard({ open: position.ready, menuRef, triggerRef, onClose })
+  useDismissable({
+    open: true, refs: [menuRef], onDismiss: onClose, stopEscapePropagation: true, closeOnViewportChange: true,
+  })
+  return (
+    <div
+      ref={menuRef}
+      role="menu"
+      data-phone-menu={phoneMenu}
+      aria-label={t('workspace.tabMenu')}
+      onKeyDown={event => {
+        if (!event.defaultPrevented && !isImeComposing(event.nativeEvent)) handleKey(event)
+      }}
+      onBlur={event => {
+        if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) onClose()
+      }}
+      className="z-[var(--z-dropdown)] min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)] [[data-touch-h5]_&>button]:min-h-11"
+      style={position.style}
+    >
+      {children}
+    </div>
+  )
+}
+
 const TabItem = forwardRef<HTMLDivElement, {
   tab: Tab
   touch: boolean
+  titleGestures?: React.HTMLAttributes<HTMLButtonElement>
   displayTitle: string
   closeLabel: string
   menuLabel: string
@@ -1075,7 +1161,7 @@ const TabItem = forwardRef<HTMLDivElement, {
   onOpenMenu: (trigger: HTMLElement, point?: DOMRect) => void
   onMouseDown: (event: React.MouseEvent) => void
 }>(({
-  tab, touch, displayTitle, closeLabel, menuLabel, menuOpen, isRunning, needsAttention, isActive,
+  tab, touch, titleGestures, displayTitle, closeLabel, menuLabel, menuOpen, isRunning, needsAttention, isActive,
   isDragOver, isDragging, dragOffsetX, runningLabel, attentionLabel, onClick, onClose, onOpenMenu, onMouseDown,
 }, ref) => {
   // Chat tabs carry no glyph at all; the dot only appears when there is
@@ -1144,6 +1230,7 @@ const TabItem = forwardRef<HTMLDivElement, {
       {!touch && leadingSlot}
       <button
         type="button"
+        {...titleGestures}
         aria-pressed={isActive}
         aria-haspopup="menu"
         aria-keyshortcuts="Shift+F10 ContextMenu ArrowDown"
@@ -1156,7 +1243,7 @@ const TabItem = forwardRef<HTMLDivElement, {
         }}
         onClick={touch ? onClick : undefined}
         className={`rounded-[var(--radius-md)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${touch
-          ? 'flex h-11 min-w-11 flex-1 items-center pl-2.5'
+          ? 'flex h-11 min-w-11 flex-1 items-center pl-2.5 [-webkit-touch-callout:none]'
           : `h-full cursor-inherit ${tabChipLabelClass(isActive)}`}`}
       >
         {touch ? (

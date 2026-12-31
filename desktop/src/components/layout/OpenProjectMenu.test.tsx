@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
+import { endConnection } from '@/api/connectionLifetime'
 
 vi.mock('../../i18n', () => ({
   useTranslation: () => (key: string, params?: Record<string, string | number>) => {
@@ -131,6 +133,70 @@ describe('OpenProjectMenu', () => {
     await waitFor(() => expect(trigger).toHaveFocus())
   })
 
+  it.each([
+    ['Enter', 'Finder', 'finder'],
+    ['ArrowUp', 'Editor', 'editor'],
+    ['ArrowDown', 'VS Code', 'vscode'],
+  ])('navigates from the focused app after discovery inserts a command (%s)', async (key, label, expected) => {
+    // Base UI dispatches a PointerEvent for keyboard activation, which jsdom lacks.
+    if (!window.PointerEvent) {
+      vi.stubGlobal('PointerEvent', MouseEvent)
+      onTestFinished(() => { vi.unstubAllGlobals() })
+    }
+    const user = userEvent.setup()
+    const { trigger, rerender } = renderDropdown()
+    trigger.focus()
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'VS Code' })).toHaveFocus())
+    const finder = screen.getByRole('menuitem', { name: 'Finder' })
+    await user.keyboard('{End}')
+    await waitFor(() => expect(finder).toHaveFocus())
+    storeMocks.state.targets = [
+      storeMocks.state.targets[0]!,
+      { id: 'editor', kind: 'ide', label: 'Editor', icon: 'editor', platform: 'darwin' },
+      storeMocks.state.targets[1]!,
+    ]
+    rerender(<OpenProjectMenu path="/repo" />)
+    expect(finder).toHaveFocus()
+    expect(finder).toHaveAttribute('data-highlighted')
+    expect(storeMocks.openTarget).not.toHaveBeenCalled()
+    if (key !== 'Enter') fireEvent.keyDown(finder, { key })
+    const choice = screen.getByRole('menuitem', { name: label })
+    expect(choice).toHaveAttribute('data-highlighted')
+    expect(choice).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(storeMocks.openTarget).toHaveBeenCalledExactlyOnceWith(expected, '/repo')
+    expect(screen.queryByRole('menu')).toBeNull()
+    await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
+  it('keeps the entry reachable when discovery leaves just one application', async () => {
+    const { trigger, rerender } = renderDropdown()
+    fireEvent.click(trigger)
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'VS Code' })).toHaveFocus())
+    storeMocks.state.targets = storeMocks.state.targets.slice(1)
+    rerender(<OpenProjectMenu path="/repo" />)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(storeMocks.openTarget).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Open in Finder' })).toHaveFocus()
+  })
+
+  it('retires a removed app instead of selecting the new app at its index', async () => {
+    const { trigger, rerender } = renderDropdown()
+    fireEvent.click(trigger)
+    const stale = screen.getByRole('menuitem', { name: 'VS Code' })
+    await waitFor(() => expect(stale).toHaveFocus())
+    storeMocks.state.targets = [
+      { id: 'editor', kind: 'ide', label: 'Editor', icon: 'editor', platform: 'darwin' },
+      storeMocks.state.targets[1]!,
+    ]
+    rerender(<OpenProjectMenu path="/repo" />)
+    fireEvent.click(stale)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(storeMocks.openTarget).not.toHaveBeenCalled()
+    await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
   it('keeps commands available when the conversation follows new messages', async () => {
     const { trigger } = renderDropdown()
     const chat = document.createElement('section')
@@ -158,6 +224,35 @@ describe('OpenProjectMenu', () => {
     fireEvent.click(trigger)
     rerender(<OpenProjectMenu path="/other" />)
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
+  it('retires the project menu before a changed connection can receive the old command', async () => {
+    const { trigger } = renderDropdown()
+    expect(storeMocks.ensureTargets).toHaveBeenCalledOnce()
+    fireEvent.click(trigger)
+    const old = screen.getByRole('menuitem', { name: 'Finder' })
+    act(() => {
+      endConnection()
+      fireEvent.click(old)
+    })
+    expect(storeMocks.openTarget).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(storeMocks.ensureTargets).toHaveBeenCalledTimes(2)
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Finder' }))
+    expect(storeMocks.openTarget).toHaveBeenCalledExactlyOnceWith('finder', '/repo')
+  })
+
+  it('keeps a late failure on the originating connection', async () => {
+    let rejectOpen!: (error: Error) => void
+    storeMocks.openTarget.mockReturnValueOnce(new Promise<void>((_, reject) => { rejectOpen = reject }))
+    const { trigger } = renderDropdown()
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Finder' }))
+    expect(storeMocks.openTarget).toHaveBeenCalledExactlyOnceWith('finder', '/repo')
+    act(() => endConnection())
+    await act(async () => { rejectOpen(new Error('prior host offline')) })
+    expect(storeMocks.addToast).not.toHaveBeenCalled()
   })
 
   it('keeps a reopened menu available when the previous command finishes', async () => {
@@ -218,6 +313,27 @@ describe('OpenProjectMenu', () => {
     if (result === 'success') expect(screen.getByRole('button', { name: 'Open project' })).toHaveFocus()
     if (result === 'failure') expect(retry).toHaveFocus()
     if (result === 'moved') expect(other).toHaveFocus()
+  })
+
+  it('allows a new connection to retry before the old retry finishes', async () => {
+    let finishOld!: () => void
+    let finishCurrent!: () => void
+    storeMocks.refreshTargets
+      .mockReturnValueOnce(new Promise<void>(resolve => { finishOld = resolve }))
+      .mockReturnValueOnce(new Promise<void>(resolve => { finishCurrent = resolve }))
+    storeMocks.state.error = 'offline'
+    render(<OpenProjectMenu path="/repo" />)
+    const retry = () => screen.getByRole('button', { name: 'Retry loading apps' })
+    fireEvent.click(retry())
+    expect(retry()).toHaveAttribute('aria-busy', 'true')
+    act(() => endConnection())
+    expect(retry()).not.toHaveAttribute('aria-busy')
+    fireEvent.click(retry())
+    expect(storeMocks.refreshTargets).toHaveBeenCalledTimes(2)
+    await act(async () => finishOld())
+    expect(retry()).toHaveAttribute('aria-busy', 'true')
+    await act(async () => finishCurrent())
+    expect(retry()).not.toHaveAttribute('aria-busy')
   })
 
   it('offers a manual retry only when discovery failed without targets', async () => {

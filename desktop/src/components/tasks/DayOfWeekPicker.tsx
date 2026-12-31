@@ -50,17 +50,13 @@ export function DayOfWeekPicker({ selected, onChange, touch }: Props) {
             onClick={() => toggle(day)}
             aria-pressed={isActive}
             className={`
-              ${touch ? 'size-11' : 'size-8'} shrink-0 cursor-pointer rounded-full border text-xs font-medium
-              transition-[background-color,color,border-color] duration-150 ease-out
-              focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]
+              ${touch ? 'size-11' : 'size-8'} shrink-0 cursor-pointer rounded-full border text-xs
+              focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]
               focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]
               ${isActive
-                // The ink fill of `SegmentedControl`'s picked chip, so "on"
-                // reads the same here as in every other chip row. The old
-                // terracotta wash made a selected weekday look like the brand
-                // action.
-                ? 'border-[var(--color-btn-primary-bg)] bg-[var(--color-btn-primary-bg)] text-[var(--color-btn-primary-fg)]'
-                : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)] hover:border-[var(--color-outline)] hover:text-[var(--color-text-primary)]'
+                // Swap ink and surface together. A cross-fade makes the label disappear midway.
+                ? 'border-[var(--color-btn-primary-bg)] bg-[var(--color-btn-primary-bg)] font-semibold text-[var(--color-btn-primary-fg)] forced-colors:underline forced-colors:underline-offset-4'
+                : 'border-[var(--color-border)] bg-[var(--color-surface)] font-medium text-[var(--color-text-secondary)] hover:border-[var(--color-outline)] hover:text-[var(--color-text-primary)]'
               }
             `}
           >

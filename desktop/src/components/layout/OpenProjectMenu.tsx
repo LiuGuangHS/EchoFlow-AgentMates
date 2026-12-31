@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Menu } from '@base-ui/react/menu'
 import { ChevronDown, RefreshCw } from 'lucide-react'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { IconButton } from '@/components/ui/IconButton'
 import { Spinner } from '@/components/ui/Spinner'
 import { useUIStore } from '../../stores/uiStore'
@@ -14,6 +15,7 @@ type Props = {
 
 export function OpenProjectMenu({ path }: Props) {
   const t = useTranslation()
+  const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
   const targets = useOpenTargetStore((state) => state.targets)
   const primaryTargetId = useOpenTargetStore((state) => state.primaryTargetId)
   const ensureTargets = useOpenTargetStore((state) => state.ensureTargets)
@@ -23,18 +25,35 @@ export function OpenProjectMenu({ path }: Props) {
   const [open, setOpen] = useState(false)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const firstItemRef = useRef<HTMLElement>(null)
-  const retryFocused = useRef(false)
-  const [retrying, setRetrying] = useState(false)
+  const focusedItem = useRef<{ node: HTMLElement; id: string; index: number } | null>(null)
+  const retryFocused = useRef<AbortSignal | null>(null)
+  const [retryOwner, setRetryOwner] = useState<AbortSignal | null>(null)
+  const retrying = retryOwner === owner
   const hasMenu = targets.length > 1
   const primaryTarget = targets.find((target) => target.id === primaryTargetId) ?? targets[0]
 
   useEffect(() => {
     if (path) void ensureTargets()
-  }, [ensureTargets, path])
+  }, [ensureTargets, owner, path])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setOpen(false)
-  }, [path, hasMenu])
+  }, [path, hasMenu, owner])
+
+  useLayoutEffect(() => {
+    const item = focusedItem.current
+    if (!open) {
+      focusedItem.current = null
+    } else if (item && !item.node.isConnected) {
+      // An app disappearing must not leave Enter aimed at its replacement.
+      setOpen(false)
+      if (document.activeElement === document.body) buttonRef.current?.focus({ preventScroll: true })
+    } else if (item && item.node === document.activeElement && targets[item.index]?.id !== item.id) {
+      // Discovery moved the focused app. Re-enter through the popup so Base UI
+      // navigates from its new position instead of the previous numeric index.
+      item.node.parentElement?.focus({ preventScroll: true })
+    }
+  }, [open, targets])
 
   useEffect(() => {
     if (!open) return
@@ -45,25 +64,26 @@ export function OpenProjectMenu({ path }: Props) {
 
   // A successful discovery can replace the retry button with a new menu trigger.
   useLayoutEffect(() => {
-    if (retryFocused.current && primaryTarget) buttonRef.current?.focus({ preventScroll: true })
-    if (primaryTarget || !path) retryFocused.current = false
-  }, [primaryTarget, path])
+    if (retryFocused.current === owner && primaryTarget) buttonRef.current?.focus({ preventScroll: true })
+    if (primaryTarget || !path) retryFocused.current = null
+  }, [primaryTarget, path, owner])
 
   const retry = async () => {
-    if (retrying) return
-    setRetrying(true)
+    if (retrying || owner.aborted) return
+    setRetryOwner(owner)
     try {
       await refreshTargets()
     } finally {
-      setRetrying(false)
+      if (!owner.aborted) setRetryOwner(null)
     }
   }
 
   const handleOpenTarget = async (targetId: string) => {
-    if (!path) return
+    if (!path || owner.aborted) return
     try {
       await openTarget(targetId, path)
     } catch {
+      if (owner.aborted) return
       useUIStore.getState().addToast({ type: 'error', message: t('openProject.openFailed') })
     }
   }
@@ -77,8 +97,8 @@ export function OpenProjectMenu({ path }: Props) {
         size="sm"
         aria-busy={retrying || undefined}
         aria-disabled={retrying || undefined}
-        onFocus={() => { retryFocused.current = true }}
-        onBlur={() => { retryFocused.current = false }}
+        onFocus={() => { retryFocused.current = owner }}
+        onBlur={() => { retryFocused.current = null }}
         onClick={() => void retry()}
       />
     )
@@ -101,7 +121,16 @@ export function OpenProjectMenu({ path }: Props) {
 
   const buttonLabel = t('openProject.openProject')
   return (
-    <Menu.Root modal={false} open={open} onOpenChange={setOpen}>
+    <Menu.Root
+      modal={false}
+      open={open}
+      onOpenChange={setOpen}
+      onItemHighlighted={(item, { reason }) => {
+        // Wrapping normally defers focus by a frame. Enter must follow the
+        // highlighted command even when both key presses arrive in that frame.
+        if (reason === 'keyboard' && focusedItem.current?.node === document.activeElement) item?.focus()
+      }}
+    >
       <Menu.Trigger
         ref={buttonRef}
         type="button"
@@ -125,7 +154,11 @@ export function OpenProjectMenu({ path }: Props) {
             aria-label={buttonLabel}
             onFocus={(event) => {
               // Pointer opens focus the popup itself. Start on the first command.
-              if (event.target === event.currentTarget) firstItemRef.current?.focus({ preventScroll: true })
+              if (event.target === event.currentTarget) {
+                const item = focusedItem.current?.node
+                const target = item === event.relatedTarget ? item : firstItemRef.current
+                target?.focus({ preventScroll: true })
+              }
             }}
             className="max-h-[var(--available-height)] min-w-[min(220px,calc(100vw-24px))] max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
           >
@@ -134,6 +167,7 @@ export function OpenProjectMenu({ path }: Props) {
                 key={target.id}
                 ref={index === 0 ? firstItemRef : undefined}
                 label={target.label}
+                onFocus={event => { focusedItem.current = { node: event.currentTarget, id: target.id, index } }}
                 onClick={() => void handleOpenTarget(target.id)}
                 className="flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 text-left text-[13px] text-[var(--color-text-primary)] focus:outline-hidden data-[highlighted]:bg-[var(--color-surface-hover)] focus-visible:bg-[var(--color-surface-hover)] forced-colors:data-[highlighted]:underline"
               >

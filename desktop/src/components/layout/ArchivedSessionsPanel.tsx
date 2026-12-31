@@ -11,6 +11,7 @@ import { IconButton } from '@/components/ui/IconButton'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
 import { useAnchoredPosition, type AnchoredRect } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
+import { useLongPress } from '@/hooks/useLongPress'
 import { useTranslation } from '@/i18n'
 import { formatRelativeTime } from '@/lib/formatRelativeTime'
 import { isImeComposing } from '@/lib/ime'
@@ -122,11 +123,16 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
   const [loadError, setLoadError] = useState(false)
   const [restoreError, setRestoreError] = useState(false)
   const [restoringId, setRestoringId] = useState<string | null>(null)
-  const [menu, setMenu] = useState<ArchiveMenu | null>(null)
+  const [menu, setMenuState] = useState<ArchiveMenu | null>(null)
+  const currentMenu = useRef<ArchiveMenu | null>(null)
+  const setMenu = useCallback((next: ArchiveMenu | null) => {
+    currentMenu.current = next
+    setMenuState(next)
+  }, [])
   const backRef = useRef<HTMLButtonElement>(null)
   const pageAction = useRef<HTMLButtonElement>(null)
   const rows = useRef(new Map<string, HTMLButtonElement>())
-  const pendingFocus = useRef<{ sessionId?: string }>()
+  const pendingFocus = useRef<{ sessionId?: string; previousId?: string }>()
   const pageRef = useRef(page)
   const mountedRef = useRef(false)
   const requestRef = useRef<AbortController | null>(null)
@@ -195,7 +201,7 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
         setLoading(false)
       }
     }
-  }, [owner, projectRoot])
+  }, [owner, projectRoot, setMenu])
 
   useEffect(() => {
     mountedRef.current = true
@@ -218,6 +224,39 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
     setMenu({ session, trigger, anchor: anchor ?? trigger.getBoundingClientRect() })
   }
 
+  const pressedRow = useRef<Pick<ArchiveMenu, 'session' | 'trigger'>>()
+  const hold = useLongPress({
+    disabled: !!menu,
+    onLongPress: () => {
+      const row = pressedRow.current
+      pressedRow.current = undefined
+      if (touch && row) openMenu(row.session, row.trigger)
+    },
+  })
+  const endRowPress = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.isPrimary === false) return
+    pressedRow.current = undefined
+    hold.onPointerUp()
+  }
+  const rowGestures = (session: SessionListItem): React.HTMLAttributes<HTMLButtonElement> => ({
+    ...hold,
+    onPointerDown: event => {
+      if (event.isPrimary === false) return
+      pressedRow.current = { session, trigger: event.currentTarget }
+      hold.onPointerDown(event)
+    },
+    onPointerUp: endRowPress,
+    onPointerLeave: endRowPress,
+    onPointerCancel: endRowPress,
+    onContextMenu: event => {
+      event.preventDefault()
+      if (menu) return
+      // A refreshed page can reuse the same button during a native hold.
+      pressedRow.current ??= { session, trigger: event.currentTarget }
+      hold.onContextMenu(event)
+    },
+  })
+
   const restoreSession = async (session: SessionListItem) => {
     if (!canRestore(session)) return
     const sessionId = session.id
@@ -234,7 +273,7 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
         // Group order can change on refresh. Follow the visible neighbor by id.
         const visible = groups.flatMap(group => group.sessions)
         const index = visible.indexOf(session)
-        pendingFocus.current = { sessionId: (visible[index + 1] ?? visible[index - 1])?.id }
+        pendingFocus.current = { sessionId: visible[index + 1]?.id, previousId: visible[index - 1]?.id }
       }
       const next = { ...pageRef.current, sessions: pageRef.current.sessions.filter((session) => session.id !== sessionId) }
       pageRef.current = next
@@ -271,10 +310,10 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
 
   useLayoutEffect(() => {
     if (loading || restoringId || !pendingFocus.current) return
-    const { sessionId } = pendingFocus.current
+    const { sessionId, previousId } = pendingFocus.current
     pendingFocus.current = undefined
     if (owner.aborted || (document.activeElement !== document.body && document.activeElement !== pageAction.current)) return
-    const preferred = sessionId && rows.current.get(sessionId)
+    const preferred = (sessionId && rows.current.get(sessionId)) || (previousId && rows.current.get(previousId))
     const first = page.sessions[0]
     const target = preferred || pageAction.current || (first && rows.current.get(first.id)) || backRef.current
     target?.focus()
@@ -285,7 +324,13 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
   const showInitialLoading = loading && page.sessions.length === 0
 
   return (
-    <div data-testid="sidebar-archive-view">
+    <div
+      data-testid="sidebar-archive-view"
+      // The release click can land on the sheet portal. A new tap there starts a fresh gesture.
+      onClickCapture={touch && menu ? hold.onClickCapture : undefined}
+      onPointerDown={touch && menu ? hold.onPointerDown : undefined}
+      onKeyDownCapture={touch && menu ? hold.onKeyDownCapture : undefined}
+    >
       <div className={`flex ${touch ? 'h-11' : 'h-7'} items-center gap-1 pr-2`}>
         <IconButton
           ref={backRef}
@@ -356,8 +401,9 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
                       event.preventDefault()
                       openMenu(session, event.currentTarget, new DOMRect(event.clientX, event.clientY))
                     }}
+                    {...(touch ? rowGestures(session) : undefined)}
                     title={title}
-                    className={`flex ${touch ? 'h-11' : 'h-[30px]'} min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-sm)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
+                    className={`flex ${touch ? 'h-11 select-none [-webkit-touch-callout:none]' : 'h-[30px]'} min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-sm)] pl-8 pr-2 text-left text-[13px] transition-[background,color,box-shadow] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
                       session.id === activeTabId
                         ? 'bg-[var(--color-sidebar-item-active)] font-medium text-[var(--color-text-primary)] shadow-[0_0_0_1px_var(--color-border),var(--shadow-raised)]'
                         : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
@@ -420,8 +466,8 @@ function ArchivedSessionList({ projectRoot, touch = false, onNavigate, onBack, o
           key={menu.session.id}
           menu={menu}
           touch={touch}
-          onClose={() => setMenu(null)}
-          onRestore={() => void restoreSession(menu.session)}
+          onClose={() => { if (currentMenu.current === menu) setMenu(null) }}
+          onRestore={() => { if (currentMenu.current === menu) void restoreSession(menu.session) }}
         />
       )}
     </div>

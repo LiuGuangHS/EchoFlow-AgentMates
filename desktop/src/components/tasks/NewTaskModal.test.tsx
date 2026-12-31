@@ -650,6 +650,33 @@ describe('scheduled tasks in the Android workspace', () => {
     expect(buttons[1]).toHaveAttribute('aria-pressed', 'true')
   })
 
+  it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('keeps touch weekdays distinct in forced colors in %s', locale => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    setup()
+    useSettingsStore.setState({ locale })
+    render(<NewTaskModal open onClose={vi.fn()} />)
+    fireEvent.change(screen.getByLabelText(translate(locale, 'newTask.frequency')), { target: { value: 'specificDays' } })
+    const days = screen.getByRole('group', { name: translate(locale, 'newTask.specificDays') })
+    const buttons = within(days).getAllByRole('button')
+    const labels = ['newTask.dayMon', 'newTask.dayTue', 'newTask.dayWed', 'newTask.dayThu',
+      'newTask.dayFri', 'newTask.daySat', 'newTask.daySun'] as const
+    expect(buttons.map(button => button.textContent)).toEqual(labels.map(key => translate(locale, key)))
+    expect(days).toHaveClass('grid-cols-4', 'min-[352px]:flex-wrap')
+    for (const button of buttons) {
+      expect(button).toHaveClass('size-11', 'focus-visible:outline-hidden')
+      expect(button.className).not.toContain('transition-')
+    }
+    const monday = buttons[0]!
+    const sunday = buttons[6]!
+    expect(monday).toHaveClass('forced-colors:underline')
+    expect(sunday).not.toHaveClass('forced-colors:underline')
+    fireEvent.click(sunday)
+    expect(within(days).getAllByRole('button', { pressed: true })).toEqual([monday, sunday])
+    fireEvent.click(monday)
+    expect(monday).not.toHaveClass('forced-colors:underline')
+    expect(sunday).toHaveClass('forced-colors:underline')
+  })
+
   it('keeps a focused phone field and the actions reachable when the keyboard pans and shrinks', () => {
     vi.stubEnv('MODE', 'phone-workspace')
     const viewport = Object.assign(new EventTarget(), { width: 360, height: 800, offsetTop: 0, scale: 1 })
@@ -1188,6 +1215,8 @@ describe('conversation schedules', () => {
     { cron: '00 09 * * *', legacy: false },
     { cron: '0 9 * * 5,1', legacy: false },
     { cron: '0 9 * * 7,1', legacy: false },
+    { cron: '0 9 * * 0,7', legacy: false },
+    { cron: '0 9 * * 0,7', legacy: true },
     { cron: '0 9 * * 1,1', legacy: false },
   ])('preserves the scheduling anchor when renaming $cron (legacy: $legacy)', async ({ cron, legacy }) => {
     const task = {
@@ -1436,6 +1465,7 @@ describe('conversation schedules', () => {
       ['7', null, '0 9 * * 2'],
       ['1,7,1', 'Mon', '0 9 * * 1,2'],
       ['0,07', 'Sun', '0 9 * * 0,2'],
+      ['0,7', 'Sun', '0 9 * * 0,2'],
     ])('only selects visible weekdays when replacing device weekday %s', async (days, selected, cron) => {
       const task = { ...inheritedNewChatTask(), cron: '0 9 * * ' + days, schedule: undefined, recurring: true }
       const update = edit(task)
@@ -1669,6 +1699,27 @@ describe('conversation schedules', () => {
     expect(sunday).toHaveAttribute('aria-pressed', 'true')
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
     expect(updateTask).toHaveBeenCalledWith('task', expect.objectContaining({ cron: '0 9 * * 0' }))
+  })
+
+  it.each(['0,7', '7,0'])('edits one structured Sunday for %s and saves matching cron fields', async days => {
+    const initial = inheritedNewChatTask()
+    const cron = '0 9 * * ' + days
+    const task = { ...initial, cron, schedule: { ...initial.schedule, expression: cron } }
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    const group = within(screen.getByRole('group', { name: 'Specific days of week' }))
+    const sunday = group.getByRole('button', { pressed: true })
+    expect(sunday).toHaveAccessibleName('Sun')
+    fireEvent.click(sunday)
+    expect(sunday).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
+    fireEvent.click(group.getByRole('button', { name: 'Tue' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+      cron: '0 9 * * 0,2',
+      schedule: { kind: 'cron', expression: '0 9 * * 0,2', timeZone: 'UTC' },
+    }))
   })
 
   it.each(['7', '1,7', '5-7'])('keeps legacy weekday %s literal instead of promising a Sunday run', dow => {

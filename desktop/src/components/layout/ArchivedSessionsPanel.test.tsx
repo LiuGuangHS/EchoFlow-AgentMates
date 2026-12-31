@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
+import { LONG_PRESS_DELAY_MS } from '@/hooks/useLongPress'
 import { useTabStore } from '@/stores/tabStore'
 import type { SessionListItem } from '@/types/session'
 import { ArchivedSessionsPanel } from './ArchivedSessionsPanel'
@@ -182,6 +183,37 @@ describe('ArchivedSessionsPanel', () => {
     expect(mocks.connectToSession).not.toHaveBeenCalled()
   })
 
+  it('returns to the previous neighbor when the next row also disappears on refresh', async () => {
+    mocks.list.mockResolvedValueOnce({ sessions: ['a', 'b', 'c', 'd'].map(id => session(id)), total: 4 })
+      .mockResolvedValueOnce({ sessions: [session('a'), session('b')], total: 2 })
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    fireEvent.contextMenu(await screen.findByTitle('Session c'))
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' })) })
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('c', false)
+    expect(screen.queryByTitle('Session d')).toBeNull()
+    expect(row('Session b')).toHaveFocus()
+  })
+
+  it.each(['retarget', 'dismiss'])('retires the old restore action before repaint on %s', async change => {
+    mocks.list.mockResolvedValue({ sessions: [session('a'), session('b')], total: 2 })
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    fireEvent.contextMenu(await screen.findByTitle('Session a'))
+    const old = screen.getByRole('menuitem')
+    act(() => {
+      if (change === 'retarget') fireEvent.contextMenu(row('Session b'))
+      else fireEvent.keyDown(old, { key: 'Escape' })
+      fireEvent.click(old)
+    })
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+    if (change === 'retarget') {
+      expect(screen.getByRole('menu', { name: 'Session b' })).toBeVisible()
+      expect(screen.getByRole('menuitem')).toHaveFocus()
+    } else {
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(row('Session a')).toHaveFocus()
+    }
+  })
+
   it('dismisses on outside scroll or focus without taking focus from another control', async () => {
     const user = userEvent.setup()
     mocks.list.mockResolvedValue({ sessions: [session('a')], total: 1 })
@@ -244,6 +276,83 @@ describe('ArchivedSessionsPanel', () => {
     expect(screen.getByRole('button', { name: 'Back to sessions' })).toHaveFocus()
     expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('a', false)
     expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+  })
+
+  it('opens the touch sheet on a hold, cancels scrolling and consumes the release click', async () => {
+    mocks.list.mockResolvedValue({ sessions: [session('a'), session('b')], total: 2 })
+    render(<ArchivedSessionsPanel touch onBack={vi.fn()} />)
+    const a = await screen.findByTitle('Session a')
+    const b = row('Session b')
+    const touch = (node: HTMLElement, type: string, clientY = 10) =>
+      fireEvent(node, Object.assign(new MouseEvent(type, { bubbles: true, clientY }), { pointerType: 'touch' }))
+    vi.useFakeTimers()
+    try {
+      touch(a, 'pointerdown')
+      touch(a, 'pointermove', 40)
+      act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+      expect(screen.queryByRole('dialog')).toBeNull()
+      touch(a, 'pointerup')
+      touch(b, 'pointerdown')
+      fireEvent(a, Object.assign(new MouseEvent('pointerdown', { bubbles: true }), { pointerType: 'touch', isPrimary: false }))
+      act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+      const sheet = screen.getByRole('dialog', { name: 'Session b' })
+      fireEvent.contextMenu(b)
+      expect(screen.getByRole('dialog')).toBe(sheet)
+      touch(b, 'pointerup')
+      expect(fireEvent.touchEnd(b)).toBe(false)
+      fireEvent.click(b, { detail: 1 })
+      expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+      expect(mocks.connectToSession).not.toHaveBeenCalled()
+      expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+      fireEvent.keyDown(sheet, { key: 'Escape' })
+      expect(b).toHaveFocus()
+      touch(b, 'pointerdown')
+      touch(b, 'pointerup')
+      fireEvent.click(b)
+      expect(mocks.openHistoricalSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'b' }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets a fresh native menu target another row after pointer cancellation', async () => {
+    mocks.list.mockResolvedValue({ sessions: [session('a'), session('b')], total: 2 })
+    render(<ArchivedSessionsPanel touch onBack={vi.fn()} />)
+    const first = await screen.findByTitle('Session a')
+    fireEvent.pointerDown(first, { pointerType: 'touch' })
+    fireEvent.pointerCancel(first)
+    fireEvent.contextMenu(row('Session b'))
+    expect(screen.getByRole('dialog', { name: 'Session b' })).toBeVisible()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('drops the native hold when a cursor restart reuses the row for another result', async () => {
+    mocks.history.mockResolvedValueOnce({ sessions: [session('a')], nextCursor: 'old' })
+      .mockRejectedValueOnce(new ApiError(409, { message: 'Expired' }))
+      .mockResolvedValueOnce({ sessions: [{ ...session('a'), title: 'Replacement' }], nextCursor: null })
+    render(<ArchivedSessionsPanel projectRoot="/work/project" touch onBack={vi.fn()} />)
+    const original = await screen.findByTitle('Session a')
+    fireEvent.pointerDown(original, { pointerType: 'touch' })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Load more' })) })
+    expect(screen.getByTitle('Replacement')).toBe(original)
+    fireEvent.contextMenu(original)
+    fireEvent.pointerUp(original)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('requires a new tap for Restore when the hold ends over the sheet command', async () => {
+    mocks.list.mockResolvedValueOnce({ sessions: [session('a')], total: 1 })
+      .mockResolvedValueOnce({ sessions: [], total: 0 })
+    render(<ArchivedSessionsPanel touch onBack={vi.fn()} />)
+    const row = await screen.findByTitle('Session a')
+    fireEvent.contextMenu(row)
+    const restore = screen.getByRole('menuitem', { name: 'Restore' })
+    fireEvent.click(restore, { detail: 1 })
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+    await userEvent.setup().pointer({ keys: '[TouchA]', target: restore })
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('a', false)
+    expect(screen.getByRole('button', { name: 'Back to sessions' })).toHaveFocus()
   })
 
   it('opens the row menu at the pointer even inside the transformed, clipped sidebar section', async () => {
