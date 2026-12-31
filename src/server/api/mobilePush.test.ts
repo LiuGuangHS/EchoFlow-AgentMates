@@ -32,6 +32,58 @@ test('registration endpoints never list tokens, reject client ownership and prot
   expect((await call('POST', body)).status).toBe(405)
 })
 
+test('a delayed LAN DELETE through an address alias cannot revoke a replacement after A to B to A', async () => {
+  const { push } = service()
+  const route = '/api/sessions/mobile-push'
+  const call = (origin: string, method: string, data: RequestInit['body'], id?: string) => {
+    const url = new URL(route + (id ? '/' + encodeURIComponent(id) : ''), origin)
+    return handleMobilePushApi(new Request(url, { method, body: data }), url.pathname.split('/').filter(Boolean), {}, push)
+  }
+  const address = 'http://192.0.2.10:3456'
+  const alias = 'http://computer.test:3456'
+  const register = async (origin: string, hostId: string) => {
+    const response = await call(origin, 'PUT', JSON.stringify({ ...body, hostId }))
+    expect(response.status).toBe(200)
+    const receipt = await response.json() as { id: string }
+    expect(receipt).toMatchObject({ registered: true, status: 'registered' })
+    expect(receipt.id).toBeTruthy()
+    return receipt.id
+  }
+  const proof = JSON.stringify({ token: body.token })
+  const first = await register(address, 'a')
+  expect(await register(alias, 'a')).toBe(first)
+  let release!: () => void
+  const delayed = call(address, 'DELETE', new ReadableStream<Uint8Array>({
+    start(controller) {
+      release = () => {
+        controller.enqueue(new TextEncoder().encode(proof))
+        controller.close()
+      }
+    },
+  }), first)
+  let second: string, current: string, firstDelete: Response
+  try {
+    second = await register(alias, 'b')
+    expect((await push.sendTest(body.token, 'b', {})).status).toBe('sent')
+    const [left, right] = await Promise.all([register(address, 'a'), register(alias, 'a')])
+    expect(left).toBe(right)
+    current = left
+  } finally {
+    release()
+    firstDelete = await delayed
+  }
+  for (const stale of [firstDelete, await call(alias, 'DELETE', proof, second)]) {
+    expect(stale.status).toBe(404)
+    expect(await stale.json()).toEqual({ removed: false })
+  }
+  expect(new Set([first, second, current]).size).toBe(3)
+  expect(await push.sendTest(body.token, 'a', {})).toEqual({ status: 'sent' })
+  expect(await push.sendTest(body.token, 'b', {})).toEqual({ status: 'noRegistration' })
+  expect((await call(alias, 'DELETE', JSON.stringify({ ...body, id: current }), current)).status).toBe(400)
+  expect((await call(alias, 'DELETE', proof, current)).status).toBe(200)
+  expect((await call(address, 'DELETE', proof, current)).status).toBe(404)
+})
+
 test('public listener derives push owner from the authenticated pairing rather than headers or body', async () => {
   const { push, directory } = service()
   const old = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { MobilePushService, inQuietHours, migrateMobilePushStore, pushEvent, validatePushInput, type MobileActivity, type PushInput } from './mobilePushService.js'
@@ -501,12 +501,140 @@ test('v1 registration extensions survive reload and re-registration', () => {
   const stored = JSON.parse(readFileSync(file, 'utf8'))
   stored.registrations[0].future = { keep: true }
   writeFileSync(file, JSON.stringify(stored))
-  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null })
+  const next = new MobilePushService({ directory: f.directory, now: f.now, transport: f.transport, activities: () => [], summary: async () => null })
   expect(next.register(input(), {}).id).toBe(registered.id)
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].future).toEqual({ keep: true })
   void next.stop()
 })
 
+
+test('a legacy receipt survives renewal and restart, then stops authorizing deletes after a host change', async () => {
+  const f = fixture()
+  const phone = input()
+  f.service.register(phone, {})
+  await f.service.stop()
+  const file = path.join(f.directory, 'mobile-push.json')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  const oldId = '51'.repeat(32)
+  stored.registrations[0].id = oldId
+  stored.registrations[0].extension = { preserved: true }
+  stored.future = { schema: 'unchanged' }
+  writeFileSync(file, JSON.stringify(stored))
+  const reopen = () => new MobilePushService({
+    directory: f.directory, now: f.now, transport: f.transport, activities: () => [], summary: async () => null,
+  })
+  const first = reopen()
+  let nextId: string
+  try {
+    f.advance(1000)
+    const renewal = first.register({ ...phone, delivery: { timeSensitive: true } }, {})
+    expect(renewal.id).toBe(oldId)
+    expect(renewal.expiresAt).toBeGreaterThan(stored.registrations[0].expiresAt)
+    expect(await first.sendTest(phone.token, phone.hostId, {})).toEqual({ status: 'sent' })
+    nextId = first.register({ ...phone, hostId: 'b' }, {}).id!
+    expect(nextId).not.toBe(oldId)
+  } finally {
+    await first.stop()
+  }
+  const second = reopen()
+  try {
+    expect(second.unregister(oldId, phone.token, {})).toBe(false)
+    expect(second.register({ ...phone, hostId: 'b' }, {}).id).toBe(nextId)
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    expect(saved.future).toEqual(stored.future)
+    expect(saved.registrations).toMatchObject([{ id: nextId, hostId: 'b', extension: { preserved: true } }])
+    expect(second.unregister(nextId, phone.token, {})).toBe(true)
+  } finally {
+    await second.stop()
+  }
+})
+
+test.each(['single revoke', 'device revoke', 'expiry', 'invalid token'])('a receipt cannot be reused after %s', async reason => {
+  const f = fixture()
+  const phone = input()
+  const receipt = f.service.register(phone, {})
+  if (reason === 'single revoke') expect(f.service.unregister(receipt.id!, phone.token, {})).toBe(true)
+  if (reason === 'device revoke') expect(f.service.unregisterDevice(phone.token, phone.hostId, {})).toBe(1)
+  if (reason === 'expiry') f.advance(receipt.expiresAt! - f.now())
+  if (reason === 'invalid token') {
+    const send = f.transport.send
+    f.transport.send = async () => 'invalidToken'
+    expect((await f.service.sendTest(phone.token, phone.hostId, {})).status).toBe('failed')
+    f.transport.send = send
+  }
+  const current = f.service.register(phone, {})
+  expect(f.service.unregister(receipt.id!, phone.token, {})).toBe(false)
+  expect(current.id).not.toBe(receipt.id)
+  expect(f.service.register(phone, {}).id).toBe(current.id)
+  expect(await f.service.sendTest(phone.token, phone.hostId, {})).toEqual({ status: 'sent' })
+  expect(f.service.unregister(current.id!, phone.token, {})).toBe(true)
+})
+
+test('replacing the token and restoring it on a remote device retires only that device’s old receipt', () => {
+  const f = fixture()
+  const owner = { remoteDeviceId: 'one' }
+  const other = { remoteDeviceId: 'two' }
+  const sibling = f.service.register(input(), other)
+  const first = f.service.register(input(), owner)
+  const rotated = f.service.register(input({ token: 'c'.repeat(64) }), owner)
+  const current = f.service.register(input(), owner)
+  expect(f.service.unregister(first.id!, input().token, owner)).toBe(false)
+  expect(f.service.unregister(rotated.id!, 'c'.repeat(64), owner)).toBe(false)
+  expect(f.service.unregister(current.id!, input().token, other)).toBe(false)
+  expect(f.service.unregister(current.id!, input().token, owner)).toBe(true)
+  expect(f.service.unregister(sibling.id!, input().token, other)).toBe(true)
+})
+
+test.each(['replace', 'single revoke', 'device revoke'])('failed storage during %s leaves the committed receipt usable for retry', async action => {
+  const f = fixture()
+  const phone = input()
+  const original = f.service.register(phone, {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  const saved = readFileSync(file, 'utf8')
+  const change = () => {
+    if (action === 'replace') return f.service.register({ ...phone, hostId: 'b' }, {})
+    if (action === 'single revoke') return f.service.unregister(original.id!, phone.token, {})
+    return f.service.unregisterDevice(phone.token, phone.hostId, {})
+  }
+  // Make rename fail after the temporary file has been fully written.
+  renameSync(file, file + '.saved')
+  mkdirSync(file)
+  try {
+    expect(change).toThrow()
+  } finally {
+    rmdirSync(file)
+    renameSync(file + '.saved', file)
+  }
+  expect(await f.service.sendTest(phone.token, phone.hostId, {})).toEqual({ status: 'sent' })
+  expect(readFileSync(file, 'utf8')).toBe(saved)
+  expect(readdirSync(f.directory).filter(name => name.endsWith('.tmp'))).toEqual([])
+  expect(f.service.register(phone, {}).id).toBe(original.id)
+  expect(change()).toBeTruthy()
+  expect(f.service.unregister(original.id!, phone.token, {})).toBe(false)
+  expect(await f.service.sendTest(phone.token, 'b', {})).toEqual({
+    status: action === 'replace' ? 'sent' : 'noRegistration',
+  })
+})
+
+test('a failed key read can recover and renew the committed receipt after the key is restored', async () => {
+  const f = fixture()
+  const receipt = f.service.register(input(), {})
+  await f.service.stop()
+  const keyFile = path.join(f.directory, 'mobile-push.json.key')
+  const key = readFileSync(keyFile)
+  const reopened = new MobilePushService({
+    directory: f.directory, now: f.now, transport: f.transport, activities: () => [], summary: async () => null,
+  })
+  try {
+    writeFileSync(keyFile, 'invalid')
+    expect(() => reopened.register(input(), {})).toThrow('Invalid mobile push encryption key')
+    writeFileSync(keyFile, key)
+    expect(await reopened.sendTest(input().token, input().hostId, {})).toEqual({ status: 'sent' })
+    expect(reopened.register(input(), {}).id).toBe(receipt.id)
+  } finally {
+    await reopened.stop()
+  }
+})
 
 test('device unregister removes only its ordinary and linked Live Activity tokens and is idempotent', () => {
   const f = fixture()
@@ -641,6 +769,63 @@ const props = (delivery: PushDelivery) => JSON.parse(((delivery.payload.aps as R
 function notice(runId: string, completedAt: number, status: ScheduledRunNotice['status'] = 'completed', notify = true): ScheduledRunNotice {
   return { runId, completedAt, status, notify }
 }
+
+test('the same Android token cannot keep a desktop receipt after switching to direct delivery', async () => {
+  const f = fixture()
+  await f.service.stop()
+  const push = new MobilePushService({
+    directory: f.directory, now: f.now, transport: f.transport, pull: async () => [],
+    activities: () => [], summary: async () => null,
+  })
+  try {
+    const phone = android({ token: pullToken })
+    const pull = push.register({ ...phone, provider: 'desktop' }, {})
+    const direct = push.register(phone, {})
+    expect(push.unregister(pull.id!, phone.token, {})).toBe(false)
+    expect(await push.pull(phone.token, undefined, {}, new AbortController().signal)).toBeUndefined()
+    expect(await push.sendTest(phone.token, phone.hostId, {})).toEqual({ status: 'sent' })
+    expect(f.sent[0]!.provider).toBeUndefined()
+    expect(push.unregister(direct.id!, phone.token, {})).toBe(true)
+  } finally {
+    await push.stop()
+  }
+})
+
+test('Live Activity renewal keeps its receipt until the activity or host changes and leaves ordinary pushes alone', () => {
+  const f = fixture()
+  const phone = input()
+  const activity = live({ deviceToken: phone.token, token: 'c'.repeat(64) })
+  const ordinary = f.service.register(phone, {})
+  const first = f.service.register(activity, {})
+  expect(f.service.register({ ...activity, hostName: 'renamed' }, {}).id).toBe(first.id)
+  const second = f.service.register({ ...activity, activityId: 'new-activity' }, {})
+  expect(f.service.unregister(first.id!, activity.token, {})).toBe(false)
+  const moved = f.service.register({ ...activity, activityId: 'new-activity', hostId: 'b' }, {})
+  expect(f.service.unregister(second.id!, activity.token, {})).toBe(false)
+  expect(f.service.unregister(moved.id!, phone.token, {})).toBe(false)
+  expect(f.service.unregister(moved.id!, activity.token, {})).toBe(true)
+  expect(f.service.unregister(ordinary.id!, phone.token, {})).toBe(true)
+})
+
+test('a late invalid-token test response cannot erase the renewed scheduled delivery baseline', async () => {
+  const f = fixture()
+  const original = f.service.register(input(), {})
+  await f.service.tick()
+  const send = f.transport.send
+  const delayed = Promise.withResolvers<'invalidToken'>()
+  f.transport.send = () => delayed.promise
+  const pending = f.service.sendTest(input().token, input().hostId, {})
+  const renewed = f.service.register(input(), {})
+  f.transport.send = send
+  delayed.resolve('invalidToken')
+  expect((await pending).status).toBe('failed')
+  expect(renewed.id).toBe(original.id)
+  f.advance(5000)
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('new', f.now())] }])
+  await f.service.tick()
+  await f.service.tick()
+  expect(f.sent.map(delivery => delivery.payload.runId)).toEqual(['new'])
+})
 
 test('scheduled runs establish a registration baseline and deliver each new result once per session and phone', async () => {
   const f = fixture()
@@ -1216,7 +1401,7 @@ test('delivery preferences persist with the registration, survive reload, and ar
   const registered = f.service.register(input({ delivery }), {})
   const file = path.join(f.directory, 'mobile-push.json')
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].delivery).toEqual(delivery)
-  const next = new MobilePushService({ directory: f.directory, transport: f.transport, activities: () => [], summary: async () => null })
+  const next = new MobilePushService({ directory: f.directory, now: f.now, transport: f.transport, activities: () => [], summary: async () => null })
   expect(migrateMobilePushStore(JSON.parse(readFileSync(file, 'utf8'))).registrations[0]!.delivery).toEqual(delivery)
   expect(next.register(input({ delivery: { timeSensitive: false } }), {}).id).toBe(registered.id)
   expect(JSON.parse(readFileSync(file, 'utf8')).registrations[0].delivery).toEqual({ timeSensitive: false })

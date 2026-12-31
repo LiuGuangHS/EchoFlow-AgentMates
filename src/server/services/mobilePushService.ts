@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { CURRENT_NOTIFICATION_CHANNELS, LEGACY_NOTIFICATION_CHANNELS, LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
@@ -205,18 +205,47 @@ export class MobilePushService {
   private encryptionKey() {
     if (this.key) return this.key
     const keyFile = `${this.file}.key`
-    try { this.key = readFileSync(keyFile) } catch (error) {
+    let key: Buffer
+    try { key = readFileSync(keyFile) } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       if (this.stored?.registrations.length) throw new Error('Mobile push encryption key is missing; re-register devices')
       mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 })
-      this.key = randomBytes(32); writeFileSync(keyFile, this.key, { mode: 0o600, flag: 'wx' })
+      key = randomBytes(32)
+      writeFileSync(keyFile, key, { mode: 0o600, flag: 'wx' })
     }
-    if (this.key.length !== 32) throw new Error('Invalid mobile push encryption key')
-    return this.key
+    if (key.length !== 32) throw new Error('Invalid mobile push encryption key')
+    this.key = key
+    return key
   }
   private encrypt(token: string) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', this.encryptionKey(), iv); const ciphertext = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64') }
   private decrypt(value: string) { const bytes = Buffer.from(value, 'base64'); const cipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), bytes.subarray(0, 12)); cipher.setAuthTag(bytes.subarray(12, 28)); return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8') }
-  private persist() { mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 }); const temporary = `${this.file}.${randomBytes(6).toString('hex')}.tmp`; writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600 }); renameSync(temporary, this.file) }
+  private persist(registrations: Registration[]) {
+    const previous = this.stored!
+    const next = { ...previous, registrations }
+    mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 })
+    const temporary = `${this.file}.${randomBytes(6).toString('hex')}.tmp`
+    try {
+      writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 })
+      renameSync(temporary, this.file)
+    } catch (error) {
+      try { rmSync(temporary, { force: true }) } catch { /* Keep the original write error. */ }
+      throw error
+    }
+    // A failed replace or revoke must leave the last committed receipt usable.
+    this.stored = next
+    const current = new Set(registrations.map(row => row.id))
+    for (const row of previous.registrations) {
+      if (current.has(row.id)) continue
+      this.previous.delete(row.id)
+      this.liveDeliveredAt.delete(row.id)
+      if (row.provider === 'desktop') this.retainDesktop(row, () => false)
+    }
+  }
+  private removeRegistration(registration: Registration) {
+    // A transport reply can arrive after a renewal that kept the same ID.
+    const rows = this.stored!.registrations
+    if (rows.includes(registration)) this.persist(rows.filter(row => row !== registration))
+  }
   private owner(input: PushInput, context: PushOwner) { return context.remoteDeviceId ? `remote:${context.remoteDeviceId}` : `lan:${hash(input.deviceToken ?? input.token)}` }
   private deliveryToken(row: Registration) {
     const token = this.decrypt(row.encryptedToken)
@@ -229,33 +258,47 @@ export class MobilePushService {
   register(input: PushInput, context: PushOwner) {
     if (!this.configured(input)) return { registered: false, status: 'notConfigured' as const }
     this.load()
+    const now = this.now()
     const owner = this.owner(input, context), kind = input.kind ?? 'notification'
-    const tokenHash = hash(input.token), id = hash(`${owner}:${kind}:${tokenHash}`)
-    const expiresAt = Math.min(this.now() + (kind === 'liveActivity' ? 8 * 3600000 : 30 * 86400000), context.remoteDeviceExpiresAt ?? Infinity)
     const { token, deviceToken, ...rest } = input
-    const { delivery: _previousDelivery, ...existing } = this.stored!.registrations.find(row => row.id === id) ?? {} as Partial<Registration>
-    const registration: Registration = { ...existing, ...rest, kind, id, owner, tokenHash, parentDeviceTokenHash: hash(deviceToken ?? token), encryptedToken: this.encrypt(token), expiresAt }
-    const remaining = this.stored!.registrations.filter(row => row.id !== id && !(row.owner === owner && row.kind === kind && (kind === 'notification' ? row.platform === input.platform : row.activityId === input.activityId)))
+    const tokenHash = hash(token)
+    const parentDeviceTokenHash = hash(deviceToken ?? token)
+    const rows = this.stored!.registrations
+    const sameOwnerAndKind = (row: Registration) => row.owner === owner && (row.kind ?? 'notification') === kind
+    const existing = rows.find(row => sameOwnerAndKind(row) && row.tokenHash === tokenHash)
+    // DELETE carries only the receipt ID and token. Keep even a legacy ID on a
+    // live renewal, but never recreate it after replacement, revocation or expiry.
+    const renewed = existing !== undefined && existing.expiresAt > now && existing.hostId === input.hostId &&
+      existing.platform === input.platform && existing.provider === input.provider &&
+      existing.parentDeviceTokenHash === parentDeviceTokenHash &&
+      (kind === 'notification' || (existing.activityId === input.activityId && existing.sessionId === input.sessionId))
+    const id = renewed ? existing.id : randomBytes(32).toString('hex')
+    const expiresAt = Math.min(now + (kind === 'liveActivity' ? 8 * 3600000 : 30 * 86400000), context.remoteDeviceExpiresAt ?? Infinity)
+    const remaining = rows.filter(row => {
+      if (!sameOwnerAndKind(row)) return true
+      if (row.tokenHash === tokenHash) return false
+      return kind === 'notification' ? row.platform !== input.platform : row.activityId !== input.activityId
+    })
     if (remaining.length >= 64) throw new Error('Mobile push device limit reached')
-    this.stored!.registrations = [...remaining, registration]; this.persist()
+    // An older client may omit delivery on renewal. A replacement also starts
+    // with its own optional request fields while retaining store extensions.
+    const preserved = Object.fromEntries(Object.entries(existing ?? {}).filter(([key]) =>
+      renewed ? key !== 'delivery' : !inputKeys.includes(key)
+    ))
+    const registration: Registration = {
+      ...preserved, ...rest, kind, id, owner, tokenHash, parentDeviceTokenHash, encryptedToken: this.encrypt(token), expiresAt,
+    }
+    this.persist([...remaining, registration])
     if (registration.provider === 'desktop') {
-      const now = this.now()
-      const renewed = existing.provider === 'desktop' && existing.hostId === registration.hostId && (existing.expiresAt ?? 0) > now
       const quiet = inQuietHours(registration, now)
       this.retainDesktop(registration, payload => renewed && allowedOnPull(registration, payload, quiet))
     }
     // A token refresh keeps the baseline. Re-enabling one preference must not
     // backfill results that were still being persisted while it was off.
     const history = this.previous.get(id)
-    if (history?.scheduled) {
-      const now = this.now()
-      if (!existing.expiresAt || existing.expiresAt <= now || existing.hostId !== registration.hostId
-        || existing.platform !== registration.platform || existing.provider !== registration.provider) {
-        history.scheduled = undefined
-      } else {
-        for (const key of ['completed', 'errors'] as const) {
-          if (!existing.preferences?.[key] && registration.preferences[key]) history.scheduled.since[key] = now
-        }
+    if (renewed && history?.scheduled) {
+      for (const key of ['completed', 'errors'] as const) {
+        if (!existing.preferences[key] && registration.preferences[key]) history.scheduled.since[key] = now
       }
     }
     return { registered: true, status: 'registered' as const, id, expiresAt }
@@ -267,18 +310,15 @@ export class MobilePushService {
     // A LAN Live Activity has its parent device's owner hash. Its own opaque
     // activity token still proves single-registration ownership when it ends.
     if (!found || !sameOwner || found.tokenHash !== hash(token)) return false
-    this.stored!.registrations = this.stored!.registrations.filter(row => row !== found); this.previous.delete(id); this.persist(); return true
+    this.removeRegistration(found)
+    return true
   }
   unregisterDevice(token: string, hostId: string, context: PushOwner) {
     this.load()
     const tokenHash = hash(token)
     const owner = context.remoteDeviceId ? `remote:${context.remoteDeviceId}` : `lan:${tokenHash}`
     const removed = this.stored!.registrations.filter(row => row.owner === owner && row.hostId === hostId && row.parentDeviceTokenHash === tokenHash)
-    if (removed.length) {
-      this.stored!.registrations = this.stored!.registrations.filter(row => !removed.includes(row))
-      for (const row of removed) this.previous.delete(row.id)
-      this.persist()
-    }
+    if (removed.length) this.persist(this.stored!.registrations.filter(row => !removed.includes(row)))
     return removed.length
   }
   async notifyHostAddress(url: string, tokenHashFor: (deviceId: string) => string | undefined) {
@@ -330,11 +370,7 @@ export class MobilePushService {
     const result = await this.deps.transport.send({
       platform: row.platform, kind: 'notification', provider: row.provider, token: this.deliveryToken(row), payload,
     })
-    if (result === 'invalidToken' && this.stored!.registrations.includes(row)) {
-      this.stored!.registrations = this.stored!.registrations.filter(item => item !== row)
-      this.previous.delete(row.id)
-      this.persist()
-    }
+    if (result === 'invalidToken') this.removeRegistration(row)
   }
 
   /** Explicit test from the phone: bypasses preferences and quiet hours, never reveals tokens. */
@@ -360,7 +396,10 @@ export class MobilePushService {
       try {
         const result = await this.deps.transport.send({ platform: row.platform, kind: 'notification', ...(row.provider ? { provider: row.provider } : {}), token: this.deliveryToken(row), payload } satisfies PushDelivery)
         this.recordExpo(row)
-        if (result === 'invalidToken') { this.stored!.registrations = this.stored!.registrations.filter(item => item !== row); this.previous.delete(row.id); this.persist(); failed = true }
+        if (result === 'invalidToken') {
+          this.removeRegistration(row)
+          failed = true
+        }
       } catch (error) { this.recordExpo(row, error); failed = true }
     }
     return failed ? { status: 'failed', error: '系统推送投递失败，请检查电脑的 APNs / FCM 配置与网络。' } : { status: 'sent' }
@@ -441,11 +480,7 @@ export class MobilePushService {
     this.lastError = undefined
     this.recordExpo(registration)
     if (registration.kind === 'liveActivity') this.liveDeliveredAt.set(registration.id, this.now())
-    if ((result === 'invalidToken' || options.endLive) && this.stored!.registrations.includes(registration)) {
-      this.stored!.registrations = this.stored!.registrations.filter(row => row !== registration)
-      this.previous.delete(registration.id)
-      this.persist()
-    }
+    if (result === 'invalidToken' || options.endLive) this.removeRegistration(registration)
   }
 
   private async sendScheduled(registration: Registration, history: PushHistory, results: ScheduledResults, observedAt: number, generation: number) {
@@ -520,9 +555,8 @@ export class MobilePushService {
     const generation = this.generation
     try {
       this.load()
-      const before = this.stored!.registrations.length
-      this.stored!.registrations = this.stored!.registrations.filter(row => this.retained(row))
-      if (before !== this.stored!.registrations.length) this.persist()
+      const retained = this.stored!.registrations.filter(row => this.retained(row))
+      if (retained.length !== this.stored!.registrations.length) this.persist(retained)
       // A listener outage invalidates run history even if the snapshot also fails.
       const registrations = this.stored!.registrations.filter(row =>
         (row.provider === 'desktop') === (lane === 'pull') && this.available(row))
