@@ -574,7 +574,7 @@ it('cancels a file history lookup on navigation and suppresses stale host action
 })
 
 it('keeps chat images, unsupported tree entries and media with the native session', async () => {
-  const paths = ['diagram.svg', 'mobile.apng', 'voice.mp3', 'guide.pdf', '报告.docx', '表格.xlsx', 'data.csv']
+  const paths = ['diagram.svg', 'mobile.apng', 'voice.mp3', '视频 %2F #1.mp4', 'guide.pdf', '报告.docx', '表格.xlsx', 'data.csv']
   const { messages, request } = await setup('local', {
     '': paths.map(name => ({ name, path: name, isDirectory: false })),
   }, {})
@@ -584,6 +584,31 @@ it('keeps chat images, unsupported tree entries and media with the native sessio
   expect(messages).toEqual([picture, ...paths].map(path => ({ type: 'file', sessionId, path })))
   expect(request).toHaveBeenCalledOnce()
   expect(screen.getByRole('tree')).toBeVisible()
+})
+
+it('revalidates an image on reopening and retires its cached pixels when access is withdrawn', async () => {
+  const { request, messages } = await setup('remote', {
+    '': [{ name: picture, path: picture, isDirectory: false }],
+  }, { [picture]: { previewType: 'image', dataUrl } })
+  const open = async () => fireEvent.click(await screen.findByRole('treeitem', { name: picture }))
+  await open()
+  expect(await screen.findByRole('img', { name: picture })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'File tree' }))
+  await screen.findByRole('tree')
+  expect(useWorkspaceContentStore.getState().getFile(sessionId, picture)).toBeUndefined()
+  let finish: (response: Response) => void = () => { throw new Error('Missing image request') }
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+  await open()
+  expect(request.mock.lastCall?.[1]).toBe(root + 'file?' + new URLSearchParams({ path: picture }))
+  expect(screen.queryByRole('img')).toBeNull()
+  await act(async () => finish(new Response(null, { status: 403 })))
+  expect(screen.queryByRole('img')).toBeNull()
+  expect(screen.getByRole('alert')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Add to chat: ' + picture })).toBeNull()
+  expect(messages).toEqual([])
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh workspace' }))
+  expect(await screen.findByRole('img', { name: picture })).toBeVisible()
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 it('opens an inline workspace image with zoom and native sharing through the original session GET', async () => {

@@ -261,12 +261,20 @@ export function WorkspaceFileTab({
       return
     }
     const controller = new AbortController()
+    let loaded: WorkspaceFileEntry | undefined
     void loadFile(sessionId, path, { force: true, signal: controller.signal }).then(() => {
-      if (!controller.signal.aborted && phoneActions) {
-        setLoadedPhoneFile(useWorkspaceContentStore.getState().getFile(sessionId, path))
-      }
+      if (controller.signal.aborted) return
+      loaded = useWorkspaceContentStore.getState().getFile(sessionId, path)
+      if (phoneActions) setLoadedPhoneFile(loaded?.previewType === 'text' ? loaded : undefined)
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      // Keep zoom and scroll, but don't retain this sheet's image across another access check.
+      const store = useWorkspaceContentStore.getState()
+      if (loaded?.previewType === 'image' && store.getFile(sessionId, path) === loaded) {
+        store.forgetFile(sessionId, path)
+      }
+    }
   }, [loadFile, path, phone, phoneActions, sessionId])
 
   const addReference = useCallback((reference: Omit<WorkspaceChatReference, 'id'>) => {
