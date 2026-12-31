@@ -158,13 +158,19 @@ describe('paired Android release relay', () => {
   })
 
   test('forwards upstream 416 or a verified whole 200, rejects lying range headers and corrupt bodies', async () => {
-    const request = { headers: { Range: 'bytes=3-' } }
+    const request = { headers: new Headers({ Range: 'bytes=3-' }) }
     const missing = fixture({ body: () => new Response(null, { status: 416, headers: { 'content-range': 'bytes */16' } }) })
     expect((await missing.run(apk, request)).status).toBe(416)
     const whole = await fixture({ body: () => new Response(bytes) }).run(apk, request)
     expect(whole.status).toBe(200)
     expect(Buffer.from(await whole.arrayBuffer())).toEqual(bytes)
-    for (const headers of [{ 'content-range': 'bytes 1-15/16' }, { 'content-range': 'bytes 3-15/16', 'content-length': '16' }]) {
+    const invalidHeaders: HeadersInit[] = [
+      { 'content-range': 'bytes 1-15/16' },
+      { 'content-range': 'bytes 3-15/16', 'content-length': '16' },
+      new Headers({ 'Content-Length': '13' }),
+      [['Content-Range', 'bytes 3-15/16'], ['Content-Encoding', 'gzip']],
+    ]
+    for (const headers of invalidHeaders) {
       const invalid = fixture({ body: () => new Response(bytes, { status: 206, headers }) })
       expect((await invalid.run(apk, request)).status).toBe(502)
     }
