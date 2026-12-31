@@ -18,6 +18,7 @@ import {
 import { createServer, type Server, type Socket } from 'net'
 import { platform } from 'os'
 import { getEchoFlowConfigDir } from '../echoFlowConfigRoot.js'
+import { resolveManagedStoragePath } from '../managedStoragePath.js'
 import { join } from 'path'
 import { z } from 'zod'
 import { lazySchema } from '../lazySchema.js'
@@ -27,19 +28,29 @@ import { getSecureSocketPath, getSocketDir } from './common.js'
 const VERSION = '1.0.0'
 const MAX_MESSAGE_SIZE = 1024 * 1024 // 1MB - Max message size that can be sent to Chrome
 
-const LOG_FILE =
-  process.env.USER_TYPE === 'ant'
-    ? join(getEchoFlowConfigDir(), 'debug', 'chrome-native-host.txt')
-    : undefined
+let logFile: string | undefined
+
+async function prepareLogFile(): Promise<string | undefined> {
+  if (process.env.USER_TYPE !== 'ant') return
+  try {
+    const directory = join(getEchoFlowConfigDir(), 'debug')
+    const file = resolveManagedStoragePath(join(directory, 'chrome-native-host.txt'), 'Chrome host log')
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    return file
+  } catch {
+    // An unavailable diagnostic directory must not interrupt native messaging.
+    return undefined
+  }
+}
 
 function log(message: string, ...args: unknown[]): void {
-  if (LOG_FILE) {
+  if (logFile) {
     const timestamp = new Date().toISOString()
     const formattedArgs = args.length > 0 ? ' ' + jsonStringify(args) : ''
     const logLine = `[${timestamp}] [Claude Chrome Native Host] ${message}${formattedArgs}\n`
     // Fire-and-forget: logging is best-effort and callers (including event
     // handlers) don't await
-    void appendFile(LOG_FILE, logLine).catch(() => {
+    void appendFile(logFile, logLine, { mode: 0o600 }).catch(() => {
       // Ignore file write errors
     })
   }
@@ -58,6 +69,7 @@ export function sendChromeMessage(message: string): void {
 }
 
 export async function runChromeNativeHost(): Promise<void> {
+  logFile = await prepareLogFile()
   log('Initializing...')
 
   const host = new ChromeNativeHost()
