@@ -57,12 +57,16 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 **What to do**
 
 1. Fully quit the app (not just close the window) and reopen it.
-2. Still blank? Quit the app completely. Check the [actual data location](../desktop/settings.md), including any custom or portable location. Back up important data before reinstalling the same version.
+2. If the screen stays blank, quit the app completely. Confirm the [actual data location](../desktop/settings.md), including any custom or portable directory. Back up your data and follow the [installation guide](./install.md). Desktop v0.8.0 has been withdrawn. Upgrade it in place with the stable v0.9.1 installer and avoid downgrading.
 3. Still blank after that, it's failing during startup. File an issue at [GitHub Issues](https://github.com/LiuGuangHS/EchoFlow-AgentMates/issues) with your OS version, CPU architecture, and installer filename.
 
 :::warning
 Keep the current data directory, legacy directories and migration records. Other apps may share `~/.claude`, and backing up only that directory may miss sessions and settings.
 :::
+
+### The installer asks me to finish recovery or the app reports an unavailable data directory
+
+Quit the app from the tray, close the CLI and stop background services using the same directory. Keep the installation directory. Back up the old and new data directories, lock files and migration records, then retry with the original launch options. If `Finish storage recovery`, `PROFILE_CONFLICT` or `Unknown storage process receipt` persists, keep those files and send the maintainers your OS version, processor architecture, app version and redacted error message. Leave locks, receipts and directories intact.
 
 ### My session list is empty after updating
 
