@@ -30,6 +30,7 @@ import {
   compactWarningStore,
   suppressCompactWarning,
 } from '../services/compact/compactWarningState.js'
+import * as compact from '../services/compact/optional.js'
 import * as mcpAuth from '../services/mcp/auth.js'
 import * as mcpConfig from '../services/mcp/config.js'
 import * as connections from '../services/mcp/MCPConnectionManager.js'
@@ -146,6 +147,104 @@ test('terminal context warnings follow the current compaction state and token us
     expect(await view(full)).not.toContain('until auto-compact')
     clearCompactWarningSuppression()
     expect(await view(full)).toContain('0% until auto-compact')
+  } finally {
+    compactWarningStore.setState(() => previous)
+  }
+})
+
+function unexpectedCompaction(): never {
+  throw new Error('Displaying the context warning must not run compaction')
+}
+
+test('collapse progress updates in place and releases the terminal subscription', async () => {
+  const model = 'claude-sonnet-4-6'
+  const initial = {
+    collapsedSpans: 0, stagedSpans: 0, collapsedMessages: 0,
+    health: { totalSpawns: 0, totalErrors: 0, totalEmptySpawns: 0, emptySpawnWarningEmitted: false },
+  }
+  const stats = createStore(initial)
+  const released = mock<() => void>()
+  using collapse = spyOn(compact, 'getContextCollapse').mockReturnValue({
+    isContextCollapseEnabled: () => true,
+    getStats: stats.getState,
+    subscribe(listener) {
+      const unsubscribe = stats.subscribe(listener)
+      return () => {
+        unsubscribe()
+        released()
+      }
+    },
+    initContextCollapse: unexpectedCompaction,
+    resetContextCollapse: unexpectedCompaction,
+    applyCollapsesIfNeeded: unexpectedCompaction,
+    isWithheldPromptTooLong: unexpectedCompaction,
+    recoverFromOverflow: unexpectedCompaction,
+  })
+  let next = Promise.withResolvers<string>()
+  async function readFrame() {
+    const frame = await withTimeout(next.promise, 2000, 'Missing updated context warning')
+    next = Promise.withResolvers<string>()
+    return frame
+  }
+  const previous = compactWarningStore.getState()
+  try {
+    clearCompactWarningSuppression()
+    await using view = renderTestTerminal(
+      <><TokenWarning tokenUsage={getEffectiveContextWindowSize(model)} model={model} /><Text>status line</Text></>,
+      chunk => {
+        if (chunk.includes('status line')) next.resolve(stripAnsi(chunk))
+      },
+    )
+    const empty = await readFrame()
+    expect(empty).not.toContain('summarized')
+    expect(empty).not.toContain('until auto-compact')
+
+    stats.setState(current => ({ ...current, collapsedSpans: 1, stagedSpans: 2, collapsedMessages: 4 }))
+    expect(await readFrame()).toContain('1 / 3 summarized')
+
+    const idle = { ...initial.health, totalSpawns: 4, totalEmptySpawns: 4, emptySpawnWarningEmitted: true }
+    stats.setState(() => ({ ...initial, health: idle }))
+    const stalled = await readFrame()
+    expect(stalled).toContain('collapse idle (4 empty runs)')
+    expect(stalled).not.toContain('summarized')
+
+    stats.setState(current => ({
+      ...current, stagedSpans: 1, health: { ...idle, totalSpawns: 6, totalErrors: 2 },
+    }))
+    const failed = await readFrame()
+    expect(failed).toContain('0 / 1 summarized · collapse errors: 2')
+    expect(failed).not.toContain('collapse idle')
+
+    stats.setState(() => ({ ...initial, collapsedSpans: 1, collapsedMessages: 4 }))
+    const recovered = await readFrame()
+    expect(recovered).toContain('1 / 1 summarized')
+    expect(recovered).not.toContain('collapse errors')
+    expect(recovered).not.toContain('collapse idle')
+    expect(released).not.toHaveBeenCalled()
+  } finally {
+    compactWarningStore.setState(() => previous)
+  }
+  expect(released).toHaveBeenCalledTimes(1)
+})
+
+test('reactive-only compaction reports the effective window and caps usage at 100%', async () => {
+  using reactive = spyOn(compact, 'getReactiveCompact').mockReturnValue({
+    isReactiveOnlyMode: () => true,
+    isReactiveCompactEnabled: () => true,
+    isWithheldPromptTooLong: unexpectedCompaction,
+    isWithheldMediaSizeError: unexpectedCompaction,
+    tryReactiveCompact: unexpectedCompaction,
+    reactiveCompactOnPromptTooLong: unexpectedCompaction,
+  })
+  const model = 'claude-sonnet-4-6'
+  const full = getEffectiveContextWindowSize(model)
+  const view = (usage: number) => panelFrame(<TokenWarning tokenUsage={usage} model={model} />, 'context used')
+  const previous = compactWarningStore.getState()
+  try {
+    clearCompactWarningSuppression()
+    expect(await view(Math.floor(full * 0.99))).toContain('99% context used')
+    expect(await view(full)).toContain('100% context used')
+    expect(await view(full + 5000)).toContain('100% context used')
   } finally {
     compactWarningStore.setState(() => previous)
   }
