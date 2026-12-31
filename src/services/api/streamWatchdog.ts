@@ -177,7 +177,6 @@ export class StreamWatchdogTimeoutError extends Error {
     return {
       reason: this.reason,
       code: this.code,
-      phase: this.phase,
       timeoutMs: this.timeoutMs,
       safeToRetry: this.safeToRetryStream(),
       ...this.streamSnapshot,

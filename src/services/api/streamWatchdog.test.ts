@@ -12,6 +12,28 @@ import {
 } from './streamWatchdog.js'
 
 describe('stream watchdog state', () => {
+  test('timeout diagnostics keep the phase and retry decision from the captured snapshot', () => {
+    const state = createStreamWatchdogState()
+    const initial = state.createTimeoutError('idle', 10_000)
+    state.recordEvent({ type: 'message_start' })
+    const waiting = state.createTimeoutError('idle', 10_000)
+    state.recordEvent({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use' } })
+    state.recordEvent({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{' } })
+    const partial = state.createTimeoutError('idle', 10_000)
+
+    for (const [error, phase, safeToRetry] of [
+      [initial, 'before_first_event', true],
+      [waiting, 'before_content', true],
+      [partial, 'mid_stream', false],
+    ] as const) {
+      expect(error.phase).toBe(phase)
+      expect(error.streamSnapshot.phase).toBe(phase)
+      expect(error.toDiagnosticData()).toEqual({
+        ...error.streamSnapshot, reason: 'idle', code: 'STREAM_IDLE_TIMEOUT', timeoutMs: 10_000, safeToRetry,
+      })
+    }
+  })
+
   test('connector text uses the wire field for streaming, including an empty initial block', () => {
     const state = createStreamWatchdogState()
     const initial: ConnectorTextBlock = { type: 'connector_text', connector_text: '' }

@@ -252,8 +252,9 @@ describe('provider media fetch', () => {
   test('aborting a Request with an unfinished body does not hang preprocessing', async () => {
     const h = harness()
     const controller = new AbortController()
-    let source: ReadableStreamDefaultController<Uint8Array>
-    const stream = new ReadableStream<Uint8Array>({ start(value) { source = value } })
+    const source: { controller?: ReadableStreamDefaultController<Uint8Array> } = {}
+    const stream = new ReadableStream<Uint8Array>({ start(value) { source.controller = value } })
+    if (!source.controller) throw new Error('Request body stream did not start')
     const options: RequestInit & { duplex: 'half' } = {
       method: 'POST', headers: init().headers, body: stream, signal: controller.signal, duplex: 'half',
     }
@@ -263,9 +264,11 @@ describe('provider media fetch', () => {
     try {
       await expect(pending).rejects.toThrow('cancelled')
       expect(h.seen).toHaveLength(0)
+      expect(request.bodyUsed).toBe(false)
+      expect(request.body?.locked).toBe(false)
     } finally {
       clearTimeout(timer)
-      source.close()
+      source.controller.close()
     }
   })
 

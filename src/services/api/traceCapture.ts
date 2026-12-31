@@ -1135,7 +1135,7 @@ class TraceCaptureService {
         const index = getTraceIndex(target)
         const source = index?.getSource(sessionId) ?? null
         const projection = source && index ? index.getSummary(sessionId) : null
-        if (projection) {
+        if (source && projection) {
           const fingerprint = storedTraceFingerprint(projection)
           trace = { sessionId, summary: projection.summary,
             ...(fingerprint ? { window: traceWindowMetadata({ ...projection, fingerprint }, projection.summary.apiCalls, 0, {}) } : {}),

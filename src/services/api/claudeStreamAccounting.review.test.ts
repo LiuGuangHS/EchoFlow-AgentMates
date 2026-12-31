@@ -3,11 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { offlineFetch } from '../../server/__tests__/helpers/offlineFetch.js'
 import type { AssistantMessage } from '../../types/message.js'
 
 const originalEnvironment = { ...process.env }
+const originalFetch = globalThis.fetch
 let sandbox: string
-let server: ReturnType<typeof Bun.serve>
 let responseBody = ''
 let requests = 0
 let useFallback = false
@@ -24,17 +25,24 @@ beforeAll(async () => {
   Object.assign(process.env, createSandboxedTestEnvironment(sandbox, {
     NODE_ENV: 'production',
     ANTHROPIC_API_KEY: 'offline-fixture-key',
+    ANTHROPIC_BASE_URL: 'http://127.0.0.1:3456',
     CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1',
     CLAUDE_STREAM_TRANSIENT_RETRY_MAX: '0',
     CLAUDE_CODE_MAX_RETRIES: '0',
   }, originalEnvironment))
-  server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+  globalThis.fetch = offlineFetch(async (input, init) => {
+    const request = new Request(input, init)
+    const url = new URL(request.url)
+    expect(request.method).toBe('POST')
+    expect(url.origin + url.pathname).toBe(`${process.env.ANTHROPIC_BASE_URL}/v1/messages`)
     requests++
-    const body = await request.json() as { stream?: boolean }
-    if (useFallback && !body.stream) return Response.json({ id: 'fallback', type: 'message', role: 'assistant', model: 'fixture-model', content: [{ type: 'text', text: 'fallback' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 11, output_tokens: 13 } })
+    const body: unknown = await request.json()
+    if (!body || typeof body !== 'object') throw new Error('Missing messages request')
+    const stream = 'stream' in body && body.stream === true
+    expect(stream).toBe(requests === 1)
+    if (useFallback && !stream) return Response.json({ id: 'fallback', type: 'message', role: 'assistant', model: 'fixture-model', content: [{ type: 'text', text: 'fallback' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 11, output_tokens: 13 } })
     return new Response(responseBody, { headers: { 'content-type': 'text/event-stream' } })
-  } })
-  process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${server.port}`
+  })
   globals.MACRO = { BUILD_TIME: '' }
   ;({ queryModelWithStreaming } = await import('./claude.js'))
   ;({ createUserMessage } = await import('../../utils/messages.js'))
@@ -45,7 +53,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  server?.stop(true)
+  globalThis.fetch = originalFetch
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnvironment)
   if (originalMacro === undefined) delete globals.MACRO
@@ -100,13 +108,18 @@ async function receiveResponse(events: unknown[], fallback = false, earlyReturn 
 test('tool input opens a timing span, while empty text and interrupted output have no TTFT', async () => {
   const { getTotalTtftCount } = await import('../../bootstrap/state.js')
   const before = getTotalTtftCount()
-  const tool = await receiveResponse([...fixtureEvents('tool_use'), terminal('tool_use'), { type: 'message_stop' }])
-  expect(tool[0]?.ttftMs).toBeGreaterThanOrEqual(0)
-  expect(tool[0]?.durationMs).toBe(tool[0]?.ttftMs + tool[0]?.decodeMs)
+  const [tool] = await receiveResponse([...fixtureEvents('tool_use'), terminal('tool_use'), { type: 'message_stop' }])
+  if (tool?.ttftMs === undefined || tool.decodeMs === undefined) throw new Error('Missing tool input timing')
+  expect(tool.message.content[0]).toMatchObject({ type: 'tool_use', id: 'tool_fixture' })
+  expect(tool.ttftMs).toBeGreaterThanOrEqual(0)
+  expect(tool.decodeMs).toBeGreaterThanOrEqual(0)
+  expect(tool.durationMs).toBe(tool.ttftMs + tool.decodeMs)
   const empty = fixtureEvents()
   empty[2] = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '' } }
   const noToken = await receiveResponse([...empty, terminal(), { type: 'message_stop' }])
+  expect(noToken).toHaveLength(1)
   expect(noToken[0]?.ttftMs).toBeUndefined()
+  expect(noToken[0]?.decodeMs).toBeUndefined()
   expect(noToken[0]?.otps).toBeUndefined()
   const partial = await receiveResponse([...fixtureEvents(), { type: 'message_stop' }])
   expect(partial.some(message => message.isApiErrorMessage)).toBe(true)
@@ -120,6 +133,24 @@ test('accepted stop_reason without a final stop has latency but no decode rate',
   expect(reply?.ttftMs).toBeGreaterThanOrEqual(0)
   expect(reply?.decodeMs).toBe(0)
   expect(reply?.otps).toBeUndefined()
+})
+
+test('a tool block needs a terminal reason to release its input and timing at EOF', async () => {
+  const events = fixtureEvents('tool_use')
+  const incomplete = await receiveResponse(events)
+  expect(incomplete.some(message => message.isApiErrorMessage)).toBe(true)
+  for (const message of incomplete) {
+    expect(message.message.content.some(block => block.type === 'tool_use')).toBe(false)
+    expect(message.ttftMs).toBeUndefined()
+    expect(message.decodeMs).toBeUndefined()
+  }
+
+  const complete = await receiveResponse([...events, terminal('tool_use')])
+  expect(complete).toHaveLength(1)
+  expect(complete[0]?.message.content[0]).toMatchObject({ type: 'tool_use', id: 'tool_fixture' })
+  expect(complete[0]?.ttftMs).toBeGreaterThanOrEqual(0)
+  expect(complete[0]?.decodeMs).toBe(0)
+  expect(complete[0]?.otps).toBeUndefined()
 })
 
 test('review: generator.return at terminal assistant yield records cumulative usage exactly once', async () => {
