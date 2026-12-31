@@ -26,6 +26,8 @@ export { validateDesktopSQLite }
 
 import type { StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 
+import { assertUnambiguousJson } from '../../../src/utils/jsonRead'
+
 import { APP_ZOOM_STORAGE_KEY, LEGACY_UI_ZOOM_STORAGE_KEY, isValidStoredAppZoomLevel, normalizeAppZoomLevel } from '../../src/lib/appZoomLevel'
 
 import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../../src/lib/persistenceMigrations'
@@ -280,45 +282,107 @@ function isDictionaryServer(value: unknown): boolean {
   })
 }
 
-// Chromium initializes these files even before the first browser navigation.
-// Only admit the empty layout after both trees have matched the complete receipt.
-async function emptyBrowserRuntimeFile(directory: string, relative: string, work: string): Promise<boolean> {
+// Electron 42.7 on Linux persisted a single HTTPS origin after HTTP/2 negotiation.
+function isHttpsTransportServer(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || !('server' in value) || typeof value.server !== 'string') return false
+  const { server } = value
+  const url = URL.parse(server)
+  if (url?.protocol !== 'https:' || url.origin !== server || url.port === '0') return false
+  // Dictionary servers and lookalikes must never qualify through this fallback.
+  const host = url.hostname
+  if (host.includes('gvt1')) return false
+  const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+  if (!host.startsWith('[') && (host.length > 253 || host.split('.').some(label => !dnsLabel.test(label)))) return false
+  return isDeepStrictEqual(value, { server, anonymization: [], supports_spdy: true })
+}
+
+export function isBrowserNetworkState(data: Uint8Array, partition: string): boolean {
+  let value
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data)
+    value = JSON.parse(text)
+    assertUnambiguousJson(text, fields => fields.at(-1) === 'version')
+  } catch { return false }
+  const qualities = value?.net?.network_qualities
+  const properties = value?.net?.http_server_properties
+  const servers = properties?.servers
+  if (!Array.isArray(servers)) return false
+  if (!servers.every(isDictionaryServer)) {
+    if (process.platform !== 'linux' || partition !== partitionDirectory(LEGACY_WORKSPACE_BROWSER_PARTITION) ||
+        servers.length !== 1 || !isHttpsTransportServer(servers[0]) || properties.supports_quic !== undefined) return false
+  }
+  const address = properties.supports_quic?.address
+  const transport = typeof address === 'string' && isIP(address)
+    ? { supports_quic: { address, used_quic: true } } : {}
+  return !!qualities && typeof qualities === 'object' && !Array.isArray(qualities) &&
+    Object.values(qualities).every(quality => typeof quality === 'string') &&
+    isDeepStrictEqual(value, { net: { http_server_properties: { servers, version: 5, ...transport }, network_qualities: qualities } })
+}
+
+// A normal navigation creates a Chromium tracking-protection database, even
+// when the site never saves any application data. Inspect only a private copy.
+function assertBrowserNavigationMetadata(db: DatabaseSync) {
+  const tables = {
+    meta: ['key', 'value'],
+    config: ['key', 'int_value'],
+    bounces: ['site', 'first_user_activation_time', 'last_user_activation_time', 'first_bounce_time', 'last_bounce_time',
+      'first_web_authn_assertion_time', 'last_web_authn_assertion_time'],
+    popups: ['opener_site', 'popup_site', 'access_id', 'last_popup_time', 'is_current_interaction', 'is_authentication_interaction'],
+  }
+  const names = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all()
+  if (!isDeepStrictEqual(names.map(row => row.name), Object.keys(tables).sort()) ||
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type IN ('trigger', 'view') LIMIT 1").get() ||
+    Object.entries(tables).some(([name, columns]) =>
+      !isDeepStrictEqual(db.prepare(`PRAGMA main.table_xinfo('${name}')`).all().map(row => row.name), columns)) ||
+    db.prepare("SELECT value FROM meta WHERE key = 'version'").get()?.value !== '11' ||
+    db.prepare("SELECT value FROM meta WHERE key = 'last_compatible_version'").get()?.value !== '11' ||
+    db.prepare("SELECT 1 FROM meta WHERE key NOT IN ('version', 'last_compatible_version', 'mmap_status') LIMIT 1").get() ||
+    db.prepare("SELECT 1 FROM config WHERE key IS NOT 'timer_last_fired' OR typeof(int_value) <> 'integer' LIMIT 1").get() ||
+    db.prepare('SELECT 1 FROM popups LIMIT 1').get() ||
+    db.prepare(`SELECT 1 FROM bounces WHERE typeof(site) <> 'text' OR site = ''
+      OR typeof(first_user_activation_time) <> 'integer' OR typeof(last_user_activation_time) <> 'integer'
+      OR first_user_activation_time <= 0 OR last_user_activation_time < first_user_activation_time
+      OR first_bounce_time IS NOT NULL OR last_bounce_time IS NOT NULL
+      OR first_web_authn_assertion_time IS NOT NULL OR last_web_authn_assertion_time IS NOT NULL LIMIT 1`).get()) {
+    throw new Error('Browser partition contains unsupported navigation metadata')
+  }
+}
+
+// Only admit known runtime files after both trees have matched the complete receipt.
+async function browserRuntimeFile(directory: string, relative: string, work: string, legacyLinux: boolean): Promise<boolean> {
   const file = path.join(directory, relative)
-  if (relative === 'Preferences' || relative === 'Network Persistent State') {
+  if (relative === 'Network Persistent State') return isBrowserNetworkState(await fs.readFile(file), path.basename(directory))
+  if (relative === 'Preferences') {
     const data = await fs.readFile(file, 'utf8')
     let value
     try { value = JSON.parse(data) } catch { return false }
-    if (relative === 'Preferences') {
-      const dictionaries = value?.spellcheck?.dictionaries
-      return Array.isArray(dictionaries) && dictionaries.every(language => typeof language === 'string') &&
-        isDeepStrictEqual(value, { spellcheck: { dictionaries, dictionary: '' } })
-    }
-    const qualities = value?.net?.network_qualities
-    const properties = value?.net?.http_server_properties
-    const servers = properties?.servers
-    if (!Array.isArray(servers) || !servers.every(isDictionaryServer)) return false
-    const address = properties.supports_quic?.address
-    const transport = typeof address === 'string' && isIP(address)
-      ? { supports_quic: { address, used_quic: true } } : {}
-    return !!qualities && typeof qualities === 'object' && !Array.isArray(qualities) &&
-      Object.values(qualities).every(quality => typeof quality === 'string') &&
-      isDeepStrictEqual(value, { net: { http_server_properties: { servers, version: 5, ...transport }, network_qualities: qualities } })
+    const dictionaries = value?.spellcheck?.dictionaries
+    return Array.isArray(dictionaries) && dictionaries.every(language => typeof language === 'string') &&
+      isDeepStrictEqual(value, { spellcheck: { dictionaries, dictionary: '' } })
   }
-  if (path.dirname(relative) === path.join('Local Storage', 'leveldb')) {
+  const parent = path.dirname(relative)
+  const session = legacyLinux && parent === 'Session Storage'
+  if (session || parent === path.join('Local Storage', 'leveldb')) {
     const name = path.basename(relative)
     if (name === 'LOG' || name === 'LOG.old') return true
     const size = (await fs.stat(file)).size
     if (name === 'LOCK') return size === 0
-    const current = path.join(directory, 'Local Storage', 'leveldb', 'CURRENT')
+    const current = path.join(directory, parent, 'CURRENT')
     if (!await exists(current)) return false
     const manifest = (await fs.readFile(current, 'utf8')).trim()
     if (!/^MANIFEST-\d+$/.test(manifest) || !await exists(path.join(path.dirname(current), manifest))) return false
-    return name === 'CURRENT' || name === manifest || isLocalStorageVersionLog(file, size)
+    if (name === 'CURRENT' || name === manifest) return true
+    return session ? /^\d+\.log$/.test(name) : isLocalStorageVersionLog(file, size)
   }
   if (relative.startsWith(path.join('Shared Dictionary', 'cache') + path.sep)) return true
+  // A read-only SQLite open can leave both of these alongside a checkpointed DIPS database.
+  if (legacyLinux && (relative === 'DIPS-wal' || relative === 'DIPS-shm')) {
+    return await exists(path.join(directory, 'DIPS')) && await exists(path.join(directory, 'DIPS-shm')) &&
+      await exists(path.join(directory, 'DIPS-wal')) && (await fs.stat(path.join(directory, 'DIPS-wal'))).size === 0
+  }
   const database = relative.replace(/-journal$/, '')
   const schema = browserRuntimeDatabases.get(database)
-  if (!schema) return false
+  if (!schema && !(legacyLinux && database === 'DIPS')) return false
   if (relative !== database) return (await fs.stat(file)).size === 0 && await exists(path.join(directory, database))
   const copy = await fs.mkdtemp(path.join(work, 'browser-runtime-'))
   const snapshot = path.join(copy, 'store')
@@ -326,6 +390,7 @@ async function emptyBrowserRuntimeFile(directory: string, relative: string, work
   await validateDesktopSQLite(snapshot, checked => {
     const db = new DatabaseSync(checked, { readOnly: true })
     try {
+      if (!schema) return assertBrowserNavigationMetadata(db)
       const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()
       const allowed = new Set(['meta', 'sqlite_sequence', ...schema.tables])
       if (tables.some(row => !allowed.has(String(row.name))) ||
@@ -407,6 +472,11 @@ async function validateBrowserPartitions(binding: StorageBinding, journal: Deskt
     }
     if (!target) continue
 
+    const legacyLinux = process.platform === 'linux' && name === partitionDirectory(LEGACY_WORKSPACE_BROWSER_PARTITION) &&
+      sources.length === 1 && (binding.selection === 'default' || sources[0] === pairedLinuxProfile)
+    if (legacyLinux && target.some(item => item.relative === 'Session Storage' && item.kind === 'directory')) {
+      await assertEmptySessionStorage(path.join(directory, 'Session Storage'))
+    }
     // Every non-cookie store still needs its own lossless consumer.
     const databases = new Set<string>()
     for (const item of target) {
@@ -414,7 +484,7 @@ async function validateBrowserPartitions(binding: StorageBinding, journal: Deskt
       const parent = path.dirname(item.relative)
       if (parent !== '.' && browserCaches.has(item.relative.split(path.sep)[0]!)) continue
       if ((parent !== '.' && parent !== 'Network') || !cookieFamily.test(path.basename(item.relative))) {
-        if (await emptyBrowserRuntimeFile(directory, item.relative, work)) continue
+        if (await browserRuntimeFile(directory, item.relative, work, legacyLinux)) continue
         throw new Error('Restricted validation has no lossless browser partition persistence owner for this file')
       }
       databases.add(path.join(parent, 'Cookies'))
@@ -422,9 +492,7 @@ async function validateBrowserPartitions(binding: StorageBinding, journal: Deskt
     for (const database of databases) {
       const members = target.filter(item => item.kind === 'file' && path.dirname(item.relative) === path.dirname(database) && cookieFamily.test(path.basename(item.relative)))
       if (!members.some(item => item.relative === database)) throw new Error('Incomplete browser cookie database')
-      const eligible = process.platform === 'linux' && sources.length === 1 &&
-        (binding.selection === 'default' || sources[0] === pairedLinuxProfile) &&
-        databases.size === 1 && name === partitionDirectory(LEGACY_WORKSPACE_BROWSER_PARTITION)
+      const eligible = legacyLinux && databases.size === 1
       const stage = async (base: string) => {
         const directory = await fs.mkdtemp(path.join(work, 'browser-cookies-'))
         const profile = path.join(directory, 'profile')

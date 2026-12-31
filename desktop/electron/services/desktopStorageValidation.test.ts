@@ -15,8 +15,9 @@ import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION } from '../../../src/server/servi
 import { APP_ZOOM_STORAGE_KEY, LEGACY_UI_ZOOM_STORAGE_KEY } from '../../src/lib/appZoomLevel'
 import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION, DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../../src/lib/persistenceMigrations'
 import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from '../../src/lib/workspace/storageKey'
+import { LEGACY_WORKSPACE_BROWSER_PARTITION, WORKSPACE_BROWSER_PARTITION } from '../../src/lib/workspace/browserGuestContract'
 import { discoverDesktopStorage, initializeDesktopStorage } from './desktopStorageStartup'
-import { assertDesktopStoragePreserved, createDesktopStorageHooks, runRestrictedStorageChild, validateDesktopSQLite, validateDesktopStorageSnapshot, validateRestrictedDesktopStorage, type NativeStorageSnapshot } from './desktopStorageValidation'
+import { assertDesktopStoragePreserved, createDesktopStorageHooks, isBrowserNetworkState, runRestrictedStorageChild, validateDesktopSQLite, validateDesktopStorageSnapshot, validateRestrictedDesktopStorage, type NativeStorageSnapshot } from './desktopStorageValidation'
 
 const directories: string[] = []
 afterEach(async () => { for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true }) })
@@ -350,6 +351,116 @@ describe('production desktop storage validators', () => {
     expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
   })
 
+  // Electron 42.7.0 persisted this v5 record after an isolated HTTP/2 navigation over TLS.
+  const httpsServer = { anonymization: [], server: 'https://origin.fixture.test:32901', supports_spdy: true }
+  function networkBytes(servers: unknown[], extra: Record<string, unknown> = {}) {
+    return Buffer.from(JSON.stringify({
+      net: { http_server_properties: { servers, version: 5, ...extra }, network_qualities: { 'CAYSABiAgICA+P////8B': 'Offline' } },
+    }))
+  }
+  const networkState = networkBytes([httpsServer])
+  const legacyPartition = LEGACY_WORKSPACE_BROWSER_PARTITION.slice('persist:'.length)
+
+  it.skipIf(process.platform !== 'linux').each(['visited', 'checkpointed', 'orphan', 'future', 'unknown table', 'saved popup', 'broken log', 'unknown file'])(
+    'validates 0.7.7 browser navigation metadata before accepting the profile: %s', { timeout: 20_000 }, async variant => {
+      const home = await fixture()
+      const source = path.join(home, 'source')
+      const binding = resolveStorageBinding({ env: { XDG_DATA_HOME: home }, platform: 'linux', homeDir: home })
+      const partition = path.join('Partitions', legacyPartition)
+      const browser = path.join(source, partition)
+      const sessions = path.join(browser, 'Session Storage')
+      await fs.mkdir(sessions, { recursive: true })
+      await fs.writeFile(path.join(source, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
+      await fs.writeFile(path.join(browser, 'Network Persistent State'), networkState)
+      await fs.writeFile(path.join(sessions, 'CURRENT'), 'MANIFEST-000001\n')
+      await fs.writeFile(path.join(sessions, 'MANIFEST-000001'), Buffer.from('957cb9c5220001011a6c6576656c64622e4279746577697365436f6d70617261746f72020003020400', 'hex'))
+      const log = Buffer.from('f9be6a2b170001010000000000000001000000010776657273696f6e0131', 'hex')
+      if (variant === 'broken log') log[0] = 0
+      await fs.writeFile(path.join(sessions, '000003.log'), log)
+      if (variant === 'unknown file') await fs.writeFile(path.join(sessions, 'unknown'), 'saved')
+      const file = path.join(browser, 'DIPS')
+      const db = new DatabaseSync(file)
+      try {
+        db.exec(`CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+          INSERT INTO meta VALUES ('version', '11'), ('last_compatible_version', '11'), ('mmap_status', '-1');
+          CREATE TABLE config(key TEXT PRIMARY KEY, int_value INTEGER);
+          INSERT INTO config VALUES ('timer_last_fired', 13443213005986654);
+          CREATE TABLE bounces(site TEXT PRIMARY KEY, first_user_activation_time INTEGER, last_user_activation_time INTEGER,
+            first_bounce_time INTEGER, last_bounce_time INTEGER, first_web_authn_assertion_time INTEGER, last_web_authn_assertion_time INTEGER);
+          INSERT INTO bounces VALUES ('fixture.test', 13443213006026033, 13443213006026033, NULL, NULL, NULL, NULL);
+          CREATE TABLE popups(opener_site TEXT, popup_site TEXT, access_id INT64, last_popup_time INTEGER,
+            is_current_interaction BOOLEAN, is_authentication_interaction BOOLEAN, PRIMARY KEY(opener_site, popup_site))`)
+        if (variant === 'future') db.exec("UPDATE meta SET value='12' WHERE key='version'")
+        if (variant === 'unknown table') db.exec('CREATE TABLE extra(value TEXT)')
+        if (variant === 'saved popup') db.exec("INSERT INTO popups VALUES ('a.test','b.test',1,2,1,1)")
+        if (variant === 'checkpointed') db.exec('PRAGMA journal_mode=WAL')
+      } finally { db.close() }
+      if (variant === 'checkpointed') {
+        const reader = new DatabaseSync(file, { readOnly: true })
+        try { reader.prepare('SELECT site FROM bounces').get() } finally { reader.close() }
+        expect((await fs.stat(file + '-wal')).size).toBe(0)
+        expect((await fs.stat(file + '-shm')).size).toBeGreaterThan(0)
+      }
+      if (variant === 'orphan') await fs.rename(file, file + '-wal')
+      const retained = variant === 'orphan' ? file + '-wal' : file
+      const original = await digest(retained)
+      const hooks = { ...createDesktopStorageHooks(binding), assertQuiescent: async () => {} }
+      const result = await executeStorageMigration({ binding, sources: [{ directory: source, markerRoot: source }], hooks })
+      if (variant === 'orphan') {
+        expect(result.state).toBe('blocked')
+        expect(result.issues.join('\n')).toContain('Incomplete SQLite snapshot')
+        expect(await digest(retained)).toBe(original)
+        expect(existsSync(path.join(binding.root, partition, 'DIPS-wal'))).toBe(false)
+        return
+      }
+      expect(result.state, result.issues.join('\n')).toBe('validation-required')
+      const childEntry = path.join(home, 'reader.cjs')
+      await fs.writeFile(childEntry, `require('node:fs').writeFileSync('result.json', '{"localStorage":{},"indexedDB":[]}')`)
+      const validation = validateRestrictedDesktopStorage(binding, { executable: process.execPath, childEntry })
+      const valid = variant === 'visited' || variant === 'checkpointed'
+      if (valid) await validation
+      else await expect(validation).rejects.toThrow(/browser partition|sessionStorage/i)
+      expect(await digest(retained)).toBe(original)
+      expect(await digest(path.join(binding.root, partition, path.basename(retained)))).toBe(original)
+      expect(await fs.readFile(path.join(binding.root, partition, 'Session Storage', '000003.log'))).toEqual(log)
+      if (valid) expect((await completeStorageMigration(binding, result.id!, hooks)).state).toBe('ready')
+    },
+  )
+
+  it.skipIf(process.platform !== 'linux')('accepts only the exact 0.7.7 HTTPS transport record in the old workspace partition', () => {
+    expect(isBrowserNetworkState(networkState, legacyPartition)).toBe(true)
+    expect(isBrowserNetworkState(networkBytes([{ ...httpsServer, server: 'https://origin.fixture.test' }]), legacyPartition)).toBe(true)
+    expect(isBrowserNetworkState(networkState, WORKSPACE_BROWSER_PARTITION.slice('persist:'.length))).toBe(false)
+    expect(isBrowserNetworkState(networkBytes([httpsServer, httpsServer]), legacyPartition)).toBe(false)
+    for (const extra of [{ version: 6 }, { saved: true }, { supports_quic: { address: '192.0.2.1', used_quic: true } }]) {
+      expect(isBrowserNetworkState(networkBytes([httpsServer], extra), legacyPartition)).toBe(false)
+    }
+    for (const fields of [
+      { anonymization: ['https://example.org'] }, { supports_spdy: false }, { supports_spdy: 1 },
+      { saved: true }, { network_stats: { srtt: 1 } }, { alternative_service: [] },
+    ]) {
+      expect(isBrowserNetworkState(networkBytes([{ ...httpsServer, ...fields }]), legacyPartition)).toBe(false)
+    }
+    const text = networkState.toString()
+    const corrupt = Buffer.from(networkState)
+    corrupt[corrupt.indexOf('Offline')] = 0xff
+    expect(isBrowserNetworkState(corrupt, legacyPartition)).toBe(false)
+    for (const damaged of [
+      text.slice(1), text.replace('"server":', '"server":"https://other.test","server":'),
+      text.replace('"version":5', '"version":5.0000000000000001'),
+    ]) expect(isBrowserNetworkState(Buffer.from(damaged), legacyPartition)).toBe(false)
+  })
+
+  it.skipIf(process.platform !== 'linux').each([
+    'http://origin.test', 'wss://origin.test', 'https://user@origin.test', 'https://Origin.test',
+    'https://origin.test/', 'https://origin.test/path', 'https://origin.test?q', 'https://origin.test#x',
+    'https://origin.test:443', 'https://origin.test:0444', 'https://origin.test:0', 'https://origin.test:65536',
+    'https://origin..test', 'https://origin.test.', 'https://-origin.test', 'https://origin.test\n',
+    'https://gvt1.com.example.org', 'https://redirector.gvt1.com.example.org', 'https://rr2---sn-abc.gvt1.com:444',
+  ])('rejects a noncanonical or reserved HTTPS transport origin %j', server => {
+    expect(isBrowserNetworkState(networkBytes([{ ...httpsServer, server }]), legacyPartition)).toBe(false)
+  })
+
   const invalidCookies: Record<string, string> = {
     'null expiry': 'expires_utc = NULL',
     'text expiry': "expires_utc = 'invalid'",
@@ -363,7 +474,7 @@ describe('production desktop storage validators', () => {
   }
   it.skipIf(process.platform !== 'linux').each([
     'retained', 'missing row', 'changed value', 'changed expiry', 'partitioned', 'paired', 'explicit', 'wrong source',
-    'mixed expiry', 'all expired', 'bad empty proof', 'expired partitioned', 'expired duplicate', ...Object.keys(invalidCookies),
+    'mixed expiry', 'all expired', 'bad empty proof', 'expired partitioned', 'expired duplicate', 'HTTPS transport', ...Object.keys(invalidCookies),
   ])(
     'proves saved 0.7.7 workspace browser cookies on independent copies: %s', { timeout: 20_000 }, async variant => {
       const home = await fixture()
@@ -393,14 +504,21 @@ describe('production desktop storage validators', () => {
         if (variant === 'mixed expiry') expires = boundary
         if (['all expired', 'bad empty proof', 'expired duplicate'].includes(variant)) expires = boundary - 1n
         const insert = db.prepare("INSERT INTO cookies VALUES (1, ?, ?, ?, 'fixture', X'', ?, ?, 1, 1, 1, 1, 1, 1, 1, 2, 443, 1, 1, 0)")
-        insert.run('anonymous.invalid', '', 'visitor', '/', expires)
-        insert.run('login.invalid', variant === 'partitioned' ? 'https://fixture.invalid' : '', 'auth', '/api', expires + 1n)
+        if (variant === 'HTTPS transport') {
+          insert.run('origin.fixture.test', '', 'visitor', '/', expires)
+          db.exec('UPDATE cookies SET source_port = 32901')
+        } else {
+          insert.run('anonymous.invalid', '', 'visitor', '/', expires)
+          insert.run('login.invalid', variant === 'partitioned' ? 'https://fixture.invalid' : '', 'auth', '/api', expires + 1n)
+        }
         if (variant === 'expired duplicate') db.exec("INSERT INTO cookies SELECT * FROM cookies WHERE name = 'visitor'")
         if (variant === 'expired partitioned' || invalidCookies[variant]) {
           insert.run('old.invalid', variant === 'expired partitioned' ? 'https://fixture.invalid' : '', 'old', '/', boundary - 1n)
           if (invalidCookies[variant]) db.exec(`UPDATE cookies SET ${invalidCookies[variant]} WHERE name = 'old'`)
         }
       } finally { db.close() }
+      const network = path.join(path.dirname(relative), 'Network Persistent State')
+      if (variant === 'HTTPS transport') await fs.writeFile(path.join(source, network), networkState)
       const before = await digest(file)
       const hooks = { ...createDesktopStorageHooks(binding), assertQuiescent: async () => {} }
       const childEntry = path.join(home, 'reader.cjs')
@@ -420,6 +538,7 @@ describe('production desktop storage validators', () => {
           db.close()
           const marker = path.join(__dirname, 'copies')
           const variant = ${JSON.stringify(variant)}
+          if (variant === 'HTTPS transport' && (rows.length !== 1 || rows[0].name !== 'visitor' || rows[0].value !== 'fixture')) process.exit(1)
           if (variant === 'mixed expiry' && (rows.length !== 1 || rows[0].name !== 'auth')) process.exit(1)
           if (variant === 'all expired' && rows.length) process.exit(1)
           if (fs.existsSync(marker) && variant === 'changed value') rows[0].value = 'changed'
@@ -459,7 +578,7 @@ describe('production desktop storage validators', () => {
       const validation = validateRestrictedDesktopStorage(explicit ? { ...binding, selection: 'explicit' } : binding, {
         ...reader, pairedLinuxProfile: variant === 'wrong source' ? path.join(home, 'other') : undefined,
       }).finally(() => clock.mockRestore())
-      if (['retained', 'mixed expiry', 'all expired'].includes(variant)) {
+      if (['retained', 'mixed expiry', 'all expired', 'HTTPS transport'].includes(variant)) {
         await validation
         const copies = (await fs.readFile(path.join(home, 'copies'), 'utf8')).trim().split('\n')
         expect(new Set(copies).size).toBe(2)
@@ -480,6 +599,9 @@ describe('production desktop storage validators', () => {
       }
       expect(await digest(file)).toBe(before)
       expect(await digest(path.join(binding.root, relative))).toBe(before)
+      if (variant === 'HTTPS transport') {
+        for (const directory of [source, binding.root]) expect(await fs.readFile(path.join(directory, network))).toEqual(networkState)
+      }
     },
   )
 
