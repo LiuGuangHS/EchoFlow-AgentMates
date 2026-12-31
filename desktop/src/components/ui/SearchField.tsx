@@ -143,7 +143,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
               tone="muted"
               label={clearLabel}
               showTooltip={false}
-              disabled={disabled}
+              disabled={disabled || props.readOnly}
               icon={<X size={large ? 16 : 12} strokeWidth={1.75} />}
               className={cx('absolute top-1/2 -translate-y-1/2', large ? 'right-0' : 'right-1.5')}
               onMouseDown={event => {
@@ -153,6 +153,13 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(functi
               onClick={event => {
                 onChange('')
                 onClear?.(event)
+                // Keyboard activation removes the focused button. Respect the caller's
+                // focus choice and leave a blurred touch keyboard closed.
+                const button = event.currentTarget
+                const doc = button.ownerDocument
+                if (event.detail === 0 && !event.defaultPrevented && doc.activeElement === button) {
+                  doc.getElementById(control.id)?.focus({ preventScroll: true })
+                }
               }}
             />
           )}

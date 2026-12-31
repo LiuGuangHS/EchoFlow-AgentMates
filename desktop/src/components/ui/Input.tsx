@@ -70,9 +70,17 @@ export function Input({
   actions,
   id,
   'aria-describedby': describedBy,
+  'aria-valuetext': valueText,
   disabled,
   ...props
 }: InputProps) {
+  // Only controlled numbers supply a current draft on every render, including zero.
+  const value = props.value
+  const valueWithUnit = props.type === 'number' && unit &&
+    (typeof value === 'number' || (typeof value === 'string' && value.trim()))
+    ? `${value} ${unit}`
+    : undefined
+
   return (
     <Field
       id={id}
@@ -90,6 +98,7 @@ export function Input({
             disabled={disabled}
             required={required}
             aria-invalid={error ? true : undefined}
+            aria-valuetext={valueText ?? valueWithUnit}
             className={cx(FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES[size], fieldStateClasses(!!error), className)}
             {...props}
           />

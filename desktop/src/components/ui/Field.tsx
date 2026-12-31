@@ -17,14 +17,16 @@ export function Field({ id, label, required, hint, error, describedBy, className
   const generatedId = useId()
   const controlId = id ?? generatedId
   const feedbackId = error ? `${controlId}-error` : hint ? `${controlId}-hint` : undefined
-  const description = [describedBy, feedbackId].filter(Boolean).join(' ') || undefined
+  const descriptionIds = new Set(describedBy?.match(/\S+/g) ?? [])
+  if (feedbackId) descriptionIds.add(feedbackId)
+  const description = [...descriptionIds].join(' ') || undefined
 
   return (
     <div className={cx('flex min-w-0 flex-col gap-1', className)}>
       {label && (
         <label htmlFor={controlId} className="text-sm font-medium text-[var(--color-text-primary)]">
           {label}
-          {required && <span className="ml-0.5 text-[var(--color-error)]">*</span>}
+          {required && <span aria-hidden="true" className="ml-0.5 text-[var(--color-error)]">*</span>}
         </label>
       )}
       {children({ id: controlId, 'aria-describedby': description })}

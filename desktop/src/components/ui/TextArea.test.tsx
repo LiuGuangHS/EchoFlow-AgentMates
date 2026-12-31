@@ -1,11 +1,41 @@
 import { createRef } from 'react'
 import { render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 
 import { TextArea } from './TextArea'
 
 describe('TextArea', () => {
+  it('keeps multiline feedback, selection and focus through validation with a hidden title', async () => {
+    const user = userEvent.setup()
+    const form = (error?: string) => (
+      <>
+        <p id="scope">This request only</p>
+        <TextArea aria-label="Review" rows={3} aria-describedby="scope" hint="Explain the change" error={error} />
+        <button type="button">Continue</button>
+      </>
+    )
+    const { rerender } = render(form())
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Review' })
+    const lines = '请检查审批范围\n'.repeat(40)
+    await user.click(input)
+    await user.paste(lines)
+    await user.keyboard('last{Enter}line')
+    const value = lines + 'last\nline'
+    expect(input).toHaveValue(value)
+    expect(input).toHaveAccessibleDescription('This request only Explain the change')
+    input.setSelectionRange(value.length - 4, value.length)
+    rerender(form('More detail required'))
+    expect(input).toHaveFocus()
+    expect(input).toHaveValue(value)
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe('line')
+    expect(input).toHaveAccessibleDescription('This request only More detail required')
+    expect(input).toBeInvalid()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Continue' })).toHaveFocus()
+  })
+
   it('has an id and a label that points at it', () => {
     // All 13 textareas in the app had neither, so clicking a nearby label did
     // not focus them.

@@ -1,11 +1,105 @@
-import { createRef } from 'react'
+import { createRef, useState } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
 import { SearchField } from './SearchField'
 
 describe('SearchField', () => {
+  it.each(['{Enter}', '[Space]'])('returns keyboard focus to the cleared search with %s', async key => {
+    const user = userEvent.setup()
+    const onClear = vi.fn()
+    function Search() {
+      const [value, setValue] = useState('original')
+      return <SearchField label="Files" clearLabel="Clear files" value={value} onChange={setValue} onClear={onClear} />
+    }
+    render(<>
+      <SearchField label="Other" clearLabel="Clear other" value="untouched" onChange={vi.fn()} />
+      <Search />
+    </>)
+    const input = screen.getByRole('searchbox', { name: 'Files' })
+    input.focus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Clear files' })).toHaveFocus()
+    await user.keyboard(key)
+    expect(onClear).toHaveBeenCalledOnce()
+    expect(input).toHaveValue('')
+    expect(input).toHaveFocus()
+    await user.keyboard('next')
+    expect(input).toHaveValue('next')
+    expect(screen.getByRole('searchbox', { name: 'Other' })).toHaveValue('untouched')
+  })
+
+  it('allows selection but prevents a clear button from editing a read-only search', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const onClear = vi.fn()
+    render(<SearchField label="Files" clearLabel="Clear" value="notes" readOnly onChange={onChange} onClear={onClear} />)
+    const input = screen.getByRole<HTMLInputElement>('searchbox')
+    await user.click(input)
+    expect(input).toHaveFocus()
+    expect(input).toHaveAttribute('readonly')
+    input.select()
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length])
+    const clear = screen.getByRole('button', { name: 'Clear' })
+    await user.click(clear)
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onClear).not.toHaveBeenCalled()
+    expect(clear).toBeDisabled()
+  })
+
+  it('respects a clear handler that moves focus to another field', async () => {
+    const user = userEvent.setup()
+    const next = createRef<HTMLInputElement>()
+    render(<>
+      <SearchField label="Files" clearLabel="Clear" value="notes" onChange={vi.fn()}
+        onClear={() => next.current?.focus()} />
+      <input aria-label="Next" ref={next} />
+    </>)
+    screen.getByRole('button').focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('textbox', { name: 'Next' })).toHaveFocus()
+  })
+
+  it('keeps candidate Escape inside the IME and allows explicit pointer clear without blur', async () => {
+    const user = userEvent.setup()
+    const events: string[] = []
+    const close = vi.fn()
+    function Search() {
+      const [draft, setDraft] = useState('wen')
+      return (
+        <div onKeyDown={event => { if (event.key === 'Escape') close() }}>
+          <SearchField label="Files" clearLabel="Clear" value={draft}
+            onChange={value => {
+              events.push('change:' + value)
+              setDraft(value)
+            }}
+            onClear={() => events.push('clear')}
+            onBlur={() => events.push('blur')} onCompositionEnd={() => events.push('end')} />
+        </div>
+      )
+    }
+    render(<Search />)
+    const input = screen.getByRole('searchbox')
+    input.focus()
+    fireEvent.compositionStart(input)
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(close).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+    await user.click(screen.getByRole('button'))
+    expect(input).toHaveFocus()
+    expect(input).toHaveValue('')
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    expect(events).toEqual(['change:', 'clear'])
+    fireEvent.compositionEnd(input)
+    fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })
+    expect(close).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(close).toHaveBeenCalledOnce()
+    expect(events).toEqual(['change:', 'clear', 'end'])
+  })
+
   it('forwards a ref to focus the actual search field from quick open', () => {
     const ref = createRef<HTMLInputElement>()
     render(<SearchField ref={ref} label="Files" clearLabel="Clear" value="" onChange={() => {}} />)

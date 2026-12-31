@@ -1,10 +1,58 @@
 import { render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
+import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 
 import { Input } from './Input'
 
 describe('Input', () => {
+  it('exposes the unit with the current numeric value while keeping the draft and feedback separate', () => {
+    const field = (value: string | number, error?: string, valueText?: string) => (
+      <Input label="Retention" type="number" value={value} onChange={() => {}} unit="days"
+        hint="Local only" error={error} aria-valuetext={valueText} />
+    )
+    const { rerender } = render(field(0))
+    const input = screen.getByRole('spinbutton', { name: 'Retention' })
+    expect(input).toHaveAttribute('aria-valuetext', '0 days')
+    expect(input).toHaveAccessibleDescription('Local only')
+    input.focus()
+    rerender(field('1e2', 'Whole days only'))
+    expect(input).toHaveProperty('value', '1e2')
+    expect(input).toHaveAccessibleDescription('Whole days only')
+    expect(input).toHaveAttribute('aria-valuetext', '1e2 days')
+    rerender(field('', 'Enter a value'))
+    expect(input).not.toHaveAttribute('aria-valuetext')
+    expect(input).toHaveFocus()
+    rerender(field(0, undefined, 'Off'))
+    expect(input).toHaveAttribute('aria-valuetext', 'Off')
+  })
+
+  it('keeps the same selectable read-only field when revealing a password and skips it when disabled', async () => {
+    const user = userEvent.setup()
+    const field = (visible: boolean, disabled = false) => (
+      <Input label="Token" type={visible ? 'text' : 'password'} autoComplete="off"
+        readOnly disabled={disabled} value="fixture" />
+    )
+    const { rerender } = render(field(false))
+    const input = screen.getByLabelText<HTMLInputElement>('Token')
+    expect(input).toHaveAttribute('type', 'password')
+    await user.tab()
+    expect(input).toHaveFocus()
+    rerender(field(true))
+    expect(input).toHaveAttribute('type', 'text')
+    expect(input).toHaveAttribute('autocomplete', 'off')
+    expect(input).toHaveFocus()
+    input.select()
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length])
+    await user.keyboard('x')
+    expect(input).toHaveValue('fixture')
+    input.blur()
+    rerender(field(false, true))
+    expect(input).toBeDisabled()
+    await user.tab()
+    expect(input).not.toHaveFocus()
+  })
+
   it('associates the label with the input', () => {
     render(<Input label="Server name" />)
     expect(screen.getByLabelText('Server name')).toBeInTheDocument()
