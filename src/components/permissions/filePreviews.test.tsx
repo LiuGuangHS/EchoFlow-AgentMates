@@ -9,7 +9,7 @@ import React from 'react'
 import type { z } from 'zod/v4'
 import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { createRoot, type Root } from '../../ink/root.js'
-import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
+import { type AppState, AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import type { AnyObject, Tool } from '../../Tool.js'
 import { AskUserQuestionTool } from '../../tools/AskUserQuestionTool/AskUserQuestionTool.js'
@@ -68,7 +68,7 @@ async function terminal() {
   })
   const output = Object.assign(new PassThrough(), { columns, rows: 48, isTTY: false })
   const state = getDefaultAppState()
-  const store = createStore({ ...state, settings: { ...state.settings, syntaxHighlightingDisabled: false } })
+  const store = createStore<AppState>({ ...state, settings: { ...state.settings, syntaxHighlightingDisabled: false } })
   let app: Root
   try {
     app = await createRoot({

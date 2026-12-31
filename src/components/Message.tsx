@@ -62,7 +62,7 @@ function getSnipBoundaryRenderer(
   return '__stubMissing' in source ? null : source.SnipBoundaryMessage
 }
 
-function MessageImpl(t0) {
+function MessageImpl(t0: Props) {
   const $ = _c(94);
   const {
     message,

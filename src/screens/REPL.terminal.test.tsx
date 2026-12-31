@@ -304,34 +304,55 @@ test('suspension identifies EchoFlow AgentMates exactly once', async () => {
   ])
 })
 
+function promptActions<T>(props: select.SelectProps<T>) {
+  const change = props.onChange
+  // Compare renders by the panel's callback, not by the wrapper around it.
+  const identity: object | undefined = change
+  return {
+    identity,
+    options: props.options,
+    isDisabled: props.isDisabled,
+    disableSelection: props.disableSelection,
+    onCancel: props.onCancel,
+    choice(value: string) {
+      const option = props.options.find(item => item.value === value)
+      if (!option || option.disabled || props.isDisabled || props.disableSelection || !change) {
+        throw new Error('Missing dialog choice: ' + value)
+      }
+      return () => change(option.value)
+    },
+    editApproval() {
+      const option = props.options.find(item => item.value === 'yes')
+      if (!option || !props.onInputModeToggle) throw new Error('Missing approval input toggle')
+      props.onInputModeToggle(option.value)
+    },
+  }
+}
+
 // Keep the real permission panel and capture the callbacks offered by its Select.
 function watchChoices() {
   const Select = select.Select
-  let menu: select.SelectProps<unknown> | undefined
-  const watch = spyOn(select, 'Select').mockImplementation(function Observe(props) {
+  let menu: ReturnType<typeof promptActions> | undefined
+  const watch = spyOn(select, 'Select').mockImplementation(function Observe<T>(props: select.SelectProps<T>) {
     React.useLayoutEffect(() => {
-      menu = props
+      menu = promptActions(props)
       return () => { menu = undefined }
     }, [props])
     return <Select {...props} />
   })
   function choice(value: 'yes' | 'yes-dont-ask-again' | 'no' | 'stop' | 'back') {
-    const option = menu?.options.find(item => item.value === value)
-    const change = menu?.onChange
-    if (!option || option.disabled || menu?.isDisabled || menu?.disableSelection || !change) {
-      throw new Error('Missing dialog choice: ' + value)
-    }
-    return () => change(option.value)
+    if (!menu) throw new Error('Missing dialog choice: ' + value)
+    return menu.choice(value)
   }
   return {
     // A turn of the event loop can finish before Ink commits the next Select.
-    async waitForPrompt(previous?: select.SelectProps<unknown>['onChange']) {
+    async waitForPrompt(previous?: object) {
       const deadline = performance.now() + 1_500
-      while (!menu?.onChange || menu.onChange === previous || menu.isDisabled || menu.disableSelection) {
+      while (!menu?.identity || menu.identity === previous || menu.isDisabled || menu.disableSelection) {
         if (performance.now() >= deadline) throw new Error('Permission prompt did not become actionable')
         await Bun.sleep(5)
       }
-      return menu.onChange
+      return menu.identity
     },
     async waitForDismissal() {
       const deadline = performance.now() + 1_500
@@ -348,8 +369,8 @@ function watchChoices() {
     get remember() { return choice('yes-dont-ask-again') },
     get deny() { return choice('no') },
     async amendApproval(feedback: string) {
-      const before = menu?.onChange
-      menu?.onInputModeToggle?.('yes')
+      const before = menu?.identity
+      menu?.editApproval()
       const editing = await this.waitForPrompt(before)
       const option = menu?.options.find(item => item.value === 'yes')
       if (option?.type !== 'input') throw new Error('Missing approval feedback field')

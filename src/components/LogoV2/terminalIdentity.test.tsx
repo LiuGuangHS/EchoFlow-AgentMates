@@ -15,7 +15,7 @@ import { OutputStylePicker } from '../OutputStylePicker.js'
 import React from 'react'
 import { TerminalSizeContext } from '../../ink/components/TerminalSizeContext.js'
 import { renderToScreen, scanPositions } from '../../ink/render-to-screen.js'
-import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
+import { type AppState, AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import { LogoV2 } from './LogoV2.js'
 import { CondensedLogo } from './CondensedLogo.js'
@@ -68,7 +68,7 @@ afterAll(() => {
 const done = () => {}
 function renderPanel(node: React.ReactElement, columns = 125) {
   const state = getDefaultAppState()
-  const store = createStore({
+  const store = createStore<AppState>({
     ...state,
     settings: { ...state.settings, syntaxHighlightingDisabled: true },
   })

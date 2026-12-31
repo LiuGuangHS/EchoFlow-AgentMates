@@ -1,6 +1,11 @@
 import * as React from 'react'
 import { Box, Text } from '../../ink.js'
-import type { LocalJSXCommandCall } from '../../types/command.js'
+import type { KeyboardEvent } from '../../ink/events/keyboard-event.js'
+import type {
+  LocalJSXCommandCall,
+  LocalJSXCommandContext,
+  LocalJSXCommandOnDone,
+} from '../../types/command.js'
 import {
   getCompanion,
   roll,
@@ -21,16 +26,17 @@ function CompanionCard({
   args,
   setAppState,
 }: {
-  onDone: (result?: string, options?: { display?: string }) => void
+  onDone: LocalJSXCommandOnDone
   args: string
-  setAppState: (updater: (prev: any) => any) => void
+  setAppState: LocalJSXCommandContext['setAppState']
 }) {
   const trimmed = args.trim().toLowerCase()
   const companion = getCompanion()
 
   // Handle keyboard input to dismiss
-  const handleKeyDown = (e: any) => {
-    if (e.key === 'q' || e.key === 'Enter') {
+  const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.isPasted) return
+    if (e.key === 'q' || e.key === 'return' || e.key === 'Enter') {
       e.preventDefault()
       onDone()
     }
@@ -61,7 +67,7 @@ function CompanionCard({
         })
         return
       }
-      setAppState((prev: any) => ({ ...prev, companionPetAt: Date.now() }))
+      setAppState(prev => ({ ...prev, companionPetAt: Date.now() }))
       onDone(`You pet ${companion.name}! ♥`, { display: 'system' })
       return
     }

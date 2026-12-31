@@ -18,7 +18,7 @@ import { MessageResponse } from './MessageResponse.js';
 import { TaskListV2 } from './TaskListV2.js';
 import { useTasksV2 } from '../hooks/useTasksV2.js';
 import type { Task } from '../utils/tasks.js';
-import { useAppState } from '../state/AppState.js';
+import { type AppState, useAppState } from '../state/AppState.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { stringWidth } from '../ink/stringWidth.js';
 import { getDefaultCharacters, type SpinnerMode } from './Spinner/index.js';
@@ -303,7 +303,15 @@ type BriefSpinnerProps = {
   mode: SpinnerMode;
   overrideMessage?: string | null;
 };
-function BriefSpinner(t0) {
+function countBackgroundTasks(state: AppState) {
+  return count(Object.values(state.tasks), isBackgroundTask) + state.remoteBackgroundTaskCount
+}
+
+function getRemoteConnectionStatus(state: AppState) {
+  return state.remoteConnectionStatus
+}
+
+function BriefSpinner(t0: BriefSpinnerProps) {
   const $ = _c(31);
   const {
     mode,
@@ -313,7 +321,7 @@ function BriefSpinner(t0) {
   const reducedMotion = settings.prefersReducedMotion ?? false;
   const [randomVerb] = useState(_temp4);
   const verb = overrideMessage ?? randomVerb;
-  const connStatus = useAppState(_temp5);
+  const connStatus = useAppState(getRemoteConnectionStatus)
   let t1;
   let t2;
   if ($[0] !== mode) {
@@ -334,7 +342,7 @@ function BriefSpinner(t0) {
   }
   useEffect(t1, t2);
   const [, time] = useAnimationFrame(reducedMotion ? null : 120);
-  const runningCount = useAppState(_temp6);
+  const runningCount = useAppState(countBackgroundTasks)
   const showConnWarning = connStatus === "reconnecting" || connStatus === "disconnected";
   const connText = connStatus === "reconnecting" ? "Reconnecting" : "Disconnected";
   const dotFrame = Math.floor(time / 300) % 3;
@@ -425,23 +433,18 @@ function BriefSpinner(t0) {
   return t9;
 }
 
+function _temp4() {
+  return sample(getSpinnerVerbs()) ?? "Working";
+}
+
 // Idle placeholder for brief mode. Same 2-row [blank, content] footprint
 // as BriefSpinner so the input bar never jumps when toggling between
 // working/idle/disconnected. See BriefSpinner's comment for the
 // Notifications overlay coupling.
-function _temp6(s_0) {
-  return count(Object.values(s_0.tasks), isBackgroundTask) + s_0.remoteBackgroundTaskCount;
-}
-function _temp5(s) {
-  return s.remoteConnectionStatus;
-}
-function _temp4() {
-  return sample(getSpinnerVerbs()) ?? "Working";
-}
 export function BriefIdleStatus() {
   const $ = _c(9);
-  const connStatus = useAppState(_temp7);
-  const runningCount = useAppState(_temp8);
+  const connStatus = useAppState(getRemoteConnectionStatus)
+  const runningCount = useAppState(countBackgroundTasks)
   const {
     columns
   } = useTerminalSize();
@@ -487,12 +490,6 @@ export function BriefIdleStatus() {
     t2 = $[8];
   }
   return t2;
-}
-function _temp8(s_0) {
-  return count(Object.values(s_0.tasks), isBackgroundTask) + s_0.remoteBackgroundTaskCount;
-}
-function _temp7(s) {
-  return s.remoteConnectionStatus;
 }
 export function Spinner() {
   const $ = _c(8);

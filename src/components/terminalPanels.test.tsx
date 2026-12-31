@@ -21,8 +21,9 @@ import { KeybindingProvider } from '../keybindings/KeybindingContext.js'
 import { parseBindings } from '../keybindings/parser.js'
 import type { KeybindingContextName, ParsedKeystroke } from '../keybindings/types.js'
 import * as memoryPaths from '../memdir/paths.js'
-import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
+import { type AppState, AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
+import { createTaskStateBase } from '../Task.js'
 import { FileReadTool } from '../tools/FileReadTool/FileReadTool.js'
 import { GlobTool } from '../tools/GlobTool/GlobTool.js'
 import { type CustomAgentDefinition, parseAgentFromMarkdown } from '../tools/AgentTool/loadAgentsDir.js'
@@ -52,7 +53,7 @@ import { ScheduledTaskWizard } from './scheduled-tasks/ScheduledTaskWizard.js'
 import { NameStep } from './scheduled-tasks/steps/NameStep.js'
 import type { ScheduledTaskWizardData } from './scheduled-tasks/types.js'
 import { Config } from './Settings/Config.js'
-import { SpinnerWithVerb } from './Spinner.js'
+import { BriefIdleStatus, SpinnerWithVerb } from './Spinner.js'
 import { GlimmerMessage } from './Spinner/GlimmerMessage.js'
 import { ThemePicker } from './ThemePicker.js'
 import { TreeSelect } from './ui/TreeSelect.js'
@@ -60,9 +61,11 @@ import type { WizardContextValue, WizardProviderProps, WizardStepComponent } fro
 import { useWizard } from './wizard/useWizard.js'
 import { WizardContext, WizardProvider } from './wizard/WizardProvider.js'
 
-function terminal(node: React.ReactElement, spinnerTipsEnabled = true) {
-  const initial = getDefaultAppState()
-  const store = createStore({
+function terminal(
+  node: React.ReactElement,
+  { initial = getDefaultAppState(), spinnerTipsEnabled = true } = {},
+) {
+  const store = createStore<AppState>({
     ...initial,
     settings: {
       ...initial.settings, syntaxHighlightingDisabled: true, prefersReducedMotion: true, spinnerTipsEnabled,
@@ -645,7 +648,7 @@ function spinner(elapsed: number, paused = 0, enabled = true) {
       spinnerTip="Check the draft"
       verbose={false}
     />,
-    enabled,
+    { spinnerTipsEnabled: enabled },
   )
 }
 
@@ -680,6 +683,25 @@ test('the suggestions overlay scrolls to the active resource and preserves wide 
   expect(text).toContain('+ 文档/指南.md – current file')
   expect(text).toContain('* review')
   expect(text).toContain('◇ guide – resource')
+})
+
+test('brief status counts active local tasks and shows remote progress during reconnect', () => {
+  const initial = getDefaultAppState()
+  const local: AppState = {
+    ...initial,
+    tasks: {
+      active: { ...createTaskStateBase('active', 'monitor_mcp', 'watch'), type: 'monitor_mcp', status: 'running' },
+      done: { ...createTaskStateBase('done', 'monitor_mcp', 'finished'), type: 'monitor_mcp', status: 'completed' },
+    },
+  }
+  expect(terminal(<BriefIdleStatus />, { initial: local })).toBe('1 in background')
+  expect(terminal(<BriefIdleStatus />, {
+    initial: { ...initial, remoteConnectionStatus: 'reconnecting', remoteBackgroundTaskCount: 2 },
+  })).toBe('Reconnecting… 2 in background')
+  expect(terminal(<BriefIdleStatus />, {
+    initial: { ...initial, remoteConnectionStatus: 'disconnected' },
+  })).toBe('Disconnected')
+  expect(terminal(<BriefIdleStatus />)).toBe('')
 })
 
 test('spinner tips use active time and respect prior use and disabled reminders', () => {

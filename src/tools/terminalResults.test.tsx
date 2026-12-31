@@ -18,7 +18,7 @@ import { UserToolSuccessMessage } from '../components/messages/UserToolResultMes
 import { TerminalSizeContext } from '../ink/components/TerminalSizeContext.js'
 import { renderToScreen } from '../ink/render-to-screen.js'
 import { cellAtIndex } from '../ink/screen.js'
-import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
+import { type AppState, AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
 import type { Tool } from '../Tool.js'
 import { deleteClassifierApproval, setClassifierApproval, setYoloClassifierApproval } from '../utils/classifierApprovals.js'
@@ -36,7 +36,7 @@ import { getURLMarkdownContent } from './WebFetchTool/utils.js'
 
 function terminalText(node: React.ReactNode) {
   const state = getDefaultAppState()
-  const store = createStore({
+  const store = createStore<AppState>({
     ...state,
     settings: { ...state.settings, syntaxHighlightingDisabled: true },
   })

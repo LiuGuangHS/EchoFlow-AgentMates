@@ -27,19 +27,32 @@ import { PermissionRuleInput } from './rules/PermissionRuleInput.js'
 import { PermissionRuleList } from './rules/PermissionRuleList.js'
 import { SandboxPermissionRequest } from './SandboxPermissionRequest.js'
 
-type Menu = select.SelectProps<unknown>
+type Interact = <T>(props: select.SelectProps<T>) => void
 const columns = 140
+
+function menuActions<T>(props: select.SelectProps<T>) {
+  return {
+    onCancel: props.onCancel,
+    choose(value: string) {
+      const option = props.options.find(item => item.value === value)
+      if (!option || option.disabled || props.isDisabled || props.disableSelection || !props.onChange) {
+        throw new Error('Unavailable choice: ' + value)
+      }
+      return props.onChange(option.value)
+    },
+  }
+}
 
 // Keep Ink's real Select and invoke only choices the dialog actually offers.
 function dialog(
   node: React.ReactElement,
   initial = getDefaultAppState(),
-  interact?: (props: Menu) => void,
+  interact?: Interact,
 ) {
   const Select = select.Select
-  let menu: Menu | undefined
-  const rendered = spyOn(select, 'Select').mockImplementation(function Capture(props) {
-    menu = props
+  let menu: ReturnType<typeof menuActions> | undefined
+  const rendered = spyOn(select, 'Select').mockImplementation(function Capture<T>(props: select.SelectProps<T>) {
+    menu = menuActions(props)
     const { headerFocused, blurHeader } = useTabHeaderFocus()
     React.useLayoutEffect(() => {
       if (!interact) return
@@ -66,11 +79,8 @@ function dialog(
       text,
       menu,
       choose(value: string) {
-        const option = menu?.options.find(item => item.value === value)
-        if (!option || option.disabled || menu?.isDisabled || !menu?.onChange) {
-          throw new Error('Unavailable choice: ' + value)
-        }
-        return menu.onChange(option.value)
+        if (!menu) throw new Error('Unavailable choice: ' + value)
+        return menu.choose(value)
       },
     }
   } finally {
@@ -78,7 +88,7 @@ function dialog(
   }
 }
 
-function prompt(tool: Tool, input: Record<string, string> = {}, interact?: (props: Menu) => void) {
+function prompt(tool: Tool, input: Record<string, string> = {}, interact?: Interact) {
   const confirm = {
     tool,
     input,

@@ -39,7 +39,7 @@ import * as mcpClient from '../services/mcp/client.js'
 import * as mcpConfig from '../services/mcp/config.js'
 import * as connections from '../services/mcp/MCPConnectionManager.js'
 import type { MCPServerConnection, ScopedMcpServerConfig } from '../services/mcp/types.js'
-import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
+import { type AppState, AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
 import { createTaskStateBase } from '../Task.js'
 import type { RemoteAgentTaskState } from '../tasks/RemoteAgentTask/RemoteAgentTask.js'
@@ -60,6 +60,7 @@ import * as releases from '../utils/releaseNotes.js'
 import { SandboxManager } from '../utils/sandbox/sandbox-adapter.js'
 import * as settings from '../utils/settings/settings.js'
 import * as teleport from '../utils/teleport/api.js'
+import * as updater from './AutoUpdaterWrapper.js'
 import { FeedbackSurveyView } from './FeedbackSurvey/FeedbackSurveyView.js'
 import { HooksConfigMenu } from './hooks/HooksConfigMenu.js'
 import { SelectHookMode } from './hooks/SelectHookMode.js'
@@ -112,7 +113,7 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
   const root = createNode('ink-root')
   root.focusManager = new FocusManager(() => false)
   const input = new EventEmitter()
-  const store = createStore({
+  const store = createStore<AppState>({
     ...state,
     settings: { ...state.settings, syntaxHighlightingDisabled: true },
   })
@@ -884,6 +885,8 @@ test('resume filters the local history and Enter selects the match without remot
 })
 
 test('the prompt frames the selected agent and announces when ultrareview can run', () => {
+  // Keep the footer mounted without starting an installation probe on each render.
+  using updates = spyOn(updater, 'AutoUpdaterWrapper').mockReturnValue(null)
   using enabled = spyOn(review, 'isUltrareviewEnabled').mockReturnValue(true)
   const addNotification = mock()
   using notify = spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification, removeNotification: noop })
