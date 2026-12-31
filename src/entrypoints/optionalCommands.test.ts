@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test'
+import '../../preload.ts'
+import { beforeAll, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,6 +43,62 @@ const commands = [
     args: ['self-hosted-runner', '--pool', 'two'], forwarded: ['--pool', 'two'],
   },
 ]
+
+let runOptionalCommand: typeof import('./cli.js').runOptionalCommand
+
+beforeAll(async () => {
+  // The sidecars start the CLI by importing it. Use its version path so the
+  // in-process dispatch checks never open a project or acquire storage.
+  const argv = process.argv
+  const pin = process.env.COREPACK_ENABLE_AUTO_PIN
+  const options = process.env.NODE_OPTIONS
+  using version = spyOn(console, 'log').mockImplementation(() => {})
+  try {
+    process.argv = [process.execPath, entrypoint, '--version']
+    const cli = await import('./cli.js')
+    expect(version.mock.calls).toEqual([[`${MACRO.VERSION} (EchoFlow AgentMates)`]])
+    runOptionalCommand = cli.runOptionalCommand
+  } finally {
+    process.argv = argv
+    if (pin === undefined) delete process.env.COREPACK_ENABLE_AUTO_PIN
+    else process.env.COREPACK_ENABLE_AUTO_PIN = pin
+    if (options === undefined) delete process.env.NODE_OPTIONS
+    else process.env.NODE_OPTIONS = options
+  }
+})
+
+test('a marked module cannot access its placeholder getter or leak the argument', async () => {
+  const previous = process.exitCode
+  using stderr = spyOn(process.stderr, 'write').mockReturnValue(true)
+  const placeholder = {
+    __stubMissing: true as const,
+    get logsHandler(): never { throw new Error('Unexpected placeholder access') },
+  }
+  try {
+    expect(await runOptionalCommand(placeholder, 'logsHandler', 'private-id', background.capability)).toBe(false)
+    expect(process.exitCode).toBe(1)
+    expect(stderr.mock.calls).toEqual([['Error: Background session support is unavailable in this build.\n']])
+  } finally {
+    process.exitCode = previous ?? 0
+  }
+})
+
+test('optional dispatch waits for completion and forwards rejections without retrying', async () => {
+  const pending = Promise.withResolvers<void>()
+  const handler = mock((_args: string[]) => pending.promise)
+  const args = ['list', 'job']
+  const completed = mock((handled: boolean) => handled)
+  const result = runOptionalCommand({ handler }, 'handler', args, 'Templates').then(completed)
+  await Promise.resolve()
+  expect(completed).not.toHaveBeenCalled()
+  expect(handler.mock.calls[0]?.[0]).toBe(args)
+  pending.resolve()
+  expect(await result).toBe(true)
+  const failed = new Error('command failed')
+  handler.mockRejectedValueOnce(failed)
+  await expect(runOptionalCommand({ handler }, 'handler', args, 'Templates')).rejects.toBe(failed)
+  expect(handler).toHaveBeenCalledTimes(2)
+})
 
 test('the default CLI bundle eliminates optional modules and each flag keeps only its imports', async () => {
   const modules = new Map(commands.map(({ module, flag }) => [module, flag]))

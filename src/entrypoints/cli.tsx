@@ -27,7 +27,7 @@ if (feature('ABLATION_BASELINE') && process.env.CLAUDE_CODE_ABLATION_BASELINE) {
 
 // Generated placeholders can expose callable proxies. Check the marker before
 // reading the handler, and check real modules against the argument at each call.
-async function runOptionalCommand<K extends string, Arg extends string | string[] | undefined>(
+export async function runOptionalCommand<K extends string, Arg extends string | string[] | undefined>(
   source: { __stubMissing: true } | Record<NoInfer<K>, (arg: NoInfer<Arg>) => unknown>,
   name: K,
   arg: Arg,
