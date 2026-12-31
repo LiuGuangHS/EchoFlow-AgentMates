@@ -13,6 +13,7 @@ import { FileWriteTool } from './tools/FileWriteTool/FileWriteTool.js'
 import { GlobTool } from './tools/GlobTool/GlobTool.js'
 import { NotebookEditTool } from './tools/NotebookEditTool/NotebookEditTool.js'
 import { WebFetchTool } from './tools/WebFetchTool/WebFetchTool.js'
+import { hasWebView } from './tools/WebBrowserTool/capability.js'
 import { TaskStopTool } from './tools/TaskStopTool/TaskStopTool.js'
 import { BriefTool } from './tools/BriefTool/BriefTool.js'
 import { ImageEditTool, ImageGenTool } from './tools/ImageGenTool/ImageGenTool.js'
@@ -157,9 +158,36 @@ const terminalModule:
   : null
 export const TerminalCaptureTool =
   terminalModule && getOptionalTool(terminalModule, 'TerminalCaptureTool')
-const WebBrowserTool = feature('WEB_BROWSER_TOOL')
-  ? require('./tools/WebBrowserTool/WebBrowserTool.js').WebBrowserTool
-  : null
+
+function loadWebBrowserTool(): Tool | null {
+  if (!hasWebView(typeof Bun === 'undefined' ? undefined : Bun)) return null
+  try {
+    const source: typeof import('./tools/WebBrowserTool/WebBrowserTool.js') =
+      require('./tools/WebBrowserTool/WebBrowserTool.js')
+    const tool = getOptionalTool(source, 'WebBrowserTool')
+    if (tool?.name !== 'WebBrowser' || tool.isMcp || tool.mcpInfo) return null
+    return typeof tool.checkPermissions === 'function' ? tool : null
+  } catch {
+    return null
+  }
+}
+const WebBrowserTool = feature('WEB_BROWSER_TOOL') ? loadWebBrowserTool() : null
+
+export function hasWebBrowserTool(tools: Tools): boolean {
+  return WebBrowserTool !== null && tools.includes(WebBrowserTool)
+}
+
+// The browser's runtime probe can fail even when the module loaded. Keep the
+// original tool object and probe it only where we normally check enablement.
+function isToolEnabled(tool: Tool): boolean {
+  if (!feature('WEB_BROWSER_TOOL') || tool !== WebBrowserTool) return tool.isEnabled()
+  try {
+    return tool.isEnabled() === true
+  } catch {
+    return false
+  }
+}
+
 const coordinatorModeModule = feature('COORDINATOR_MODE')
   ? (require('./coordinator/coordinatorMode.js') as typeof import('./coordinator/coordinatorMode.js'))
   : null
@@ -225,7 +253,7 @@ export function parseToolPreset(preset: string): ToolPreset | null {
  */
 export function getToolsForDefaultPreset(): string[] {
   const tools = getAllBaseTools()
-  const isEnabled = tools.map(tool => tool.isEnabled())
+  const isEnabled = tools.map(isToolEnabled)
   return tools.filter((_, i) => isEnabled[i]).map(tool => tool.name)
 }
 
@@ -379,7 +407,7 @@ export const getTools = (permissionContext: ToolPermissionContext): Tools => {
     }
   }
 
-  const isEnabled = allowedTools.map(_ => _.isEnabled())
+  const isEnabled = allowedTools.map(isToolEnabled)
   return filterAgentProfileTools(allowedTools.filter((_, i) => isEnabled[i]))
 }
 

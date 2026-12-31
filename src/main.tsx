@@ -63,7 +63,8 @@ import type { ToolInputJSONSchema } from './Tool.js';
 
 import { createSyntheticOutputTool, isSyntheticOutputToolEnabled } from './tools/SyntheticOutputTool/SyntheticOutputTool.js';
 
-import { getTools } from './tools.js';
+import { getTools, hasWebBrowserTool } from './tools.js';
+import { hasBrowserInput } from './tools/WebBrowserTool/capability.js'
 import { proactiveModule, PROACTIVE_UNAVAILABLE } from './proactive/runtime.js'
 
 import { canUserConfigureAdvisor, getInitialAdvisorSetting, isAdvisorEnabled, isValidAdvisorModel, modelSupportsAdvisor } from './utils/advisor.js';
@@ -1701,6 +1702,7 @@ async function run(
     setChromeFlagOverride(chromeOpts.chrome);
     const enableClaudeInChrome = getAgentProfile() !== 'lean' && shouldEnableClaudeInChrome(chromeOpts.chrome) && isClaudeAISubscriber();
     const autoEnableClaudeInChrome = getAgentProfile() !== 'lean' && !enableClaudeInChrome && shouldAutoEnableClaudeInChrome();
+    let chromeAutoConfigured = false
     if (enableClaudeInChrome) {
       const platform = getPlatform();
       try {
@@ -1739,8 +1741,7 @@ async function run(
           ...dynamicMcpConfig,
           ...chromeMcpConfig
         };
-        const hint = feature('WEB_BROWSER_TOOL') && typeof Bun !== 'undefined' && 'WebView' in Bun ? CLAUDE_IN_CHROME_SKILL_HINT_WITH_WEBBROWSER : CLAUDE_IN_CHROME_SKILL_HINT;
-        appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${hint}` : hint;
+        chromeAutoConfigured = true
       } catch (error) {
         // Silently skip any errors for the auto-enable
         logForDebugging(`[Claude in Chrome] Error (auto-enable): ${error}`);
@@ -2227,6 +2228,23 @@ async function run(
       if (!mainThreadAgentDefinition) {
         logForDebugging(`Warning: agent "${agentSetting}" not found. ` + `Available agents: ${agentDefinitions.activeAgents.map(a => a.agentType).join(', ')}. ` + `Using default behavior.`);
       }
+    }
+
+    // Use the same permission and agent restrictions as the REPL. A same-name
+    // MCP tool must never cause Chrome to recommend the built-in browser.
+    if (chromeAutoConfigured) {
+      let recommendBrowser = false
+      if (feature('WEB_BROWSER_TOOL') && !isNonInteractiveSession && hasWebBrowserTool(tools) &&
+          hasBrowserInput(getBaseRenderOptions().stdin ?? process.stdin)) {
+        recommendBrowser = true
+        if (mainThreadAgentDefinition) {
+          const { resolveAgentTools } = await import('./tools/AgentTool/agentToolUtils.js')
+          const { resolvedTools } = resolveAgentTools(mainThreadAgentDefinition, tools, false, true)
+          recommendBrowser = hasWebBrowserTool(resolvedTools)
+        }
+      }
+      const hint = recommendBrowser ? CLAUDE_IN_CHROME_SKILL_HINT_WITH_WEBBROWSER : CLAUDE_IN_CHROME_SKILL_HINT
+      appendSystemPrompt = appendSystemPrompt ? `${appendSystemPrompt}\n\n${hint}` : hint
     }
 
     // Store the main thread agent type in bootstrap state so hooks can access it
