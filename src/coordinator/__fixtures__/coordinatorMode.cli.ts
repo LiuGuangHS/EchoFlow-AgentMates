@@ -1,9 +1,9 @@
 import { spyOn } from 'bun:test'
 import { writeSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
-import * as preconnect from '../utils/apiPreconnect.js'
-import * as keychain from '../utils/secureStorage/keychainPrefetch.js'
-import * as mdm from '../utils/settings/mdm/rawRead.js'
+import * as preconnect from '../../utils/apiPreconnect.js'
+import * as keychain from '../../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../../utils/settings/mdm/rawRead.js'
 
 // This preload runs only in the CLI child. Leave agent loading and resume intact.
 spyOn(preconnect, 'preconnectAnthropicApi').mockImplementation(() => {})
@@ -23,8 +23,8 @@ if (process.env.COORDINATOR_INTERACTIVE_FIXTURE) {
   Object.defineProperty(process.stdout, 'isTTY', { value: true })
   process.once('exit', () => stdin.destroy())
 
-  const permissions = await import('../hooks/useSwarmPermissionPoller.js')
-  const helpers = await import('../interactiveHelpers.js')
+  const permissions = await import('../../hooks/useSwarmPermissionPoller.js')
+  const helpers = await import('../../interactiveHelpers.js')
   spyOn(helpers, 'showSetupScreens').mockImplementation(async () => {
     permissions.registerPermissionCallback({
       requestId: 'pending', toolUseId: 'tool', onAllow() {}, onReject() {},
@@ -36,7 +36,7 @@ if (process.env.COORDINATOR_INTERACTIVE_FIXTURE) {
     if (!permissions.hasPermissionCallback('pending')) writeSync(2, 'Lost pending permission\n')
     return exitWithError(root, message, beforeExit)
   })
-  spyOn(await import('../replLauncher.js'), 'launchRepl').mockImplementation(async (root, _app, props) => {
+  spyOn(await import('../../replLauncher.js'), 'launchRepl').mockImplementation(async (root, _app, props) => {
     root.unmount()
     if (permissions.hasPermissionCallback('pending')) writeSync(2, 'Inherited pending permission\n')
     writeSync(2, `Launched with ${props.initialMessages?.length} messages\n`)

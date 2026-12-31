@@ -39,7 +39,7 @@ async function runCli(
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       ...(enabled ? ['--feature=UDS_INBOX'] : []),
       '--preload', join(import.meta.dir, '../../preload.ts'),
-      '--preload', join(import.meta.dir, 'udsInbox.fixture.ts'),
+      '--preload', join(import.meta.dir, '__fixtures__/udsInbox.ts'),
       join(import.meta.dir, 'cli.tsx'), ...args, ...(input ? ['--input-format', 'stream-json'] : []),
     ], {
       cwd,

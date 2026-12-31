@@ -2,9 +2,9 @@ import { mock, spyOn } from 'bun:test'
 import assert from 'node:assert/strict'
 import { writeSync } from 'node:fs'
 import { resolve } from 'node:path'
-import * as preconnect from '../utils/apiPreconnect.js'
-import * as keychain from '../utils/secureStorage/keychainPrefetch.js'
-import * as mdm from '../utils/settings/mdm/rawRead.js'
+import * as preconnect from '../../utils/apiPreconnect.js'
+import * as keychain from '../../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../../utils/settings/mdm/rawRead.js'
 
 const scenario = process.env.UDS_INBOX_FIXTURE
 assert.ok(scenario)
@@ -23,13 +23,13 @@ process.prependListener('unhandledRejection', error => {
 
 // Exercise the CLI, queue, QueryEngine, SDK initialization and acknowledgements
 // with no listener or provider outside the fixture process.
-const { enqueue } = await import('../utils/messageQueueManager.js')
+const { enqueue } = await import('../../utils/messageQueueManager.js')
 if (scenario === 'skipped') {
-  mock.module('../setup.js', () => ({ async setup() { record('skipped') } }))
+  mock.module('../../setup.js', () => ({ async setup() { record('skipped') } }))
 }
 if (scenario !== 'shipped' && scenario !== 'skill') {
   let bound: string | undefined
-  mock.module('../utils/udsMessaging.js', () => ({
+  mock.module('../../utils/udsMessaging.js', () => ({
     ...(scenario === 'marked' && { __stubMissing: true }),
     getDefaultUdsSocketPath: scenario === 'explicit-only' ? undefined : () => {
       record('default')
@@ -60,8 +60,8 @@ if (scenario !== 'shipped' && scenario !== 'skill') {
   }))
 }
 
-const api = await import('../services/api/claude.js')
-const { createAssistantMessage, normalizeMessagesForAPI } = await import('../utils/messages.js')
+const api = await import('../../services/api/claude.js')
+const { createAssistantMessage, normalizeMessagesForAPI } = await import('../../utils/messages.js')
 let calls = 0
 spyOn(api, 'queryModelWithStreaming').mockImplementation(async function* ({ messages, tools, systemPrompt }) {
   record('model')

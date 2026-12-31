@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { writeSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { useEffect } from 'react'
-import type { OAuthTokens } from '../services/oauth/types.js'
-import * as preconnect from '../utils/apiPreconnect.js'
-import * as keychain from '../utils/secureStorage/keychainPrefetch.js'
-import * as mdm from '../utils/settings/mdm/rawRead.js'
+import type { OAuthTokens } from '../../services/oauth/types.js'
+import * as preconnect from '../../utils/apiPreconnect.js'
+import * as keychain from '../../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../../utils/settings/mdm/rawRead.js'
 
 const scenario = process.env.ASSISTANT_VIEWER_FIXTURE
 assert.ok(scenario)
@@ -25,7 +25,7 @@ process.prependListener('unhandledRejection', error => {
 
 const first = { id: 'session_first', title: 'First' }
 const second = { id: 'session_second', title: 'Second' }
-mock.module('./sessionDiscovery.js', () => {
+mock.module('../sessionDiscovery.js', () => {
   if (scenario === 'missing') return {}
   if (scenario === 'id') throw new Error('Explicit ID loaded discovery')
   return {
@@ -55,16 +55,16 @@ if (['missing', 'marked', 'headless'].includes(scenario)) {
   Object.defineProperty(process, 'stdin', { value: input })
   process.once('exit', () => input.destroy())
   Object.defineProperty(process.stdout, 'isTTY', { value: true })
-  const state = await import('../bootstrap/state.js')
+  const state = await import('../../bootstrap/state.js')
   state.setSessionTrustAccepted(true)
-  const { saveGlobalConfig } = await import('../utils/config.js')
+  const { saveGlobalConfig } = await import('../../utils/config.js')
   saveGlobalConfig(config => ({ ...config, hasCompletedOnboarding: true }))
-  const auth = await import('../utils/auth.js')
-  const oauth = await import('../services/oauth/client.js')
-  const launcher = await import('../replLauncher.js')
-  const helpers = await import('../interactiveHelpers.js')
+  const auth = await import('../../utils/auth.js')
+  const oauth = await import('../../services/oauth/client.js')
+  const launcher = await import('../../replLauncher.js')
+  const helpers = await import('../../interactiveHelpers.js')
 
-  mock.module('./AssistantSessionChooser.js', () => ({
+  mock.module('../AssistantSessionChooser.js', () => ({
     ...(scenario === 'missing-chooser' && { __stubMissing: true }),
     AssistantSessionChooser(props: {
       sessions: { id: string }[]
@@ -80,7 +80,7 @@ if (['missing', 'marked', 'headless'].includes(scenario)) {
       return null
     },
   }))
-  mock.module('../commands/assistant/assistant.js', () => ({
+  mock.module('../../commands/assistant/assistant.js', () => ({
     ...(scenario === 'empty-missing' && { __stubMissing: true }),
     computeDefaultInstallDir: async () => 'fixture-default',
     NewInstallWizard(props: {

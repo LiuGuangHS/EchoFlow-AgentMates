@@ -104,7 +104,7 @@ test.each(['default', 'EXPERIMENTAL_SKILL_SEARCH', 'BG_SESSIONS', 'UDS_INBOX'])(
       CLAUDE_CODE_MAX_RETRIES: '0',
       DISABLE_AUTOUPDATER: '1',
     }, {
-      preload: join(import.meta.dir, 'udsInbox.fixture.ts'),
+      preload: join(import.meta.dir, '__fixtures__/udsInbox.ts'),
       prepare(cwd) {
         const dir = join(cwd, '.claude', 'skills', 'offline-review')
         mkdirSync(dir, { recursive: true })

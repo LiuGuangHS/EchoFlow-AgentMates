@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { writeFileSync, writeSync } from 'node:fs'
 import { setImmediate } from 'node:timers/promises'
 import { createElement } from 'react'
-import * as preconnect from '../apiPreconnect.js'
-import * as keychain from '../secureStorage/keychainPrefetch.js'
-import * as mdm from '../settings/mdm/rawRead.js'
+import * as preconnect from '../../apiPreconnect.js'
+import * as keychain from '../../secureStorage/keychainPrefetch.js'
+import * as mdm from '../../settings/mdm/rawRead.js'
 
 const options = JSON.parse(process.env.CHROME_SETUP_FIXTURE!)
 spyOn(preconnect, 'preconnectAnthropicApi').mockImplementation(() => {})
@@ -18,10 +18,10 @@ process.prependListener('unhandledRejection', error => {
 })
 
 Object.defineProperty(process.stdout, 'isTTY', { value: true })
-spyOn(await import('../envUtils.js'), 'isBareMode').mockReturnValue(true)
-const state = await import('../../bootstrap/state.js')
+spyOn(await import('../../envUtils.js'), 'isBareMode').mockReturnValue(true)
+const state = await import('../../../bootstrap/state.js')
 state.setSessionTrustAccepted(true)
-const { saveGlobalConfig } = await import('../config.js')
+const { saveGlobalConfig } = await import('../../config.js')
 saveGlobalConfig(config => ({
   ...config,
   claudeInChromeDefaultEnabled: options.config,
@@ -29,22 +29,22 @@ saveGlobalConfig(config => ({
 }))
 
 // No native host, browser data, real extension or external MCP transport.
-const common = await import('./common.js')
+const common = await import('../common.js')
 const name = common.CLAUDE_IN_CHROME_MCP_SERVER_NAME
 const open = spyOn(common, 'openInChrome').mockResolvedValue(false)
 spyOn(common, 'getAllBrowserDataPaths').mockReturnValue([{ browser: 'chrome', path: 'fixture' }])
-const scan = spyOn(await import('./setupPortable.js'), 'isChromeExtensionInstalledPortable')
+const scan = spyOn(await import('../setupPortable.js'), 'isChromeExtensionInstalledPortable')
   .mockResolvedValue(options.installed)
-spyOn(await import('../../services/analytics/growthbook.js'), 'getFeatureValue_CACHED_MAY_BE_STALE')
+spyOn(await import('../../../services/analytics/growthbook.js'), 'getFeatureValue_CACHED_MAY_BE_STALE')
   .mockImplementation((key, fallback) => key === 'tengu_chrome_auto_enable' ? options.rollout : fallback)
-spyOn(await import('../auth.js'), 'isClaudeAISubscriber').mockReturnValue(options.subscriber)
-const chrome = await import('./setup.js')
+spyOn(await import('../../auth.js'), 'isClaudeAISubscriber').mockReturnValue(options.subscriber)
+const chrome = await import('../setup.js')
 const setup = spyOn(chrome, 'setupClaudeInChrome').mockReturnValue({
   mcpConfig: { [name]: { type: 'sdk', name, scope: 'dynamic' } },
   allowedTools: [],
   systemPrompt: 'explicit Chrome',
 })
-const { getBundledSkills } = await import('../../skills/bundledSkills.js')
+const { getBundledSkills } = await import('../../../skills/bundledSkills.js')
 const notices: string[] = []
 
 function recheck(isEnabled: () => boolean) {
@@ -78,16 +78,16 @@ function finish(prompt: string | undefined, server: boolean): never {
 }
 
 if (process.argv.includes('--print')) {
-  mock.module('../../cli/print.js', () => ({
-    async runHeadless(...args: Parameters<typeof import('../../cli/print.js').runHeadless>) {
+  mock.module('../../../cli/print.js', () => ({
+    async runHeadless(...args: Parameters<typeof import('../../../cli/print.js').runHeadless>) {
       assert.ok(state.getIsNonInteractiveSession())
       finish(args[7].appendSystemPrompt, !!args[5][name])
     },
   }))
 } else {
-  const { renderToScreen } = await import('../../ink/render-to-screen.js')
-  const { useChromeExtensionNotification } = await import('../../hooks/useChromeExtensionNotification.js')
-  spyOn(await import('../../context/notifications.js'), 'useNotifications').mockReturnValue({
+  const { renderToScreen } = await import('../../../ink/render-to-screen.js')
+  const { useChromeExtensionNotification } = await import('../../../hooks/useChromeExtensionNotification.js')
+  spyOn(await import('../../../context/notifications.js'), 'useNotifications').mockReturnValue({
     addNotification: notice => { notices.push(notice.key) },
     removeNotification: mock(),
   })
@@ -95,8 +95,8 @@ if (process.argv.includes('--print')) {
     useChromeExtensionNotification()
     return null
   }
-  spyOn(await import('../../interactiveHelpers.js'), 'showSetupScreens').mockResolvedValue(false)
-  spyOn(await import('../../replLauncher.js'), 'launchRepl').mockImplementation(async (root, _, props) => {
+  spyOn(await import('../../../interactiveHelpers.js'), 'showSetupScreens').mockResolvedValue(false)
+  spyOn(await import('../../../replLauncher.js'), 'launchRepl').mockImplementation(async (root, _, props) => {
     root.unmount()
     assert.ok(state.getIsInteractive())
     renderToScreen(createElement(Startup), 100)

@@ -15,7 +15,7 @@ async function runViewer(scenario: string, ...args: string[]) {
     const child = Bun.spawn([
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       '--feature=KAIROS', '--preload', join(import.meta.dir, '../../preload.ts'),
-      '--preload', join(import.meta.dir, 'viewer.fixture.ts'),
+      '--preload', join(import.meta.dir, '__fixtures__/viewer.ts'),
       join(import.meta.dir, '../entrypoints/cli.tsx'), 'assistant', ...args,
     ], {
       cwd,

@@ -25,7 +25,7 @@ async function start({
     const child = Bun.spawn([
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       '--preload', join(import.meta.dir, '../../../preload.ts'),
-      '--preload', join(import.meta.dir, 'setup.fixture.ts'),
+      '--preload', join(import.meta.dir, '__fixtures__/setup.ts'),
       join(import.meta.dir, '../../entrypoints/cli.tsx'),
       '--no-computer-use', '--strict-mcp-config', '--append-system-prompt', 'original', ...args,
     ], {

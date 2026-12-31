@@ -151,7 +151,7 @@ describe('getAnthropicClient', () => {
       const child = Bun.spawnSync([
         process.execPath, '--no-env-file', '--no-install',
         '--preload', path.join(import.meta.dir, '../../../preload.ts'),
-        path.join(import.meta.dir, 'client.vertex.fixture.ts'), scenario,
+        path.join(import.meta.dir, '__fixtures__/client.vertex.ts'), scenario,
       ], {
         cwd: home,
         env: createSandboxedTestEnvironment(home, {

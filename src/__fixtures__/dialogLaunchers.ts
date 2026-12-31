@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import { writeSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import { useEffect } from 'react'
-import { cursorForward } from './ink/termio/csi.js'
-import type { CustomAgentDefinition } from './tools/AgentTool/loadAgentsDir.js'
-import * as preconnect from './utils/apiPreconnect.js'
-import * as keychain from './utils/secureStorage/keychainPrefetch.js'
-import * as mdm from './utils/settings/mdm/rawRead.js'
+import { cursorForward } from '../ink/termio/csi.js'
+import type { CustomAgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
+import * as preconnect from '../utils/apiPreconnect.js'
+import * as keychain from '../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../utils/settings/mdm/rawRead.js'
 
 // Preload only in the sandboxed CLI child. Stop at the REPL handoff.
 const action = process.env.DIALOG_LAUNCHER_FIXTURE
@@ -27,8 +27,8 @@ process.once('exit', () => {
 })
 
 Object.defineProperty(process.stdout, 'isTTY', { value: true })
-const state = await import('./bootstrap/state.js')
-const config = await import('./utils/config.js')
+const state = await import('../bootstrap/state.js')
+const config = await import('../utils/config.js')
 if (process.env.DIALOG_FIRST_RUN === '1') {
   assert.ok(!config.getGlobalConfig().hasCompletedOnboarding)
   assert.equal(state.getSessionTrustAccepted(), false)
@@ -38,7 +38,7 @@ if (process.env.DIALOG_FIRST_RUN === '1') {
   })
   const output = Object.assign(new PassThrough(), { isTTY: true, columns: 120, rows: 40 })
   Object.defineProperty(process, 'stdin', { value: input })
-  const helpers = await import('./interactiveHelpers.js')
+  const helpers = await import('../interactiveHelpers.js')
   const getRenderContext = helpers.getRenderContext
   spyOn(helpers, 'getRenderContext').mockImplementation(exitOnCtrlC => {
     const context = getRenderContext(exitOnCtrlC)
@@ -73,17 +73,17 @@ const agent: CustomAgentDefinition = {
   agentType: 'fixture', source: 'userSettings', memory: 'user', pendingSnapshotUpdate: original,
   whenToUse: 'test', rawSystemPrompt: 'test', getSystemPrompt: () => 'test',
 }
-spyOn(await import('./tools/AgentTool/loadAgentsDir.js'), 'getAgentDefinitionsWithOverrides')
+spyOn(await import('../tools/AgentTool/loadAgentsDir.js'), 'getAgentDefinitionsWithOverrides')
   .mockResolvedValue({ activeAgents: [agent], allAgents: [agent] })
-const snapshot = spyOn(await import('./dialogLaunchers.js'), 'launchSnapshotUpdateDialog')
+const snapshot = spyOn(await import('../dialogLaunchers.js'), 'launchSnapshotUpdateDialog')
 if (action.startsWith('directory-')) {
-  mock.module('./assistant/sessionDiscovery.js', () => ({
+  mock.module('../assistant/sessionDiscovery.js', () => ({
     async discoverAssistantSessions() {
       events.push('discover')
       return []
     },
   }))
-  mock.module('./commands/assistant/assistant.js', () => ({
+  mock.module('../commands/assistant/assistant.js', () => ({
     async computeDefaultInstallDir() {
       events.push('directory')
       if (action === 'directory-failure') throw new Error('fixture directory failure')
@@ -95,13 +95,13 @@ if (action.startsWith('directory-')) {
       return null
     },
   }))
-  spyOn(await import('./services/oauth/client.js'), 'populateOAuthAccountInfoIfNeeded').mockResolvedValue(false)
-  spyOn(await import('./utils/auth.js'), 'checkAndRefreshOAuthTokenIfNeeded').mockImplementation(async () => {
+  spyOn(await import('../services/oauth/client.js'), 'populateOAuthAccountInfoIfNeeded').mockResolvedValue(false)
+  spyOn(await import('../utils/auth.js'), 'checkAndRefreshOAuthTokenIfNeeded').mockImplementation(async () => {
     events.push('refresh')
     return false
   })
 } else if (action !== 'shipped') {
-  mock.module('./components/agents/SnapshotUpdateDialog.js', () => ({
+  mock.module('../components/agents/SnapshotUpdateDialog.js', () => ({
     ...(action === 'unavailable' && { __stubMissing: true }),
     SnapshotUpdateDialog({ onComplete, onCancel }: {
       onComplete(choice?: 'merge' | 'replace'): void
@@ -126,7 +126,7 @@ if (action.startsWith('directory-')) {
   }))
 }
 
-spyOn(await import('./replLauncher.js'), 'launchRepl').mockImplementation(async (root, { initialState }, props) => {
+spyOn(await import('../replLauncher.js'), 'launchRepl').mockImplementation(async (root, { initialState }, props) => {
   root.unmount()
   assert.ok(config.getGlobalConfig().hasCompletedOnboarding)
   assert.ok(state.getSessionTrustAccepted())

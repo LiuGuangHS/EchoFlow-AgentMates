@@ -75,7 +75,7 @@ async function runCli(
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       ...(scenario === 'disabled' ? [] : ['--feature=COORDINATOR_MODE']),
       '--preload', join(import.meta.dir, '../../preload.ts'),
-      '--preload', join(import.meta.dir, 'coordinatorMode.cli.fixture.ts'),
+      '--preload', join(import.meta.dir, '__fixtures__/coordinatorMode.cli.ts'),
       join(import.meta.dir, '../entrypoints/cli.tsx'), ...args,
     ], {
       cwd, env, stdin: format === 'stream-json' ? Buffer.from(usage) : 'ignore',

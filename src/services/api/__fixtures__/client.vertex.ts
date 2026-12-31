@@ -1,16 +1,16 @@
 import { mock, spyOn } from 'bun:test'
 import { GoogleAuth, PassThroughClient } from 'google-auth-library'
 import assert from 'node:assert/strict'
-import { offlineFetch } from '../../server/__tests__/helpers/offlineFetch.js'
+import { offlineFetch } from '../../../server/__tests__/helpers/offlineFetch.js'
 
 const network = spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
-const auth = await import('../../utils/auth.js')
+const auth = await import('../../../utils/auth.js')
 const refresh = spyOn(auth, 'refreshGcpCredentialsIfNeeded').mockResolvedValue(false)
 const vertex = mock(function (options: { googleAuth: GoogleAuth; region: string }) {
   return { options }
 })
 mock.module('@anthropic-ai/vertex-sdk', () => ({ AnthropicVertex: vertex }))
-const { getAnthropicClient } = await import('./client.js')
+const { getAnthropicClient } = await import('../client.js')
 
 async function createVertex() {
   const before = vertex.mock.calls.length

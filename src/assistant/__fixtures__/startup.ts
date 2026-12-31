@@ -1,9 +1,9 @@
 import { mock, spyOn } from 'bun:test'
 import assert from 'node:assert/strict'
 import { writeSync } from 'node:fs'
-import * as preconnect from '../utils/apiPreconnect.js'
-import * as keychain from '../utils/secureStorage/keychainPrefetch.js'
-import * as mdm from '../utils/settings/mdm/rawRead.js'
+import * as preconnect from '../../utils/apiPreconnect.js'
+import * as keychain from '../../utils/secureStorage/keychainPrefetch.js'
+import * as mdm from '../../utils/settings/mdm/rawRead.js'
 
 const scenario = process.env.ASSISTANT_STARTUP_FIXTURE
 assert.ok(scenario)
@@ -27,13 +27,13 @@ if (process.argv.includes('--assistant') &&
   })
 }
 
-const state = await import('../bootstrap/state.js')
-const { getInitialSettings } = await import('../utils/settings/settings.js')
+const state = await import('../../bootstrap/state.js')
+const { getInitialSettings } = await import('../../utils/settings/settings.js')
 const team = { teamName: 'fixture', teamFilePath: 'team.json', leadAgentId: 'lead', teammates: {} }
 state.setSessionTrustAccepted(scenario !== 'untrusted' && scenario !== 'project-untrusted')
 if (!['ordinary', 'local-agent', 'missing', 'configured-missing'].includes(scenario)) {
   let forced = false
-  mock.module('./index.js', () => ({
+  mock.module('../index.js', () => ({
     ...(scenario === 'marked' && { __stubMissing: true }),
     isAssistantMode: scenario === 'no-mode' ? undefined : () => {
       if (scenario === 'mode-error') throw new Error('fixture mode failure')
@@ -72,7 +72,7 @@ if (!['ordinary', 'local-agent', 'missing', 'configured-missing'].includes(scena
     }),
   }))
   if (!['forced', 'no-gate'].includes(scenario)) {
-    mock.module('./gate.js', () => ({
+    mock.module('../gate.js', () => ({
       ...(scenario === 'marked-gate' && { __stubMissing: true }),
       isKairosEnabled: scenario === 'invalid-gate' ? true : async () => {
         record('gate')
@@ -90,15 +90,15 @@ const stopBeforeSetup = [
   'mode-error', 'bad-mode', 'force-error', 'gate-error', 'team-error', 'bad-team',
 ]
 if (stopBeforeSetup.includes(scenario) && !process.argv.includes('--agent-id')) {
-  mock.module('../setup.js', () => ({
+  mock.module('../../setup.js', () => ({
     setup() { throw new Error('Unexpected setup after denial') },
   }))
-  mock.module('../cli/print.js', () => ({
+  mock.module('../../cli/print.js', () => ({
     async runHeadless() { throw new Error('Unexpected ordinary send') },
   }))
 } else if (scenario === 'handoff') {
-  mock.module('../cli/print.js', () => ({
-    async runHeadless(...args: Parameters<typeof import('../cli/print.js').runHeadless>) {
+  mock.module('../../cli/print.js', () => ({
+    async runHeadless(...args: Parameters<typeof import('../../cli/print.js').runHeadless>) {
       const app = args[1]()
       assert.equal(app.kairosEnabled, true)
       assert.equal(app.teamContext, team)
@@ -110,9 +110,9 @@ if (stopBeforeSetup.includes(scenario) && !process.argv.includes('--agent-id')) 
   }))
 } else if (scenario === 'project-repl') {
   Object.defineProperty(process.stdout, 'isTTY', { value: true })
-  const { saveGlobalConfig } = await import('../utils/config.js')
+  const { saveGlobalConfig } = await import('../../utils/config.js')
   saveGlobalConfig(config => ({ ...config, hasCompletedOnboarding: true }))
-  const launcher = await import('../replLauncher.js')
+  const launcher = await import('../../replLauncher.js')
   spyOn(launcher, 'launchRepl').mockImplementation(async (root, { initialState }, props) => {
     root.unmount()
     assert.equal(initialState.kairosEnabled, true)

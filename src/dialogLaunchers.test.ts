@@ -192,7 +192,7 @@ async function runDialogCli(action: string, args: string[], firstRun = false) {
       process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       args[0] === 'assistant' ? '--feature=KAIROS' : '--feature=AGENT_MEMORY_SNAPSHOT',
       '--preload', join(import.meta.dir, '../preload.ts'),
-      '--preload', join(import.meta.dir, 'dialogLaunchers.fixture.ts'),
+      '--preload', join(import.meta.dir, '__fixtures__/dialogLaunchers.ts'),
       join(import.meta.dir, 'entrypoints/cli.tsx'), ...args,
     ], {
       cwd,
