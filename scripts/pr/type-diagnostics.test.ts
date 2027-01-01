@@ -10,7 +10,11 @@ import { createSandboxedTestEnvironment, resolveTestNodeExecutable } from './tes
 const node = resolveTestNodeExecutable()
 const root = mkdtempSync(join(tmpdir(), 'type-diagnostics-'))
 const base = join(root, 'base')
-const env = createSandboxedTestEnvironment(join(root, 'home'), { GIT_CONFIG_NOSYSTEM: '1' })
+const env = createSandboxedTestEnvironment(join(root, 'home'), {
+  GIT_CONFIG_NOSYSTEM: '1',
+  // Share compiled Node modules across the fixture processes, each with a fresh compiler.
+  NODE_COMPILE_CACHE: join(root, 'node-cache'),
+})
 const error = 'consume(123)'
 const literals = [
   'const label: string = "a  b".length',

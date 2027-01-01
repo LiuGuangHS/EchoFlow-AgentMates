@@ -58,12 +58,16 @@ function fixture(result: unknown, instanceId = connection.instanceId) {
     expect(requests.slice(0, 2)).toEqual(['GET /api/status', 'POST /api/sessions'])
     socket.onopen!()
     receive({ type: 'stream_attached', v: 1, stream: 'fixture', epoch: 'one', resumed: false, next: 1, last: 0, cack: 0 })
-    receive({ type: 'connected', sessionId: 'session' })
+    receive({ type: 'connected', sessionId: 'session', runtimeRequestIds: true })
     receive({ type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
     await Bun.sleep(0)
     expect(sent.map(m => m.type)).toEqual(['sync_state'])
     receive({ type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
-    expect(sent.at(-1)).toMatchObject({ type: 'set_runtime_config', ...model })
+    const config = sent.at(-1)
+    expect(config).toMatchObject({ type: 'set_runtime_config', ...model, preserveProvider: true })
+    const runtimeRequestId = config?.runtimeRequestId
+    expect(runtimeRequestId).toEqual(expect.any(String))
+    return { type: 'runtime_config_applied', ...model, runtimeRequestId }
   }
   return { run, states, sent, requests, receive, ready, socket }
 }
@@ -74,11 +78,16 @@ for (const action of ['allow', 'deny'] as const) {
     const result = { exists: allowed, matches: allowed }
     const { run, states, sent, requests, receive, ready, socket } = fixture(result)
     try {
-      await ready()
+      const applied = await ready()
       expect(run.decide(action)).toBe(false)
       receive({ type: 'runtime_config_applied', ...model })
-      receive({ type: 'runtime_config_applied', ...model })
-      expect(sent.filter(m => m.type === 'user_message')).toMatchObject([{ content: '请把待办清单写入 tasks.md' }])
+      receive({ ...applied, runtimeRequestId: 'another-request' })
+      expect(sent.some(m => m.type === 'user_message')).toBe(false)
+      receive(applied)
+      receive(applied)
+      expect(sent.filter(m => m.type === 'user_message')).toMatchObject([{
+        content: '请把待办清单写入 tasks.md', runtimeRequestId: applied.runtimeRequestId,
+      }])
       receive({ type: 'content_start', blockType: 'text' })
       receive({ type: 'content_delta', text: '准备写入' })
       receive(approval)
@@ -117,8 +126,8 @@ test('failed verification and disposal during verification both prevent session 
 test('disposing during file verification suppresses late success and closes the stream', async () => {
   const { run, states, socket, receive, ready } = fixture({ exists: true, matches: true })
   try {
-    await ready()
-    receive({ type: 'runtime_config_applied', ...model })
+    const applied = await ready()
+    receive(applied)
     receive(approval)
     expect(run.decide('allow')).toBe(true)
     receive({ type: 'permission_resolved', requestId: 'write', permissionType: 'tool' })
@@ -135,8 +144,8 @@ test('disposing during file verification suppresses late success and closes the 
 test('cancelling at approval retires queued disconnect and completion callbacks', async () => {
   const { run, socket, receive, ready, requests, sent, states } = fixture({ exists: true, matches: true })
   try {
-    await ready()
-    receive({ type: 'runtime_config_applied', ...model })
+    const applied = await ready()
+    receive(applied)
     receive(approval)
     expect(states.at(-1)?.phase).toBe('approval')
     const disconnect = socket.onclose!
@@ -163,8 +172,8 @@ test('another model or file never receives the test message or an approval', asy
   for (const wrongModel of [true, false]) {
     const { run, states, sent, receive, ready } = fixture(null)
     try {
-      await ready()
-      receive({ type: 'runtime_config_applied', ...model, modelId: wrongModel ? 'other' : model.modelId })
+      const applied = await ready()
+      receive({ ...applied, modelId: wrongModel ? 'other' : model.modelId })
       if (wrongModel) expect(sent.some(m => m.type === 'user_message')).toBe(false)
       else receive({ ...approval, input: { ...input, file_path: '/other/tasks.md' } })
       expect(states.at(-1)?.phase).toBe('failed')
@@ -178,8 +187,8 @@ test('another model or file never receives the test message or an approval', asy
 test.each([false, true])('mobile smoke binds Write to its original SDK instance (replaced=%s)', async replaced => {
   const { run, states, sent, receive, ready } = fixture(null)
   try {
-    await ready()
-    receive({ type: 'runtime_config_applied', ...model })
+    const applied = await ready()
+    receive(applied)
     receive({ ...approval, requestInstanceId: 'first' })
     expect(states.at(-1)?.phase).toBe('approval')
     receive({ ...approval, requestInstanceId: replaced ? 'second' : 'first' })
@@ -196,8 +205,8 @@ test.each([false, true])('mobile smoke binds Write to its original SDK instance 
 test('a replacement Write cannot inherit the first approval even for the same file and content', async () => {
   const { run, states, sent, receive, ready } = fixture(null)
   try {
-    await ready()
-    receive({ type: 'runtime_config_applied', ...model })
+    const applied = await ready()
+    receive(applied)
     receive(approval)
     expect(states.at(-1)?.phase).toBe('approval')
     receive({ type: 'permission_resolved', requestId: 'write', permissionType: 'tool' })
@@ -219,8 +228,8 @@ test('a completion alone, wrong contents, a file after denial and a malformed re
   ] as const) {
     const { run, states, receive, ready } = fixture(result)
     try {
-      await ready()
-      receive({ type: 'runtime_config_applied', ...model })
+      const applied = await ready()
+      receive(applied)
       if (decision) {
         receive(approval)
         run.decide(decision)
