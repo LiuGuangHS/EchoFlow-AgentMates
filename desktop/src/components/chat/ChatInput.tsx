@@ -484,6 +484,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const engineState = sessionState?.antigravity?.state
   const native = usesNativeAgent(sessionState)
   const deliveryState = sessionState?.nativeDelivery?.state
+  // The previous worker's receipt survives a failed resume and can arrive again on a later lookup.
+  const unconfirmedNativeResult = sessionState?.nativeAgent?.state === 'failed' &&
+    sessionState.nativeAgent.reason === 'history' && (deliveryState === 'accepted' || deliveryState === 'consumed')
   const nativeReady = sessionState?.nativeAgent?.state === 'active' && isDesktopRuntime() &&
     sessionState.connectionState === 'connected' && !sessionState.awaitingReconnectSync
   const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
@@ -2431,7 +2434,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
           {native && deliveryState && deliveryState !== 'pending' && deliveryState !== 'completed' && (
             <div role={deliveryState === 'error' ? 'alert' : 'status'} className="px-2 pt-2 text-xs text-[var(--color-text-secondary)]">
-              {t(`settings.runtime.native.${deliveryState}`)}
+              {unconfirmedNativeResult
+                ? t('settings.runtime.native.unconfirmedResult')
+                : t(`settings.runtime.native.${deliveryState}`)}
             </div>
           )}
           {(nativeExtras || sessionState?.nativeStopPending) && (

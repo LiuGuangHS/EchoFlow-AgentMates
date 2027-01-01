@@ -193,6 +193,7 @@ vi.mock('../controls/ModelSelector', async () => {
   }
 })
 
+import { CliRuntimeSelector } from '../controls/CliRuntimeSelector'
 import { ChatInput } from './ChatInput'
 import { buildUserMessageResendPayload, createUserMessageEditDraft } from './userMessageEdit'
 import { restoreUserMessageDraft } from './useUserMessageEditResend'
@@ -2873,6 +2874,67 @@ describe('ChatInput file mentions', () => {
     }
     return finishComposerLoads()
   })
+
+  it.each(['consumed', 'accepted', 'unknown'] as const)(
+    'keeps the %s receipt and draft when native history verification fails', async state => {
+      installElectronFileHost()
+      useSettingsStore.setState({ locale: 'zh' })
+      const chat = useChatStore.getState()
+      const receive = (frame: ServerMessage) => act(() => chat.handleServerMessage(sessionId, frame))
+      const messageUuid = crypto.randomUUID()
+      const receipt = { type: 'native_delivery', state, messageUuid } as const
+      const status = t(`settings.runtime.native.${state}`)
+      const resume = () => screen.getByRole('button', { name: t('settings.runtime.native.resume') })
+      const changeRuntime = vi.fn()
+
+      function SessionRuntime() {
+        const nativeAgent = useChatStore(store => store.sessions[sessionId]?.nativeAgent)
+        return <CliRuntimeSelector effectiveRuntime={undefined} requestedRuntime={undefined} status={undefined}
+          hasInstalledRuntime={false} onChange={changeRuntime} nativeAgent={nativeAgent}
+          onOpenNativeAgent={() => chat.openNativeAgent(sessionId)} />
+      }
+
+      await act(async () => { render(<><SessionRuntime /><ChatInput compact /></>) })
+      setComposerText('keep this draft')
+      receive({ type: 'native_agent_session', state: 'resume', pendingMessageUuid: messageUuid })
+      receive(receipt)
+      expect(screen.getByText(status)).toBeVisible()
+      expect(mocks.wsSend.mock.calls).toEqual([[sessionId, { type: 'get_native_delivery', messageUuid }]])
+
+      for (const attempt of [1, 2]) {
+        fireEvent.click(resume())
+        expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, { type: 'open_native_agent' })
+        receive({ type: 'native_agent_session', state: 'failed', reason: 'history' })
+        // A late lookup after the retry still describes the previous message.
+        if (attempt === 2) receive(receipt)
+        expect(chat.getSession(sessionId).nativeDelivery).toMatchObject({ state, messageUuid })
+        expect(screen.getByRole('status')).toHaveTextContent(state === 'unknown' ? status : '上一条消息已接收，处理结果未确认。')
+        if (state !== 'unknown') expect(screen.queryByText(status)).toBeNull()
+        expect(screen.getByRole('alert')).toHaveTextContent(/原会话.*历史记录.*新建会话继续/)
+        expect(resume()).toBeEnabled()
+        expect(getComposerElement()).toHaveAttribute('contenteditable', 'false')
+        expect(screen.getByRole('button', { name: t('common.run') })).toBeDisabled()
+        fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+        expect(getComposerText()).toBe('keep this draft')
+        expect(mocks.wsSend).toHaveBeenCalledTimes(1 + attempt)
+      }
+
+      fireEvent.click(resume())
+      receive({ type: 'native_agent_session', state: 'active' })
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByText(status)).toBeVisible()
+      expect(getComposerElement()).toHaveAttribute('contenteditable', 'true')
+      expect(getComposerText()).toBe('keep this draft')
+      receive({ type: 'native_delivery', state: 'cancelled', messageUuid })
+      expect(screen.getByText(t('settings.runtime.native.cancelled'))).toBeVisible()
+      expect(mocks.wsSend.mock.calls.map(([, frame]) => frame.type)).toEqual([
+        'get_native_delivery', 'open_native_agent', 'open_native_agent', 'open_native_agent',
+        ...(state === 'unknown' ? ['get_native_delivery'] : []),
+      ])
+      expect(changeRuntime).not.toHaveBeenCalled()
+      expect(mocks.create).not.toHaveBeenCalled()
+    },
+  )
 
   it.each(['', 'new text'])('keeps the mounted editor safe during native history recovery (%s)', async next => {
     installElectronFileHost()
