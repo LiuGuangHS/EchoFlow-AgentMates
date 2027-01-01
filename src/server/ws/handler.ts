@@ -360,6 +360,8 @@ type ActiveUserTurnState = {
   messageSent: boolean
   /** Detect a runtime transition that starts and finishes during a provider read. */
   runtimeRevision?: number
+  /** A queued body must not lose its account guard when the socket closes. */
+  runtimeRegistration?: symbol
   collaborationAck?: 'queued' | 'consumed'
   sendStarted?: boolean
   interruptBoundaryPending?: boolean | 'lead-only'
@@ -416,7 +418,7 @@ const sessionRewinds = new Set<string>()
 
 // Legacy clients select accounts without request IDs. Their choice still
 // belongs to the requesting socket, even when a peer receives the same snapshot.
-type RuntimeRequest = { requester: SessionConnection; id?: string }
+type RuntimeRequest = { requester: SessionConnection; registration: symbol | undefined; id?: string }
 // Null blocks a socket whose choice failed or was superseded before confirmation.
 const confirmedRuntimeRequests = new WeakMap<SessionConnection, {
   id?: string
@@ -1073,12 +1075,13 @@ function isPermissionMode(value: unknown): value is PermissionMode {
 }
 
 const runtimeTransitionPromises = new Map<string, Promise<void>>()
-// Concurrent reconnects can share a marker write, but never an explicit switch.
-const legacyAccountWrites = new WeakMap<Promise<void>, RuntimeOverride>()
+// A marker belongs to the session, even if the last socket disconnects or
+// another transition queues behind it. Only a marker at the tail can be joined.
+const legacyAccountWrites = new Map<string, { write: Promise<void>; runtime: RuntimeOverride }>()
 
 function hasRuntimeChange(sessionId: string) {
   const pending = runtimeTransitionPromises.get(sessionId)
-  return !!pending && !legacyAccountWrites.has(pending)
+  return !!pending && legacyAccountWrites.get(sessionId)?.write !== pending
 }
 
 type SideChatStartup = ReturnType<typeof captureSideChatStartup>
@@ -1087,6 +1090,8 @@ type SideChatStartup = ReturnType<typeof captureSideChatStartup>
 // another live input may take over from a stopped side chat startup.
 type SessionStartup = Promise<void | { skipped: true; error?: unknown; stoppedInput?: AbortSignal }>
 const sessionStartupPromises = new Map<string, SessionStartup>()
+// Concurrent settings reads share a lifetime only until terminal cleanup.
+const runtimeSettingsReads = new Map<string, { pending: number }>()
 
 const runtimeOverrideVersions = new Map<string, number>()
 
@@ -1169,6 +1174,8 @@ function translateCliUsage(usage: unknown): TokenUsage {
 }
 
 export type WebSocketData = {
+  /** Logical open, including resumable streams. Null retires this client's frames. */
+  clientRegistration?: symbol | null
   browserSessions?: BrowserSessions
   localTools?: AntigravityLocalTools
   runtimeHost?: RuntimeHost
@@ -1355,6 +1362,7 @@ export const handleWebSocket = {
       return
     }
 
+    if (ws.data.clientRegistration === null) return
     if (!allowSideChatConnection(ws)) {
       ws.close(1008, 'Side chat unavailable')
       return
@@ -1520,6 +1528,9 @@ export const handleWebSocket = {
             break
           }
           const activeTurn: ActiveUserTurnState = { messageSent: false, expectedReplayUuid: id }
+          if (waitForSelection || confirmedRuntimeRequests.has(ws)) {
+            activeTurn.runtimeRegistration = ws.data.clientRegistration
+          }
           const powerLeaseId = message.powerActivityLeaseId
           migrationMaintenance.track(handleUserMessage(ws, message, activeTurn)).catch((err) => {
             const sessionId = ws.data.sessionId
@@ -3610,13 +3621,14 @@ export async function notifyNativeAgentExit(sessionId: string) {
 }
 
 async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promise<void> {
-  const { sessionId } = ws.data
+  const { sessionId, clientRegistration } = ws.data
+  const connected = () => ws.data.clientRegistration === clientRegistration && activeSessions.get(sessionId)?.has(ws)
   const selection = runtimeOverrides.get(sessionId)
   const version = runtimeOverrideVersions.get(sessionId)
   try {
     const running = conversationService.hasSession(sessionId)
     const launchInfo = running ? null : await sessionService.getSessionLaunchInfo(sessionId)
-    if (!activeSessions.get(sessionId)?.has(ws)) return
+    if (!connected()) return
     const binding = launchInfo?.executionBinding
     if (nativeExit && (binding?.driverId !== 'dsh-native' || ws.data.runtimeHost?.hasSession(sessionId) ||
         sessionClearInProgress.has(sessionId) || ws.data.nativeSelectionFailed)) return
@@ -3653,7 +3665,7 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
       const runtime = typeof stored === 'object' ? stored.runtime : stored
       // An explicit change during either read sends its own acknowledgement.
       // Another window restoring the same account does not change the version.
-      if (runtime && activeSessions.get(sessionId)?.has(ws) && running === conversationService.hasSession(sessionId) &&
+      if (runtime && connected() && running === conversationService.hasSession(sessionId) &&
           version === runtimeOverrideVersions.get(sessionId) && !hasRuntimeChange(sessionId) &&
           !deferredRuntimeRestarts.has(sessionId) && !rejectedRuntimeConfigs.has(sessionId)) {
         const current = runtimeOverrides.get(sessionId)
@@ -3674,11 +3686,11 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
             await rememberLegacyAccount(sessionId, runtime, saved)
             if (!await providerCanRunModel(stored.account, runtime.modelId)) throw unavailableRuntimeProvider()
           } catch {
-            if (activeSessions.get(sessionId)?.has(ws) && version === runtimeOverrideVersions.get(sessionId) &&
+            if (connected() && version === runtimeOverrideVersions.get(sessionId) &&
                 !hasRuntimeChange(sessionId)) rejectRuntimeProvider(ws)
             return
           }
-          if (!activeSessions.get(sessionId)?.has(ws) || runtimeTransitionPromises.has(sessionId) ||
+          if (!connected() || runtimeTransitionPromises.has(sessionId) ||
               version !== runtimeOverrideVersions.get(sessionId) || rejectedRuntimeConfigs.has(sessionId) ||
               running !== conversationService.hasSession(sessionId) || !matchesRuntimeOwner(sessionId, runtime, running, saved)) return
           // Only the first verified restore can establish an implicit owner.
@@ -3704,7 +3716,7 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
       if (antigravityInstallation(ws.data.runtimeHost).executablePath) {
         sendMessage(ws, { type: 'antigravity_session', state: 'available', repositoryLaunch: true })
       }
-      if (await ws.data.nativeAgentNode?.() && activeSessions.get(sessionId)?.has(ws) &&
+      if (await ws.data.nativeAgentNode?.() && connected() &&
           !runtimeTransitionPromises.has(sessionId) && !ws.data.runtimeHost?.hasSession(sessionId) &&
           !activeUserTurns.has(sessionId) && !conversationService.hasSession(sessionId)) {
         sendMessage(ws, { type: 'native_agent_session', state: 'available', repositoryLaunch: true })
@@ -4434,6 +4446,10 @@ function rejectRuntimeProvider(ws: SessionConnection, runtimeRequestId?: string)
 
 function sendRuntimeTransitionError(recipient: SessionConnection, message: string, code: string, request?: RuntimeRequest) {
   // A deferred CLI change and a provider choice can originate on different sockets.
+  if (request && request.registration !== request.requester.data.clientRegistration) {
+    if (request.requester === recipient) return
+    request = undefined
+  }
   if (request && request.requester !== recipient) sendError(request.requester, message, code, request.id)
   sendError(recipient, message, code, request?.requester === recipient ? request.id : undefined)
 }
@@ -4926,15 +4942,19 @@ async function handleSetRuntimeConfig(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'set_runtime_config' }>
 ) {
-  const { sessionId } = ws.data
+  const { sessionId, clientRegistration: registration } = ws.data
+  if (registration === null) return
+  const ownsRequest = () => ws.data.clientRegistration === registration
+  let committed: RuntimeOverride | undefined
   let request: RuntimeRequest | undefined = typeof message.preserveProvider === 'boolean' && validRuntimeRequestId(message.runtimeRequestId)
-    ? { requester: ws, id: message.runtimeRequestId } : undefined
+    ? { requester: ws, registration, id: message.runtimeRequestId } : undefined
   // A second frame already queued before the refusal cannot be a response to it.
   const rejectedAtArrival = rejectedAccountRequests.get(ws)
   // Register the transition before remote model-catalog or provider validation.
   // A user message arriving in that async admission window must wait for the
   // selected runtime instead of entering the previous provider's CLI process.
   const apply = async () => {
+    if (!ownsRequest()) return
     const previousReceipt = confirmedRuntimeRequests.get(ws)
     const confirmedLive = !!request && previousReceipt?.id !== undefined && previousReceipt.id !== request.id &&
       conversationService.hasSession(sessionId) && matchesRuntimeRequest(ws, previousReceipt.id)
@@ -4946,6 +4966,7 @@ async function handleSetRuntimeConfig(
     rejectedAccountRequests.delete(ws)
     const bound = ws.data.runtimeHost?.hasSession(sessionId)
     const launchInfo = bound ? null : await sessionService.getSessionLaunchInfo(sessionId)
+    if (!ownsRequest()) return
     if (bound || (launchInfo?.executionBinding && launchInfo.executionBinding.driverId !== 'legacy-echoflow-runtime')) {
       sendError(ws, 'This session uses its bound runtime model.', 'RUNTIME_CONFIG_INVALID', request?.id)
       return
@@ -4956,6 +4977,7 @@ async function handleSetRuntimeConfig(
     if (strictCollaborationRuntimeSessions.has(sessionId)) {
       try { await validateSessionRuntime(message) }
       catch (error) {
+        if (!ownsRequest()) return
         const detail = error instanceof Error ? error.message : 'Runtime selection is unavailable'
         rejectedRuntimeConfigs.set(sessionId, detail)
         sendError(ws, detail, 'RUNTIME_CONFIG_INVALID', request?.id)
@@ -4963,6 +4985,7 @@ async function handleSetRuntimeConfig(
       }
     }
     const normalized = await normalizeRuntimeOverrideInput(message, { sessionId, launchInfo, confirmedLive, reselect })
+    if (!ownsRequest()) return
     if (normalized.ok === false) {
       confirmedRuntimeRequests.set(ws, null)
       if (normalized.conflict) rejectedAccountRequests.set(ws, { ...normalized.conflict, requestId: request?.id })
@@ -4986,7 +5009,7 @@ async function handleSetRuntimeConfig(
       nextOverride.preserveProvider = true
       nextOverride.requireAccount = false
     }
-    if (nextOverride.providerBinding && !request) request = { requester: ws }
+    if (nextOverride.providerBinding && !request) request = { requester: ws, registration }
     // A peer may supersede a deferred choice or clear a session-wide error.
     // Only our own applied selection can release this socket's account guard.
     if (request) confirmedRuntimeRequests.set(ws, null)
@@ -5005,9 +5028,15 @@ async function handleSetRuntimeConfig(
       if (!await conversationService.setModel(sessionId, nextOverride.modelId)) {
         throw ApiError.conflict(RUNTIME_PROVIDER_UNAVAILABLE)
       }
+      // The CLI has committed the change. A disconnect only retires the
+      // private receipt, while cleanup or replacement retires this side chat.
+      if (side.closed || getSideChat(sessionId) !== side || !runtimeTransitionPromises.has(sessionId) ||
+          runtimeOverrides.get(sessionId) !== current) return
       rejectedRuntimeConfigs.delete(sessionId)
-      runtimeOverrides.set(sessionId, { ...nextOverride, ...(effort ? { effort } : {}) })
-      await persistSessionRuntimeConfig(sessionId, runtimeOverrides.get(sessionId)!)
+      committed = { ...nextOverride, ...(effort ? { effort } : {}) }
+      runtimeOverrides.set(sessionId, committed)
+      await persistSessionRuntimeConfig(sessionId, committed)
+      if (runtimeOverrides.get(sessionId) !== committed) return
       await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })
       return
     }
@@ -5038,8 +5067,11 @@ async function handleSetRuntimeConfig(
       // stale provider that this request resolved to the existing runtime.
       if (nextOverride.runtimeAccountRevision && launchInfo &&
           (launchInfo.runtimeAccountRevision === undefined || !launchInfo.runtimeModelId)) {
+        committed = prevOverride
         await persistSessionRuntimeConfig(sessionId, nextOverride)
+        if (!ownsRequest()) return
       }
+      committed = nextOverride
       runtimeOverrides.set(sessionId, nextOverride)
       const deferred = deferredRuntimeRestarts.get(sessionId)
       if (deferred) {
@@ -5051,6 +5083,7 @@ async function handleSetRuntimeConfig(
       return
     }
 
+    committed = nextOverride
     runtimeOverrides.set(sessionId, nextOverride)
     runtimeOverrideVersions.set(
       sessionId,
@@ -5070,11 +5103,13 @@ async function handleSetRuntimeConfig(
     // the first turn that is still awaiting the same startup promise.
     const pendingStartup = sessionStartupPromises.get(sessionId)
     await persistSessionRuntimeConfig(sessionId, nextOverride)
+    if (runtimeOverrides.get(sessionId) !== nextOverride) return
     if (pendingStartup) {
       const startupRuntimeVersion = sessionStartupRuntimeVersions.get(sessionId) ?? 0
       const currentRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
       if (startupRuntimeVersion >= currentRuntimeVersion) {
         await pendingStartup
+        if (runtimeOverrides.get(sessionId) !== nextOverride) return
         await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })
         return
       }
@@ -5098,6 +5133,13 @@ async function handleSetRuntimeConfig(
     try {
       await apply()
     } catch {
+      if (!ownsRequest()) {
+        // Losing the requester retires its receipt, not an in-flight session write.
+        if (committed && runtimeOverrides.get(sessionId) === committed) {
+          rejectedRuntimeConfigs.set(sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
+        }
+        return
+      }
       confirmedRuntimeRequests.set(ws, null)
       rejectRuntimeProvider(ws, request?.id)
     }
@@ -5213,24 +5255,29 @@ async function persistLegacyAccount(sessionId: string, runtime: RuntimeOverride,
 
 async function rememberLegacyAccount(sessionId: string, runtime: RuntimeOverride, info: SessionLaunchInfo | null) {
   if (!runtime.runtimeAccountRevision || !info?.runtimeProviderId) return
-  const pending = runtimeTransitionPromises.get(sessionId)
-  const owner = pending && legacyAccountWrites.get(pending)
-  if (owner) {
+  const pending = legacyAccountWrites.get(sessionId)
+  if (pending && pending.write === runtimeTransitionPromises.get(sessionId)) {
+    const owner = pending.runtime
     if (!matchesRuntime(runtime, owner) || owner.providerBinding !== runtime.providerBinding ||
         owner.runtimeAccountRevision !== runtime.runtimeAccountRevision) throw unavailableRuntimeProvider()
-    return pending
+    return pending.write
   }
   if (info.runtimeAccountRevision !== undefined) return
-  const write = enqueueRuntimeTransition(sessionId, async () => {
+  const write: Promise<void> = enqueueRuntimeTransition(sessionId, async () => {
     const latest = await getCliDeliveryLaunch(sessionId)
-    if (!latest || migrationMaintenance.isActive || latest.workDir !== info.workDir ||
+    if (legacyAccountWrites.get(sessionId)?.write !== write ||
+        !latest || migrationMaintenance.isActive || latest.workDir !== info.workDir ||
         latest.runtimePreserveProvider === false) throw unavailableRuntimeProvider()
     const saved = await persistLegacyAccount(sessionId, runtime, latest)
     // An edit may have replaced the account while the metadata was written.
     if (typeof await resolveRuntimeProvider(runtime, saved) === 'string') throw unavailableRuntimeProvider()
   })
-  legacyAccountWrites.set(write, runtime)
-  return migrationMaintenance.track(write)
+  legacyAccountWrites.set(sessionId, { write, runtime })
+  try {
+    await migrationMaintenance.track(write)
+  } finally {
+    if (legacyAccountWrites.get(sessionId)?.write === write) legacyAccountWrites.delete(sessionId)
+  }
 }
 
 async function persistSessionRuntimeConfig(
@@ -5238,11 +5285,12 @@ async function persistSessionRuntimeConfig(
   runtime: RuntimeOverride,
   permissionMode?: PermissionMode,
 ): Promise<void> {
+  const selected = runtimeOverrides.get(sessionId)
   const workDir =
     conversationService.getSessionWorkDir(sessionId) ||
     await sessionService.getSessionWorkDir(sessionId).catch(() => null)
 
-  if (!workDir) return
+  if (!workDir || (selected && runtimeOverrides.get(sessionId) !== selected)) return
 
   await sessionService.appendSessionMetadata(sessionId, {
     workDir,
@@ -5322,17 +5370,19 @@ async function broadcastAppliedRuntimeConfig(
   const running = requireLive || conversationService.hasSession(sessionId)
   const info = runtime.preserveProvider ? await sessionService.getSessionLaunchInfo(sessionId) : null
   const available = runtime.preserveProvider ? await resolveRuntimeProvider(runtime, info) : runtime
+  // A retired selection cannot be broadcast with a new session's version.
+  if (runtimeOverrides.get(sessionId) !== runtime) return false
   const verify = runtime.preserveProvider || (running && conversationService.getSessionRuntimeSelection(sessionId))
   if (typeof available === 'string' || (verify && !matchesRuntimeOwner(sessionId, runtime, running, info))) {
     rejectedRuntimeConfigs.set(sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
     if (rejectApproval) rejectApproval()
-    else if (request) sendError(request.requester, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', request.id)
+    else if (request) sendRuntimeTransitionError(request.requester, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', request)
     else sendToSession(sessionId, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: RUNTIME_PROVIDER_UNAVAILABLE })
     return false
   }
   const snapshot = appliedRuntimeConfig(sessionId, runtime)
   for (const client of activeSessions.get(sessionId) ?? []) {
-    if (request?.requester === client) {
+    if (request?.requester === client && request.registration === client.data.clientRegistration) {
       confirmedRuntimeRequests.set(client, { id: request.id, version: runtimeOverrideVersions.get(sessionId) ?? 0, runtime })
       sendMessage(client, appliedRuntimeConfig(sessionId, runtime, request.id))
     } else {
@@ -5387,10 +5437,17 @@ async function restartSessionWithRuntimeConfig(
   } = {},
 ): Promise<boolean> {
   const cliRuntimeId = cliRuntimeOverrides.get(sessionId)
+  // A restart already committed to the session survives an ordinary disconnect.
+  // Terminal cleanup removes its selection, even if the ID is immediately reused.
+  const selection = runtimeOverrides.get(sessionId)
+  let sessionClosed = false
+  const retired = () => sessionClosed || (selection && runtimeOverrides.get(sessionId) !== selection)
+  const cancelled = () => signal?.aborted || migrationMaintenance.isActive || retired()
   try {
     const workDir = await resolveRuntimeRestartWorkDir(sessionId)
+    if (cancelled()) return false
     const runtimeSettings = await getRuntimeSettings(sessionId)
-    if (signal?.aborted || migrationMaintenance.isActive) return false
+    if (cancelled()) return false
     // Revalidate deferred selections before stopping or writing anything.
     try {
       resolveClaudeCodeRuntimePath(runtimeSettings.cliRuntimeId)
@@ -5415,11 +5472,14 @@ async function restartSessionWithRuntimeConfig(
     await emitAuthoritativeStoppedForActiveAgents(sessionId)
     await emitStoppedForNonAgentTasksAfterRuntimeExit(sessionId)
 
-    if (signal?.aborted || migrationMaintenance.isActive) return false
+    if (cancelled()) return false
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
-    if (signal?.aborted || migrationMaintenance.isActive) return false
-    if (cliRuntimeId) await commitCliRuntime(sessionId, cliRuntimeId, workDir)
+    if (cancelled()) return false
+    if (cliRuntimeId) {
+      await commitCliRuntime(sessionId, cliRuntimeId, workDir)
+      if (cancelled()) return false
+    }
     bindSessionTurnObserver(sessionId)
     bindAllClientSessionOutputs(sessionId)
     runtimeExitStoppedSessions.delete(sessionId)
@@ -5431,7 +5491,9 @@ async function restartSessionWithRuntimeConfig(
     console.log(`[WS] Restarted CLI for ${sessionId} with runtime override`)
     return true
   } catch (err) {
-    if (signal?.aborted || migrationMaintenance.isActive) return false
+    // A CLI-only restart may have no model override to compare on cleanup.
+    sessionClosed = err instanceof ConversationStartupError && err.code === 'SESSION_DELETED'
+    if (cancelled()) return false
     if (err instanceof ApiError && err.code === 'RUNTIME_CONFIG_INVALID') {
       rejectedRuntimeConfigs.set(sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
       sendRuntimeTransitionError(errorRecipient, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', request)
@@ -5451,12 +5513,13 @@ async function restartSessionWithRuntimeConfig(
     if (cliRuntimeId) rejectedCliRuntimeConfigs.set(sessionId, 'The CLI runtime selection could not be applied.')
     else rejectedRuntimeConfigs.set(sessionId, 'The execution model could not be applied.')
     const detail = await buildSessionStartupDiagnosticMessage(sessionId, `Failed to switch provider/model: ${errMsg}`)
+    if (cancelled()) return false
     sendRuntimeTransitionError(errorRecipient, detail, 'CLI_RESTART_FAILED', request)
     sendMessage(ws, { type: 'status', state: 'idle' })
     return false
   } finally {
     // A disconnect watcher was bound to the replaced runtime's output.
-    scheduleDisconnectedSessionCleanupIfIdle(sessionId)
+    if (!retired()) scheduleDisconnectedSessionCleanupIfIdle(sessionId)
   }
 }
 
@@ -6701,6 +6764,8 @@ function cleanupSessionRuntimeState(
   sessionId: string,
   options?: { preserveRetryableAgentStops?: boolean },
 ) {
+  retireRuntimeClients(activeSessions.get(sessionId))
+  legacyAccountWrites.delete(sessionId)
   mobileActivityClock.delete(sessionId)
   cancelSessionDisconnectWatcher(sessionId)
   startupDeferredDisconnectCleanups.delete(sessionId)
@@ -6736,6 +6801,7 @@ function cleanupSessionRuntimeState(
   cancelPlanApprovals(sessionId)
   approvalTransitions.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
+  runtimeSettingsReads.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
   clearPrewarmState(sessionId)
@@ -8148,6 +8214,16 @@ function isLocalCommandOutputMessage(cliMsg: any): boolean {
   ) !== null
 }
 
+// Forced cleanup detaches the registry before close callbacks run. Retire
+// the logical connections here as well as on an individual disconnect.
+function retireRuntimeClients(clients: Iterable<SessionConnection> | undefined) {
+  for (const ws of clients ?? []) {
+    ws.data.clientRegistration = null
+    confirmedRuntimeRequests.delete(ws)
+    rejectedAccountRequests.delete(ws)
+  }
+}
+
 function addActiveClient(
   sessionId: string,
   ws: SessionConnection,
@@ -8159,6 +8235,7 @@ function addActiveClient(
   }
   confirmedRuntimeRequests.delete(ws)
   rejectedAccountRequests.delete(ws)
+  ws.data.clientRegistration = Symbol()
   clients.add(ws)
   syncPromptSuggestionClient(sessionId)
 }
@@ -8169,8 +8246,7 @@ function removeActiveClient(
 ): boolean {
   const clients = activeSessions.get(sessionId)
   if (!clients?.has(ws)) return false
-  confirmedRuntimeRequests.delete(ws)
-  rejectedAccountRequests.delete(ws)
+  retireRuntimeClients([ws])
   clients.delete(ws)
   if (clients.size === 0) {
     activeSessions.delete(sessionId)
@@ -8742,10 +8818,31 @@ async function legacyRuntimeFallback(
 }
 
 export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSettings> {
+  if (!sessionId) return readRuntimeSettings()
+  const reads = runtimeSettingsReads.get(sessionId) ?? { pending: 0 }
+  runtimeSettingsReads.set(sessionId, reads)
+  reads.pending++
+  const assertCurrent = () => {
+    if (runtimeSettingsReads.get(sessionId) !== reads) {
+      throw new ConversationStartupError('Session closed while loading runtime settings.', 'SESSION_DELETED')
+    }
+  }
+  try {
+    const settings = await readRuntimeSettings(sessionId, assertCurrent)
+    assertCurrent()
+    return settings
+  } finally {
+    reads.pending--
+    if (!reads.pending && runtimeSettingsReads.get(sessionId) === reads) runtimeSettingsReads.delete(sessionId)
+  }
+}
+
+async function readRuntimeSettings(sessionId?: string, assertCurrent?: () => void): Promise<RuntimeSettings> {
   if (sessionId && rejectedRuntimeConfigs.get(sessionId) === RUNTIME_PROVIDER_UNAVAILABLE) {
     throw unavailableRuntimeProvider()
   }
   const launchInfo = sessionId ? await sessionService.getSessionLaunchInfo(sessionId) : null
+  assertCurrent?.()
   const cliRuntimeId = resolveClaudeCodeRuntimeId(
     (sessionId ? cliRuntimeOverrides.get(sessionId) : undefined) ?? launchInfo?.cliRuntimeId,
   )
@@ -8778,6 +8875,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
       const changing = runtimeTransitionPromises.has(sessionId) || deferredRuntimeRestarts.has(sessionId)
       if (!changing && !matchesRuntimeOwner(sessionId, runtimeOverride, running, launchInfo)) throw unavailableRuntimeProvider()
       // Remember a legacy account even if the provider is removed before startup.
+      assertCurrent?.()
       if (!runtimeOverrides.has(sessionId)) runtimeOverrides.set(sessionId, runtimeOverride)
     }
 
@@ -8835,6 +8933,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
     await resolveSessionRuntime({ providerId: activeId }, { providerId: activeId, modelId: 'default' })
   }
   const { settings: defaults, account } = await getDefaultRuntimeSettings()
+  assertCurrent?.()
   if (sessionId && account && !runtimeOverrides.has(sessionId)) runtimeOverrides.set(sessionId, account)
   return {
     ...defaults,
@@ -9026,7 +9125,9 @@ async function waitForRuntimeTransitionBeforeUserTurn(
   const { sessionId } = ws.data
   const { replyAnchor } = input
   // An input waiting for plan validation has yet to claim the active turn.
-  const isCurrent = () => !turn || (activeUserTurns.get(sessionId) === turn && !turn.cancelled)
+  const isCurrent = () => !turn || (activeUserTurns.get(sessionId) === turn && !turn.cancelled &&
+    (!turn.runtimeRegistration || turn.runtimeRegistration === ws.data.clientRegistration))
+  if (!isCurrent()) return { ok: false, waited: false }
   const refusalId = () => turn ? unsentCliInputId(ws, turn) : cliInputId(ws, input)
   // Stop may replace the admission token before the old result callback runs,
   // or force-kill the CLI without a result. Settle its selections before input.
@@ -9221,7 +9322,9 @@ export function __resetWebSocketHandlerStateForTests(): void {
   for (const tasks of activeAgentTasks.values()) {
     for (const task of tasks.values()) clearAgentStopFinalizationRetry(task)
   }
+  for (const clients of activeSessions.values()) retireRuntimeClients(clients)
   activeSessions.clear()
+  legacyAccountWrites.clear()
   activePetClient = null
   clientOutputCallbacks.clear()
   taskNotificationPersistence.clear()
@@ -9259,6 +9362,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   for (const id of approvalTransitions.keys()) cancelPlanApprovals(id)
   approvalTransitions.clear()
   sessionStartupPromises.clear()
+  runtimeSettingsReads.clear()
   for (const [sessionId, callback] of sessionTurnObservers) {
     conversationService.removeOutputCallback(sessionId, callback)
   }

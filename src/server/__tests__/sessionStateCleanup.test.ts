@@ -1,6 +1,25 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createQualityGateSandbox, type QualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
+import { migrationMaintenance } from '../migrationMaintenance.js'
+import { ConversationStartupError, conversationService } from '../services/conversationService.js'
+import { echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
+import { ProviderService } from '../services/providerService.js'
+import { sessionService, type SessionLaunchInfo } from '../services/sessionService.js'
+import { SettingsService } from '../services/settingsService.js'
+import * as sideChats from '../services/sideChatRegistry.js'
+import * as teamPlanRuntime from '../services/teamPlanRuntime.js'
+import {
+  __resetWebSocketHandlerStateForTests,
+  closeSessionConnection,
+  ensureCliSessionStartedForControl,
+  getRuntimeSettings,
+  getSessionTurnState,
+  handleWebSocket,
+  type SessionConnection,
+} from '../ws/handler.js'
 
 /**
  * Session-state cleanup completeness.
@@ -51,6 +70,7 @@ const CONTAINERS: Record<string, Classification> = {
   authoritativeStoppedTaskIds: { kind: 'cleared' },
   backgroundTaskCleanupTimers: { kind: 'cleared' },
   cliRuntimeOverrides: { kind: 'cleared' },
+  confirmedRuntimeRequests: { kind: 'cleared' },
   deferredCliRuntimeRestarts: { kind: 'cleared' },
   rejectedCliRuntimeConfigs: { kind: 'cleared' },
   approvalTransitions: { kind: 'cleared' },
@@ -60,16 +80,19 @@ const CONTAINERS: Record<string, Classification> = {
   imReplyReceipts: { kind: 'cleared' },
   interruptedSessionChats: { kind: 'cleared' },
   lastResolvedStartupWorkDirs: { kind: 'cleared' },
+  legacyAccountWrites: { kind: 'cleared' },
   legacyQueuedSessionChats: { kind: 'cleared' },
   mobileActivityClock: { kind: 'cleared' },
   pendingInterruptedTurnResults: { kind: 'cleared' },
   prewarmIdleTimers: { kind: 'cleared' },
   prewarmPendingSessions: { kind: 'cleared' },
   prewarmedSessions: { kind: 'cleared' },
+  rejectedAccountRequests: { kind: 'cleared' },
   rejectedRuntimeConfigs: { kind: 'cleared' },
   runtimeExitStoppedSessions: { kind: 'cleared' },
   runtimeExitFailedSessions: { kind: 'cleared' },
   runtimeOverrides: { kind: 'cleared' },
+  runtimeSettingsReads: { kind: 'cleared' },
   strictCollaborationRuntimeSessions: { kind: 'cleared' },
   runtimeTransitionPromises: { kind: 'cleared' },
   sessionDisconnectWatchers: { kind: 'cleared' },
@@ -272,5 +295,412 @@ describe('handler session-state cleanup', () => {
     expect(resetCleared.size).toBeGreaterThan(5)
     // Every container the reset clears must be a real container, not a stale name.
     expect([...resetCleared].filter((name) => !(name in CONTAINERS))).toEqual([])
+  })
+})
+
+describe('runtime requests during session cleanup', () => {
+  const provider = {
+    id: 'fixture', name: 'Fixture', presetId: 'custom', apiKey: '', baseUrl: 'http://127.0.0.1:1',
+    apiFormat: 'anthropic' as const, runtimeKind: 'anthropic_compatible' as const,
+    models: { main: 'first', haiku: 'first', sonnet: 'first', opus: 'first' },
+    credentialSource: {
+      kind: 'echoflow-main-free' as const, accountId: 'fixture', tokenId: '9', tokenName: 'fixture',
+      freeModels: ['first', 'second'],
+    },
+  }
+  let sandbox: QualityGateSandbox
+  let sessionId: string
+  let info: SessionLaunchInfo
+  const previous = { HOME: process.env.HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }
+
+  beforeEach(() => {
+    sandbox = createQualityGateSandbox({ label: 'session-cleanup', seedProviders: false })
+    process.env.HOME = sandbox.home
+    process.env.CLAUDE_CONFIG_DIR = sandbox.configDir
+    sessionId = crypto.randomUUID()
+    info = {
+      filePath: join(sandbox.home, sessionId + '.jsonl'), projectDir: sandbox.home,
+      workDir: sandbox.home, transcriptMessageCount: 1, customTitle: null,
+    }
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(sandbox.home)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(async () => ({ ...info }))
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementation(async (_id, patch) => { Object.assign(info, patch) })
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      providers: [provider], activeId: provider.id, providerOrder: [provider.id],
+    })
+    spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(provider)
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    spyOn(SettingsService.prototype, 'getPermissionMode').mockResolvedValue('default')
+    spyOn(echoFlowMainFreeService, 'canResolveInference').mockResolvedValue(true)
+  })
+
+  afterEach(() => {
+    __resetWebSocketHandlerStateForTests()
+    mock.restore()
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    const mutations = sandbox.detectUserStateMutations()
+    sandbox.cleanup()
+    expect(mutations).toEqual([])
+  })
+
+  function client() {
+    const frames: Record<string, unknown>[] = []
+    const applied = Promise.withResolvers<void>()
+    const ws: SessionConnection = {
+      data: { sessionId, channel: 'client', connectedAt: Date.now(), sdkToken: null, serverHost: '127.0.0.1', serverPort: 0 },
+      send(raw) {
+        const frame = JSON.parse(String(raw))
+        frames.push(frame)
+        if (frame.type === 'runtime_config_applied') applied.resolve()
+        return 1
+      },
+      close() {},
+    }
+    const select = (runtimeRequestId: string, modelId = 'first') => handleWebSocket.message(ws, JSON.stringify({
+      type: 'set_runtime_config', providerId: provider.id, modelId, preserveProvider: true, runtimeRequestId,
+    }))
+    handleWebSocket.open(ws)
+    return { ws, frames, select, applied: applied.promise }
+  }
+
+  function gate<T = void>() {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<T>()
+    return {
+      entered: entered.promise, release: release.resolve,
+      pause() {
+        entered.resolve()
+        return release.promise
+      },
+    }
+  }
+
+  test.each(['disconnect', 'cleanup', 'reset'] as const)('drops a late conflict after %s, even on a reused socket', async end => {
+    const first = client()
+    Object.assign(info, {
+      runtimeProviderId: provider.id, runtimeModelId: 'first', runtimePreserveProvider: true,
+      runtimeAccountRevision: 'invalid',
+    })
+    const { entered, release, pause } = gate<boolean>()
+    spyOn(echoFlowMainFreeService, 'canResolveInference').mockImplementationOnce(pause)
+    first.select('old')
+    await entered
+    if (end === 'disconnect') handleWebSocket.close(first.ws, 1000, 'closed')
+    else if (end === 'cleanup') closeSessionConnection(sessionId)
+    else __resetWebSocketHandlerStateForTests()
+    handleWebSocket.open(first.ws)
+    release(true)
+    await migrationMaintenance.drain()
+
+    first.select('new')
+    await migrationMaintenance.drain()
+    expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
+    expect(first.frames.filter(frame => frame.runtimeRequestId)).toMatchObject([
+      { code: 'RUNTIME_CONFIG_INVALID', runtimeRequestId: 'new' },
+    ])
+    first.select('confirmed')
+    await migrationMaintenance.drain()
+    expect(first.frames.at(-1)).toMatchObject({ type: 'runtime_config_applied', runtimeRequestId: 'confirmed' })
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  test('reopening the same connection while a committed choice is verified only receives a public snapshot', async () => {
+    const old = client()
+    const { entered, release, pause } = gate<boolean>()
+    spyOn(echoFlowMainFreeService, 'canResolveInference').mockResolvedValueOnce(true).mockImplementationOnce(pause)
+    old.select('private')
+    await entered
+    handleWebSocket.close(old.ws, 1000, 'disconnect')
+    handleWebSocket.open(old.ws)
+    release(true)
+    await migrationMaintenance.drain()
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(1)
+    expect(old.frames.filter(frame => frame.type === 'runtime_config_applied')).toEqual([
+      { type: 'runtime_config_applied', providerId: provider.id, modelId: 'first', configVersion: 1 },
+    ])
+  })
+
+  test('a failed session write still blocks admission after the requester disconnects', async () => {
+    info.transcriptMessageCount = 0
+    const old = client()
+    const { entered, release, pause } = gate()
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementationOnce(async () => {
+      await pause()
+      throw new Error('write failed')
+    })
+    old.select('private')
+    await entered
+    handleWebSocket.close(old.ws, 1000, 'disconnect')
+    const fresh = client()
+    release()
+    await migrationMaintenance.drain()
+    await expect(getRuntimeSettings(sessionId)).rejects.toMatchObject({ code: 'RUNTIME_CONFIG_INVALID' })
+    expect([...old.frames, ...fresh.frames].some(frame => frame.runtimeRequestId === 'private')).toBe(false)
+    fresh.select('retry')
+    await migrationMaintenance.drain()
+    expect(fresh.frames.at(-1)).toMatchObject({ type: 'runtime_config_applied', runtimeRequestId: 'retry' })
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(2)
+  })
+
+  test('a late close and further frames from a retired socket cannot replace a new choice', async () => {
+    const old = client()
+    old.select('old')
+    await migrationMaintenance.drain()
+    expect(old.frames.at(-1)).toMatchObject({ type: 'runtime_config_applied', runtimeRequestId: 'old' })
+    closeSessionConnection(sessionId)
+    const fresh = client()
+    fresh.select('new', 'second')
+    await migrationMaintenance.drain()
+    handleWebSocket.close(old.ws, 1000, 'late close')
+    old.select('stale')
+    await migrationMaintenance.drain()
+    expect(info.runtimeModelId).toBe('second')
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(2)
+    expect(fresh.frames.filter(frame => frame.type === 'runtime_config_applied')).toMatchObject([
+      { runtimeRequestId: 'new', modelId: 'second' },
+    ])
+  })
+
+  test('a legacy ownership read cannot start a metadata write after forced cleanup', async () => {
+    Object.assign(info, { runtimeProviderId: provider.id, runtimeModelId: 'first' })
+    const { entered, release, pause } = gate<SessionLaunchInfo>()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValueOnce({ ...info }).mockImplementationOnce(pause)
+    const old = client()
+    await entered
+    // The marker can have a successor in the transition queue when cleanup runs.
+    old.select('queued')
+    closeSessionConnection(sessionId)
+    release({ ...info })
+    await migrationMaintenance.drain()
+    expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
+    expect(old.frames.some(frame => frame.type === 'runtime_config_applied')).toBe(false)
+
+    const fresh = client()
+    await fresh.applied
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(1)
+    expect(info.runtimeAccountRevision).toMatch(/^[a-f0-9]{64}$/)
+  })
+
+  test.each(['disconnect', 'cleanup'] as const)('a side chat model acknowledgement after %s follows the live session', async end => {
+    sessionId = 'side-' + sessionId
+    Object.assign(info, { runtimeProviderId: provider.id, runtimeModelId: 'first' })
+    spyOn(sideChats, 'getSideChat').mockReturnValue({
+      sessionId, parentSessionId: 'parent', cliSessionId: crypto.randomUUID(),
+      resumePath: '', resumeAt: 'boundary', createdAt: new Date().toISOString(),
+      launchInfo: info, started: true, closed: false,
+    })
+    let modelId = 'first'
+    const { entered, release, pause } = gate()
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionRuntimeSelection').mockImplementation(() => ({ providerId: provider.id, modelId }))
+    const control = spyOn(conversationService, 'setModel').mockImplementation(async (_id, model) => {
+      await pause()
+      modelId = model
+      return true
+    })
+    const requester = client()
+    await requester.applied
+    const peer = client()
+    await peer.applied
+    requester.select('private', 'second')
+    await entered
+    if (end === 'disconnect') handleWebSocket.close(requester.ws, 1000, 'closed')
+    else closeSessionConnection(sessionId)
+    release()
+    await migrationMaintenance.drain()
+    expect(control).toHaveBeenCalledTimes(1)
+    expect(modelId).toBe('second')
+    expect([...requester.frames, ...peer.frames].some(frame => frame.runtimeRequestId)).toBe(false)
+    const expected = end === 'disconnect' ? 'second' : 'first'
+    const snapshot = peer.frames.at(-1)
+    if (end === 'disconnect') {
+      const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+      handleWebSocket.message(peer.ws, JSON.stringify({ type: 'user_message', content: 'stale input' }))
+      await migrationMaintenance.drain()
+      expect(send).not.toHaveBeenCalled()
+      expect(peer.frames).toContainEqual(expect.objectContaining({ code: 'RUNTIME_CONFIG_INVALID' }))
+    }
+    expect({ saved: info.runtimeModelId, peer: snapshot?.modelId }).toEqual({ saved: expected, peer: expected })
+    expect(snapshot?.type).toBe('runtime_config_applied')
+    if (end === 'disconnect') expect(await getRuntimeSettings(sessionId)).toMatchObject({ model: 'second' })
+  })
+
+  test.each(['saved', 'default'] as const)('a late %s account read cannot bind a deleted control startup', async source => {
+    const { entered, release, pause } = gate()
+    if (source === 'saved') {
+      const stale = { ...info, runtimeProviderId: provider.id, runtimeModelId: 'first' }
+      spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async () => {
+        await pause()
+        return stale
+      })
+    } else {
+      spyOn(ProviderService.prototype, 'getManagedSettings').mockImplementationOnce(async () => {
+        await pause()
+        return { model: 'first' }
+      })
+    }
+    const start = spyOn(conversationService, 'startSession').mockRejectedValue(
+      new ConversationStartupError('session deleted', 'SESSION_DELETED'),
+    )
+    const pending = ensureCliSessionStartedForControl(sessionId, new URL('http://127.0.0.1/'))
+    await entered
+    closeSessionConnection(sessionId, 'session deleted')
+    Object.assign(info, { runtimeProviderId: provider.id, runtimeModelId: 'second' })
+    release()
+    await expect(pending).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    expect(await getRuntimeSettings(sessionId)).toMatchObject({ providerId: provider.id, model: 'second' })
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  test('a retired CLI-only restart cannot report a failed switch after its account read', async () => {
+    const old = client()
+    old.ws.data.localRuntimeControl = true
+    const { entered, release, pause } = gate<SessionLaunchInfo>()
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValueOnce({ ...info }).mockImplementationOnce(pause)
+    handleWebSocket.message(old.ws, JSON.stringify({ type: 'set_cli_runtime', cliRuntimeId: 'bundled' }))
+    await entered
+    closeSessionConnection(sessionId)
+    release({ ...info, runtimeProviderId: provider.id, runtimeModelId: 'first' })
+    await migrationMaintenance.drain()
+    expect(start).not.toHaveBeenCalled()
+    expect(old.frames.some(frame => frame.type === 'error')).toBe(false)
+  })
+
+  test('a restart reading old launch metadata cannot restore a cleared account override', async () => {
+    const old = client()
+    const running = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const { entered, release, pause } = gate<SessionLaunchInfo>()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValueOnce({ ...info }).mockImplementationOnce(pause)
+    old.select('old')
+    await entered
+    const stale = { ...info }
+    closeSessionConnection(sessionId)
+    running.mockReturnValue(false)
+    info.runtimeModelId = 'second'
+    release(stale)
+    await migrationMaintenance.drain()
+    expect(start).not.toHaveBeenCalled()
+    expect(await getRuntimeSettings(sessionId)).toMatchObject({ providerId: provider.id, model: 'second' })
+  })
+
+  test.each(['read', 'write', 'confirmation', 'restart'] as const)('a late %s cannot affect a replacement session', async stage => {
+    const old = client()
+    const { entered, release, pause } = gate()
+    if (stage === 'write') {
+      spyOn(sessionService, 'appendSessionMetadata').mockImplementationOnce(async () => {
+        await pause()
+        throw new Error('retired write failed')
+      })
+    } else if (stage === 'read') {
+      spyOn(sessionService, 'getSessionWorkDir').mockImplementationOnce(async () => {
+        await pause()
+        return sandbox.home
+      })
+    } else if (stage === 'restart') {
+      const running = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+      spyOn(conversationService, 'startSession').mockImplementation(async () => {
+        running.mockReturnValue(false)
+        await pause()
+      })
+    } else {
+      spyOn(echoFlowMainFreeService, 'canResolveInference').mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+        await pause()
+        return true
+      })
+    }
+    old.select('old')
+    await entered
+    closeSessionConnection(sessionId)
+    const fresh = client()
+    fresh.select('new', 'second')
+    await fresh.applied
+    release()
+    await migrationMaintenance.drain()
+    const writes = stage === 'read' ? 1 : 2
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(writes)
+    expect(info.runtimeModelId).toBe('second')
+    expect(fresh.frames.filter(frame => frame.type === 'runtime_config_applied')).toMatchObject([
+      { runtimeRequestId: 'new', modelId: 'second' },
+    ])
+    // A stale failure must not poison the session-wide admission gate.
+    fresh.select('repeat', 'second')
+    await migrationMaintenance.drain()
+    expect(fresh.frames.at(-1)).toMatchObject({ type: 'runtime_config_applied', runtimeRequestId: 'repeat' })
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(writes)
+    expect(old.frames.some(frame => frame.runtimeRequestId)).toBe(false)
+  })
+
+  test('an unnumbered body waiting for a disconnected choice cannot use the previous CLI', async () => {
+    const old = client()
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionRuntimeSelection').mockReturnValue({ providerId: null, modelId: 'existing' })
+    spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    const { entered, release, pause } = gate<boolean>()
+    spyOn(echoFlowMainFreeService, 'canResolveInference').mockImplementationOnce(pause)
+    handleWebSocket.message(old.ws, JSON.stringify({
+      type: 'set_runtime_config', providerId: provider.id, modelId: 'first',
+    }))
+    await entered
+    handleWebSocket.message(old.ws, JSON.stringify({ type: 'user_message', content: 'queued' }))
+    handleWebSocket.close(old.ws, 1000, 'disconnect')
+    release(true)
+    await migrationMaintenance.drain()
+
+    expect(send).not.toHaveBeenCalled()
+    expect(sessionService.appendSessionMetadata).not.toHaveBeenCalled()
+    expect(getSessionTurnState(sessionId)).toBe('idle')
+  })
+
+  test('a transcript clear preserves the live account choice, a new socket needs its own receipt', async () => {
+    const cleared = spyOn(sessionService, 'clearSessionTranscript').mockResolvedValue(undefined)
+    spyOn(teamPlanRuntime, 'endTeamsForParent').mockResolvedValue(undefined)
+    const old = client()
+    old.select('owned')
+    await migrationMaintenance.drain()
+    const clear = (ws: SessionConnection, runtimeRequestId?: string) =>
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: '/clear', runtimeRequestId }))
+    clear(old.ws, 'owned')
+    await migrationMaintenance.drain()
+    clear(old.ws, 'owned')
+    await migrationMaintenance.drain()
+    expect(cleared).toHaveBeenCalledTimes(2)
+
+    handleWebSocket.close(old.ws, 1000, 'disconnect')
+    const fresh = client()
+    await fresh.applied
+    clear(old.ws)
+    clear(fresh.ws, 'owned')
+    await migrationMaintenance.drain()
+    expect(cleared).toHaveBeenCalledTimes(2)
+    expect(fresh.frames).toContainEqual(expect.objectContaining({ code: 'RUNTIME_CONFIG_INVALID', runtimeRequestId: 'owned' }))
+  })
+
+  test('a reconnect shares the pending legacy write but receives no private receipt', async () => {
+    Object.assign(info, { runtimeProviderId: provider.id, runtimeModelId: 'first' })
+    const { entered, release, pause } = gate()
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementationOnce(async (_id, patch) => {
+      await pause()
+      Object.assign(info, patch)
+    })
+    const old = client()
+    await entered
+    handleWebSocket.close(old.ws, 1000, 'disconnect')
+    const fresh = client()
+    release()
+    await fresh.applied
+    await migrationMaintenance.drain()
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(1)
+    expect(old.frames.some(frame => frame.type === 'runtime_config_applied')).toBe(false)
+    expect(fresh.frames.filter(frame => frame.type === 'runtime_config_applied')).toEqual([
+      { type: 'runtime_config_applied', providerId: provider.id, modelId: 'first', configVersion: 0 },
+    ])
   })
 })
