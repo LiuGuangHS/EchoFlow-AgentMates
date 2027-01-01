@@ -31,6 +31,11 @@ function validateReviewRecord({ review, reviewState: state, execution }: {
   }
 }
 
+// Structured schedules own their clock. A legacy record has only the cron field.
+export function hasInvalidLegacyCron(task: { schedule?: unknown; cron?: unknown }): boolean {
+  return !task.schedule && typeof task.cron !== 'string'
+}
+
 /** v0 tasks keep their independent process and host-local cron semantics. */
 export function migrateScheduledTasks(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid scheduled task storage')
@@ -51,6 +56,8 @@ export function migrateScheduledTasks(value: unknown): Record<string, unknown> {
         throw new Error('Invalid scheduled task record')
       }
       validateReviewRecord(task)
+      // Leave a damaged row intact when migrating or updating its neighbors.
+      if (hasInvalidLegacyCron(task)) return task
       return { ...task, revision: task.revision ?? 1 }
     }),
   }

@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { CronService, type CronTask } from './cronService.js'
 import { CronScheduler, shouldNotifyScheduledRun, type TaskRun } from './cronScheduler.js'
-import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
+import { setScheduledSessionTaskExecutor, withScheduledTaskExecution, type ScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
 import { nextScheduledTime, validateTaskSchedule } from './scheduledTaskSchedule.js'
 import { claimScheduledTaskReceipt, finishScheduledTaskReceipt, readScheduledTaskReceipts, scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
 import { ensurePersistentStorageUpgraded, resetPersistentStorageMigrationsForTests } from './persistentStorageMigrations.js'
@@ -267,6 +267,123 @@ describe('schedule instants', () => {
   test('skips a nonexistent DST local time and finds the second overlap occurrence', () => {
     expect(nextScheduledTime({ kind: 'cron', expression: '30 2 * * *', timeZone: 'America/New_York' }, Date.parse('2026-03-08T05:00:00Z'))).toBe(Date.parse('2026-03-09T06:30:00Z'))
     expect(nextScheduledTime({ kind: 'cron', expression: '30 1 * * *', timeZone: 'America/New_York' }, Date.parse('2026-11-01T05:30:00Z'))).toBe(Date.parse('2026-11-01T06:30:00Z'))
+  })
+})
+
+describe('session occurrence order', () => {
+  const nine = Date.parse('2031-01-05T09:00:00Z')
+  const execution = { kind: 'session' as const, targetSessionId: 'shared' }
+  const everyMinute = { kind: 'cron' as const, expression: '* * * * *', timeZone: 'UTC' }
+  // January 5 is a Sunday. Zoned day steps start at 1 and 7 aliases Sunday.
+  const sunday = { kind: 'cron' as const, expression: '0 17 */2 * 7', timeZone: 'Asia/Shanghai' }
+  const scanAt = (minute: number) => nine + minute * 60_000 + 17_000
+  const file = () => path.join(directory, 'scheduled_tasks.json')
+  const deliveries: { prompt: string; scheduledFor: string }[] = []
+
+  beforeEach(() => {
+    setSystemTime(nine - 60_000)
+    deliveries.length = 0
+    install({ canStart: async () => true, execute: async input => {
+      if (!await input.canSend()) throw new Error('Unexpected refusal')
+      deliveries.push({ prompt: input.task.prompt, scheduledFor: input.scheduledFor })
+      return { status: 'completed' }
+    } })
+  })
+  afterEach(() => { setSystemTime() })
+
+  async function scan(minute: number) {
+    setSystemTime(scanAt(minute))
+    await scheduler.tick()
+    await migrationMaintenance.drain()
+  }
+
+  test.each(['both zoned', 'legacy first', 'legacy second'])('an older occurrence gets the next idle turn after restart (%s)', async variant => {
+    const host = new Date(nine)
+    const fixed = `${host.getMinutes()} ${host.getHours()} * * ${host.getDay()}`
+    const schedule = variant === 'both zoned' ? { ...everyMinute, expression: '0 9 * * *' } : sunday
+    await service.createTask({
+      prompt: 'A', execution, recurring: true,
+      ...(variant === 'legacy first' ? { cron: '* * * * *' } : { schedule: everyMinute }),
+    })
+    const second = await service.createTask({
+      prompt: 'B', execution, recurring: true,
+      ...(variant === 'legacy second' ? { cron: fixed } : { schedule }),
+    })
+    await scan(0)
+    expect(await service.getTask(second.id)).toMatchObject({ nextRunAt: nine, deferredReason: 'session_busy' })
+    await scheduler.stopAndWait()
+    scheduler = new CronScheduler(new CronService())
+    for (let minute = 1; minute <= 4; minute++) await scan(minute)
+    expect(deliveries.map(item => item.prompt)).toEqual(['A', 'B', 'A', 'A', 'A'])
+    expect(deliveries[1]?.scheduledFor).toBe(new Date(nine).toISOString())
+    expect(deliveries[2]?.scheduledFor).toBe(new Date(nine + 60_000).toISOString())
+    expect(await scheduler.getTaskRuns(second.id)).toHaveLength(1)
+  })
+
+  test('a fresh host minute precedes a later one-shot in that minute, which runs once', async () => {
+    const runAt = new Date(nine + 5_123).toISOString()
+    const once = await service.createTask({ prompt: 'once', execution, schedule: { kind: 'once', runAt, timeZone: 'UTC' } })
+    await service.createTask({ prompt: 'host', execution, recurring: true, cron: '* * * * *' })
+    await scan(0)
+    await scan(1)
+    await scan(2)
+    expect(deliveries.map(item => item.prompt)).toEqual(['host', 'once', 'host'])
+    expect(deliveries[1]?.scheduledFor).toBe(runAt)
+    expect(await service.getTask(once.id)).toMatchObject({ enabled: false, scheduleState: 'completed' })
+  })
+
+  test('an overdue zoned occurrence outranks a fresh match before either has a busy record', async () => {
+    await service.createTask({ prompt: 'fresh', execution, recurring: true, cron: '* * * * *' })
+    await service.createTask({ prompt: 'catch-up', execution, schedule: sunday })
+    await scan(4)
+    expect(deliveries).toEqual([{ prompt: 'catch-up', scheduledFor: new Date(nine).toISOString() }])
+  })
+
+  test('a competing target lease defers mixed rules without consuming an occurrence', async () => {
+    await service.createTask({ prompt: 'fresh', execution, recurring: true, cron: '* * * * *' })
+    await service.createTask({ prompt: 'waiting', execution, schedule: sunday })
+    // Move the clock before taking the lease so the holder never appears stale.
+    setSystemTime(scanAt(2))
+    await withScheduledTaskExecution(scheduledTaskReceiptsDir(), { id: 'peer', execution }, async () => {
+      await scan(2)
+      expect(deliveries).toEqual([])
+      expect(await readScheduledTaskReceipts()).toEqual([])
+    })
+    await scan(3)
+    await scan(4)
+    expect(deliveries).toEqual([
+      { prompt: 'waiting', scheduledFor: new Date(nine).toISOString() },
+      { prompt: 'fresh', scheduledFor: new Date(nine + 120_000).toISOString() },
+    ])
+  })
+
+  test.each([0, 1, 2])('isolates a numeric cron at position %i and preserves it on neighbor writes', async position => {
+    const original = { id: 'broken', cron: 42, createdAt: Date.now(), prompt: 'bad', extension: { keep: true } }
+    const tasks: unknown[] = ['left', 'right'].map(id => ({
+      id, prompt: id, cron: '* * * * *', createdAt: Date.now(), recurring: true,
+      execution: { kind: 'session', targetSessionId: id },
+    }))
+    tasks.splice(position, 0, original)
+    await fs.writeFile(file(), JSON.stringify({ tasks, extra: 'keep' }))
+    expect((await ensurePersistentStorageUpgraded()).failures).toEqual([])
+    await scan(0)
+    expect(deliveries.map(item => item.prompt).sort()).toEqual(['left', 'right'])
+    const saved = JSON.parse(await fs.readFile(file(), 'utf8'))
+    expect(saved.extra).toBe('keep')
+    expect(saved.tasks[position]).toEqual(original)
+    expect((await readScheduledTaskReceipts()).map(item => item.taskId).sort()).toEqual(['left', 'right'])
+  })
+
+  test('a malformed legacy rule cannot claim a stored wait on a healthy target', async () => {
+    const bad = {
+      id: 'broken', revision: 1, execution, prompt: 'bad', cron: 42, createdAt: Date.now(),
+      deferredScheduledFor: { at: nine, revision: 1, targetSessionId: execution.targetSessionId, cron: 42 },
+    }
+    await fs.writeFile(file(), JSON.stringify({ schemaVersion: 1, tasks: [bad] }))
+    await service.createTask({ prompt: 'healthy', execution, schedule: everyMinute })
+    await scan(0)
+    expect(deliveries.map(item => item.prompt)).toEqual(['healthy'])
+    expect(JSON.parse(await fs.readFile(file(), 'utf8')).tasks[0]).toEqual(bad)
   })
 })
 

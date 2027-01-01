@@ -14,6 +14,7 @@ import * as fs from 'fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { assertHeld, replaceLockedFile, type LockLease } from '../../utils/lockfile.js'
 import { withScheduledTaskFileLock } from './scheduledTaskFileLock.js'
+import { hasInvalidLegacyCron } from './scheduledTaskMigrations.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { existsSync, readFileSync, unwatchFile, watch, watchFile, type FSWatcher } from 'node:fs'
@@ -115,21 +116,47 @@ function runTiming(anchor = 0) {
   }
 }
 
-// Keep the existing scan order outside each legacy session. A plan matching
-// every minute must yield to an older skipped occurrence on its own target.
-function prioritizeWaitingCrons(tasks: CronTask[]): void {
-  if (!tasks.some(task => !task.schedule && task.deferredReason)) return
-  const first = new Map<string, number>()
-  for (const [index, task] of tasks.entries()) {
-    if (task.schedule || task.enabled === false || task.execution?.kind !== 'session') continue
-    const target = task.execution.targetSessionId
-    const slot = first.get(target)
-    if (slot === undefined) first.set(target, index)
-    else if (task.nextRunAt !== undefined && task.nextRunAt < (tasks[slot]!.nextRunAt ?? Infinity)) {
-      tasks[index] = tasks[slot]!
-      tasks[slot] = task
+// CronService projects zoned instants and validated busy observations. A fresh
+// legacy match belongs to this host minute, never to an unobserved past minute.
+function sessionDueAt(task: CronTask, now: Date): number | undefined {
+  if (isOneShot(task) && hasFiredSinceAnchor(task)) return
+  if (task.schedule || task.deferredReason === 'session_busy') return task.nextRunAt
+  if (cronMatches(task.cron, now)) return Math.floor(now.getTime() / 60_000) * 60_000
+}
+
+// Sort only the due slots of each target. Equal instants retain file order,
+// and every losing occurrence still reaches the normal busy/lease path.
+function tasksForTick(tasks: CronTask[], now: Date) {
+  const scan: { task: CronTask; due?: number }[] = []
+  const slots = new Map<string, number[]>()
+  const minute = Math.floor(now.getTime() / 60_000) * 60_000
+  for (const task of tasks) {
+    if (task.reviewState?.pending) {
+      scan.push({ task })
+      continue
     }
+    if (task.enabled === false || task.reviewState?.blocked || hasInvalidLegacyCron(task)) continue
+    if (!task.schedule && task.lastFiredAt && Date.parse(task.lastFiredAt) >= minute) continue
+    if (!task.execution) {
+      scan.push({ task })
+      continue
+    }
+    const due = sessionDueAt(task, now)
+    if (due === undefined || due > now.getTime()) continue
+    if (task.execution.kind === 'session') {
+      const target = task.execution.targetSessionId
+      const indices = slots.get(target) ?? []
+      indices.push(scan.length)
+      slots.set(target, indices)
+    }
+    scan.push({ task, due })
   }
+  for (const indices of slots.values()) {
+    if (indices.length < 2) continue
+    const ordered = indices.map(index => scan[index]!).sort((a, b) => a.due! - b.due!)
+    indices.forEach((index, position) => { scan[index] = ordered[position]! })
+  }
+  return scan
 }
 
 export function shouldNotifyScheduledRun(task: CronTask, run: TaskRun): boolean {
@@ -700,33 +727,19 @@ export class CronScheduler {
       else if (this.pendingReceipts.size) await this.trackRecovery(this.repairPendingReceipts())
       if (migrationMaintenance.isActive || generation !== this.stopGeneration) return
       const tasks = await this.cronService.listTasks()
-      prioritizeWaitingCrons(tasks)
       const currentKey = CronScheduler.minuteKey(now)
 
-      for (const task of tasks) {
+      for (const { task, due } of tasksForTick(tasks, now)) {
         if (migrationMaintenance.isActive || generation !== this.stopGeneration) return
-        if (task.reviewState?.pending && !this.sessionTasks.has(task.id)) {
-          await migrationMaintenance.track(this.repairPendingReview(task))
+        if (task.reviewState?.pending) {
+          if (!this.sessionTasks.has(task.id)) await migrationMaintenance.track(this.repairPendingReview(task))
           continue
         }
-        // Skip disabled tasks
-        if (task.enabled === false || task.reviewState?.blocked || (task.review && !task.execution) ||
-            ((!task.execution || task.review) && isMobileSidecar())) continue
-
-        // Legacy cron matches the tick's minute even if a newer run already fired.
-        if (!task.schedule && task.lastFiredAt && Date.parse(task.lastFiredAt) >= Math.floor(now.getTime() / 60_000) * 60_000) continue
-        const firedSinceAnchor = hasFiredSinceAnchor(task)
-        if (task.execution) {
-          if (isOneShot(task) && firedSinceAnchor) continue
-          const deferred = task.deferredReason === 'session_busy' ? task.nextRunAt : undefined
-          const due = task.schedule
-            ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
-            : deferred ?? (cronMatches(task.cron, now) ? Math.floor(now.getTime() / 60_000) * 60_000 : null)
-          if (due !== null && due <= now.getTime()) {
-            const active = this.sessionTasks.get(task.id)
-            if (active && !active.deferral) continue
-            void this.launchSessionTask(task, new Date(due).toISOString()).catch(error => console.error('[CronScheduler] Session task failed:', error))
-          }
+        if ((task.review && !task.execution) || ((!task.execution || task.review) && isMobileSidecar())) continue
+        if (due !== undefined) {
+          const active = this.sessionTasks.get(task.id)
+          if (active && !active.deferral) continue
+          void this.launchSessionTask(task, new Date(due).toISOString()).catch(error => console.error('[CronScheduler] Session task failed:', error))
           continue
         }
 
@@ -734,7 +747,7 @@ export class CronScheduler {
         if (this.runningTasks.has(task.id) || this.standaloneTaskPromises.has(task.id)) continue
 
         // A CLI can finish and persist its result even if disabling the task fails.
-        if (isOneShot(task) && firedSinceAnchor) {
+        if (isOneShot(task) && hasFiredSinceAnchor(task)) {
           const skip = await migrationMaintenance.track(this.skipClaimedStandaloneRun(task))
           if (skip || generation !== this.stopGeneration || migrationMaintenance.isActive) continue
         }
