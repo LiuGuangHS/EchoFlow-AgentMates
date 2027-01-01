@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -30,13 +30,14 @@ import { ScenePlaybookMarket } from './ScenePlaybookMarket'
 import { ExtensionMarket } from '@/pages/ExtensionMarket'
 import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useTabStore } from '@/stores/tabStore'
+import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 
 beforeEach(() => {
   vi.clearAllMocks()
   useSettingsStore.setState({ locale: 'zh' })
-  useUIStore.setState({ pendingSceneDraft: null, newSessionDraft: null, toasts: [], activeView: 'code' })
+  useUIStore.setState({ pendingSceneDraft: null, newSessionDraft: null, toasts: [], activeView: 'code', pendingSettingsTab: null })
   useTabStore.setState({ activeTabId: null })
   apiMocks.listConnectors.mockResolvedValue({
     stale: false,
@@ -70,6 +71,39 @@ afterEach(() => {
 })
 
 describe('ConnectorMarket', () => {
+  it.each(['list', 'detail', 'direct install', 'token install'])('offers Main settings for denied connector %s', async phase => {
+    const denied = new ApiError(403, { error: 'MAIN_STATION_AUTH_REQUIRED' })
+    if (phase === 'list') apiMocks.listConnectors.mockRejectedValue(new ApiError(401, {}))
+    if (phase === 'detail') apiMocks.getConnector.mockRejectedValueOnce(denied)
+    if (phase === 'direct install') apiMocks.getConnector.mockResolvedValueOnce({ slug: 'notion', authMode: 'none' })
+    if (phase.endsWith('install')) apiMocks.installConnector.mockRejectedValueOnce(denied)
+    render(<ConnectorMarket />)
+    if (phase !== 'list') {
+      await screen.findByText('Notion')
+      fireEvent.click(screen.getAllByRole('button', { name: 'mainStationExt.install' })[0]!)
+    }
+    if (phase === 'token install') {
+      fireEvent.change(await screen.findByLabelText('mainStationExt.tokenLabel'), { target: { value: 'fake-token' } })
+      fireEvent.click(screen.getByRole('button', { name: 'mainStationExt.confirmInstall' }))
+    }
+    await screen.findByText('mainStationExt.authRequired')
+    expect(screen.queryByLabelText('mainStationExt.tokenLabel')).not.toBeInTheDocument()
+    expect(screen.queryByText('Notion')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'mainStationExt.retry' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'echoflowsihub.openMainSettings' }))
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    cleanup()
+    endConnection()
+  })
+
+  it('keeps desktop-only denials distinct from account authorization failures', async () => {
+    apiMocks.listConnectors.mockRejectedValue(new ApiError(403, { error: 'desktop_only' }))
+    render(<ConnectorMarket />)
+    await screen.findByText('mainStationExt.desktopOnly')
+    expect(screen.queryByRole('button', { name: 'echoflowsihub.openMainSettings' })).not.toBeInTheDocument()
+  })
+
   it('renders connectors and installs token connector through the token modal', async () => {
     render(<ConnectorMarket />)
     await screen.findByText('Notion')
@@ -123,6 +157,33 @@ describe('ConnectorMarket', () => {
 })
 
 describe('ScenePlaybookMarket and ExtensionMarket tabs', () => {
+  it.each(['scenes', 'playbooks', 'prepare'])('offers Main settings on denied %s without drafting', async phase => {
+    const denied = new ApiError(401, { error: 'MAIN_STATION_AUTH_REQUIRED' })
+    if (phase === 'scenes') apiMocks.listHomeScenes.mockRejectedValue(denied)
+    if (phase === 'playbooks') apiMocks.listPlaybooks.mockRejectedValue(denied)
+    if (phase === 'prepare') apiMocks.preparePlaybook.mockRejectedValueOnce(denied)
+    render(<ScenePlaybookMarket />)
+    if (phase === 'prepare') fireEvent.click(await screen.findByRole('button', { name: 'mainStationExt.makeSimilar' }))
+    await screen.findByText('mainStationExt.authRequired')
+    expect(screen.getByRole('button', { name: 'echoflowsihub.openMainSettings' })).toBeEnabled()
+    expect(screen.queryByText('落地页')).not.toBeInTheDocument()
+    expect(useUIStore.getState().pendingSceneDraft).toBeNull()
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
+  })
+
+  it('ignores a prepared draft returned by the previous connection', async () => {
+    const result = Promise.withResolvers<{ prompt: string }>()
+    apiMocks.preparePlaybook.mockReturnValueOnce(result.promise)
+    render(<ScenePlaybookMarket />)
+    fireEvent.click(await screen.findByRole('button', { name: 'mainStationExt.makeSimilar' }))
+    await act(async () => {
+      endConnection()
+      result.resolve({ prompt: 'old prompt' })
+    })
+    expect(useUIStore.getState().pendingSceneDraft).toBeNull()
+    expect(useUIStore.getState().newSessionDraft).toBeNull()
+  })
+
   it('seeds new-session draft from playbook prepare without auto-sending', async () => {
     render(<ScenePlaybookMarket />)
     await screen.findByText('落地页')

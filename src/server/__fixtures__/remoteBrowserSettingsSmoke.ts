@@ -49,9 +49,19 @@ try {
   const state = { schemaVersion: 1, deviceId: 'fixture-device' }
   const catalogPath = '/api/models/catalog?provider=' + freeId
   check((await fetch(remote + catalogPath)).status === 401, 'Unpaired catalog read allowed')
-  for (const signedIn of [true, false]) {
-    const attest = signedIn ? { userId: 'private-user', key: 'dsk-private-key', expiresAt: Date.now() + 60000, savedAt: Date.now() } : undefined
+  for (const [hasDevice, hasKey] of [[true, false], [true, true], [false, true]] as const) {
+    const signedIn = hasDevice && hasKey
+    const attest = hasDevice ? { userId: 'private-user', key: 'dsk-private-key', expiresAt: Date.now() + 60000, savedAt: Date.now() } : undefined
     await writeFile(statePath, JSON.stringify({ ...state, attest }))
+    await writeFile(path.join(getEchoFlowInternalDir(), 'echoflow-account.json'), JSON.stringify({
+      schemaVersion: 3, accounts: {
+        main: {
+          userId: 'private-user', credential: 'token', managementToken: 'private-management',
+          tokens: [{ id: 'private-token', name: 'private-name', key: hasKey ? 'sk-private-fixture' : 'sk-***' }],
+        },
+        dedicated: null,
+      },
+    }))
     for (const [transport, base, headers] of [
       ['native', remote, { Origin: origin, Authorization: `Bearer ${native.token}` }],
       ['browser', remote, { Origin: origin, Cookie: cookie }],
@@ -62,8 +72,8 @@ try {
       check(settings.leanModeEnabled === true && settings.skipWebFetchPreflight === false, `${transport}: missing host capabilities`)
       const change = await fetch(base + '/api/settings/user', { method: 'PUT', headers, body: JSON.stringify({ leanModeEnabled: false }) })
       check(change.status === 400, `${transport}: remote changed the host Lean setting`)
-      check(!list.includes('private-') && JSON.parse(list).providers.some((item: { id: string; hasModelCatalog?: boolean }) =>
-        item.id === freeId && item.hasModelCatalog), `${transport}: missing public catalog capability or exposed binding`)
+      check(!list.includes('private-') && JSON.parse(list).providers.some((item: { id: string; hasModelCatalog?: boolean; accountRoute?: string }) =>
+        item.id === freeId && item.hasModelCatalog && item.accountRoute === 'main-free'), `${transport}: missing public catalog capability or exposed binding`)
       const response = await fetch(base + catalogPath, { headers })
       const body = await response.text()
       check(response.ok && !body.includes('private-'), `${transport}: failed or unsafe catalog response`)

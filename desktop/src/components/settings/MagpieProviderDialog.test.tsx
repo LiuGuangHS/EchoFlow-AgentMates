@@ -92,7 +92,10 @@ describe('connecting Magpie', () => {
     expect(screen.getByRole('button', { name: 'Connect and make default' })).toBeDisabled()
 
     fireEvent.click(within(list).getByRole('radio', { name: /Kimi K3/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Connect and make default' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Connect and make default' }))
+      await vi.dynamicImportSettled()
+    })
 
     await waitFor(() => expect(onClose).toHaveBeenCalled())
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
@@ -171,7 +174,11 @@ describe('Magpie activation', () => {
     const { rerender } = render(view(true))
     fireEvent.click(await screen.findByRole('radio', { name: /Kimi K3/ }))
     const submit = screen.getByRole('button', { name: 'Connect and make default' })
-    await act(async () => { fireEvent.click(submit) })
+    await act(async () => {
+      fireEvent.click(submit)
+      // The first provider list also loads the session store on a cold start.
+      await vi.dynamicImportSettled()
+    })
     expect(providersApi.create).toHaveBeenCalledOnce()
     function reopen() {
       rerender(view(false))
@@ -179,6 +186,92 @@ describe('Magpie activation', () => {
     }
     return { onClose, submit, reopen }
   }
+
+  const created = { ...savedMagpie, editRevision: 'a'.repeat(64) }
+  const updated = { ...created, editRevision: 'b'.repeat(64), modelContextWindows: { 'kimi/kimi-k3': 262_144 } }
+  const catalogUpdate = { previousRevision: created.editRevision, editRevision: updated.editRevision }
+  const concurrent = { ...created, editRevision: 'c'.repeat(64) }
+
+  it('activates the revision written by the new gateway probe after confirming it in the list', async () => {
+    vi.mocked(providersApi.list)
+      .mockResolvedValueOnce({ providers: [created], activeId: null })
+      .mockResolvedValueOnce({ providers: [updated], activeId: null })
+      .mockResolvedValue({ providers: [updated], activeId: updated.id })
+    vi.mocked(providersApi.magpie).mockResolvedValueOnce(RUNNING).mockResolvedValueOnce({ ...RUNNING, catalogUpdate })
+    vi.mocked(providersApi.activate).mockImplementation(async (_id, _model, _grant, revision) => {
+      if (revision !== updated.editRevision) throw new ApiError(409, { error: 'CONFLICT' })
+      return { ok: true, modelSelectionCommitted: true }
+    })
+    const model = { id: updated.models.main, name: 'Kimi K3', context: '', description: '' }
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ models: [model], provider: updated })
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model })
+
+    const { onClose } = await connect()
+
+    await waitFor(() => expect(providersApi.activate).toHaveBeenCalledOnce())
+    expect(providersApi.magpie).toHaveBeenLastCalledWith(true, created.id)
+    expect(providersApi.activate).toHaveBeenCalledExactlyOnceWith(created.id, undefined, undefined, updated.editRevision)
+    const confirmation = vi.mocked(providersApi.list).mock.invocationCallOrder[1]!
+    expect(confirmation).toBeGreaterThan(vi.mocked(providersApi.magpie).mock.invocationCallOrder[1]!)
+    expect(confirmation).toBeLessThan(vi.mocked(providersApi.activate).mock.invocationCallOrder[0]!)
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  })
+
+  it.each([
+    { reason: 'another starting revision', original: concurrent, listed: [updated] },
+    { reason: 'no original revision', original: savedMagpie, listed: [updated] },
+    { reason: 'a stale list', original: created, listed: [created] },
+    { reason: 'a later edit', original: created, listed: [concurrent] },
+    { reason: 'a missing provider', original: created, listed: [] },
+    { reason: 'a replaced provider', original: created, listed: [{ ...updated, presetId: 'custom' }] },
+  ])('keeps the saved Magpie configuration for review when the probe encounters $reason', async ({ original, listed }) => {
+    vi.mocked(providersApi.list)
+      .mockResolvedValueOnce({ providers: [original], activeId: null })
+      .mockResolvedValue({ providers: listed, activeId: null })
+    vi.mocked(providersApi.magpie).mockResolvedValueOnce(RUNNING).mockResolvedValueOnce({ ...RUNNING, catalogUpdate })
+
+    const { submit, onClose } = await connect()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Saved.*reopen the form/)
+    expect(submit).toBeDisabled()
+    expect(providersApi.activate).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('stops when the catalog write cannot be confirmed by a fresh list', async () => {
+    vi.mocked(providersApi.list)
+      .mockResolvedValueOnce({ providers: [created], activeId: null })
+      .mockRejectedValue(new Error('list unavailable'))
+    vi.mocked(providersApi.magpie).mockResolvedValueOnce(RUNNING).mockResolvedValueOnce({ ...RUNNING, catalogUpdate })
+    const { submit } = await connect()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Saved. Refresh')
+    expect(submit).toBeDisabled()
+    expect(providersApi.activate).not.toHaveBeenCalled()
+  })
+
+  it('pins the original revision without a catalog write and locks the saved form on a host conflict', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [created], activeId: null })
+    vi.mocked(providersApi.activate).mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    const { submit, onClose } = await connect()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Saved.*reopen the form/)
+    expect(submit).toBeDisabled()
+    expect(providersApi.activate).toHaveBeenCalledExactlyOnceWith(created.id, undefined, undefined, created.editRevision)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('does not follow a newer edit when retrying an explicit activation refusal', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [created], activeId: null })
+    vi.mocked(providersApi.activate).mockRejectedValueOnce(new ApiError(403, null))
+    const { submit } = await connect()
+    const retry = await screen.findByRole('button', { name: 'Set default' })
+    useProviderStore.setState({ providers: [concurrent] })
+    await act(async () => { fireEvent.click(retry) })
+    expect(submit).toHaveAccessibleDescription(/reopen the form/)
+    expect(submit).toBeDisabled()
+    expect(providersApi.activate).toHaveBeenCalledExactlyOnceWith(created.id, undefined, undefined, created.editRevision)
+    expect(providersApi.create).toHaveBeenCalledOnce()
+    expect(providersApi.magpie).toHaveBeenCalledTimes(2)
+  })
 
   it('stops before activation if the connection ends during the saved gateway probe', async () => {
     const probe = Promise.withResolvers<MagpieState>()
@@ -313,6 +406,9 @@ describe('Magpie activation', () => {
   })
 
   it('can finish with a read when the list confirms the activation after a lost reply', async () => {
+    const model = { id: savedMagpie.models.main, name: 'Kimi K3', description: '', context: '' }
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ provider: savedMagpie, models: [model] })
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model, providerId: savedMagpie.id })
     vi.mocked(providersApi.list)
       .mockResolvedValueOnce({ providers: [savedMagpie], activeId: null })
       .mockResolvedValue({ providers: [savedMagpie], activeId: savedMagpie.id })
@@ -325,6 +421,41 @@ describe('Magpie activation', () => {
     expect(useSettingsStore.getState().fetchAll).toHaveBeenCalledOnce()
   })
 
+  it('retries just the reads when the list confirms a lost reply but the catalog fails', async () => {
+    const model = { id: created.models.main, name: 'Kimi K3', description: '', context: '' }
+    vi.mocked(providersApi.list)
+      .mockResolvedValueOnce({ providers: [created], activeId: null })
+      .mockResolvedValue({ providers: [created], activeId: created.id })
+    vi.mocked(providersApi.activate).mockRejectedValueOnce(new TypeError('reply lost'))
+    vi.spyOn(modelsApi, 'list').mockRejectedValueOnce(new Error('unavailable')).mockResolvedValue({ provider: created, models: [model] })
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model, providerId: created.id })
+    const { onClose } = await connect()
+    expect(useProviderStore.getState().error).toBe('unavailable')
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+    expect(useProviderStore.getState().error).toBeNull()
+    expect(providersApi.create).toHaveBeenCalledOnce()
+    expect(providersApi.activate).toHaveBeenCalledOnce()
+    expect(modelsApi.list).toHaveBeenCalledTimes(2)
+    expect(useSettingsStore.getState().fetchAll).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a new revision with the same active ID after losing an activation reply', async () => {
+    const model = { id: created.models.main, name: 'Kimi K3', description: '', context: '' }
+    vi.mocked(providersApi.list)
+      .mockResolvedValueOnce({ providers: [created], activeId: null })
+      .mockResolvedValue({ providers: [concurrent], activeId: concurrent.id })
+    vi.mocked(providersApi.activate).mockRejectedValueOnce(new TypeError('reply lost'))
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ provider: concurrent, models: [model] })
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model, providerId: concurrent.id })
+    const { onClose, submit } = await connect()
+    expect(screen.getByRole('alert')).toHaveTextContent(/Saved.*reopen the form/)
+    expect(submit).toBeDisabled()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(providersApi.activate).toHaveBeenCalledExactlyOnceWith(created.id, undefined, undefined, created.editRevision)
+    expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+  })
+
   it('keeps the activation receipt if a later catalog read fails after the default changes again', async () => {
     const model = { id: savedMagpie.models.main, name: 'Kimi K3', description: '', context: '' }
     const read = Promise.withResolvers<Awaited<ReturnType<typeof modelsApi.list>>>()
@@ -332,7 +463,7 @@ describe('Magpie activation', () => {
       .mockResolvedValueOnce({ providers: [savedMagpie], activeId: null })
       .mockResolvedValueOnce({ providers: [savedMagpie], activeId: savedMagpie.id })
       .mockResolvedValue({ providers: [savedMagpie], activeId: null })
-    vi.spyOn(modelsApi, 'list').mockReturnValueOnce(read.promise)
+    vi.spyOn(modelsApi, 'list').mockReturnValueOnce(read.promise).mockResolvedValue({ models: [model], provider: null })
     vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model })
     const { onClose } = await connect()
     expect(modelsApi.list).toHaveBeenCalledOnce()

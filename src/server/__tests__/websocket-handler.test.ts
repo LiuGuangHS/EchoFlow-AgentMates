@@ -225,6 +225,83 @@ describe('WebSocket default provider selection', () => {
     await expect(getRuntimeSettings()).rejects.toBe(changed)
     expect(activate).toHaveBeenCalledWith(undefined, undefined, 'removed-provider')
   })
+
+  it.each([
+    [{ modelId: 'deepseek-v4-pro[1m]' }, undefined],
+    [{ modelId: 'other-model', preserveProvider: true }, undefined],
+    [{ modelId: 'other-model', preserveProvider: true }, 'index'],
+    [{ modelId: 'other-model', preserveProvider: true }, 'metadata'],
+  ] as const)('blocks a deleted provider on reconnect until reselection (%j, failed read %s)', async (selection, failedRead) => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const providerId = crypto.randomUUID()
+    const workDir = process.env.TMPDIR || '/tmp'
+    mockSavedDeepSeekProvider()
+    mockMissingProvider()
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockResolvedValue({ model: 'deepseek-v4-pro' })
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: `${workDir}/saved.jsonl`, projectDir: workDir, workDir,
+      transcriptMessageCount: 1, customTitle: 'Saved', permissionMode: 'default',
+    })
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(workDir)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Saved')
+    const persist = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue()
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    const frames = () => ws.sent.map(raw => JSON.parse(raw))
+    handleWebSocket.open(ws)
+    if (failedRead === 'index') spyOn(ProviderService.prototype, 'listProviders').mockRejectedValueOnce(new Error('Index unavailable'))
+    if (failedRead === 'metadata') spyOn(sessionService, 'getSessionLaunchInfo').mockRejectedValueOnce(new Error('Metadata unavailable'))
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_runtime_config', providerId, ...selection }))
+    if (failedRead) await migrationMaintenance.drain()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'queued', clientMessageId: 'draft' }))
+    await migrationMaintenance.drain()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_runtime_config', providerId, modelId: 'other-model' }))
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'retry' }))
+    await migrationMaintenance.drain()
+
+    expect(persist).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(frames()).not.toContainEqual(expect.objectContaining({ type: 'runtime_config_applied' }))
+    expect(frames()).toContainEqual(expect.objectContaining({ type: 'error', code: 'RUNTIME_CONFIG_INVALID' }))
+    expect(frames()).toContainEqual(expect.objectContaining({ code: 'USER_TURN_FAILED', clientMessageId: 'draft', retryable: true }))
+    await expect(getRuntimeSettings(sessionId)).rejects.toMatchObject({ statusCode: 409 })
+
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_runtime_config', providerId: 'deepseek', modelId: 'deepseek-v4-pro' }))
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'fresh' }))
+    await migrationMaintenance.drain()
+    expect(start).toHaveBeenCalledWith(sessionId, workDir, expect.any(String),
+      expect.objectContaining({ providerId: 'deepseek', model: 'deepseek-v4-pro', permissionMode: 'default' }))
+    expect(send.mock.calls.map(call => call[1])).toEqual(['fresh'])
+  })
+
+  it.each([null, undefined, '', 42])('rejects a protected selection with no usable provider ID (%s)', async providerId => {
+    const ws = makeClientSocket(crypto.randomUUID())
+    mockSavedDeepSeekProvider()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    const persist = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getSessionWorkDir').mockReturnValue(process.env.TMPDIR || '/tmp')
+    spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+    spyOn(conversationService, 'startSession').mockResolvedValue()
+    spyOn(hahaOAuthService, 'ensureFreshTokens').mockResolvedValue(null)
+    handleWebSocket.open(ws)
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'set_runtime_config', providerId, modelId: 'missing', preserveProvider: true,
+    }))
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'blocked', clientMessageId: 'draft' }))
+    await migrationMaintenance.drain()
+    const frames = ws.sent.map(raw => JSON.parse(raw))
+    expect(frames).toContainEqual(expect.objectContaining({ code: 'RUNTIME_CONFIG_INVALID' }))
+    expect(frames).not.toContainEqual(expect.objectContaining({ type: 'runtime_config_applied' }))
+    expect(frames).toContainEqual(expect.objectContaining({ code: 'USER_TURN_FAILED', clientMessageId: 'draft' }))
+    expect(persist).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+  })
 })
 
 describe('WebSocket Grok catalog runtime selection', () => {
@@ -1852,7 +1929,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true, inputAttemptIds: true, clearReceipts: true },
+      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true, inputAttemptIds: true, clearReceipts: true, runtimeRequestIds: true },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -3941,7 +4018,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
     handleWebSocket.message(first, request)
     handleWebSocket.message(second, request)
-    await flushMicrotasks(60)
+    await migrationMaintenance.drain()
     expect(write).toHaveBeenCalledTimes(2)
     const receipts = (client: typeof first) => client.sent.map(raw => JSON.parse(raw)).filter(frame => frame.clearRequestId)
     expect(receipts(first)).toEqual([expect.objectContaining({ subtype: 'session_cleared', clearRequestId: 'same' })])
@@ -4989,6 +5066,7 @@ describe('WebSocket handler session isolation', () => {
     spyOn(conversationService, 'stopSession').mockImplementation(() => { running = false; callbacks.clear() })
     spyOn(conversationService, 'clearOutputCallbacks').mockImplementation(() => { callbacks.clear() })
     spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Fixture')
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
     spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
     spyOn(conversationService, 'sendMessage').mockImplementation(async (_sid, _text, _files, options) => {
       uuids.push(options!.messageUuid!)
@@ -6404,6 +6482,8 @@ describe('WebSocket handler session isolation', () => {
       runtimeOverride: {
         providerId: 'deepseek',
         modelId: 'deepseek-v4-flash',
+        grantId: 'discarded-fixture',
+        runtimeRequestId: 'unrelated-to-plan',
       },
     }))
     await flushMicrotasks(30)

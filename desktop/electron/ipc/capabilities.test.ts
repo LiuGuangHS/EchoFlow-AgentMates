@@ -91,6 +91,25 @@ describe('Electron IPC capabilities', () => {
     expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
   })
 
+  it('binds EchoFlow sign-out to the displayed user without changing legacy or restore payloads', () => {
+    const channel = ELECTRON_IPC_CHANNELS.echoFlowSignOut
+    expect(validateElectronIpcPayload(channel, undefined)).toBe(true)
+    for (const endpoint of ['main', 'dedicated']) {
+      expect(validateElectronIpcPayload(channel, { endpoint })).toBe(true)
+      for (const userId of ['42', 'user-fixture', 'a'.repeat(128)]) {
+        expect(validateElectronIpcPayload(channel, { endpoint, userId })).toBe(true)
+        expect(validateElectronIpcPayload(ELECTRON_IPC_CHANNELS.echoFlowWhenRestored, { endpoint, userId })).toBe(false)
+      }
+      for (const userId of [null, 42, '', ' ', ' 42 ', '42\r\n', 'a'.repeat(129), {}]) {
+        expect(validateElectronIpcPayload(channel, { endpoint, userId })).toBe(false)
+      }
+    }
+    for (const payload of [{ userId: '42' }, { endpoint: 'echoflowsihub' }, { endpoint: 'main', userId: '42', cookie: 'fixture' }]) {
+      expect(validateElectronIpcPayload(channel, payload)).toBe(false)
+    }
+    expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+  })
+
   it('only lets native navigation be drained without renderer-supplied destinations', () => {
     const channel = ELECTRON_IPC_CHANNELS.windowTakeNativeMenuNavigation
     expect(validateElectronIpcPayload(channel, undefined)).toBe(true)

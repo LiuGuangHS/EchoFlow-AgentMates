@@ -732,6 +732,109 @@ test('missing provider windows use the default until a saved model matches', asy
   expect(await cold.getSessionModelContextWindow(sessionId, 'configured', { runtimeProviderId: 'deleted' })).toBe(128_000)
 })
 
+async function expectProviderMarker(reader: SessionService, expected: boolean | undefined) {
+  const launch = await reader.getSessionLaunchInfo(sessionId)
+  const summary = await reader.getSessionSummary(sessionId)
+  const listed = (await reader.listSessions()).sessions.find(item => item.id === sessionId)
+  const inspection = await reader.getInspectionTranscriptSnapshot(sessionId)
+  const status = await reader.getSessionStatusMetadata(sessionId)
+  for (const result of [launch, summary, listed, inspection?.launchInfo, status?.launchInfo]) {
+    expect(result).toBeDefined()
+    expect(result?.runtimePreserveProvider).toBe(expected)
+  }
+}
+
+test('a protected account revision is local to launch records and follows the same source only', async () => {
+  const file = await seedLegacySelection()
+  const first = 'a'.repeat(64)
+  const second = 'b'.repeat(64)
+  const selection = { workDir: directory, runtimeProviderId: 'old-provider', runtimePreserveProvider: true }
+  const cold = () => new SessionService().getSessionLaunchInfo(sessionId)
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeAccountRevision: first })
+  await service.appendSessionMetadata(sessionId, { workDir: directory, permissionMode: 'plan' })
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeModelId: 'selected' })
+  expect((await cold())?.runtimeAccountRevision).toBe(first)
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeAccountRevision: second })
+  const once = await readFile(file, 'utf8')
+  expect((await cold())?.runtimeAccountRevision).toBe(second)
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeAccountRevision: second })
+  expect(await readFile(file, 'utf8')).toBe(once)
+  expect(await service.getSessionSummary(sessionId)).not.toHaveProperty('runtimeAccountRevision')
+  expect((await service.listSessions()).sessions.find(row => row.id === sessionId)).not.toHaveProperty('runtimeAccountRevision')
+  await service.clearSessionTranscript(sessionId, directory)
+  expect((await cold())?.runtimeAccountRevision).toBe(second)
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimePreserveProvider: false })
+  expect((await cold())?.runtimeAccountRevision).toBeUndefined()
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeAccountRevision: first })
+  await service.appendSessionMetadata(sessionId, { ...selection, runtimeProviderId: 'new-provider' })
+  expect((await cold())?.runtimeAccountRevision).toBeUndefined()
+})
+
+test('provider provenance survives v0.7.7 metadata patches, restart and clear independently of disabled modes', async () => {
+  const file = await seedLegacySelection()
+  const modes = { openAIFastMode: false, claudeFastMode: false, ultracode: false }
+  const extension = { keep: ['future', 42] }
+  const original = await readFile(file, 'utf8') + JSON.stringify({ type: 'session-meta', ...modes, extension }) + '\n'
+  await writeFile(file, original)
+  await expectProviderMarker(service, undefined)
+  expect(await readFile(file, 'utf8')).toBe(original)
+
+  const mark = { workDir: directory, runtimePreserveProvider: true }
+  await service.appendSessionMetadata(sessionId, mark)
+  const once = await readFile(file, 'utf8')
+  expect(once.startsWith(original)).toBe(true)
+  expect(JSON.parse(once.slice(original.length))).toMatchObject({ runtimePreserveProvider: true })
+  await service.appendSessionMetadata(sessionId, mark)
+  expect(await readFile(file, 'utf8')).toBe(once)
+  await service.appendSessionMetadata(sessionId, { workDir: directory, permissionMode: 'plan' })
+  await service.appendSessionMetadata(sessionId, { workDir: directory, runtimeModelId: 'updated' })
+  await service.appendSessionMetadata(sessionId, {
+    workDir: directory, runtimeProviderId: 'old-provider', runtimeModelId: 'updated', effortLevel: 'medium', ...modes,
+  })
+  await expectProviderMarker(service, true)
+  await expectProviderMarker(new SessionService(), true)
+  await service.clearSessionTranscript(sessionId, directory)
+  await expectProviderMarker(new SessionService(), true)
+  const cleared = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  expect(cleared.find(row => row.type === 'session-meta')).toMatchObject({
+    ...modes, extension, runtimePreserveProvider: true, runtimeProviderId: 'old-provider',
+    runtimeModelId: 'updated', effortLevel: 'medium', permissionMode: 'plan',
+  })
+
+  await service.appendSessionMetadata(sessionId, {
+    workDir: directory, runtimeProviderId: 'ordinary', runtimeModelId: 'other', runtimePreserveProvider: false,
+  })
+  await service.appendSessionMetadata(sessionId, { workDir: directory, cliRuntimeId: 'bundled' })
+  await expectProviderMarker(new SessionService(), false)
+  await service.appendSessionMetadata(sessionId, mark)
+  await expectProviderMarker(new SessionService(), true)
+  await service.appendSessionMetadata(sessionId, { workDir: directory, runtimePreserveProvider: false })
+  await expectProviderMarker(new SessionService(), false)
+})
+
+test.each([true, false])('a fresh session retains its protected route until the provider changes (persist %s)', async persist => {
+  const policy = spyOn(service, 'shouldPersistSession').mockReturnValue(persist)
+  try {
+    const { sessionId: id, workDir } = await service.createSession(directory)
+    const provider = { runtimeProviderId: 'fixture', runtimePreserveProvider: true, runtimeAccountRevision: 'a'.repeat(64) }
+    await service.appendSessionMetadata(id, { workDir, ...provider })
+    await service.appendSessionMetadata(id, { workDir, permissionMode: 'plan' })
+    const first = await service.getSessionLaunchInfo(id)
+    expect(first).toMatchObject({ ...provider, permissionMode: 'plan', transcriptMessageCount: 0 })
+    if (persist) expect(await new SessionService().getSessionLaunchInfo(id)).toMatchObject(provider)
+    else await expect(readFile(first!.filePath)).rejects.toThrow()
+    await service.appendSessionMetadata(id, { workDir, runtimeProviderId: 'fixture', runtimeModelId: 'first' })
+    expect((await service.getSessionLaunchInfo(id))?.runtimePreserveProvider).toBe(true)
+    await service.appendSessionMetadata(id, { workDir, runtimeProviderId: 'new', runtimeModelId: 'second' })
+    expect((await service.getSessionLaunchInfo(id))?.runtimePreserveProvider).toBeUndefined()
+    expect((await service.getSessionLaunchInfo(id))?.runtimeAccountRevision).toBeUndefined()
+    if (persist) expect((await new SessionService().getSessionLaunchInfo(id))?.runtimePreserveProvider).toBeUndefined()
+    else await expect(readFile(first!.filePath)).rejects.toThrow()
+  } finally {
+    policy.mockRestore()
+  }
+})
+
 test('old transcripts default Fast off and explicit false replaces true in every metadata reader', async () => {
   const filePath = await seedLegacySelection()
   expect((await service.getSessionLaunchInfo(sessionId))?.openAIFastMode).toBeUndefined()
@@ -948,6 +1051,7 @@ test.each([
 
 test('a side conversation clears inherited effort when its runtime selection changes', async () => {
   await seedLegacySelection()
+  await service.appendSessionMetadata(sessionId, { workDir: directory, runtimePreserveProvider: true })
   const launchInfo = (await service.getSessionLaunchInfo(sessionId))!
   const sideId = `side-${sessionId}`
   registerSideChat({
@@ -955,8 +1059,35 @@ test('a side conversation clears inherited effort when its runtime selection cha
     resumePath: launchInfo.filePath, resumeAt: 'old-message', launchInfo,
     createdAt: new Date().toISOString(), started: false, closed: false,
   })
+  expect((await service.getSessionSummary(sideId))?.runtimePreserveProvider).toBe(true)
   await service.appendSessionMetadata(sideId, {
     workDir: directory, runtimeProviderId: 'replacement-provider', runtimeModelId: 'replacement-model',
   })
   expect((await service.getSessionLaunchInfo(sideId))?.effortLevel).toBeUndefined()
+  expect((await service.getSessionLaunchInfo(sideId))?.runtimePreserveProvider).toBeUndefined()
+  expect((await service.getSessionLaunchInfo(sessionId))?.runtimePreserveProvider).toBe(true)
+})
+
+test.each([false, true])('placeholder cleanup preserves the protected route unless the conversation replaced it (%s)', async replaced => {
+  const { sessionId: id } = await service.createSession(directory)
+  const protectedRoute = {
+    runtimeProviderId: 'account', runtimeModelId: 'selected', runtimePreserveProvider: true, runtimeAccountRevision: 'b'.repeat(64),
+  }
+  const ordinary = { runtimeProviderId: 'standard', runtimeModelId: 'new', runtimePreserveProvider: false }
+  await service.appendSessionMetadata(id, { workDir: directory, ...protectedRoute })
+  const workDir = join(directory, 'worktree')
+  const target = join(directory, 'projects', sanitizePath(workDir))
+  await mkdir(target, { recursive: true })
+  const file = join(target, `${id}.jsonl`)
+  const original = [
+    { type: 'session-meta', workDir, ...(replaced && ordinary), extension: { keep: true } },
+    { type: 'user', uuid: 'worktree-message', cwd: workDir, message: { role: 'user', content: 'First turn' } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n'
+  await writeFile(file, original)
+  const expected = replaced ? ordinary : protectedRoute
+  expect(await new SessionService().getSessionLaunchInfo(id)).toMatchObject(expected)
+  await service.appendSessionMetadata(id, { workDir })
+  expect(await service.deletePlaceholderSessionFiles(id, workDir)).toBe(1)
+  expect((await readFile(file, 'utf8')).startsWith(original)).toBe(true)
+  expect(await new SessionService().getSessionLaunchInfo(id)).toMatchObject(expected)
 })

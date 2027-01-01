@@ -17,6 +17,7 @@ import { Modal } from '@/components/ui/Modal'
 import { SearchField } from '@/components/ui/SearchField'
 import { cx } from '@/lib/cx'
 import { EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
+import { isMainStationAuthRequired, MainStationAuthRequired } from './MainStationAuthRequired'
 
 type InstallTarget = ConnectorCatalogItem & { requestId: number }
 
@@ -45,7 +46,7 @@ export function ConnectorMarket() {
   const addToast = useUIStore(state => state.addToast)
   const [items, setItems] = useState<ConnectorCatalogItem[]>([])
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<TranslationKey | null>(null)
   const [query, setQuery] = useState('')
   const installingSlugs = useInstallingSlugs()
   const [tokenTarget, setTokenTarget] = useState<InstallTarget | null>(null)
@@ -66,6 +67,14 @@ export function ConnectorMarket() {
     setModalError(null)
   }, [])
 
+  const requireMainAccess = useCallback(() => {
+    catalogRequest.current++
+    clearSelection()
+    setItems([])
+    setLoadError('mainStationExt.authRequired')
+    setLoading(false)
+  }, [clearSelection])
+
   const load = useCallback(async () => {
     const requestId = ++catalogRequest.current
     setLoading(true)
@@ -75,12 +84,13 @@ export function ConnectorMarket() {
       if (requestId === catalogRequest.current) setItems(result.items ?? [])
     } catch (error) {
       if (requestId !== catalogRequest.current) return
+      if (isMainStationAuthRequired(error)) return requireMainAccess()
       const code = apiErrorCode(error)
-      setLoadError(code in ERROR_KEY_MAP ? t(ERROR_KEY_MAP[code]!) : t('mainStationExt.loadFailed'))
+      setLoadError(ERROR_KEY_MAP[code] ?? 'mainStationExt.loadFailed')
     } finally {
       if (requestId === catalogRequest.current) setLoading(false)
     }
-  }, [t])
+  }, [requireMainAccess])
 
   useEffect(() => {
     void load()
@@ -93,7 +103,7 @@ export function ConnectorMarket() {
       catalogRequest.current++
       unsubscribe()
     }
-  }, [clearSelection, load])
+  }, [clearSelection, load, locale])
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -118,6 +128,7 @@ export function ConnectorMarket() {
       })
     } catch (error) {
       if (connection.aborted) return
+      if (isMainStationAuthRequired(error) && item.requestId === selection.current) return requireMainAccess()
       const code = apiErrorCode(error)
       const detail = error instanceof Error ? error.message : String(error)
       const message = code in ERROR_KEY_MAP
@@ -154,7 +165,8 @@ export function ConnectorMarket() {
         }
         await performInstall({ ...item, requestId })
       } catch (error) {
-        if (requestId !== selection.current) return
+        if (connection.aborted || requestId !== selection.current) return
+        if (isMainStationAuthRequired(error)) return requireMainAccess()
         const code = apiErrorCode(error)
         addToast({
           type: 'error',
@@ -184,8 +196,10 @@ export function ConnectorMarket() {
         />
       </div>
       {loading ? <LoadingState label={t('mainStationExt.loadingConnectors')} variant="block" /> : null}
-      {!loading && loadError ? (
-        <EmptyState title={loadError} action={{ label: t('mainStationExt.retry'), onClick: () => void load(), variant: 'secondary' }} />
+      {!loading && loadError === 'mainStationExt.authRequired' ? (
+        <MainStationAuthRequired onRetry={() => void load()} />
+      ) : !loading && loadError ? (
+        <EmptyState title={t(loadError)} action={{ label: t('mainStationExt.retry'), onClick: () => void load(), variant: 'secondary' }} />
       ) : null}
       {!loading && !loadError && filtered.length === 0 ? (
         <EmptyState title={t('mainStationExt.noConnectors')} />

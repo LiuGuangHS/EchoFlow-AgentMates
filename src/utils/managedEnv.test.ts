@@ -27,6 +27,7 @@ const originalEnv = {
   anthropic_custom_headers: process.env.anthropic_custom_headers,
   claude_code_account_uuid: process.env.claude_code_account_uuid,
   ECHOFLOW_LOCAL_ACCESS_TOKEN: readLegacyProductEnv('LOCAL_ACCESS_TOKEN'),
+  ECHOFLOW_DESKTOP_SERVER_URL: readLegacyProductEnv('DESKTOP_SERVER_URL'),
   ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
   ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN,
@@ -72,6 +73,7 @@ describe('managedEnv', () => {
     deleteEnvWithLegacy(process.env, 'AGENT_TEAMS_DEFAULT')
     process.env.CLAUDE_CODE_ENTRYPOINT = 'sdk-cli'
     deleteEnvWithLegacy(process.env, 'LOCAL_ACCESS_TOKEN')
+    deleteEnvWithLegacy(process.env, 'DESKTOP_SERVER_URL')
     delete process.env.ANTHROPIC_BASE_URL
     delete process.env.ANTHROPIC_API_KEY
     delete process.env.ANTHROPIC_AUTH_TOKEN
@@ -101,6 +103,7 @@ describe('managedEnv', () => {
     restoreEnv('anthropic_custom_headers')
     restoreEnv('claude_code_account_uuid')
     restoreEnv('ECHOFLOW_LOCAL_ACCESS_TOKEN')
+    restoreEnv('ECHOFLOW_DESKTOP_SERVER_URL')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_ENABLED')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_DEFAULT')
     restoreEnv('ECHOFLOW_SESSION_ID')
@@ -290,6 +293,7 @@ describe('managedEnv', () => {
       env: {
         CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '0',
         ECHOFLOW_LOCAL_ACCESS_TOKEN: 'stale-settings-token',
+        ECHOFLOW_DESKTOP_SERVER_URL: 'http://127.0.0.1:49999',
         ECHOFLOW_IMAGE_PROVIDER_KIND: 'openai_oauth',
         ECHOFLOW_IMAGE_PROVIDER_ID: 'openai-official',
         ECHOFLOW_IMAGE_MODEL: 'gpt-image-2',
@@ -300,6 +304,7 @@ describe('managedEnv', () => {
     })
     process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
     process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'desktop-local-secret'
+    process.env.ECHOFLOW_DESKTOP_SERVER_URL = 'http://127.0.0.1:41234'
     process.env.ECHOFLOW_IMAGE_PROVIDER_KIND = 'grok_oauth'
     process.env.ECHOFLOW_IMAGE_PROVIDER_ID = 'grok-official'
     process.env.ECHOFLOW_IMAGE_MODEL = 'grok-imagine-image-quality'
@@ -310,6 +315,7 @@ describe('managedEnv', () => {
 
     expect(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBe('1')
     expect(readLegacyProductEnv('LOCAL_ACCESS_TOKEN')).toBe('desktop-local-secret')
+    expect(readLegacyProductEnv('DESKTOP_SERVER_URL')).toBe('http://127.0.0.1:41234')
     expect(readLegacyProductEnv('IMAGE_PROVIDER_KIND')).toBe('grok_oauth')
     expect(readLegacyProductEnv('IMAGE_PROVIDER_ID')).toBe('grok-official')
     expect(readLegacyProductEnv('IMAGE_MODEL')).toBe('grok-imagine-image-quality')
@@ -318,5 +324,6 @@ describe('managedEnv', () => {
     expect(process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY).toBeUndefined()
     applyConfigEnvironmentVariables()
     expect(readLegacyProductEnv('IMAGE_PROTOCOL')).toBe('xai_images')
+    expect(readLegacyProductEnv('DESKTOP_SERVER_URL')).toBe('http://127.0.0.1:41234')
   })
 })

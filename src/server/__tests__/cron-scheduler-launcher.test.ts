@@ -13,6 +13,9 @@ import {
 import { CronService } from '../services/cronService.js'
 import { hahaOAuthService } from '../services/hahaOAuthService.js'
 import { ProviderService } from '../services/providerService.js'
+import { ECHOFLOW_BASE_URLS } from '../services/echoflowApiService.js'
+import { handleProxyRequest } from '../proxy/handler.js'
+import { offlineFetch } from './helpers/offlineFetch.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
@@ -37,6 +40,7 @@ const originalZdotdir = process.env.ZDOTDIR
 const originalDisableTerminalShellEnv = readLegacyProductEnv('DISABLE_TERMINAL_SHELL_ENV')
 const originalTaskTimeout = readLegacyProductEnv('TASK_TIMEOUT_MS')
 const originalLocalAccessToken = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')
+const originalDesktopServerUrl = process.env.ECHOFLOW_DESKTOP_SERVER_URL
 const originalSystemProxyUrl = readLegacyProductEnv('SYSTEM_PROXY_URL')
 const originalHttpProxy = process.env.HTTP_PROXY
 const originalHttpsProxy = process.env.HTTPS_PROXY
@@ -142,6 +146,8 @@ function restoreEnv(): void {
   } else {
     deleteEnvWithLegacy(process.env, 'LOCAL_ACCESS_TOKEN')
   }
+  if (originalDesktopServerUrl === undefined) delete process.env.ECHOFLOW_DESKTOP_SERVER_URL
+  else process.env.ECHOFLOW_DESKTOP_SERVER_URL = originalDesktopServerUrl
   if (originalSystemProxyUrl !== undefined) {
     process.env.ECHOFLOW_SYSTEM_PROXY_URL = originalSystemProxyUrl
   } else {
@@ -190,8 +196,11 @@ describe('cron scheduler launcher resolution', () => {
       cron: '* * * * *', name: 'Official', prompt: 'fixture', folderPath: tmpDir, recurring: true,
     })
     process.env.ANTHROPIC_BASE_URL = 'https://inherited.invalid'
+    deleteEnvWithLegacy(process.env, 'LOCAL_ACCESS_TOKEN')
+    delete process.env.ECHOFLOW_DESKTOP_SERVER_URL
     const legacy = await scheduler['buildTaskChildEnv'](tmpDir, task)
     expect(legacy.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBeUndefined()
+    expect(legacy.ECHOFLOW_DESKTOP_SERVER_URL).toBeUndefined()
     expect(legacy.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined()
     await hahaOAuthService.saveTokens({
       accessToken: 'cron-token', refreshToken: null, expiresAt: null,
@@ -199,6 +208,8 @@ describe('cron scheduler launcher resolution', () => {
     })
     const env = await scheduler['buildTaskChildEnv'](tmpDir, task)
     expect(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBe('1')
+    expect(env.ECHOFLOW_DESKTOP_SERVER_URL).toBe(`http://127.0.0.1:${ProviderService.getServerPort()}`)
+    expect(readEnvWithLegacy(env, 'LOCAL_ACCESS_TOKEN')).toBeUndefined()
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('cron-token')
     expect(env.CLAUDE_CODE_ACCOUNT_UUID).toBeUndefined()
     expect(env.ANTHROPIC_BASE_URL).toBeUndefined()
@@ -564,6 +575,110 @@ describe('cron scheduler launcher resolution', () => {
     expect(readEnvWithLegacy(env, 'LOCAL_ACCESS_TOKEN')).toBe('desktop-local-secret')
     expect(env.CLAUDE_CODE_ATTRIBUTION_HEADER).toBe('0')
     expect(env.CLAUDE_CODE_ENTRYPOINT).toBe('sdk-cli')
+  })
+
+  async function accountTask(apiFormat: 'anthropic' | 'openai_chat') {
+    const providers = new ProviderService()
+    const provider = await providers.addProvider({
+      name: 'Scheduled account', presetId: 'echoflowai', baseUrl: ECHOFLOW_BASE_URLS.main,
+      apiKey: 'sk-cron-fixture', apiFormat, authStrategy: 'auth_token',
+      credentialSource: {
+        kind: 'echoflow-token', endpoint: 'main', accountId: 'fixture', tokenId: '1', tokenName: 'fixture',
+      },
+      models: { main: 'primary', haiku: 'scheduled', sonnet: 'primary', opus: 'primary' },
+    })
+    const cron = new CronService()
+    const task = await cron.createTask({
+      cron: '* * * * *', recurring: true, folderPath: tmpDir, prompt: 'fixture',
+      providerId: provider.id, model: 'scheduled',
+    })
+    return { providers, cron, task, scheduler: new CronScheduler(cron) }
+  }
+
+  it.each(['success', 'key replacement', 'failed exit', 'stop', 'migration'] as const)(
+    'the scheduled account proxy retires its process address on %s',
+    async outcome => {
+      process.env.ECHOFLOW_DESKTOP_SERVER_URL = 'https://stale-host.invalid'
+      process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN = 'fixture-scheduled-host'
+      const { providers, task, scheduler } = await accountTask(outcome === 'key replacement' ? 'openai_chat' : 'anthropic')
+      const exit = Promise.withResolvers<number>()
+      const started = Promise.withResolvers<void>()
+      let env: Record<string, string | undefined> = {}
+      using spawn = spyOn(Bun, 'spawn').mockImplementation(((_args: string[], options: ReturnType<typeof buildCronTaskSpawnOptions>) => {
+        env = options.env
+        return {
+          pid: -1, stdin: { write() {}, end() {} }, stdout: null, stderr: null,
+          exited: exit.promise, kill() {},
+        }
+      }) as unknown as typeof Bun.spawn)
+      const sent: Array<string | null> = []
+      using upstream = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_input, init) => {
+        sent.push(new Headers(init?.headers).get('authorization'))
+        return Response.json({
+          type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], model: 'scheduled',
+          choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        })
+      }))
+      const run = scheduler.executeTask(task, { onStarted: started.resolve })
+      let migration: Promise<void> | undefined
+      try {
+        await Promise.race([started.promise, run])
+        expect(spawn).toHaveBeenCalledTimes(1)
+        expect(env.ANTHROPIC_API_KEY).toBe('proxy-managed')
+        expect(env.ANTHROPIC_MODEL).toBe('scheduled')
+        expect(env.ANTHROPIC_BASE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/proxy\/providers\/~process-/)
+        const url = new URL(env.ANTHROPIC_BASE_URL + '/v1/messages')
+        expect(env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBe('1')
+        expect(readEnvWithLegacy(env, 'DESKTOP_SERVER_URL')).toBe(url.origin)
+        expect(readEnvWithLegacy(env, 'LOCAL_ACCESS_TOKEN')).toBe('fixture-scheduled-host')
+        const send = () => handleProxyRequest(new Request(url, {
+          method: 'POST',
+          body: JSON.stringify({ model: env.ANTHROPIC_MODEL, max_tokens: 16, messages: [{ role: 'user', content: 'fixture' }] }),
+        }), url)
+        expect((await send()).status).toBe(200)
+        if (outcome === 'key replacement') {
+          await providers.updateEchoFlowAccountTokenKey('main', '1', 'fixture', 'sk-replacement')
+          expect((await send()).status).toBe(410)
+        }
+        if (outcome === 'stop') {
+          scheduler.stop()
+          expect((await send()).status).toBe(410)
+        }
+        if (outcome === 'migration') {
+          migration = scheduler.stopAndWait()
+          await Promise.resolve()
+          expect((await send()).status).toBe(410)
+        }
+        exit.resolve(outcome === 'success' ? 0 : 1)
+        expect((await run).status).toBe(outcome === 'success' ? 'completed' : 'failed')
+        expect((await send()).status).toBe(410)
+        expect(upstream).toHaveBeenCalledTimes(1)
+        expect(sent).toEqual(['Bearer sk-cron-fixture'])
+      } finally {
+        exit.resolve(1)
+        await Promise.allSettled([run, migration])
+        scheduler.stop()
+      }
+    },
+  )
+
+  it.each(['admission', 'key change', 'spawn'] as const)('the scheduled account proxy releases a binding after %s failure', async stage => {
+    const { providers, cron, scheduler, task } = await accountTask('anthropic')
+    using resolve = spyOn(ProviderService.prototype, 'resolveProcessProvider')
+    using spawn = spyOn(Bun, 'spawn').mockImplementation(() => { throw new Error('fixture: CLI unavailable') })
+    using admission = spyOn(cron, 'admitManualRun')
+    if (stage === 'admission') admission.mockResolvedValueOnce(false)
+    if (stage === 'key change') {
+      admission.mockImplementationOnce(async () => {
+        await providers.updateEchoFlowAccountTokenKey('main', '1', 'fixture', 'sk-replacement')
+        return true
+      })
+    }
+    const run = await scheduler.executeTask(task)
+    expect(run.status).toBe('failed')
+    expect(spawn).toHaveBeenCalledTimes(stage === 'spawn' ? 1 : 0)
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve.mock.calls[0]?.[1]?.binding?.controller.signal.aborted).toBe(true)
   })
 
   unixOnly('executeTask applies direct, system, and manual network settings to the sidecar', async () => {

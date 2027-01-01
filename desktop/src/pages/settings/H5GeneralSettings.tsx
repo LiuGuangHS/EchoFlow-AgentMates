@@ -6,7 +6,7 @@ import { paletteOptions } from '@/theme/paletteOptions'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
 import { settingsApi } from '@/api/settings'
-import { modelsApi } from '@/api/models'
+import { connectionSignal } from '@/api/connectionLifetime'
 import { SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from '@/components/settings/SettingsSection'
 import { SelectField, type SelectFieldProps } from '@/components/ui/SelectField'
 import type { ChatSendBehavior, ThemeMode, UserSettings, EffortLevel } from '@/types/settings'
@@ -48,9 +48,15 @@ export function H5GeneralSettings() {
   const effort = async (level: EffortLevel) => {
     setBusy(true)
     setFailed(false)
-    try { await modelsApi.setEffort(level); useSettingsStore.setState({ effortLevel: level }) }
-    catch { setFailed(true) }
-    finally { setBusy(false) }
+    const owner = connectionSignal()
+    try {
+      await settings.setEffort(level, settings.modelCatalogProviderId, settings.modelCatalogRevision)
+      if (!owner.aborted && useSettingsStore.getState().effortLevel !== level) setFailed(true)
+    } catch {
+      if (!owner.aborted) setFailed(true)
+    } finally {
+      setBusy(false)
+    }
   }
   const languages: { value: Locale, label: string }[] = [
     { value: 'en', label: 'English' }, { value: 'zh', label: '简体中文' }, { value: 'zh-TW', label: '繁體中文' }, { value: 'jp', label: '日本語' }, { value: 'kr', label: '한국어' },
@@ -63,7 +69,8 @@ export function H5GeneralSettings() {
   const levels: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
   const supported = settings.currentModel?.supportedReasoningEfforts
   const effortOptions = !settings.currentModel ? [] : levels.filter((value) => supported ? supported.includes(value) : value !== 'xhigh')
-  const selectedEffort = effortOptions.includes(settings.effortLevel) ? settings.effortLevel : effortOptions[0] ?? settings.effortLevel
+  const displayedEffort = settings.pendingEffortLevel ?? settings.effortLevel
+  const selectedEffort = effortOptions.includes(displayedEffort) ? displayedEffort : effortOptions[0] ?? displayedEffort
   const responseLanguages = [{ value: '', label: t('settings.general.responseLangDefault') },
     { value: 'english', label: 'English' }, { value: 'chinese', label: '中文' }, { value: 'japanese', label: '日本語' }, { value: 'korean', label: '한국어' }]
   if (settings.responseLanguage && !responseLanguages.some((item) => item.value === settings.responseLanguage)) responseLanguages.push({ value: settings.responseLanguage, label: settings.responseLanguage })
@@ -114,7 +121,7 @@ export function H5GeneralSettings() {
         <PreferenceSelect<EffortLevel>
           label={t('h5Settings.effort')}
           inline
-          disabled={busy || !effortOptions.length}
+          disabled={busy || settings.modelSelectionPending || !effortOptions.length}
           value={selectedEffort}
           options={effortOptions.map(value => ({ value, label: effortLabels[value] }))}
           onChange={value => void effort(value)}

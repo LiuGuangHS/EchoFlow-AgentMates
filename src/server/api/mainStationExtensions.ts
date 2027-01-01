@@ -1,4 +1,9 @@
-import { MainStationContentClient, MainStationContentError } from '../services/mainStationContent/contentClient.js'
+import {
+  MAIN_STATION_CONTENT_AUTH_MESSAGE,
+  MAIN_STATION_CONTENT_HEADERS,
+  MainStationContentClient,
+  MainStationContentError,
+} from '../services/mainStationContent/contentClient.js'
 import { getConnectorDetail, installConnector, listConnectors } from '../services/mainStationExtensions/connectors.js'
 import { MainStationExtensionError, isRecord } from '../services/mainStationExtensions/errors.js'
 import { listHomeScenes, listPlaybooks, preparePlaybook } from '../services/mainStationExtensions/playbooks.js'
@@ -10,7 +15,7 @@ export type MainStationExtensionApiDeps = {
 }
 
 const defaultDeps: Required<MainStationExtensionApiDeps> = {
-  createClient: () => new MainStationContentClient(),
+  createClient: () => MainStationContentClient.forRequest(),
 }
 
 function errorBody(code: string, message?: string): Response {
@@ -25,7 +30,7 @@ function handleError(error: unknown): Response {
     )
   }
   if (error instanceof MainStationContentError) {
-    if (error.code === 'auth_required') return errorBody('MAIN_STATION_AUTH_REQUIRED')
+    if (error.code === 'auth_required') return errorBody('MAIN_STATION_AUTH_REQUIRED', MAIN_STATION_CONTENT_AUTH_MESSAGE)
     if (error.code === 'not_found') return Response.json({ error: 'MAIN_STATION_NOT_FOUND' }, { status: 404 })
     const status = error.status && error.status >= 400 && error.status < 600 && error.status !== 401 ? error.status : 502
     return Response.json({ error: 'MAIN_STATION_UNAVAILABLE', detail: error.detail ?? error.code }, { status })
@@ -61,14 +66,15 @@ export async function handleMainStationExtensionsApi(
       const action = parts[2]
       if (req.method === 'GET' && !slug && parts.length === 1) {
         const result = await listConnectors(createClient(), url.searchParams.get('refresh') === '1')
-        return Response.json(result)
+        return Response.json(result, { headers: MAIN_STATION_CONTENT_HEADERS })
       }
       if (req.method === 'GET' && slug && parts.length === 2) {
-        return Response.json(await getConnectorDetail(createClient(), slug))
+        return Response.json(await getConnectorDetail(createClient(), slug), { headers: MAIN_STATION_CONTENT_HEADERS })
       }
       if (req.method === 'POST' && slug && action === 'install' && parts.length === 3) {
+        const client = createClient()
         const body = await parseBody(req)
-        const result = await installConnector(createClient(), slug, {
+        const result = await installConnector(client, slug, {
           ...(typeof body.tokenValue === 'string' ? { tokenValue: body.tokenValue } : {}),
           ...(typeof body.nameOverride === 'string' ? { nameOverride: body.nameOverride } : {}),
         })
@@ -77,13 +83,13 @@ export async function handleMainStationExtensionsApi(
     }
 
     if (parts[0] === 'home-scenes' && parts.length === 1 && req.method === 'GET') {
-      return Response.json(await listHomeScenes(createClient(), url.searchParams.get('refresh') === '1'))
+      return Response.json(await listHomeScenes(createClient(), url.searchParams.get('refresh') === '1'), { headers: MAIN_STATION_CONTENT_HEADERS })
     }
 
     if (parts[0] === 'playbooks') {
       if (parts.length === 1 && req.method === 'GET') {
         const expertSlug = url.searchParams.get('expertSlug') ?? undefined
-        return Response.json(await listPlaybooks(createClient(), expertSlug))
+        return Response.json(await listPlaybooks(createClient(), expertSlug), { headers: MAIN_STATION_CONTENT_HEADERS })
       }
       if (parts[2] === 'prepare' && parts.length === 3 && req.method === 'POST') {
         return Response.json(await preparePlaybook(createClient(), parts[1] ?? ''))

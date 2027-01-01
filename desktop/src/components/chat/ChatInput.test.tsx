@@ -204,6 +204,7 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { isProtectedSessionTab } from '../../stores/sessionTabLimit'
 import { closeTabsWithPolicy } from '../../stores/tabClose'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
@@ -471,9 +472,9 @@ describe('ChatInput file mentions', () => {
     }
   }
 
-  it('keeps the editor named when the column narrows and the hint becomes shorter', () => {
+  it('keeps the editor named when the column narrows and the hint becomes shorter', async () => {
     const column = stubComposerColumnWidth(680)
-    render(<ChatInput />)
+    await act(async () => { render(<ChatInput />) })
     const editor = screen.getByRole('textbox', { name: 'Message' })
     expect(editor).toHaveClass('min-h-7', 'max-h-[200px]', 'overflow-y-auto')
     expect(screen.getByTestId('chat-input-panel')).toHaveClass('workbench-composer')
@@ -3042,6 +3043,31 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).not.toHaveBeenCalled()
   })
 
+  it('keeps a pending account prompt editable and disables duplicate sends until confirmation', async () => {
+    const column = stubComposerColumnWidth(680)
+    const message = { id: 'held', content: 'draft', displayContent: 'draft', createdAt: 1, paused: true }
+    useChatStore.setState(state => ({ sessions: { [sessionId]: {
+      ...state.sessions[sessionId]!, queuedUserMessages: [message],
+      awaitingRuntime: {
+        selection: { providerId: 'account', modelId: 'model' }, message,
+        owner: new AbortController().signal, requestId: 'select',
+      },
+    } } }))
+    await act(async () => { render(<ChatInput />) })
+    const entry = screen.getByTestId('pending-user-message')
+    const row = within(entry)
+    expect(row.getByRole('button', { name: t('common.send') })).toBeDisabled()
+    expect(row.getByRole('button', { name: t('chat.pendingMessageEdit') })).toBeEnabled()
+    expect(row.getByRole('button', { name: t('chat.pendingMessageDelete') })).toBeEnabled()
+    column.resizeTo(320)
+    expect(entry).toHaveClass('grid', 'min-w-0')
+    expect(row.getByRole('button', { name: t('common.send') })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Model' })).toBeEnabled()
+    fireEvent.click(row.getByRole('button', { name: t('chat.pendingMessageEdit') }))
+    expect(row.getByRole('button', { name: 'Save' })).toBeEnabled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
   it('runs local commands by touch alongside Stop without queueing them', async () => {
     viewportMocks.isMobile = true
     useChatStore.setState(state => ({ sessions: { [sessionId]: {
@@ -5463,6 +5489,84 @@ describe('ChatInput file mentions', () => {
       },
     )
 
+    it.each(['matched', 'new key', 'reselected', 'offline', 'host switch'] as const)(
+      'keeps a paired account retry bound through confirmation and native storage (%s)', async outcome => {
+        const workspace = returnedPhoneDraft()
+        workspace.remote = true
+        workspace.durableDrafts = true
+        const commit = deferred<boolean>()
+        const flush = vi.spyOn(workspace, 'flushDrafts').mockReturnValue(commit.promise)
+        const previous = useProviderStore.getState()
+        const runtime = useSessionRuntimeStore.getState()
+        const saved = localStorage.getItem('agentmates-session-runtime')
+        onTestFinished(() => {
+          useProviderStore.setState(previous, true)
+          useSessionRuntimeStore.setState(runtime, true)
+          if (saved === null) localStorage.removeItem('agentmates-session-runtime')
+          else localStorage.setItem('agentmates-session-runtime', saved)
+        })
+        const provider = {
+          id: 'line', name: 'Dedicated', presetId: 'custom', apiKey: '', hasApiKey: true,
+          apiFormat: 'anthropic' as const, baseUrl: 'https://fixture.invalid', hasModelCatalog: false,
+          accountRoute: 'dedicated-key' as const, editRevision: 'selected-key',
+          models: { main: 'chosen', haiku: '', sonnet: '', opus: '' },
+        }
+        useProviderStore.setState({ providers: [provider], hasLoadedProviders: true, activeId: provider.id })
+        const selected = { providerId: provider.id, modelId: provider.models.main }
+        runtime.setSelection(sessionId, selected)
+        const chat = useChatStore.getState()
+        const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+        await act(async () => { render(<ChatInput variant="hero" />) })
+        const run = screen.getByRole('button', { name: 'Run' })
+        if (outcome === 'host switch') {
+          const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+          mocks.wsSend.mockImplementationOnce(() => {
+            endConnection()
+            vi.mocked(phone.getPhoneWorkspace).mockReturnValue(next)
+            chat.setComposerDraft(sessionId, { input: 'other host', attachments: [] })
+          })
+          await act(async () => { fireEvent.click(run) })
+          expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({ type: 'set_runtime_config' }))
+          expect(chat.getSession(sessionId).composerDraft?.input).toBe('other host')
+          expect(chat.getSession(sessionId).isPreparingTurn).not.toBe(true)
+          expect(flush).not.toHaveBeenCalled()
+          return
+        }
+        await act(async () => { fireEvent.click(run) })
+        expect(run).toBeDisabled()
+        fireEvent.click(run)
+        expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
+          type: 'set_runtime_config', ...selected, preserveProvider: true, editRevision: 'selected-key',
+        }))
+        const { runtimeRequestId } = mocks.wsSend.mock.calls[0]![1]
+        const snapshot = { type: 'runtime_config_applied' as const, ...selected, configVersion: 1 }
+        await act(async () => { chat.handleServerMessage(sessionId, snapshot) })
+        expect(flush).not.toHaveBeenCalled()
+        expect(workspace.getSessionDraft(sessionId)?.retryFirstSend).toBe(true)
+        await act(async () => { chat.handleServerMessage(sessionId, { ...snapshot, runtimeRequestId }) })
+        expect(flush).toHaveBeenCalledOnce()
+        expect(sent()).toEqual([])
+        await act(async () => {
+          if (outcome === 'new key') useProviderStore.setState({ providers: [{ ...provider, editRevision: 'new-key' }] })
+          if (outcome === 'reselected') runtime.setSelection(sessionId, { ...selected })
+          if (outcome === 'offline') window.dispatchEvent(new Event('offline'))
+          commit.resolve(true)
+        })
+        if (outcome === 'matched') {
+          expect(sent()).toMatchObject([[sessionId, {
+            content: 'review the change', runtimeRequestId, attachments: [{ name: 'notes.md' }],
+          }]])
+          expect(getComposerText()).toBe('')
+        } else {
+          expect(sent()).toEqual([])
+          expect(getComposerText()).toBe('review the change')
+          expect(workspace.getSessionDraft(sessionId)).toMatchObject({
+            input: 'review the change', retryFirstSend: true, attachments: [{ name: 'notes.md' }],
+          })
+        }
+      },
+    )
+
     async function pickOtherFolder() {
       mocks.dialogOpen.mockResolvedValueOnce('/other')
       await openLocationMenu()
@@ -7595,9 +7699,11 @@ describe('ChatInput file mentions', () => {
     expect(panel).not.toHaveClass('overflow-hidden')
   })
 
-  it.each([320, 400, 529, 530, 640])('keeps the toolbar actions at their width and lets the leading group give way in a %ipx desktop column', (width) => {
+  it.each([320, 400, 529, 530, 640])('keeps the toolbar actions at their width and lets the leading group give way in a %ipx desktop column', async (width) => {
     stubComposerColumnWidth(width)
-    render(<ChatInput compact />)
+    await act(async () => { render(<ChatInput compact />) })
+    expect(screen.getByTestId('chat-input-toolbar')).toHaveAttribute('data-model-row')
+    expect(screen.getByRole('button', { name: 'Model' })).toBeEnabled()
     expect(screen.getByTestId('chat-input-toolbar-leading')).toHaveClass('min-w-0', 'shrink')
     if (width >= 530) {
       expect(screen.getByTestId('chat-input-toolbar-location')).toHaveClass('min-w-0', 'flex-1')

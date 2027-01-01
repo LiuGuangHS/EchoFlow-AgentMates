@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { EchoFlowApiError, EchoFlowApiService } from './echoflowApiService.js'
+import { deviceTokenName, EchoFlowApiError, EchoFlowApiService } from './echoflowApiService.js'
 import { EchoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { EchoFlowMainFreeSourceSchema, ProvidersIndexSchema } from '../types/provider.js'
@@ -47,13 +47,14 @@ function createService(options: {
 } = {}) {
   let credential = new AbortController()
   const requests: { pathname: string; method: string }[] = []
-  const token = { id: options.tokenId ?? '9', name: 'primary', keyPreview: 'sk-••••test', status: 'enabled' }
+  const token = { id: options.tokenId ?? '9', name: 'agentmates', keyPreview: 'sk-••••test', status: 'enabled' }
   const account = {
     userId: '851842', live: true,
     tokens: options.emptyAccount ? [] : [token],
   }
-  const accounts = {
+  const accounts = Object.assign(new EchoFlowApiService(), {
     accountVersion: () => ({ signal: credential.signal, pending: false }),
+    accountSignal: () => credential.signal,
     liveSessionCredential: mock(() => account.live ? { kind: 'session', userId: account.userId, cookie: 'session=live' } : null),
     requestWithSession: mock(async (pathname: string, init: { method?: string }) => {
       requests.push({ pathname, method: init.method ?? 'GET' })
@@ -68,17 +69,19 @@ function createService(options: {
       return { status: 200, data: { success: true, data: { key: attestKey() + requests.length } } }
     }),
     getAccount: mock(async () => account),
+    refreshAccount: mock(async () => account),
+    listTokensWithCredential: mock(async () => account.tokens),
     selectAccountToken: mock(async (_endpoint: string, id: string) => ({
-      id, name: 'primary', key: options.tokenKey ?? 'sk-call-key', status: 'enabled',
+      id, name: token.name, key: options.tokenKey ?? 'sk-call-key', status: 'enabled',
     })),
-    createAccountToken: mock(async () => {
+    createAccountToken: mock(async (_endpoint: string, name: string) => {
       const owner = credential.signal
       await options.waitForCreate?.()
       owner.throwIfAborted()
-      account.tokens.push(token)
+      account.tokens.push({ ...token, name })
       return account
     }),
-  } as unknown as EchoFlowApiService
+  })
   function login(userId: string, live = true) {
     credential.abort(new EchoFlowApiError('token_invalid'))
     credential = new AbortController()
@@ -124,9 +127,10 @@ async function setupTokenGateway(
     if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: 851842 } })
     if (pathname === '/api/status') return Response.json({ success: true, data: {} })
     if (pathname === '/api/desktop/attest') return Response.json({ success: true, data: { key: attestKey() } })
+    if (pathname === '/desktop/v1/free-tier/status') return Response.json({ success: true, data: { enabled: true, remaining_today: 7 } })
     if (pathname === '/api/token/') {
       tokenRequests.push(init?.method ?? 'GET')
-      if (init?.method !== 'POST') return Response.json(list)
+      if (init?.method !== 'POST') return Response.json(posts ? list : { success: true, data: [] })
       started.resolve()
       return create(++posts)
     }
@@ -140,6 +144,92 @@ async function setupTokenGateway(
 }
 
 describe('main free-tier service', () => {
+  test('forcing quota refresh reuses an unexpired device grant and refreshes the allowance', async () => {
+    const { service, requests } = createService()
+    const calls = stubDelivery(['model-free-a'])
+    await service.status()
+    await service.status(true)
+    expect(requests).toHaveLength(1)
+    expect(calls.filter(url => url.endsWith('/free-tier/status'))).toHaveLength(2)
+  })
+
+  test('an explicitly empty activity catalog blocks issuance while an omitted list stays compatible', async () => {
+    const { service, accounts } = createService({ emptyAccount: true })
+    stubDelivery([' ', ''])
+    expect(await service.status()).toMatchObject({ ready: false, canPrepare: false, freeModels: [], reason: 'catalog_failed' })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'catalog_failed' })
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+  })
+
+  test('a confirmed empty delivery never advertises the activity fallback as selectable', async () => {
+    const { service } = createService()
+    globalThis.fetch = offlineFetch(async url => Response.json({
+      success: true, data: String(url).endsWith('/free-tier/status')
+        ? { enabled: true, free_models: ['stale'] } : { free_models: [] },
+    }))
+    expect(await service.status()).toMatchObject({
+      ready: false, canPrepare: false, freeModels: [], chatFreeModels: [], reason: 'catalog_failed',
+    })
+  })
+
+  test.each(['direct', 'bridge'])('device 429 exposes only safe retry hints through %s', async transport => {
+    const previousUrl = process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL
+    const previousToken = process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN
+    const retryAfter = 'Fri, 01 Jan 2027 06:00:00 GMT'
+    try {
+      const accounts = new EchoFlowApiService()
+      const service = new EchoFlowMainFreeService(accounts)
+      globalThis.fetch = offlineFetch(async () => Response.json({ success: true, data: { id: 7 } }))
+      await accounts.setCredential('main', { kind: 'session', userId: '7', cookie: 'session=fixture' })
+      if (transport === 'bridge') {
+        process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL = 'http://127.0.0.1:1234'
+        process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN = 'fixture-bridge'
+      }
+      globalThis.fetch = offlineFetch(async () => transport === 'direct'
+        ? new Response('sk-private', { status: 429, headers: { 'retry-after': retryAfter, 'retry-after-ms': '2600' } })
+        : Response.json({ status: 429, retryAfter, retryAfterMs: '2600', body: 'sk-private' }))
+      await expect(service.ensureAttest()).rejects.toMatchObject({
+        code: 'rate_limited', status: 429, retryAfter, retryAfterMs: '2600', detail: undefined,
+      })
+      globalThis.fetch = offlineFetch(async () => transport === 'direct'
+        ? new Response('', { status: 429, headers: { 'retry-after': 'sk-private', 'retry-after-ms': 'cookie=secret' } })
+        : Response.json({ status: 429, retryAfter: 'sk-private', retryAfterMs: 'cookie=secret' }))
+      await expect(service.ensureAttest()).rejects.toMatchObject({
+        code: 'rate_limited', status: 429, retryAfter: undefined, retryAfterMs: undefined,
+      })
+    } finally {
+      if (previousUrl === undefined) delete process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL
+      else process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_URL = previousUrl
+      if (previousToken === undefined) delete process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN
+      else process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN = previousToken
+    }
+  })
+
+  test('free setup passes the application key list 429 delays through both service layers', async () => {
+    stubDelivery(['model-free-a'])
+    const { service, accounts } = createService({ emptyAccount: true })
+    const retryAfter = 'Fri, 01 Jan 2027 06:00:00 GMT'
+    accounts.refreshAccount.mockRejectedValueOnce(
+      new EchoFlowApiError('service_unavailable', 429, 'private', undefined, retryAfter, '2150'),
+    )
+    await expect(service.prepareProvider({})).rejects.toMatchObject({
+      code: 'rate_limited', status: 429, detail: undefined, retryAfter, retryAfterMs: '2150',
+    })
+    expect(accounts.createAccountToken).not.toHaveBeenCalled()
+  })
+
+  test('free setup keeps the issuance 429 delays without replaying an uncertain POST', async () => {
+    const { service, accounts, tokenRequests } = await setupTokenGateway(() => new Response('sk-private', {
+      status: 429, headers: { 'Retry-After': '60', 'Retry-After-Ms': '61000' },
+    }))
+    await expect(service.prepareProvider({})).rejects.toMatchObject({
+      code: 'rate_limited', status: 429, detail: undefined, retryAfter: '60', retryAfterMs: '61000',
+    })
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET'])
+  })
+
   test('free setup waits for device approval before creating a missing call token', async () => {
     const { service, accounts } = createService({ emptyAccount: true, attestStatus: 503 })
     await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'free_not_enabled' })
@@ -170,17 +260,94 @@ describe('main free-tier service', () => {
   })
 
   test('free setup never replays an uncertain create and can use a later confirmed token', async () => {
-    stubDelivery(['model-free-a'])
-    const { service, account, accounts } = createService({
-      emptyAccount: true,
-      waitForCreate: async () => { throw new EchoFlowApiError('service_unavailable', 502) },
-    })
+    const rows: Record<string, unknown>[] = []
+    const { service, accounts, tokenRequests } = await setupTokenGateway(
+      () => new Response(null, { status: 502 }), { success: true, data: rows },
+    )
     for (let i = 0; i < 2; i++) {
       await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+      expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
     }
-    account.tokens.push({ id: 'confirmed', name: 'confirmed', keyPreview: 'sk-••••test', status: 'enabled' })
+    rows.push({ id: 'confirmed', name: deviceTokenName(), key: 'sk-resolved-application', status: 'enabled' })
     expect((await service.prepareProvider({})).source.tokenId).toBe('confirmed')
-    expect(accounts.createAccountToken).toHaveBeenCalledTimes(1)
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET', 'GET'])
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(false)
+  })
+
+  test('free setup waits for a gateway ID and suspends a changed mask without another issuance', async () => {
+    const rows: Record<string, unknown>[] = []
+    const { service, accounts, tokenRequests } = await setupTokenGateway(
+      () => Response.json({ success: true, data: 'sk-issued1234' }), { success: true, data: rows },
+    )
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_list_failed' })
+    const pendingId = 'created:' + deviceTokenName()
+    expect(await service.hasLocalCredential('851842', pendingId)).toBe(false)
+    await expect(service.prepareProvider({ tokenId: pendingId })).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(await service.status(true)).toMatchObject({ ready: false, canPrepare: false })
+    rows.push({ id: 99, name: deviceTokenName(), key: 'sk-****1234' })
+    expect(await service.status(true)).toMatchObject({ ready: false, canPrepare: true })
+    const { source } = await service.prepareProvider({})
+    expect(source.tokenId).toBe('99')
+    expect(await service.hasLocalCredential(source.accountId, '99')).toBe(true)
+    rows[0]!.key = 'sk-****9999'
+    await accounts.refreshAccount()
+    expect(await service.status(true)).toMatchObject({ ready: false, canPrepare: false, reason: 'token_unavailable' })
+    expect(await service.canResolveInference(source.accountId, '99')).toBe(false)
+    await expect(service.resolveInference(source, 'model-free-a')).rejects.toMatchObject({ code: 'token_unavailable' })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(tokenRequests.filter(method => method === 'POST')).toHaveLength(1)
+  })
+
+  test('a pending provider sync blocks old free inference and key preparation until publication', async () => {
+    const row = { id: 99, name: deviceTokenName(), key: 'sk-****1234' }
+    const { service, accounts, tokenRequests } = await setupTokenGateway(
+      () => Response.json({ success: true, data: { id: 99, key: 'sk-issued1234' } }),
+      { success: true, data: [row] },
+    )
+    const { source } = await service.prepareProvider({})
+    const previous = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      if (String(url).endsWith('/99/reset_key')) {
+        row.key = 'sk-****5678'
+        return Response.json({ success: true, data: 'rotated5678' })
+      }
+      return previous(url, init)
+    })
+    await accounts.resetAccountTokenKey('main', '99', '851842', true)
+    expect(await service.hasLocalCredential('851842', '99')).toBe(false)
+    expect(await service.canResolveInference('851842', '99')).toBe(false)
+    await expect(service.resolveInference(source, 'model-free-a')).rejects.toMatchObject({ code: 'token_unavailable' })
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(await service.status(true)).toMatchObject({ enabled: true, ready: false, canPrepare: false })
+    await accounts.syncAccountTokenKey('main', '99', '851842', async key => {
+      expect(key).toBe('sk-rotated5678')
+      expect(await service.canResolveInference('851842', '99')).toBe(false)
+    })
+    expect(await service.canResolveInference('851842', '99')).toBe(true)
+    expect(await service.resolveInference(source, 'model-free-a')).toMatchObject({ skKey: 'sk-rotated5678' })
+    expect(tokenRequests.filter(method => method === 'POST')).toHaveLength(1)
+  })
+
+  test('an ambiguous write survives reopening and a later confirmed application key restores setup', async () => {
+    const rows: Record<string, unknown>[] = []
+    const { service, tokenRequests } = await setupTokenGateway(
+      () => new Response(null, { status: 502 }), { success: true, data: rows },
+    )
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    const reopened = new EchoFlowApiService()
+    await reopened.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=reopened' })
+    const retry = new EchoFlowMainFreeService(reopened)
+    expect(await retry.status()).toMatchObject({ enabled: true, ready: false, canPrepare: false })
+    await expect(retry.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    rows.push({ id: 28, name: 'agentmates', key: 'sk-unrelated', status: 1 })
+    await reopened.refreshAccount('main')
+    expect(await reopened.hasPendingDeviceToken('main', '851842')).toBe(true)
+    await expect(retry.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    rows.push({ id: 29, name: deviceTokenName(), key: 'sk-confirmed', status: 1 })
+    expect(await retry.status(true)).toMatchObject({ ready: false, canPrepare: true })
+    expect((await retry.prepareProvider({})).source.tokenId).toBe('29')
+    expect(await reopened.hasPendingDeviceToken('main', '851842')).toBe(false)
+    expect(tokenRequests.filter(method => method === 'POST')).toHaveLength(1)
   })
 
   test.each([
@@ -190,29 +357,33 @@ describe('main free-tier service', () => {
     [422, { code: 17 }],
   ] as const)('free setup retries a create refusal (HTTP %i, case %#) only on a new request', async (status, refusal) => {
     const reply = Promise.withResolvers<Response>()
-    const { service, tokenRequests, started } = await setupTokenGateway(attempt =>
+    const { service, accounts, tokenRequests, started } = await setupTokenGateway(attempt =>
       attempt === 1 ? reply.promise : Response.json({ success: true, data: { id: 9, key: 'sk-created' } }),
     )
     const first = service.prepareProvider({})
     await started
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
     const overlapping = service.prepareProvider({})
     reply.resolve(Response.json(refusal, { status }))
     const failure = { status: 'rejected', reason: { code: 'token_unavailable' } }
     expect(await Promise.allSettled([first, overlapping])).toMatchObject([failure, failure])
-    expect(tokenRequests).toEqual(['POST'])
+    expect(tokenRequests).toEqual(['GET', 'POST'])
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(false)
     expect((await service.prepareProvider({})).source.tokenId).toBe('9')
-    expect(tokenRequests).toEqual(['POST', 'POST', 'GET'])
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(false)
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET', 'POST', 'GET'])
   })
 
   test('free setup never replays an accepted create when the following list is refused', async () => {
-    const { service, tokenRequests } = await setupTokenGateway(
+    const { service, accounts, tokenRequests } = await setupTokenGateway(
       () => Response.json({ success: true, data: { id: 9 } }),
       { success: false, message: 'group unavailable' },
     )
-    for (let i = 0; i < 2; i++) {
-      await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
-    }
-    expect(tokenRequests).toEqual(['POST', 'GET'])
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET'])
+    await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_list_failed' })
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET', 'GET'])
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
   })
 
   test.each([
@@ -224,11 +395,12 @@ describe('main free-tier service', () => {
     () => Response.json({ success: false }, { status: 408 }),
     () => Response.json({ success: false }, { status: 503 }),
   ])('free setup never replays an ambiguous create response %#', async create => {
-    const { service, tokenRequests } = await setupTokenGateway(create)
+    const { service, accounts, tokenRequests } = await setupTokenGateway(create)
     for (let i = 0; i < 2; i++) {
       await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
+      expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
     }
-    expect(tokenRequests).toEqual(['POST'])
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET'])
   })
 
   test('a late refusal cannot release an uncertain create from a newer login', async () => {
@@ -243,7 +415,8 @@ describe('main free-tier service', () => {
     reply.resolve(Response.json({ success: false }, { status: 400 }))
     await expect(previous).rejects.toMatchObject({ code: 'token_unavailable' })
     await expect(service.prepareProvider({})).rejects.toMatchObject({ code: 'token_unavailable' })
-    expect(tokenRequests).toEqual(['POST', 'POST'])
+    expect(tokenRequests).toEqual(['GET', 'POST', 'GET', 'GET'])
+    expect(await accounts.hasPendingDeviceToken('main', '851842')).toBe(true)
   })
 
   test('a missing explicit token never causes automatic free setup', async () => {
@@ -307,7 +480,10 @@ describe('main free-tier service', () => {
     expect(provider.main).toBe('model-free-b')
     expect(provider.source).toMatchObject({ kind: 'echoflow-main-free', tokenId: '9', accountId: '851842' })
     expect(requests.filter(request => request.pathname === '/api/desktop/attest')).toHaveLength(1)
-    expect(calls).toEqual(['https://api.echoflowai.cc/api/desktop-config/model-delivery'])
+    expect(calls).toEqual([
+      'https://api.echoflowai.cc/desktop/v1/free-tier/status',
+      'https://api.echoflowai.cc/api/desktop-config/model-delivery',
+    ])
     expect(await service.ensureAttest()).toMatchObject({ userId: '851842' })
     expect(accounts.requestWithSession).toHaveBeenCalledTimes(1)
     const state = await fs.readFile(path.join(getEchoFlowInternalDir(getEchoFlowConfigDir()), 'echoflow-main-free.json'), 'utf8')
@@ -324,6 +500,36 @@ describe('main free-tier service', () => {
       { preconnect() {} },
     )
     await expect(service.resolveInference(provider.source, 'model-removed')).rejects.toMatchObject({ code: 'model_not_free' })
+  })
+
+  test.each(['60', 'Fri, 01 Jan 2027 06:00:00 GMT'])('a throttled catalog carries both retry headers through inference preflight (%s)', async retryAfter => {
+    stubDelivery(['model-free-a'])
+    const { service } = createService()
+    const { source } = await service.prepareProvider({})
+    globalThis.fetch = offlineFetch(async () => Response.json({ message: 'sk-call-key' }, {
+      status: 429, headers: { 'Retry-After': retryAfter, 'Retry-After-Ms': '61500' },
+    }))
+    const error = await service.resolveInference(source, 'model-free-a').catch(caught => caught)
+    expect(error).toMatchObject({ code: 'rate_limited', status: 429, retryAfter, retryAfterMs: '61500' })
+    expect(JSON.stringify(error)).not.toContain('sk-call-key')
+  })
+
+  test('catalog failures never echo a key, a session cookie, or untrusted retry headers', async () => {
+    const { service } = createService()
+    for (const reply of [
+      () => Response.json({ message: 'sk-call-key' }, {
+        status: 429, headers: { 'Retry-After': 'sk-call-key', 'Retry-After-Ms': 'dsk-secret' },
+      }),
+      () => { throw new Error('Authorization: Bearer sk-call-key') },
+      () => { throw new Error('session=live') },
+    ]) {
+      globalThis.fetch = offlineFetch(async () => reply())
+      const error = await service.fetchModelDelivery('sk-call-key').catch(caught => caught)
+      expect(error).toBeInstanceOf(Error)
+      expect(error.retryAfter).toBeUndefined()
+      expect(error.retryAfterMs).toBeUndefined()
+      expect(String(error) + JSON.stringify(error)).not.toMatch(/sk-call-key|dsk-secret|session=live/)
+    }
   })
 
   test('keeps every delivered free model available for chat', async () => {
@@ -529,7 +735,7 @@ describe('free-tier status cache and stale fallback', () => {
     login('851842', false)
     const calls = stubDelivery(['restored'])
     expect(await new EchoFlowMainFreeService(accounts).status()).toMatchObject({
-      signedIn: false, ready: true, freeModels: ['restored'],
+      signedIn: false, enabled: true, ready: false, reason: 'session_required', freeModels: ['restored'],
     })
     login('other', false)
     expect(await new EchoFlowMainFreeService(accounts).status()).toMatchObject({
@@ -561,13 +767,19 @@ describe('free-tier status cache and stale fallback', () => {
     accounts.clearCredential('main')
     model = 'recovered'
     expect(await service.status()).toMatchObject({
-      signedIn: false, ready: true, freeModels: ['recovered'], chatFreeModels: ['recovered'],
+      signedIn: false, enabled: true, ready: false, reason: 'session_required', freeModels: ['recovered'], chatFreeModels: ['recovered'],
     })
     expect(await service.hasLocalCredential('851842')).toBe(true)
     expect(issued).toBe(1)
     await accounts.setCredential('main', { ...session, cookie: 'session=renewed' })
     model = 'refreshed'
-    expect(await service.status(true)).toMatchObject({ signedIn: true, ready: true, freeModels: ['refreshed'] })
+    expect(await service.status(true)).toMatchObject({
+      signedIn: true, enabled: true, ready: false, reason: 'token_list_failed', freeModels: ['refreshed'],
+    })
+    // Forcing the quota read reuses this owner's valid device. An explicit
+    // device renewal must still issue a replacement under the new login.
+    expect(issued).toBe(1)
+    await service.ensureAttest(true)
     expect(issued).toBe(2)
     await accounts.disconnectAccount('main')
     expect(await service.status()).toMatchObject({ signedIn: false, ready: false, freeModels: [] })
@@ -623,6 +835,167 @@ describe('free-tier status cache and stale fallback', () => {
     await expect(service.resolveInference(legacy, 'current')).resolves.toMatchObject({ skKey: 'sk-call-key' })
     login('other')
     await expect(service.resolveInference(legacy, 'current')).rejects.toMatchObject({ code: 'attest_failed' })
+  })
+
+  const legacySource = { kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'old', freeModels: ['current'] }
+
+  async function saveLegacyDevice(expiresAt = Date.now() + 172_800_000) {
+    const directory = getEchoFlowInternalDir(getEchoFlowConfigDir())
+    const file = path.join(directory, 'echoflow-main-free.json')
+    await fs.mkdir(directory, { recursive: true })
+    await fs.writeFile(file, JSON.stringify({
+      schemaVersion: 1, deviceId: 'legacy-device', extension: { keep: true },
+      attest: { userId: '851842', key: 'dsk-previous', expiresAt, savedAt: Date.now() },
+    }))
+    return file
+  }
+
+  test('local credential inspection returns only expiry and reads legacy ownership without writes', async () => {
+    const { service, requests, login } = createService()
+    expect(await service.legacyOwner()).toBeNull()
+    expect(await service.canResolveInference('851842', '9')).toBe(false)
+    const expiresAt = Date.now() + 3600_000
+    const file = await saveLegacyDevice(expiresAt)
+    const original = await fs.readFile(file, 'utf8')
+    expect(await service.legacyOwner()).toBe('851842')
+    expect(await service.localCredential()).toEqual({ expiresAt })
+    expect(await service.localCredential(undefined, '9')).toEqual({ expiresAt })
+    expect(await service.localCredential('851842', '9')).toEqual({ expiresAt })
+    expect(await service.canResolveInference('851842', '9')).toBe(true)
+    expect(await service.localCredential('851842', 'other')).toBeNull()
+    expect(await service.localCredential('other', '9')).toBeNull()
+    login('other')
+    expect(await service.localCredential(undefined, '9')).toBeNull()
+    expect(await service.canResolveInference('other', '9')).toBe(false)
+    expect(await service.legacyOwner()).toBe('851842')
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+    expect(requests).toEqual([])
+  })
+
+  test('inference preflight allows only a matching live session to renew an expired grant offline', async () => {
+    const { service, accounts, requests } = createService()
+    const file = await saveLegacyDevice(Date.now() - 1)
+    const previous = await fs.readFile(file, 'utf8')
+    expect(await service.legacyOwner()).toBe('851842')
+    expect(await service.localCredential('851842', '9')).toBeNull()
+    expect(await service.hasLocalCredential(undefined, '9')).toBe(false)
+    expect(await service.canResolveInference(undefined, '9')).toBe(true)
+    expect(await service.canResolveInference('851842', '9')).toBe(true)
+    expect(await service.canResolveInference('851842', 'unknown')).toBe(false)
+    expect(await service.canResolveInference('other', '9')).toBe(false)
+    expect(await service.canResolveInference('851842')).toBe(false)
+    accounts.liveSessionCredential.mockReturnValueOnce(null)
+    expect(await service.canResolveInference('851842', '9')).toBe(false)
+    expect(requests).toEqual([])
+    expect(await fs.readFile(file, 'utf8')).toBe(previous)
+    stubDelivery(['current'])
+    await service.resolveInference(legacySource, 'current')
+    expect(requests.filter(request => request.method === 'POST')).toHaveLength(1)
+    expect(await service.hasLocalCredential(undefined, '9')).toBe(true)
+    await service.revoke()
+    expect(await service.legacyOwner()).toBe('851842')
+    expect(await service.canResolveInference('851842', '9')).toBe(false)
+    expect(await new EchoFlowMainFreeService(accounts).canResolveInference(undefined, '9')).toBe(false)
+  })
+
+  test('inference preflight notices a device revoked during the local token read', async () => {
+    const { service, accounts } = createService()
+    await saveLegacyDevice()
+    const restored = new EchoFlowMainFreeService(accounts)
+    accounts.selectAccountToken.mockImplementationOnce(async (_endpoint, id) => {
+      await service.revoke()
+      return { id, name: 'agentmates', key: 'sk-call-key', status: 'enabled' }
+    })
+    expect(await restored.canResolveInference(undefined, '9')).toBe(false)
+  })
+
+  test.each(['broken', 'future', 'unknown owner', 'no expiry'])(
+    'inference preflight rejects a device with %s evidence without trying renewal', async issue => {
+      const { service, requests } = createService()
+      const file = await saveLegacyDevice()
+      const state = JSON.parse(await fs.readFile(file, 'utf8'))
+      if (issue === 'future') state.schemaVersion = 2
+      if (issue === 'unknown owner') state.legacyAccountId = null
+      if (issue === 'no expiry') state.attest.expiresAt = 0
+      const raw = issue === 'broken' ? '{' : JSON.stringify(state)
+      await fs.writeFile(file, raw)
+      expect(await service.canResolveInference(undefined, '9')).toBe(false)
+      expect(await service.localCredential(undefined, '9')).toBeNull()
+      if (issue !== 'no expiry') expect(await service.legacyOwner()).toBeNull()
+      expect(await fs.readFile(file, 'utf8')).toBe(raw)
+      expect(requests).toEqual([])
+    },
+  )
+
+  test.each(['inference', 'attest', 'status', 'logout', '401'])(
+    'a legacy source stays with the original account across a successful switch via %s',
+    async stage => {
+      const options = { tokenKey: 'sk-original' }
+      const { service, accounts, login } = createService(options)
+      const file = await saveLegacyDevice()
+      expect(await service.hasLocalCredential(undefined, '9')).toBe(true)
+      if (stage === 'logout') await service.revoke()
+      if (stage === '401') {
+        stubStatusSequence([() => new Response(null, { status: 401 })], 'current')
+        expect((await service.status(true)).ready).toBe(false)
+      }
+      login('other')
+      options.tokenKey = 'sk-replacement'
+      const calls = stubDelivery(['current'])
+      if (stage === 'inference') {
+        accounts.selectAccountToken.mockClear()
+        await expect(service.resolveInference(legacySource, 'current')).rejects.toMatchObject({ status: 401 })
+        expect(accounts.selectAccountToken).not.toHaveBeenCalled()
+        expect(accounts.requestWithSession).not.toHaveBeenCalled()
+        expect(calls).toEqual([])
+      }
+      if (stage === 'attest') await service.ensureAttest(true)
+      expect(await service.status(true)).toMatchObject({ signedIn: true, ready: true })
+      const restarted = new EchoFlowMainFreeService(accounts)
+      accounts.selectAccountToken.mockClear()
+      expect(await restarted.legacyOwner()).toBe('851842')
+      expect(await restarted.canResolveInference(undefined, '9')).toBe(false)
+      expect(await restarted.hasLocalCredential(undefined, '9')).toBe(false)
+      expect(await restarted.hasLocalCredential('851842', '9')).toBe(false)
+      await expect(restarted.resolveInference(legacySource, 'current')).rejects.toMatchObject({ status: 401 })
+      expect(accounts.selectAccountToken).not.toHaveBeenCalled()
+      const { source } = await restarted.prepareProvider({ userId: 'other', tokenId: '9' })
+      expect(await restarted.hasLocalCredential('other', '9')).toBe(true)
+      await expect(restarted.resolveInference(source, 'current')).resolves.toMatchObject({ skKey: 'sk-replacement' })
+      expect(await restarted.hasLocalCredential(undefined, '9')).toBe(false)
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({ deviceId: 'legacy-device', extension: { keep: true } })
+      login('851842')
+      options.tokenKey = 'sk-original'
+      await expect(restarted.resolveInference(legacySource, 'current')).resolves.toMatchObject({ skKey: 'sk-original' })
+      expect(await restarted.hasLocalCredential(undefined, '9')).toBe(true)
+    },
+  )
+
+  test('an account refresh cannot establish missing ownership for a legacy source', async () => {
+    const { service, accounts, login } = createService()
+    login('other')
+    const calls = stubDelivery(['current'])
+    await expect(service.resolveInference(legacySource, 'current')).rejects.toMatchObject({ status: 401 })
+    expect(accounts.selectAccountToken).not.toHaveBeenCalled()
+    expect(accounts.requestWithSession).not.toHaveBeenCalled()
+    expect(calls).toEqual([])
+    expect((await service.status(true)).ready).toBe(true)
+    const restarted = new EchoFlowMainFreeService(accounts)
+    expect(await restarted.hasLocalCredential(undefined, '9')).toBe(false)
+    expect(await restarted.hasLocalCredential('other', '9')).toBe(true)
+    await expect(restarted.resolveInference(legacySource, 'current')).rejects.toMatchObject({ status: 401 })
+  })
+
+  test('a legacy owner can retry an expired device renewal after a temporary outage', async () => {
+    const options = { attestStatus: 502 }
+    const { service, accounts } = createService(options)
+    await saveLegacyDevice(Date.now() - 1)
+    stubDelivery(['current'])
+    await expect(service.resolveInference(legacySource, 'current')).rejects.toMatchObject({ code: 'attest_failed', status: 502 })
+    options.attestStatus = 200
+    await expect(new EchoFlowMainFreeService(accounts).resolveInference(legacySource, 'current')).resolves.toMatchObject({
+      skKey: 'sk-call-key',
+    })
   })
 
   test('a failed device grant cannot borrow the previous account credential', async () => {
@@ -717,14 +1090,14 @@ describe('free-tier status cache and stale fallback', () => {
     const counts = stubStatusSequence([() => Response.json({ success: true, data: { enabled: true, free_models: ['model-free-a'], remaining_today: -3, per_user_daily_requests: 50 } })])
     const { service } = createService()
     const [a, b] = await Promise.all([service.status(), service.status()])
-    expect(a).toMatchObject({ ready: true, enabled: true, remainingToday: 0, perDay: 50 })
+    expect(a).toMatchObject({ ready: false, enabled: true, canPrepare: false, reason: 'quota_exhausted', remainingToday: 0, perDay: 50 })
     expect(b.remainingToday).toBe(0)
     const again = await service.status()
     expect(again.enabled).toBe(true)
     expect(counts.statusCalls()).toBe(1)
     expect(counts.deliveryCount()).toBe(1)
     const forced = await service.status(true)
-    expect(forced.ready).toBe(true)
+    expect(forced).toMatchObject({ ready: false, remainingToday: 0, reason: 'quota_exhausted' })
     expect(counts.statusCalls()).toBe(2)
     expect(counts.deliveryCount()).toBe(2)
   })
@@ -775,7 +1148,7 @@ describe('free-tier status cache and stale fallback', () => {
       () => Response.json({ success: true, data: { enabled: true } }),
     ])
     expect(await service.status(false, controller.signal)).toEqual({
-      signedIn: false, ready: false, enabled: false, freeModels: [], chatFreeModels: [],
+      signedIn: false, ready: false, enabled: false, canPrepare: false, reason: 'session_required', freeModels: [], chatFreeModels: [],
     })
     expect(await service.hasLocalCredential()).toBe(true)
     expect((await service.status()).ready).toBe(true)

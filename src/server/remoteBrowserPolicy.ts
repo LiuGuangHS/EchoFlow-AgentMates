@@ -1,4 +1,5 @@
 import type { RequestCompatibility, SavedProvider } from './types/provider.js'
+import { providerAccountRoute } from '../shared/pairedProviderCatalog.js'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '../shared/autoQuestionSettings.js'
 import { MAX_REDACTION_WORDS, normalizeLocalRedactionSettings } from '../shared/localRedactionSettings.js'
 import { MAX_AI_REQUEST_TIMEOUT_MS, MIN_AI_REQUEST_TIMEOUT_MS, normalizeNetworkSettings } from '../shared/networkSettings.js'
@@ -108,6 +109,7 @@ export function hasSavedModelCatalog(provider: SavedProvider) {
 }
 
 export function projectRemoteProvider(provider: SavedProvider) {
+  const accountRoute = providerAccountRoute(provider)
   const publicKeys = [
     'id', 'presetId', 'name', 'authStrategy', 'baseUrl', 'apiFormat', 'runtimeKind', 'models',
     'model1mSupport', 'autoCompactWindow', 'modelContextWindows', 'toolSearchEnabled',
@@ -117,6 +119,7 @@ export function projectRemoteProvider(provider: SavedProvider) {
     ...Object.fromEntries(publicKeys.filter(key => provider[key] !== undefined).map(key => [key, provider[key]])),
     apiKey: '',
     hasApiKey: !!provider.apiKey,
+    ...(accountRoute && { accountRoute }),
     hasModelCatalog: hasSavedModelCatalog(provider),
     // Proxy URLs can include authentication and private endpoints. The phone
     // needs only the mode; an omitted edit retains the desktop's full value.

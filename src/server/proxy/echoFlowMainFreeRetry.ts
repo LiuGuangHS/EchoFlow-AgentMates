@@ -20,6 +20,13 @@ import type { ApiAttemptBudget } from '../../services/api/withRetry.js'
 export const FREE_BUDGET_REFERENCE = '~process-b1-'
 export const FREE_SINGLE_ATTEMPT_QUERY = '_am_once'
 
+const FREE_BUDGET_PATH = '/proxy/providers/' + FREE_BUDGET_REFERENCE
+
+export function isFreeBudgetProxyPath(pathname: string): boolean {
+  return pathname.startsWith(FREE_BUDGET_PATH) &&
+    /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(pathname.slice(FREE_BUDGET_PATH.length))
+}
+
 // Only an in-flight attempt exposes a nonce. The target lives as long as
 // the caller's budget, without putting a provider ID on the wire.
 type StandaloneRetryKey = {

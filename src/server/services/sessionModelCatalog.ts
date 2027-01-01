@@ -1,9 +1,12 @@
+import { createHash, createHmac } from 'node:crypto'
 import type { SessionRuntimeSelection, SessionModelOption } from '../../shared/sessionDelegation.js'
 import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { resolveModelReasoningProfile, getModelReasoningCapabilityOverride } from '../../shared/modelReasoning.js'
 import { applyAccountCatalog } from '../../shared/pairedProviderCatalog.js'
 import { mappedProviderModels } from '../../shared/providerModelSlots.js'
-import { ProviderService } from './providerService.js'
+import { providerEditRevision, ProviderService } from './providerService.js'
+import { echoFlowMainFreeService } from './echoFlowMainFreeService.js'
+import { echoFlowSiHubOAuthService, sameSiHubGrant } from './echoFlowSiHubOAuthService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
 import { hahaGrokOAuthService } from './hahaGrokOAuthService.js'
@@ -21,8 +24,64 @@ import { getCachedMagpieModels, isMagpieProvider, type MagpieModel } from './mag
 const providers = new ProviderService()
 const slots = ['main', 'fable', 'opus', 'sonnet', 'haiku'] as const
 
+// A different account can be signed in while the old provider row is unchanged.
+// Inspect local credentials only. Reading the task catalog must not renew a grant.
+export async function hasCurrentProviderAccount(provider: SavedProvider): Promise<boolean> {
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflow-main-free') {
+    return echoFlowMainFreeService.canResolveInference(source.accountId, source.tokenId)
+  }
+  if (source?.kind === 'echoflowsihub-app-oauth') {
+    const current = await echoFlowSiHubOAuthService.requestBinding().catch(() => null)
+    return sameSiHubGrant(source, current)
+  }
+  return true
+}
+
+export function runtimeProviderBinding(provider: SavedProvider) {
+  const source = provider.credentialSource
+  if (!source) return
+  // Missing fields retain their position in legacy records as JSON null.
+  const identity: (string | boolean | undefined)[] = [source.kind]
+  switch (source.kind) {
+    case 'echoflowsihub-app-oauth':
+      identity.push(source.subject, source.bindingId, source.grantId)
+      break
+    case 'echoflow-main-free':
+      identity.push(source.accountId, source.tokenId, source.keyRevision)
+      break
+    case 'echoflow-token':
+      identity.push(source.endpoint, source.accountId, source.tokenId, source.personal, source.keyRevision)
+      break
+  }
+  // An older editor may rotate a Key without setting keyRevision. Bind the
+  // local marker to the actual Key across restarts, without serializing it.
+  const account = source.kind === 'echoflow-token'
+    ? createHmac('sha256', provider.apiKey)
+    : createHash('sha256')
+  return {
+    providerBinding: source.kind === 'echoflow-token' ? providerEditRevision(provider) : JSON.stringify(identity),
+    runtimeAccountRevision: account.update(JSON.stringify([provider.id, ...identity])).digest('hex'),
+  }
+}
+
+// The public selection is also sent to clients and collaboration tools.
+// Keep the exact host-side binding only for the lifetime of that selection.
+const launchRevisions = new WeakMap<SessionRuntimeSelection, string>()
+
+export function sessionRuntimeMetadata(selection: SessionRuntimeSelection) {
+  const runtimeAccountRevision = launchRevisions.get(selection)
+  return {
+    runtimeProviderId: selection.providerId,
+    runtimeModelId: selection.modelId,
+    effortLevel: selection.effortLevel,
+    openAIFastMode: selection.openAIFastMode ?? false,
+    ...(runtimeAccountRevision && { runtimePreserveProvider: true, runtimeAccountRevision }),
+  }
+}
+
 /** Only local account presence is inspected; catalog discovery never refreshes tokens or calls a provider. */
-export async function listSessionModels(): Promise<SessionModelOption[]> {
+async function sessionModelSnapshot() {
   const [index, claude, openai, grok, deepseek] = await Promise.all([
     providers.listProviders(), hahaOAuthService.loadTokens(), hahaOpenAIOAuthService.loadTokens(),
     hahaGrokOAuthService.loadTokens(), hahaDeepSeekOAuthService.loadTokens(),
@@ -47,7 +106,30 @@ export async function listSessionModels(): Promise<SessionModelOption[]> {
       item.isDefault = item.isProviderDefault && providerId === index.activeId
     }
   }
-  return catalog
+  return { catalog, providers: index.providers }
+}
+
+export async function listSessionModels(): Promise<SessionModelOption[]> {
+  const snapshot = await sessionModelSnapshot()
+  const unavailable = new Set<string>()
+  const verified = new Map<string, Set<string>>()
+  for (const provider of snapshot.providers) {
+    if (!await hasCurrentProviderAccount(provider)) {
+      unavailable.add(provider.id)
+      continue
+    }
+    const source = provider.credentialSource
+    if (source?.kind !== 'echoflowsihub-app-oauth') continue
+    try {
+      const models = echoFlowSiHubOAuthService.selectionModels(source, { verifyGrant: true })
+      verified.set(provider.id, new Set(models.map(model => model.id)))
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      unavailable.add(provider.id)
+    }
+  }
+  return snapshot.catalog.filter(({ providerId, modelId }) =>
+    !providerId || (!unavailable.has(providerId) && verified.get(providerId)?.has(modelId) !== false))
 }
 
 export function buildSessionModelCatalog(saved: SavedProvider[], accounts: { claude: boolean; openai: boolean; grok: boolean; deepseek: boolean }, activeProviderId?: string | null, magpieModels?: readonly MagpieModel[]): SessionModelOption[] {
@@ -168,7 +250,21 @@ export function resolveSessionRuntimeFromCatalog(input: SessionRuntimeInput, par
 }
 
 export async function resolveSessionRuntime(input: SessionRuntimeInput, parent: SessionRuntimeSelection): Promise<SessionRuntimeSelection> {
-  return resolveSessionRuntimeFromCatalog(input, parent, await listSessionModels())
+  const snapshot = await sessionModelSnapshot()
+  const selection = resolveSessionRuntimeFromCatalog(input, parent, snapshot.catalog)
+  const provider = snapshot.providers.find(item => item.id === selection.providerId)
+  const revision = provider && runtimeProviderBinding(provider)?.runtimeAccountRevision
+  const inherited = input.runtime ?? (input.providerId === undefined && input.model === undefined ? parent : undefined)
+  const previous = inherited && launchRevisions.get(inherited)
+  // Resolve against the complete list first. Losing access must not turn
+  // an ambiguous model name into a match on a different billing route.
+  const source = provider?.credentialSource
+  if ((previous && previous !== revision) || (provider && !await hasCurrentProviderAccount(provider)) ||
+      (source?.kind === 'echoflowsihub-app-oauth' && !echoFlowSiHubOAuthService.canRunModel(source, selection.modelId))) {
+    throw new ApiError(409, 'Account changed; choose the provider and model again', 'SESSION_MODEL_UNAVAILABLE')
+  }
+  if (revision) launchRevisions.set(selection, revision)
+  return selection
 }
 
 export async function validateSessionRuntime(runtime: SessionRuntimeSelection): Promise<SessionRuntimeSelection> {

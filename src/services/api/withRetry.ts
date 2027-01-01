@@ -11,8 +11,8 @@ import type {
 } from 'src/types/message.js'
 import {
   echoFlowMainFreeRetryAfterMs as getCompatibilityRetryAfterMs,
-  FREE_BUDGET_REFERENCE,
   FREE_SINGLE_ATTEMPT_QUERY,
+  isFreeBudgetProxyPath,
   standaloneRetryKey,
 } from '../../server/proxy/echoFlowMainFreeRetry.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
@@ -484,10 +484,8 @@ function localRetryKey(client: RetryClient, allowDesktop = true): LocalRetryKey 
       !/^\/proxy(?:\/providers\/[^/]+)?$/.test(base.pathname)) return
   const standaloneKey = standaloneRetryKey(base.origin)
   if (standaloneKey || !allowDesktop) return standaloneKey
-  const prefix = '/proxy/providers/' + FREE_BUDGET_REFERENCE
   if (base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
-      base.pathname.startsWith(prefix) &&
-      /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(base.pathname.slice(prefix.length)) &&
+      isFreeBudgetProxyPath(base.pathname) &&
       isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) &&
       client.baseURL === readProviderEnv('ANTHROPIC_BASE_URL') &&
       base.origin === readLegacyProductEnv('DESKTOP_SERVER_URL')) return '1'

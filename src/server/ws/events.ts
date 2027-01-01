@@ -37,7 +37,7 @@ export type StopTarget = {
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clearRequestId?: string; clientMessageId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; clearRequestId?: string; clientMessageId?: string; runtimeRequestId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
   | { type: 'get_native_delivery'; messageUuid: string }
   | {
       type: 'permission_response'
@@ -66,7 +66,15 @@ export type ClientMessage =
       response: ComputerUsePermissionResponse
     }
   | { type: 'set_permission_mode'; mode: PermissionMode }
-  | ({ type: 'set_runtime_config' } & RuntimeConfig)
+  | ({
+      type: 'set_runtime_config'
+      /** True pins an account. False with a request ID asks the host to verify a missing legacy selection. */
+      preserveProvider?: boolean
+      /** Correlates the selection with its acknowledgement or refusal on this connection. */
+      runtimeRequestId?: string
+      /** Opaque provider-list revision. Checked on admission, never stored or echoed. */
+      editRevision?: string
+    } & RuntimeConfig)
   | { type: 'set_cli_runtime'; cliRuntimeId: 'bundled' | 'installed' }
   | { type: 'set_antigravity_config'; key: 'model' | 'effort'; value: string; revision: string }
   | { type: 'open_antigravity'; modelId?: string; repository?: { branch?: string; worktree: boolean } }
@@ -130,7 +138,15 @@ type ContentStreamMessage =
 
 export type ServerMessage =
   | RuntimeTurnMessage
-  | { type: 'connected'; sessionId: string; stopTurnId?: string | null; teamStopApproval?: boolean; inputAttemptIds?: boolean; clearReceipts?: boolean }
+  | {
+      type: 'connected'
+      sessionId: string
+      stopTurnId?: string | null
+      teamStopApproval?: boolean
+      inputAttemptIds?: boolean
+      clearReceipts?: boolean
+      runtimeRequestIds?: boolean
+    }
   | { type: 'stop_accepted' }
   | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; localSkills?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
   | { type: 'native_agent_session'; state: 'available' | 'active' | 'resume' | 'failed'; providerId?: string; modelId?: string; workDir?: string; pendingMessageUuid?: string; reason?: 'unavailable' | 'provider' | 'binding' | 'startup' | 'history'; repositoryLaunch?: boolean }
@@ -218,6 +234,7 @@ export type ServerMessage =
   | { type: 'status'; state: ChatState; stopTurnId?: string | null; clientMessageId?: string; verb?: string; attemptStart?: boolean; compactProgress?: { outputChars: number } }
   | (RuntimeConfig & {
       type: typeof RUNTIME_CONFIG_APPLIED_EVENT
+      runtimeRequestId?: string
       requestedConfig?: RuntimeConfig
       configVersion?: number
     })
@@ -240,7 +257,7 @@ export type ServerMessage =
   // 期间没有任何增量输出，前端据此显示"慢速模式"轻提示而不是裸转圈。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
   // Only a definite rejection makes a submitted decision safe to retry.
-  | { type: 'error'; message: string; code: string; clearRequestId?: string; clientMessageId?: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; requestInstanceId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; inputAttemptId?: string; rejectedInputAttemptIds?: string[]; attachmentAttemptId?: string }
+  | { type: 'error'; message: string; code: string; clearRequestId?: string; clientMessageId?: string; runtimeRequestId?: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; requestInstanceId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; inputAttemptId?: string; rejectedInputAttemptIds?: string[]; attachmentAttemptId?: string }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown; clearRequestId?: string }
   | { type: 'pong' }

@@ -1,3 +1,4 @@
+import { feature } from 'bun:bundle'
 import { describe, expect, mock, spyOn, test } from 'bun:test'
 import { APIConnectionError, APIError, APIUserAbortError } from '@anthropic-ai/sdk'
 import { clearFastModeCooldown, getFastModeRuntimeState } from '../../utils/fastMode.js'
@@ -902,6 +903,18 @@ describe('Retry-After minimum backoff', () => {
 
 
 describe('Retry-After compatibility and retry loop boundaries', () => {
+  test('an ordinary 429 retry veto takes precedence over an overloaded_error body', async () => {
+    const error = new APIError(429, {
+      type: 'error', error: { type: 'overloaded_error', message: 'capacity' },
+    }, undefined, new Headers({ 'x-should-retry': 'false', 'retry-after-ms': '61500' }))
+    const send = mock(async () => { throw error })
+    const request = withRetry(retryClient, send, {
+      model: 'claude-sonnet-4-6', thinkingConfig: { type: 'disabled' }, fastMode: false, maxRetries: 1,
+    })
+    await expect(request.next()).rejects.toMatchObject({ originalError: error })
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
   test('preserves positive seconds, missing/invalid/date fallback, jitter and cap', () => {
     const random = spyOn(Math, 'random').mockReturnValue(0.2)
     try {
@@ -996,6 +1009,57 @@ describe('Retry-After compatibility and retry loop boundaries', () => {
 })
 
 describe('fast Retry-After compatibility', () => {
+  if (feature('UNATTENDED_RETRY')) {
+    test('persistent 429s still yield a keep-alive when the ordinary retry budget is exhausted', async () => {
+      const previous = process.env.CLAUDE_CODE_UNATTENDED_RETRY
+      process.env.CLAUDE_CODE_UNATTENDED_RETRY = '1'
+      const error = new APIError(429, {}, 'capacity', new Headers({ 'x-should-retry': 'false', 'retry-after': '60' }))
+      const request = withRetry(
+        retryClient,
+        async (): Promise<void> => { throw error },
+        { model: 'claude-opus-4-8', thinkingConfig: { type: 'disabled' }, fastMode: true, maxRetries: 0 },
+      )
+      try {
+        expect(await request.next()).toMatchObject({
+          done: false, value: { error, retryInMs: 60_000, retryAttempt: 1, maxRetries: 0 },
+        })
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_CODE_UNATTENDED_RETRY
+        else process.env.CLAUDE_CODE_UNATTENDED_RETRY = previous
+        await request.return(undefined)
+      }
+    })
+  }
+
+  test.each(['0', '60'])('a 429 retry veto prevents both Fast retries and cooldown for %s seconds', async delay => {
+    const previous = process.env.CLAUDE_CODE_DISABLE_FAST_MODE
+    delete process.env.CLAUDE_CODE_DISABLE_FAST_MODE
+    clearFastModeCooldown()
+    const error = new APIError(429, {}, 'capacity', new Headers({
+      'x-should-retry': 'false',
+      'retry-after': delay,
+    }))
+    const attempts: Array<boolean | undefined> = []
+    const request = withRetry(
+      retryClient,
+      async (_client, attempt, context) => {
+        attempts.push(context.fastMode)
+        if (attempt === 1) throw error
+        return 'replayed'
+      },
+      { model: 'claude-opus-4-8', thinkingConfig: { type: 'disabled' }, fastMode: true, maxRetries: 1 },
+    )
+    try {
+      await expect(request.next()).rejects.toMatchObject({ originalError: error })
+      expect(attempts).toEqual([true])
+      expect(getFastModeRuntimeState().status).toBe('active')
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_DISABLE_FAST_MODE
+      else process.env.CLAUDE_CODE_DISABLE_FAST_MODE = previous
+      clearFastModeCooldown()
+    }
+  })
+
   test.each([
     ['2', true, 2000],
     ['60', false, null],

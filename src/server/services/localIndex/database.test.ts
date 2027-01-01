@@ -634,7 +634,7 @@ describe('local index database', () => {
     }
   })
 
-  for (const version of [7, 8, 9]) {
+  for (const version of [7, 8, 9, 12]) {
     it(`upgrades a frozen v${version} cache without inventing archive evidence or losing extension data`, async () => {
       const databasePath = join(process.env.CLAUDE_CONFIG_DIR!, `frozen-v${version}-profile.sqlite`)
       await mkdir(dirname(databasePath), { recursive: true })
@@ -648,9 +648,15 @@ describe('local index database', () => {
         seed.exec("ALTER TABLE sessions ADD COLUMN agent_profile TEXT NOT NULL DEFAULT 'standard' CHECK (agent_profile IN ('standard', 'lean'))")
         seed.exec("UPDATE sessions SET agent_profile = 'lean'")
       }
-      if (version === 9) {
+      if (version >= 9) {
         seed.exec('ALTER TABLE sessions ADD COLUMN legacy_archived INTEGER CHECK (legacy_archived IN (0, 1))')
         seed.exec('UPDATE sessions SET legacy_archived = 1')
+      }
+      if (version === 12) {
+        seed.exec('ALTER TABLE activity_sessions ADD COLUMN usage_claims TEXT')
+        seed.exec('ALTER TABLE sessions ADD COLUMN claude_fast_mode INTEGER')
+        seed.exec('ALTER TABLE sessions ADD COLUMN ultracode INTEGER')
+        seed.exec('UPDATE sessions SET openai_fast_mode = 0, claude_fast_mode = 0, ultracode = 0')
       }
       seed.exec("ALTER TABLE sessions ADD COLUMN fixture_extension TEXT DEFAULT 'preserved'")
       seed.exec("INSERT INTO schema_meta (key, value) VALUES ('future-extension', 'preserved')")
@@ -690,20 +696,25 @@ describe('local index database', () => {
       }
       const reopened = openLocalIndexDatabase({ path: databasePath })
       try {
-        expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(original.map(row => ({ claude_fast_mode: null, ultracode: null, agent_profile: 'standard', legacy_archived: null, ...row })))
+        expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(original.map(row => ({
+          claude_fast_mode: null, ultracode: null, runtime_preserve_provider: null, agent_profile: 'standard', legacy_archived: null, ...row,
+        })))
         expect(reopened.read(operation => operation.get<{ value: string }>("SELECT value FROM schema_meta WHERE key = 'future-extension'")?.value)).toBe('preserved')
         expect(reopened.read(operation => operation.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
-        expect(reopened.read(operation => operation.get('SELECT legacy_archived FROM sessions'))).toEqual({ legacy_archived: version === 9 ? 1 : null })
+        expect(reopened.read(operation => operation.get('SELECT legacy_archived FROM sessions'))).toEqual({ legacy_archived: version >= 9 ? 1 : null })
         for (const value of [0, 1, null]) {
           reopened.write(operation => operation.run('UPDATE sessions SET legacy_archived = ?', value))
           expect(reopened.read(operation => operation.get('SELECT legacy_archived FROM sessions'))).toEqual({ legacy_archived: value })
         }
         expect(() => reopened.write(operation => operation.run('UPDATE sessions SET legacy_archived = 2'))).toThrow()
+        expect(() => reopened.write(operation => operation.run('UPDATE sessions SET runtime_preserve_provider = 2'))).toThrow()
         reopened.write(operation => operation.run('UPDATE sessions SET legacy_archived = 1'))
       } finally { reopened.close() }
       const again = openLocalIndexDatabase({ path: databasePath })
       try {
-        expect(again.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(original.map(row => ({ claude_fast_mode: null, ultracode: null, agent_profile: 'standard', ...row, legacy_archived: 1 })))
+        expect(again.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(original.map(row => ({
+          claude_fast_mode: null, ultracode: null, runtime_preserve_provider: null, agent_profile: 'standard', ...row, legacy_archived: 1,
+        })))
         expect(again.read(operation => operation.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
       } finally { again.close() }
     })
@@ -729,7 +740,10 @@ describe('local index database', () => {
       expect(reopened.read(operation => operation.get<{ user_version: number }>(
         'PRAGMA user_version',
       )?.user_version)).toBe(LOCAL_INDEX_SCHEMA_VERSION)
-      expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(originalSessions.map(row => ({ ...row, is_team_worker: 0, openai_fast_mode: null, claude_fast_mode: null, ultracode: null, agent_profile: 'standard', legacy_archived: null })))
+      expect(reopened.read(operation => operation.all('SELECT * FROM sessions'))).toEqual(originalSessions.map(row => ({
+        ...row, is_team_worker: 0, openai_fast_mode: null, claude_fast_mode: null, ultracode: null,
+        runtime_preserve_provider: null, agent_profile: 'standard', legacy_archived: null,
+      })))
       expect(reopened.read(operation => operation.all('SELECT * FROM activity_sessions'))).toEqual(
         originalActivity.map(row => ({ ...row, usage_claims: null })),
       )

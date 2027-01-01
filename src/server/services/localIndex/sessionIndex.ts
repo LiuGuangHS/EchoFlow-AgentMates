@@ -28,6 +28,7 @@ export type IndexedSessionRow = {
   agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
+  runtimePreserveProvider?: boolean
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean
@@ -164,6 +165,7 @@ type SessionRow = {
   permission_mode: string | null
   runtime_provider_id: string | null
   runtime_provider_present: number
+  runtime_preserve_provider: number | null
   runtime_model_id: string | null
   effort_level: string | null
   openai_fast_mode: number | null
@@ -280,6 +282,7 @@ function sessionFromRow(row: SessionRow): IndexedSessionRow {
     ...(row.runtime_provider_present === 1
       ? { runtimeProviderId: row.runtime_provider_id }
       : {}),
+    ...(row.runtime_preserve_provider != null && { runtimePreserveProvider: row.runtime_preserve_provider === 1 }),
     ...(row.runtime_model_id ? { runtimeModelId: row.runtime_model_id } : {}),
     ...(row.effort_level ? { effortLevel: row.effort_level } : {}),
     ...(row.openai_fast_mode != null ? { openAIFastMode: row.openai_fast_mode === 1 } : {}),
@@ -431,7 +434,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         const rows = operation.all<SessionRow>(`
           SELECT transcript_path, session_id, project_path, title, created_at,
             modified_at, message_count, work_dir, permission_mode, agent_profile,
-            runtime_provider_id, runtime_provider_present,
+            runtime_provider_id, runtime_provider_present, runtime_preserve_provider,
             runtime_model_id, effort_level, openai_fast_mode, claude_fast_mode, ultracode,
             repository_json, worktree_session_json, legacy_archived
           FROM sessions
@@ -450,7 +453,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
       return database.read(operation => operation.all<SessionRow>(`
         SELECT transcript_path, session_id, project_path, title, created_at,
           modified_at, message_count, work_dir, permission_mode, agent_profile,
-          runtime_provider_id, runtime_provider_present, runtime_model_id,
+          runtime_provider_id, runtime_provider_present, runtime_preserve_provider, runtime_model_id,
           effort_level, openai_fast_mode, claude_fast_mode, ultracode, repository_json, worktree_session_json, legacy_archived
         FROM sessions WHERE session_id IN (${ids.map(() => '?').join(',')})
         ORDER BY modified_at_ms DESC, session_id ASC, transcript_path ASC
@@ -479,7 +482,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         const rows = operation.all<SessionRow>(`
           SELECT transcript_path, session_id, project_path, title, created_at,
             modified_at, message_count, work_dir, permission_mode, agent_profile,
-            runtime_provider_id, runtime_provider_present, runtime_model_id,
+            runtime_provider_id, runtime_provider_present, runtime_preserve_provider, runtime_model_id,
             effort_level, openai_fast_mode, claude_fast_mode, ultracode, repository_json, worktree_session_json, legacy_archived
           FROM sessions WHERE ${where}
           ORDER BY CASE
@@ -516,7 +519,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
         const row = operation.get<SessionRow>(`
           SELECT transcript_path, session_id, project_path, title, created_at,
             modified_at, message_count, work_dir, permission_mode, agent_profile,
-            runtime_provider_id, runtime_provider_present,
+            runtime_provider_id, runtime_provider_present, runtime_preserve_provider,
             runtime_model_id, effort_level, openai_fast_mode, claude_fast_mode, ultracode,
             repository_json, worktree_session_json, ${LEGACY_ARCHIVE_SQL} AS legacy_archived
           FROM sessions
@@ -615,7 +618,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
             sessions.modified_at, sessions.modified_at_ms,
             sessions.message_count, sessions.work_dir,
             sessions.permission_mode, sessions.agent_profile, sessions.runtime_provider_id,
-            sessions.runtime_provider_present,
+            sessions.runtime_provider_present, sessions.runtime_preserve_provider,
             sessions.runtime_model_id, sessions.effort_level, sessions.openai_fast_mode, sessions.claude_fast_mode, sessions.ultracode,
             sessions.repository_json, sessions.worktree_session_json, sessions.legacy_archived,
             source_files.indexed_bytes, source_files.size_bytes
@@ -654,6 +657,7 @@ export function createSessionIndex(database: LocalIndexDatabase): SessionIndex {
             ...(row.runtime_provider_present === 1
               ? { runtimeProviderId: row.runtime_provider_id }
               : {}),
+            ...(row.runtime_preserve_provider != null && { runtimePreserveProvider: row.runtime_preserve_provider === 1 }),
             ...(row.runtime_model_id ? { runtimeModelId: row.runtime_model_id } : {}),
             ...(row.effort_level ? { effortLevel: row.effort_level } : {}),
             ...(row.openai_fast_mode != null ? { openAIFastMode: row.openai_fast_mode === 1 } : {}),

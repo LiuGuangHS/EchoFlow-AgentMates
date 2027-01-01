@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { EchoFlowApiService } from './echoflowApiService.js'
+import {
+  deviceTokenChoice, deviceTokenName, EchoFlowApiService, hasUsableAccountKey, isMaskedApplicationToken,
+} from './echoflowApiService.js'
 import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import { diagnosticsService } from './diagnosticsService.js'
 
@@ -123,6 +125,41 @@ describe('EchoFlowApiService credentials', () => {
     await expect(new EchoFlowApiService().selectAccountToken('main', '9')).resolves.toMatchObject({ key: 'sk-once' })
   })
 
+  test.each([true, false])('durably saves the one-time key before the post-create list (gateway ID %s)', async hasId => {
+    stubSite()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', { kind: 'session', userId: '851842', cookie: 'session=fixture' })
+    const reading = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    globalThis.fetch = offlineFetch(async (_url, init) => {
+      if (init?.method === 'POST') {
+        return Response.json({ success: true, data: hasId ? { id: 9, key: 'sk-issued-once' } : 'sk-issued-once' })
+      }
+      reading.resolve()
+      return reply.promise
+    })
+    const pending = service.createAccountToken('main', 'test-app')
+    await reading.promise
+    try {
+      const restored = new EchoFlowApiService()
+      const id = hasId ? '9' : 'created:test-app'
+      expect(JSON.parse(await readAccountFile()).accounts.main.tokens).toMatchObject([
+        { id, key: 'sk-issued-once', awaitingListing: true },
+      ])
+      if (hasId) {
+        expect(await restored.selectAccountToken('main', id)).toMatchObject({ key: 'sk-issued-once' })
+      } else {
+        await expect(restored.selectAccountToken('main', id)).rejects.toMatchObject({ code: 'token_invalid' })
+      }
+      expect(JSON.stringify(await restored.getAccount('main'))).not.toContain('sk-issued-once')
+    } finally {
+      reply.resolve(Response.json({ success: true, data: [{ id: 9, name: 'test-app', key: 'sk-****once' }] }))
+      await pending
+    }
+    expect(await service.selectAccountToken('main', '9')).toMatchObject({ key: 'sk-issued-once' })
+    expect((await service.getAccount('main'))?.tokens).toHaveLength(1)
+  })
+
   test('requires sign-in after a structured 403 even if the reason must be redacted', async () => {
     stubSite()
     const service = new EchoFlowApiService()
@@ -224,6 +261,55 @@ describe('EchoFlowApiService credentials', () => {
     const account = await service.getAccount('main')
     expect(account?.live).toBe(false)
     expect(account?.userId).toBe('851842')
+  })
+
+  test('refresh and disconnect refuse a mismatched user before touching credentials or contacting the station', async () => {
+    const calls = stubSite()
+    const service = new EchoFlowApiService()
+    await service.bindAccount('2', 'fixture-new')
+    const login = service.accountCredentialSignal('main')
+    const before = await readAccountFile()
+    calls.length = 0
+    await expect(service.refreshAccount('main', '1')).rejects.toMatchObject({ code: 'grant_changed', status: 409 })
+    await expect(service.disconnectAccount('main', '1')).rejects.toMatchObject({ code: 'grant_changed', status: 409 })
+    expect(calls).toHaveLength(0)
+    expect(login.aborted).toBe(false)
+    expect(await readAccountFile()).toBe(before)
+  })
+
+  test.each(['write', 'rename'])('an in-flight scoped disconnect stops if a new login starts during %s', async phase => {
+    stubSite()
+    const service = new EchoFlowApiService()
+    await service.bindAccount('1', 'fixture-first')
+    const before = await readAccountFile()
+    const controller = new AbortController()
+    let login: Promise<unknown> | undefined
+    const interrupt = () => {
+      if (login) return
+      login = service.setCredential('main', { kind: 'token', userId: '2', managementToken: 'fixture-second' }, controller.signal)
+        .catch(() => {})
+      controller.abort()
+    }
+    const writeFile = fs.writeFile
+    const renameFile = fs.rename
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await writeFile(...args)
+      if (phase === 'write' && String(args[0]).includes('echoflow-account.json.tmp.')) interrupt()
+    })
+    const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await renameFile(from, to)
+      if (phase === 'rename' && String(to).endsWith('echoflow-account.json')) interrupt()
+    })
+    try {
+      await expect(service.disconnectAccount('main', '1')).rejects.toMatchObject({ code: 'grant_changed', status: 409 })
+      await login
+      expect(await readAccountFile()).toBe(before)
+      expect(await service.getAccount()).toMatchObject({ userId: '1', live: true })
+    } finally {
+      write.mockRestore()
+      rename.mockRestore()
+      await login
+    }
   })
 
   test('does not restore a credential whose verification finishes after sign-out', async () => {
@@ -361,6 +447,70 @@ describe('EchoFlowApiService credentials', () => {
     await expect(refreshing).rejects.toMatchObject({ code: 'token_invalid' })
     await expect(service.getAccount('main')).resolves.toMatchObject({ userId: '8', live: true })
     expect(await readAccountFile()).not.toContain('sk-old-fixture')
+  })
+
+  test.each(['profile', 'currency', 'list'] as const)('cancelling a login aborts the pending %s request and prevents publication', async phase => {
+    const service = new EchoFlowApiService()
+    const login = new AbortController()
+    const pending = Promise.withResolvers<AbortSignal | null | undefined>()
+    const release = Promise.withResolvers<void>()
+    const requests: string[] = []
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      const { pathname } = new URL(String(input))
+      const step = pathname === '/api/status' ? 'currency' : pathname === '/api/token/' ? 'list' : 'profile'
+      requests.push(step)
+      if (step === phase) {
+        pending.resolve(init?.signal)
+        await release.promise
+      }
+      return Response.json({ success: true, data: { id: '7', items: [] } })
+    })
+    const saving = service.setCredential('main', { kind: 'token', userId: '7', managementToken: 'fixture' }, login.signal)
+    const signal = await pending.promise
+    login.abort()
+    release.resolve()
+    await expect(saving).rejects.toMatchObject({ name: 'AbortError' })
+    expect(signal?.aborted).toBe(true)
+    expect(requests.at(-1)).toBe(phase)
+    expect(service.accountVersion('main').pending).toBe(false)
+    expect(await service.getAccount()).toBeNull()
+  })
+
+  test.each(['write', 'rename'] as const)('cancelling a switch during account %s preserves the old session and key', async step => {
+    const service = new EchoFlowApiService()
+    const old = { kind: 'session', userId: '1', cookie: 'session=first' } as const
+    const login = new AbortController()
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      const id = new Headers(init?.headers).get('new-api-user')
+      if (String(input).includes('/api/token/')) {
+        return Response.json({ success: true, data: [{ id: '9', name: 'desk', key: 'sk-old-fixture' }] })
+      }
+      return Response.json({ success: true, data: { id } })
+    })
+    await service.setCredential('main', old)
+    await service.refreshAccount()
+    const before = await readAccountFile()
+    const writeFile = fs.writeFile
+    const renameFile = fs.rename
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await writeFile(...args)
+      if (step === 'write' && String(args[0]).includes('echoflow-account.json.tmp.')) login.abort()
+    })
+    const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await renameFile(from, to)
+      if (step === 'rename' && String(to).endsWith('echoflow-account.json')) login.abort()
+    })
+    try {
+      await expect(service.setCredential('main', { kind: 'session', userId: '2', cookie: 'session=second' }, login.signal))
+        .rejects.toMatchObject({ name: 'AbortError' })
+      expect(service.liveSessionCredential()).toEqual(old)
+      expect((await service.selectAccountToken('main', '9', old.userId)).key).toBe('sk-old-fixture')
+      expect(await readAccountFile()).toBe(before)
+      if (step === 'write') expect(rename).not.toHaveBeenCalled()
+    } finally {
+      rename.mockRestore()
+      write.mockRestore()
+    }
   })
 
   test.each(['clear', 'disconnect'] as const)('invalidates a pending disk commit on %s before renaming it', async (action) => {
@@ -759,7 +909,7 @@ describe('EchoFlowApiService site network bridge', () => {
     else process.env.ECHOFLOW_SITE_NETWORK_BRIDGE_TOKEN = previousToken
   })
 
-  function stubBridge(relay: { status: number; body: string }) {
+  function stubBridge(relay: { status: number; body: string; retryAfter?: string; retryAfterMs?: string }) {
     const calls: { url: string; authorization: string | null; payload: Record<string, unknown> }[] = []
     globalThis.fetch = offlineFetch(mock(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
@@ -801,6 +951,47 @@ describe('EchoFlowApiService site network bridge', () => {
     stubBridge({ status, body: '' })
     await expect(service.refreshAccount()).rejects.toMatchObject({ code: 'service_unavailable' })
     expect((await service.getAccount())?.live).toBe(true)
+  })
+
+  test('management 429 preserves filtered bridge delays during application key preparation', async () => {
+    stubBridge({ status: 200, body: '{"success":true,"data":{"id":7}}' })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', { kind: 'session', userId: '7', cookie: 'session=fixture' })
+    const prepare = () => service.getOrPrepareDeviceToken('main', { userId: '7', createIfNeeded: true })
+    const retryAfter = 'Fri, 01 Jan 2027 06:00:00 GMT'
+    stubBridge({ status: 429, body: 'sk-private', retryAfter, retryAfterMs: '61000' })
+    await expect(prepare()).rejects.toMatchObject({
+      code: 'rate_limited', status: 429, detail: undefined, retryAfter, retryAfterMs: '61000',
+    })
+    stubBridge({ status: 429, body: 'sk-private', retryAfter: 'sk-private', retryAfterMs: 'session=fixture' })
+    await expect(prepare()).rejects.toMatchObject({
+      code: 'rate_limited', status: 429, detail: undefined, retryAfter: undefined, retryAfterMs: undefined,
+    })
+    expect(await service.hasPendingDeviceToken('main', '7')).toBe(false)
+  })
+
+  test('the Chromium bridge puts the pasted key only in the token-search request headers', async () => {
+    stubBridge({ status: 200, body: '{"success":true,"data":{"id":7}}' })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', { kind: 'session', userId: '7', cookie: 'session=fixture' })
+    const fetch = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      if (String(init?.body).includes('/api/token/?')) {
+        return Response.json({ status: 200, body: '{"success":true,"data":[{"id":11,"name":"fixture"}]}' })
+      }
+      return fetch(input, init)
+    })
+    await service.refreshAccount()
+    const calls = stubBridge({ status: 200, body: '{"success":true,"data":[{"id":11}]}' })
+    await service.bindAccountTokenKey('main', '11', 'sk-pastedFixture12345678', '7')
+    expect(calls[0]?.payload).toEqual({
+      url: 'https://api.echoflowai.cc/api/token/search',
+      method: 'GET',
+      headers: {
+        'New-Api-User': '7', 'X-Forwarded-Host': 'api.echoflowai.cc', 'Cache-Control': 'no-store',
+        'X-Token-Search': 'sk-pastedFixture12345678',
+      },
+    })
   })
 
   test('keeps the gateway reason when the relayed call is refused', async () => {
@@ -1058,6 +1249,25 @@ describe('EchoFlowApiService route selection', () => {
 
     expect(calls.some((call) => call.includes('/api/token/'))).toBe(false)
     expect(calls).toContain('POST https://expapi.echoflowai.cc/api/v1/keys')
+  })
+
+  test('new dedicated keys default to the product name and keep an existing historical name', async () => {
+    const old = { id: 7, name: 'EchoFlow SiHub 自用软件令牌' }
+    const rows = [old]
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/api/v1/auth/me') return Response.json({ data: { id: '7' } })
+      if (url.pathname === '/api/v1/groups/available') return Response.json({ data: [{ id: 3 }] })
+      if (url.pathname === '/api/v1/keys' && init?.method === 'POST') {
+        rows.push({ id: 8, name: JSON.parse(String(init.body)).name })
+        return Response.json({ data: { id: 8, key: 'sk-issued-fixture' } })
+      }
+      return Response.json({ data: { items: rows } })
+    })
+    const service = new EchoFlowApiService()
+    await service.bindAccount('7', 'fixture', 'dedicated')
+    const account = await service.createAccountToken('dedicated')
+    expect(account.tokens?.map(token => token.name)).toEqual([old.name, 'EchoFlow AgentMates'])
   })
 
   test('keeps the gateway reason when the group list is refused', async () => {
@@ -1501,7 +1711,9 @@ describe('EchoFlowApiService token key lifecycle', () => {
 
     expect(account.tokens?.some((token) => /^echoflow-desktop-[0-9a-f]{6}$/.test(token.name))).toBe(true)
     const deviceName = account.tokens?.find((token) => /^echoflow-desktop-/.test(token.name))!.name
-    await expect(service.selectAccountToken('main', `created:${deviceName}`)).resolves.toMatchObject({ key: 'sk-one-shot' })
+    expect(await readAccountFile()).toContain('sk-one-shot')
+    expect(account.tokens?.[0]).toMatchObject({ keyState: 'pending_listing', hasKey: false, keyPreview: '' })
+    await expect(service.selectAccountToken('main', `created:${deviceName}`)).rejects.toMatchObject({ code: 'token_invalid' })
   })
 
   test('reattaches a synthetic created token when its real id appears later', async () => {
@@ -1533,7 +1745,8 @@ describe('EchoFlowApiService token key lifecycle', () => {
     await expect(service.selectAccountToken('main', '11')).resolves.toMatchObject({ key: 'sk-first' })
     expect(account.tokens?.some((token) => token.id.startsWith('created:echoflow-desktop-'))).toBe(true)
     const synthetic = account.tokens!.find((token) => token.id.startsWith('created:echoflow-desktop-'))!
-    await expect(service.selectAccountToken('main', synthetic.id)).resolves.toMatchObject({ key: 'sk-second' })
+    expect(await readAccountFile()).toContain('sk-second')
+    await expect(service.selectAccountToken('main', synthetic.id)).rejects.toMatchObject({ code: 'token_invalid' })
   })
 
   test('does not overwrite an existing same-named token with a newly created key', async () => {
@@ -1612,6 +1825,409 @@ describe('EchoFlowApiService currency and pagination alignment', () => {
   })
 })
 
+describe('application key persistence', () => {
+  const credential = { kind: 'token' as const, userId: '7', managementToken: 'fixture-only' }
+  const session = { kind: 'session' as const, userId: '7', cookie: 'session=fixture' }
+  const prepare = (service: EchoFlowApiService, signal?: AbortSignal) =>
+    service.getOrPrepareDeviceToken('main', { userId: '7', createIfNeeded: true, signal })
+
+  function gateway() {
+    const state = {
+      rows: [] as Record<string, unknown>[],
+      posts: 0,
+      list: async (): Promise<Response> => Response.json({ success: true, data: { items: state.rows } }),
+      create: async (name: string): Promise<Response> => {
+        state.rows.push({ id: 99, name, key: 'sk-****1234', key_tail: '1234' })
+        return Response.json({ success: true, data: { id: 99, key: 'sk-issued1234' } })
+      },
+    }
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      const headers = new Headers(init?.headers)
+      switch (new URL(String(url)).pathname) {
+        case '/api/user/self': return Response.json({ success: true, data: { id: headers.get('new-api-user') } })
+        case '/api/status':
+        case '/api/usage/token/': return Response.json({ success: true, data: {} })
+        case '/api/token/search':
+          expect(headers.get('x-token-search')).toBe('sk-issued1234')
+          return Response.json({ success: true, data: { items: state.rows.filter(row => row.id === 99) } })
+        case '/api/token/':
+          if (init?.method !== 'POST') return state.list()
+          state.posts++
+          return state.create(JSON.parse(String(init.body)).name)
+        default: throw new Error('unexpected application key request')
+      }
+    })
+    return state
+  }
+
+  test('application key list 429 retains the original delays and stops before issuance', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', session)
+    station.list = async () => new Response('sk-private', {
+      status: 429, headers: { 'Retry-After': '60.5', 'Retry-After-Ms': '60500' },
+    })
+    await expect(prepare(service)).rejects.toMatchObject({
+      code: 'rate_limited', status: 429, detail: undefined, retryAfter: '60.5', retryAfterMs: '60500',
+    })
+    expect(station.posts).toBe(0)
+    expect(await service.hasPendingDeviceToken('main', '7')).toBe(false)
+  })
+
+  test.each(['list', 'search'])('application key receipt %s 429 retains delays and recovers without a second POST', async stage => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    station.create = async name => {
+      station.rows = [{ id: 99, name }]
+      return Response.json({ success: true, data: 'sk-issued1234' })
+    }
+    const fetch = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      const path = new URL(String(url)).pathname
+      if (station.posts && path === (stage === 'list' ? '/api/token/' : '/api/token/search')) {
+        return new Response('sk-issued1234', {
+          status: 429, headers: { 'Retry-After': '7', 'Retry-After-Ms': '7100' },
+        })
+      }
+      return fetch(url, init)
+    })
+    await expect(prepare(service)).rejects.toMatchObject({ status: 429, retryAfter: '7', retryAfterMs: '7100' })
+    expect(await service.hasPendingDeviceToken('main', '7')).toBe(true)
+    globalThis.fetch = fetch
+    expect((await prepare(new EchoFlowApiService())).id).toBe('99')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a stale empty list from another instance cannot erase a confirmed one-time key', async () => {
+    const station = gateway()
+    const writer = new EchoFlowApiService()
+    await writer.setCredential('main', credential)
+    const start = Promise.withResolvers<void>()
+    const delayed = Promise.withResolvers<Response>()
+    const list = station.list
+    station.list = async () => {
+      station.list = list
+      start.resolve()
+      return delayed.promise
+    }
+    const old = new EchoFlowApiService().refreshAccount()
+    await start.promise
+    try {
+      expect((await prepare(writer)).id).toBe('99')
+    } finally {
+      delayed.resolve(Response.json({ success: true, data: [] }))
+    }
+    expect((await old).tokens?.[0]?.hasKey).toBe(true)
+    expect((await prepare(new EchoFlowApiService())).key).toBe('sk-issued1234')
+    expect(station.posts).toBe(1)
+  })
+
+  test('an unlisted application receipt stays private and unselectable until its gateway ID arrives', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    station.create = async () => Response.json({ success: true, data: 'sk-issued1234' })
+    await expect(prepare(service)).rejects.toMatchObject({ code: 'token_list_failed' })
+    const restarted = new EchoFlowApiService()
+    const receipt = (await restarted.getAccount())!.tokens![0]!
+    expect(receipt).toMatchObject({
+      id: 'created:' + deviceTokenName(), keyState: 'pending_listing', hasKey: false, keyPreview: '',
+    })
+    expect(JSON.stringify(receipt)).not.toContain('1234')
+    expect(isMaskedApplicationToken(receipt)).toBe(false)
+    expect(deviceTokenChoice([receipt], receipt.id).token).toBeUndefined()
+    expect(deviceTokenChoice([receipt]).canCreate).toBe(false)
+    await expect(restarted.selectAccountToken('main', receipt.id, '7')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(restarted.bindAccountTokenKey('main', receipt.id, 'sk-fixtureOnly12341234', '7'))
+      .rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(prepare(restarted)).rejects.toMatchObject({ code: 'token_list_failed' })
+    station.rows = [{ id: 99, name: deviceTokenName(), key: 'sk-****1234' }]
+    expect(await prepare(restarted)).toMatchObject({ id: '99', key: 'sk-issued1234' })
+    expect((await restarted.getAccount())?.tokens).toHaveLength(1)
+    expect(station.posts).toBe(1)
+  })
+
+  test.each(['sk-****1234', 'sk-issued1234'])('a listing without an ID cannot promote a pending receipt via a fallback ID %#', async key => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    station.create = async name => {
+      station.rows = [{ name, key }]
+      return Response.json({ success: true, data: 'sk-issued1234' })
+    }
+    await expect(prepare(service)).rejects.toMatchObject({ code: 'token_list_failed' })
+    expect(await service.hasPendingDeviceToken('main', '7')).toBe(true)
+    expect((await service.getAccount())?.tokens).toMatchObject([{ keyState: 'pending_listing', hasKey: false }])
+    station.rows = [{ id: 99, name: deviceTokenName(), key: 'sk-****1234' }]
+    expect((await prepare(service)).id).toBe('99')
+    expect(station.posts).toBe(1)
+  })
+
+  test.each([{ key: 'sk-****9999' }, { key_tail: '9999' }])(
+    'a continuous gateway ID with a changed mask pauses the stored key across restart %#', async mask => {
+      const station = gateway()
+      const service = new EchoFlowApiService()
+      await service.setCredential('main', credential)
+      await prepare(service)
+      const original = station.rows
+      station.rows = [{ id: 99, name: deviceTokenName(), status: 1, ...mask }]
+      const account = await service.refreshAccount()
+      const token = account.tokens![0]!
+      expect(token).toMatchObject({ id: '99', status: '1', keyState: 'key_mismatch', hasKey: false, keyPreview: '' })
+      expect(isMaskedApplicationToken(token)).toBe(false)
+      expect(deviceTokenChoice([token])).toEqual({ canCreate: false })
+      expect(await readAccountFile()).toContain('sk-issued1234')
+      const reopened = new EchoFlowApiService()
+      await expect(reopened.selectAccountToken('main', '99', '7')).rejects.toMatchObject({ code: 'token_invalid' })
+      await expect(prepare(reopened)).rejects.toMatchObject({ code: 'token_unavailable' })
+      station.rows = [{ id: 99, name: deviceTokenName() }]
+      await reopened.refreshAccount()
+      await expect(reopened.selectAccountToken('main', '99')).rejects.toMatchObject({ code: 'token_invalid' })
+      station.rows = original
+      await reopened.refreshAccount()
+      expect((await prepare(reopened)).key).toBe('sk-issued1234')
+      expect(station.posts).toBe(1)
+    },
+  )
+
+  test('a temporarily missing row is unusable until its masked ID reappears after restart', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    await prepare(service)
+    const rows = station.rows
+    station.rows = []
+    await service.refreshAccount()
+    await expect(service.selectAccountToken('main', '99')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(service.resetAccountTokenKey('main', '99', '7')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(service.bindAccountTokenKey('main', '99', 'sk-fixtureOnly12341234', '7')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(prepare(service)).rejects.toThrow()
+    station.rows = rows
+    const reopened = new EchoFlowApiService()
+    expect((await prepare(reopened)).key).toBe('sk-issued1234')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a missing ID that returns with a conflicting mask cannot reclaim the saved application key', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    await prepare(service)
+    const original = station.rows
+    station.rows = []
+    await service.refreshAccount()
+    station.rows = [{ id: 99, name: deviceTokenName(), key: 'sk-****9999' }]
+    const reopened = new EchoFlowApiService()
+    await reopened.refreshAccount()
+    await expect(reopened.selectAccountToken('main', '99')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(prepare(reopened)).rejects.toMatchObject({ code: 'token_unavailable' })
+    station.rows = original
+    expect((await prepare(reopened)).key).toBe('sk-issued1234')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a known issuance ID cannot be replaced by another full key with the same name', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    station.create = async name => {
+      station.rows = [{ id: 55, name, key: 'sk-unrelated' }]
+      return Response.json({ success: true, data: { id: 99 } })
+    }
+    await expect(prepare(service)).rejects.toThrow()
+    const reopened = new EchoFlowApiService()
+    await expect(prepare(reopened)).rejects.toThrow()
+    expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(true)
+    station.rows.push({ id: 99, name: deviceTokenName(), key: 'sk-issued1234' })
+    expect((await prepare(reopened)).id).toBe('99')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a contradictory key tail cannot claim a key-only receipt, even after restart', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    station.create = async name => {
+      station.rows = [{ id: 55, name, key: 'sk-****9999', key_tail: '9999' }]
+      return Response.json({ success: true, data: 'sk-issued1234' })
+    }
+    await expect(prepare(service)).rejects.toThrow()
+    const reopened = new EchoFlowApiService()
+    await expect(prepare(reopened)).rejects.toThrow()
+    await expect(reopened.selectAccountToken('main', '55')).rejects.toThrow()
+    expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(true)
+    expect(station.posts).toBe(1)
+  })
+
+  test('a masked list arriving before a key-only response reconciles to its verified ID', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const start = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<Response>()
+    station.create = async name => {
+      station.rows = [{ id: 99, name, key: 'sk-****1234' }]
+      start.resolve()
+      return response.promise
+    }
+    const pending = prepare(service)
+    await start.promise
+    try {
+      await service.refreshAccount()
+    } finally {
+      response.resolve(Response.json({ success: true, data: 'sk-issued1234' }))
+    }
+    await expect(pending).resolves.toMatchObject({ id: '99', key: 'sk-issued1234' })
+    const reopened = new EchoFlowApiService()
+    expect((await reopened.getAccount())?.tokens).toHaveLength(1)
+    expect((await prepare(reopened)).id).toBe('99')
+    expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(false)
+    expect(station.posts).toBe(1)
+  })
+
+  test.each(['request', 'login'] as const)('a %s cancellation during reservation rename releases only an unsent request', async mode => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const controller = new AbortController()
+    let replacement: Promise<unknown> | undefined
+    const renameFile = fs.rename
+    const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await renameFile(from, to)
+      if (controller.signal.aborted || !String(to).endsWith('echoflow-account.json')) return
+      if (!JSON.parse(await readAccountFile()).accounts.main.pendingDeviceToken) return
+      if (mode === 'login') {
+        replacement = service.setCredential('main', { ...credential, userId: '8' }, controller.signal).catch(() => {})
+      }
+      controller.abort()
+    })
+    try {
+      await expect(prepare(service, mode === 'request' ? controller.signal : undefined)).rejects.toThrow()
+    } finally {
+      rename.mockRestore()
+      await replacement
+    }
+    expect(station.posts).toBe(0)
+    const reopened = new EchoFlowApiService()
+    expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(false)
+    expect((await prepare(reopened)).id).toBe('99')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a slow login cannot replace credentials published by a second instance during verification', async () => {
+    gateway()
+    const initial = new EchoFlowApiService()
+    await initial.setCredential('main', session)
+    const start = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const fetch = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      if (new Headers(init?.headers).get('cookie') === 'session=slow') {
+        start.resolve()
+        await release.promise
+      }
+      return fetch(url, init)
+    })
+    const pending = initial.setCredential('main', { ...session, cookie: 'session=slow' })
+    await start.promise
+    const current = new EchoFlowApiService()
+    try {
+      await current.setCredential('main', { ...session, userId: '8', cookie: 'session=new' })
+    } finally {
+      release.resolve()
+    }
+    await expect(pending).rejects.toMatchObject({ code: 'grant_changed' })
+    expect(await current.getAccount()).toMatchObject({ userId: '8', live: true })
+  })
+
+  test('an in-flight issuance cannot write across another instance renewing the same account', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', session)
+    const start = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<Response>()
+    station.create = async () => {
+      start.resolve()
+      return reply.promise
+    }
+    const pending = prepare(service)
+    await start.promise
+    const current = new EchoFlowApiService()
+    try {
+      await current.setCredential('main', { ...session, cookie: 'session=renewed' })
+    } finally {
+      reply.resolve(Response.json({ success: true, data: { id: 99, key: 'sk-obsolete' } }))
+    }
+    await expect(pending).rejects.toMatchObject({ code: 'grant_changed' })
+    expect(await readAccountFile()).not.toContain('sk-obsolete')
+    expect(await current.hasPendingDeviceToken('main', '7')).toBe(true)
+    await expect(prepare(current)).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(station.posts).toBe(1)
+  })
+
+  test('another instance switching away and back invalidates the old session before reservation', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', session)
+    const other = new EchoFlowApiService()
+    const refresh = service.refreshAccount.bind(service)
+    const pause = spyOn(service, 'refreshAccount').mockImplementation(async (...args) => {
+      const snapshot = await refresh(...args)
+      await other.setCredential('main', { ...session, userId: '8', cookie: 'session=other' })
+      await other.setCredential('main', { ...session, cookie: 'session=renewed' })
+      await other.refreshAccount()
+      return snapshot
+    })
+    try {
+      await expect(prepare(service)).rejects.toMatchObject({ code: 'grant_changed' })
+    } finally {
+      pause.mockRestore()
+    }
+    expect(station.posts).toBe(0)
+    expect((await prepare(other)).id).toBe('99')
+  })
+
+  test('a temporary failure persisting a one-time response retries only the local save', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    let failed = false
+    const writeFile = fs.writeFile
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      if (!failed && String(args[1]).includes('sk-issued1234')) {
+        failed = true
+        throw new Error('temporary fixture failure')
+      }
+      await writeFile(...args)
+    })
+    try {
+      await expect(prepare(service)).resolves.toMatchObject({ id: '99' })
+    } finally {
+      write.mockRestore()
+    }
+    expect(failed).toBe(true)
+    expect((await prepare(new EchoFlowApiService())).key).toBe('sk-issued1234')
+    expect(station.posts).toBe(1)
+  })
+
+  test('a key-only receipt survives switching owners and is recovered only by the original login', async () => {
+    const station = gateway()
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', session)
+    station.create = async () => Response.json({ success: true, data: 'sk-issued1234' })
+    await expect(prepare(service)).rejects.toMatchObject({ code: 'token_list_failed' })
+    await service.setCredential('main', { ...session, userId: '8', cookie: 'session=other' })
+    expect((await service.getAccount())?.tokens).toBeUndefined()
+    await expect(service.selectAccountToken('main', 'created:' + deviceTokenName())).rejects.toThrow()
+    station.rows = [{ id: 99, name: deviceTokenName(), key: 'sk-****1234', key_tail: '1234' }]
+    const reopened = new EchoFlowApiService()
+    await reopened.setCredential('main', { ...session, cookie: 'session=renewed' })
+    await expect(prepare(reopened)).resolves.toMatchObject({ id: '99', key: 'sk-issued1234' })
+    expect(station.posts).toBe(1)
+  })
+})
+
 describe('EchoFlowApiService stage 4B token binding, health and batch management', () => {
   const credential = { kind: 'token' as const, userId: '7', managementToken: 'mgmt-token-xyz' }
 
@@ -1660,7 +2276,7 @@ describe('EchoFlowApiService stage 4B token binding, health and batch management
   test('reuses unknown health without creating or deleting', async () => {
     const tokens = [
       { id: 11, name: 'user-own-key', status: '1', key: 'sk-stored-user-key-123456' },
-      { id: 12, name: 'echoflow-desktop-a1b2c3', status: '1', key: 'sk-stored-device-key-123456' },
+      { id: 12, name: deviceTokenName(), status: '1', key: 'sk-stored-device-key-123456' },
     ]
     let unknownProbes = 0
     const calls = stubWithTokens(tokens, (url) => {
@@ -1714,6 +2330,130 @@ describe('EchoFlowApiService stage 4B token binding, health and batch management
     const deletes = calls.filter(c => c.method === 'DELETE')
     expect(deletes.every(d => d.url.endsWith('/api/token/13'))).toBe(true)
     expect(deletes.some(d => d.url.includes('/14') || d.url.includes('/11'))).toBe(false)
+  })
+
+  test('an interrupted create is reserved before POST and reopening can recover only that application key', async () => {
+    const rows: { id: number; name: string; key: string }[] = [
+      { id: 8, name: deviceTokenName(), key: 'sk-****0000' },
+    ]
+    const issued = Promise.withResolvers<string>()
+    const release = Promise.withResolvers<Response>()
+    let posts = 0
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: 7 } })
+      if (pathname === '/api/token/' && init?.method === 'POST') {
+        if (++posts > 1) return new Response(null, { status: 502 })
+        issued.resolve(JSON.parse(String(init.body)).name)
+        return release.promise
+      }
+      return Response.json({ success: true, data: { items: rows } })
+    })
+    const first = new EchoFlowApiService()
+    await first.setCredential('main', credential)
+    const pending = first.getOrPrepareDeviceToken('main', { createIfNeeded: true })
+    const name = await issued.promise
+    try {
+      expect(name).not.toBe(deviceTokenName())
+      const interrupted = JSON.parse(await readAccountFile())
+      expect(interrupted.accounts.main.pendingDeviceToken).toBe(name)
+      const reopened = new EchoFlowApiService()
+      await expect(reopened.getOrPrepareDeviceToken('main', { createIfNeeded: true }))
+        .rejects.toMatchObject({ code: 'token_unavailable' })
+      expect(posts).toBe(1)
+      rows.push({ id: 9, name, key: 'sk-****ored' })
+      await expect(reopened.getOrPrepareDeviceToken('main', { createIfNeeded: true }))
+        .rejects.toMatchObject({ code: 'token_unavailable' })
+      expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(true)
+      rows[1]!.key = 'sk-recovered'
+      await expect(reopened.getOrPrepareDeviceToken('main', { createIfNeeded: true }))
+        .resolves.toMatchObject({ id: '9', name, key: 'sk-recovered' })
+      expect(JSON.parse(await readAccountFile()).accounts.main).not.toHaveProperty('pendingDeviceToken')
+      expect(posts).toBe(1)
+    } finally {
+      release.resolve(new Response(null, { status: 502 }))
+      await pending.catch(() => {})
+    }
+    expect(await first.hasPendingDeviceToken('main', '7')).toBe(false)
+  })
+
+  test('an unavailable reservation file prevents an automatic POST and an explicit retry can proceed', async () => {
+    const calls = stubWithTokens([])
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const writeFile = fs.writeFile
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      if (String(args[1]).includes('"pendingDeviceToken"')) throw new Error('fixture reservation unavailable')
+      await writeFile(...args)
+    })
+    try {
+      await expect(service.getOrPrepareDeviceToken('main', { createIfNeeded: true })).rejects.toThrow()
+      expect(calls.filter(call => call.init?.method === 'POST')).toHaveLength(0)
+    } finally {
+      write.mockRestore()
+    }
+    await expect(service.getOrPrepareDeviceToken('main', { createIfNeeded: true })).resolves.toMatchObject({ id: '99' })
+    expect(calls.filter(call => call.init?.method === 'POST')).toHaveLength(1)
+  })
+
+  test('two account services seeing the same empty list reserve exactly one automatic POST', async () => {
+    const calls = stubWithTokens([])
+    const one = new EchoFlowApiService()
+    const two = new EchoFlowApiService()
+    await one.setCredential('main', credential)
+    const ready = Promise.withResolvers<void>()
+    let count = 0
+    const gates = [one, two].map(service => {
+      const issue = service.createAccountToken.bind(service)
+      return spyOn(service, 'createAccountToken').mockImplementation(async (...args) => {
+        if (++count === 2) ready.resolve()
+        await ready.promise
+        return issue(...args)
+      })
+    })
+    try {
+      const results = await Promise.allSettled([one, two].map(service =>
+        service.getOrPrepareDeviceToken('main', { userId: '7', createIfNeeded: true })))
+      expect(count).toBe(2)
+      expect(calls.filter(call => call.init?.method === 'POST')).toHaveLength(1)
+      expect(results.some(result => result.status === 'fulfilled' && result.value.id === '99')).toBe(true)
+      for (const result of results) {
+        if (result.status === 'rejected') expect(result.reason).toMatchObject({ code: 'token_unavailable' })
+      }
+      expect((await two.getOrPrepareDeviceToken('main', { createIfNeeded: true })).id).toBe('99')
+      expect(calls.filter(call => call.init?.method === 'POST')).toHaveLength(1)
+    } finally {
+      ready.resolve()
+      for (const gate of gates) gate.mockRestore()
+    }
+  })
+
+  test.each(['switch', 'disconnect'])('an unresolved device issuance survives %s and stays scoped to its owner', async mode => {
+    const issued: string[] = []
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      const userId = new Headers(init?.headers).get('new-api-user') ?? ''
+      const { pathname } = new URL(String(input))
+      if (pathname === '/api/user/self') return Response.json({ success: true, data: { id: userId } })
+      if (pathname === '/api/token/' && init?.method === 'POST') {
+        issued.push(userId)
+        if (userId === '7') return new Response(null, { status: 502 })
+        return Response.json({ success: true, data: { id: 9, key: 'sk-other-user' } })
+      }
+      return Response.json({ success: true, data: { items: [] } })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    await expect(service.getOrPrepareDeviceToken('main', { createIfNeeded: true })).rejects.toThrow()
+    if (mode === 'disconnect') await service.disconnectAccount('main')
+    await service.bindAccount('8', 'other-account')
+    expect(await service.hasPendingDeviceToken('main', '8')).toBe(false)
+    expect((await service.getOrPrepareDeviceToken('main', { createIfNeeded: true })).key).toBe('sk-other-user')
+    expect(await readAccountFile()).not.toContain(credential.managementToken)
+    const reopened = new EchoFlowApiService()
+    await reopened.setCredential('main', credential)
+    await expect(reopened.getOrPrepareDeviceToken('main', { createIfNeeded: true })).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(issued).toEqual(['7', '8'])
+    expect(await reopened.hasPendingDeviceToken('main', '7')).toBe(true)
   })
 
   test('fails closed when device-token creation returns no usable key', async () => {
@@ -1771,9 +2511,245 @@ describe('EchoFlowApiService stage 4B token binding, health and batch management
 
     const service = new EchoFlowApiService()
     await service.setCredential('main', credential)
-    await service.getOrPrepareDeviceToken('main', { createIfNeeded: true })
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await expect(service.getOrPrepareDeviceToken('main', { createIfNeeded: true })).rejects.toMatchObject({ code: 'token_unavailable' })
+    expect(calls.some(call => call.method === 'POST')).toBe(false)
     expect(calls.some(call => call.method === 'DELETE')).toBe(false)
+  })
+
+  test('a verified same-owner bind restores a changed mask and survives a local restart', async () => {
+    const rows = [{ id: 11, name: 'work', key: 'sk-original1234' }]
+    const calls = stubWithTokens(rows, url => {
+      if (url.endsWith('/api/token/search')) {
+        return Response.json({ success: true, data: [{ id: 11, name: 'work', key_tail: '5678' }] })
+      }
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    rows[0]!.key = 'sk-****5678'
+    await service.refreshAccount()
+    const key = 'sk-pastedFixture12345678'
+    await expect(service.bindAccountTokenKey('main', '11', key, '8')).rejects.toMatchObject({ code: 'grant_changed' })
+    await expect(service.bindAccountTokenKey('main', '11', 'sk-invalidFixture1234', '7'))
+      .rejects.toMatchObject({ code: 'token_key_mismatch' })
+    expect(await readAccountFile()).toContain('sk-original1234')
+    const confirmed = await service.bindAccountTokenKey('main', '11', key, '7')
+    expect(confirmed).toMatchObject({ hasKey: true, keyPreview: 'sk-****5678' })
+    expect(confirmed).not.toHaveProperty('keyState')
+    await service.refreshAccount()
+    const reopened = new EchoFlowApiService()
+    expect(await reopened.selectAccountToken('main', '11', '7')).toMatchObject({ key })
+    expect(calls.filter(call => call.url.endsWith('/api/token/search'))).toHaveLength(2)
+    expect(calls.some(call => call.init?.method === 'POST')).toBe(false)
+  })
+
+  test.each(['bind', 'reset'])('pending provider sync fences %s until a successful local replay after restart', async action => {
+    const rows = [{ id: 11, name: deviceTokenName(), key: 'sk-****5678', status: 1 }]
+    const key = 'sk-pastedFixture12345678'
+    const calls = stubWithTokens(rows, url => {
+      if (url.endsWith('/11/reset_key')) return Response.json({ success: true, data: key })
+      if (url.endsWith('/api/token/search')) return Response.json({ success: true, data: [{ id: 11, key_tail: '5678' }] })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    if (action === 'bind') {
+      await service.bindAccountTokenKey('main', '11', key, '7', true)
+    } else {
+      await service.resetAccountTokenKey('main', '11', '7', true)
+    }
+    const saved = JSON.parse(await readAccountFile()).accounts.main.tokens[0]
+    expect(saved).toMatchObject({ key, pendingProviderSync: true })
+    const reopened = new EchoFlowApiService()
+    const [token] = (await reopened.refreshAccount()).tokens!
+    expect(token).toMatchObject({ pendingProviderSync: true, hasKey: true, keyPreview: 'sk-****5678' })
+    expect(hasUsableAccountKey(token!)).toBe(false)
+    expect(isMaskedApplicationToken(token!)).toBe(false)
+    expect(deviceTokenChoice([token!])).toEqual({ canCreate: false })
+    await expect(reopened.selectAccountToken('main', '11', '7')).rejects.toMatchObject({ code: 'token_invalid' })
+    await expect(reopened.getOrPrepareDeviceToken('main', { userId: '7', createIfNeeded: true }))
+      .rejects.toMatchObject({ code: 'token_unavailable' })
+    const before = calls.length
+    const publish = mock(async (value: string) => {
+      expect(value).toBe(key)
+      expect((await reopened.getAccount())?.tokens?.[0]?.pendingProviderSync).toBe(true)
+    })
+    await expect(reopened.syncAccountTokenKey('main', '11', '8', publish)).rejects.toMatchObject({ code: 'grant_changed' })
+    await expect(reopened.syncAccountTokenKey('main', '11', '7', async () => { throw new Error('provider write failed') }))
+      .rejects.toThrow('provider write failed')
+    expect((await reopened.getAccount())?.tokens?.[0]?.pendingProviderSync).toBe(true)
+    await reopened.syncAccountTokenKey('main', '11', '7', publish)
+    await reopened.syncAccountTokenKey('main', '11', '7', publish)
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect((await reopened.selectAccountToken('main', '11', '7')).key).toBe(key)
+    expect(JSON.parse(await readAccountFile()).accounts.main.tokens[0]).not.toHaveProperty('pendingProviderSync')
+    expect(calls).toHaveLength(before)
+    expect(calls.filter(call => call.init?.method === 'POST')).toHaveLength(action === 'reset' ? 1 : 0)
+  })
+
+  test('pending provider sync preserves the only rotated value across a stale full-key list', async () => {
+    const row = { id: 11, name: 'work', key: 'sk-prior-key' }
+    stubWithTokens([row], url => {
+      if (url.endsWith('/11/reset_key')) return Response.json({ success: true, data: 'new-issued-key' })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    await service.resetAccountTokenKey('main', '11', '7', true)
+    await expect(service.syncAccountTokenKey('main', '11', '7', async () => { throw new Error('offline') }))
+      .rejects.toThrow('offline')
+    const reopened = new EchoFlowApiService()
+    await reopened.refreshAccount()
+    expect(JSON.parse(await readAccountFile()).accounts.main.tokens[0]).toMatchObject({
+      key: 'sk-new-issued-key', pendingProviderSync: true,
+    })
+    row.key = 'sk-****-key'
+    await reopened.refreshAccount()
+    const publish = mock(async (_key: string) => {})
+    await reopened.syncAccountTokenKey('main', '11', '7', publish)
+    expect(publish).toHaveBeenCalledWith('sk-new-issued-key')
+  })
+
+  test('pending provider sync waits for a disabled token to be enabled and keeps conflicting masks blocked', async () => {
+    const row = { id: 11, name: 'work', key: 'sk-****5678', status: 2 }
+    stubWithTokens([row], url => {
+      if (url.endsWith('/api/token/search')) return Response.json({ success: true, data: [row] })
+    })
+    const key = 'sk-pastedFixture12345678'
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const saved = await service.bindAccountTokenKey('main', '11', key, '7', true)
+    expect(saved).toMatchObject({ hasKey: true, pendingProviderSync: true, status: '2' })
+    expect(hasUsableAccountKey(saved)).toBe(false)
+    const publish = mock(async (_key: string) => {})
+    await service.syncAccountTokenKey('main', '11', '7', publish)
+    row.status = 1
+    row.key = 'sk-****9999'
+    await service.refreshAccount()
+    await service.syncAccountTokenKey('main', '11', '7', publish)
+    expect(publish).not.toHaveBeenCalled()
+    expect((await service.getAccount())?.tokens?.[0]).toMatchObject({ keyState: 'key_mismatch', pendingProviderSync: true })
+    row.key = 'sk-****5678'
+    await service.refreshAccount()
+    await service.syncAccountTokenKey('main', '11', '7', publish)
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(publish).toHaveBeenCalledWith(key)
+  })
+
+  test.each(['login', 'key', 'disabled'])('pending provider sync rechecks the %s after an unlocked publish', async change => {
+    const row = { id: 11, name: 'work', status: 1 }
+    stubWithTokens([row], url => {
+      if (url.endsWith('/api/token/search')) return Response.json({ success: true, data: [row] })
+    })
+    const first = 'sk-pastedFixture12345678'
+    const second = 'sk-pastedFixture87654321'
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    await service.bindAccountTokenKey('main', '11', first, '7', true)
+    const sync = service.syncAccountTokenKey('main', '11', '7', async key => {
+      expect(key).toBe(first)
+      if (change === 'login') await service.setCredential('main', { ...credential, managementToken: 'fixture-new' })
+      if (change === 'key') await service.bindAccountTokenKey('main', '11', second, '7', true)
+      if (change === 'disabled') {
+        row.status = 2
+        await service.refreshAccount()
+      }
+    })
+    if (change === 'disabled') await sync
+    else await expect(sync).rejects.toMatchObject({ code: 'grant_changed', status: 409 })
+    const stored = JSON.parse(await readAccountFile()).accounts.main.tokens[0]
+    expect(stored).toMatchObject({ pendingProviderSync: true, key: change === 'key' ? second : first })
+  })
+
+  test('overlapping resets for one account and token cannot issue a second rotation while listing', async () => {
+    const rows = [{ id: 11, name: 'work' }, { id: 12, name: 'separate' }]
+    let resets = 0
+    stubWithTokens(rows, url => {
+      if (url.endsWith('/11/reset_key')) return Response.json({ success: true, data: 'issued-' + ++resets })
+      if (url.endsWith('/12/reset_key')) return Response.json({ success: true, data: 'independent' })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const listed = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const previous = globalThis.fetch
+    let delay = true
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      if (delay && String(url).includes('/api/token/?')) {
+        delay = false
+        listed.resolve()
+        await release.promise
+      }
+      return previous(url, init)
+    })
+    const first = service.resetAccountTokenKey('main', '11', '7', true)
+    await listed.promise
+    try {
+      expect(JSON.parse(await readAccountFile()).accounts.main.tokens[0]).toMatchObject({
+        key: 'sk-issued-1', pendingProviderSync: true,
+      })
+      for (const contender of [service, new EchoFlowApiService()]) {
+        await expect(contender.resetAccountTokenKey('main', '11'))
+          .rejects.toMatchObject({ code: 'token_reset_in_progress', status: 409 })
+      }
+      expect((await service.resetAccountTokenKey('main', '12', '7')).key).toBe('sk-independent')
+      expect(resets).toBe(1)
+    } finally {
+      release.resolve()
+      await first
+    }
+    expect((await first).key).toBe('sk-issued-1')
+    await service.syncAccountTokenKey('main', '11', '7', async () => {})
+    expect((await service.selectAccountToken('main', '11', '7')).key).toBe('sk-issued-1')
+    expect((await service.resetAccountTokenKey('main', '11', '7')).key).toBe('sk-issued-2')
+  })
+
+  test('a delayed reset cannot publish its response after a newer verified binding', async () => {
+    const rows = [{ id: 11, name: 'work' }]
+    stubWithTokens(rows, url => {
+      if (url.endsWith('/11/reset_key')) return Response.json({ success: true, data: 'first-rotation' })
+      if (url.endsWith('/api/token/search')) return Response.json({ success: true, data: [{ id: 11, key_tail: '5678' }] })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const listed = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const previous = globalThis.fetch
+    globalThis.fetch = offlineFetch(async (url, init) => {
+      if (String(url).includes('/api/token/?')) {
+        listed.resolve()
+        await release.promise
+      }
+      return previous(url, init)
+    })
+    const first = service.resetAccountTokenKey('main', '11', '7')
+    await listed.promise
+    const key = 'sk-pastedFixture12345678'
+    try {
+      await service.bindAccountTokenKey('main', '11', key, '7')
+    } finally {
+      release.resolve()
+    }
+    await expect(first).rejects.toMatchObject({ code: 'grant_changed', status: 409 })
+    expect((await service.selectAccountToken('main', '11', '7')).key).toBe(key)
+  })
+
+  test('a bind invalidated during a temporary file write cannot replace the original key', async () => {
+    stubWithTokens([{ id: 11, name: 'desk', key: 'sk-original' }], url => {
+      if (url.includes('/api/token/search')) return Response.json({ success: true, data: [{ id: 11 }] })
+    })
+    const service = new EchoFlowApiService()
+    await service.setCredential('main', credential)
+    const before = await readAccountFile()
+    const writeFile = fs.writeFile
+    const write = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await writeFile(...args)
+      if (String(args[0]).includes('echoflow-account.json.tmp.')) service.clearCredential('main')
+    })
+    try {
+      await expect(service.bindAccountTokenKey('main', '11', 'sk-pastedFixture12345678'))
+        .rejects.toMatchObject({ code: 'token_invalid' })
+      expect(await readAccountFile()).toBe(before)
+    } finally {
+      write.mockRestore()
+    }
   })
 
   test('bindAccountTokenKey validates format, sends X-Token-Search header without key in URL, and rejects mismatches', async () => {
@@ -1805,8 +2781,12 @@ describe('EchoFlowApiService stage 4B token binding, health and batch management
     await service.refreshAccount('main')
 
     await expect(service.bindAccountTokenKey('main', '11', 'too-short')).rejects.toMatchObject({ code: 'invalid_key_format' })
+    searchItems = [{ id: 11, name: 'masked', key_tail: 'different' }]
+    await expect(service.bindAccountTokenKey('main', '11', pasted)).rejects.toMatchObject({ code: 'token_key_mismatch' })
     searchItems = [{ id: 11, name: 'masked', key_tail: 'tailabcd' }]
+    const previous = service.accountSignal('main')
     const bound = await service.bindAccountTokenKey('main', '11', pasted)
+    expect(previous.aborted).toBe(true)
     expect(bound.keyPreview).toBeTruthy()
     const searchCall = calls.find(c => c.url.includes('/api/token/search'))!
     expect(searchCall.headers.get('x-token-search')).toBe(pasted)

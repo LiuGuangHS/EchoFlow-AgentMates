@@ -1,19 +1,39 @@
 import { isOpenAIReasoningModel, MODEL_REASONING_EFFORTS, type ModelReasoningEffort } from './modelReasoning'
 
-/** The current server projects a capability bit. Older LAN lists can carry the catalog inline. */
+/** Public routing information for paired clients. Account and credential identifiers stay on the host. */
+export type AccountRoute = 'main-free' | 'main-key' | 'dedicated-oauth' | 'dedicated-key' | 'dedicated-legacy'
+
+/** Older LAN lists can carry the catalog inline. */
 type ProviderCapabilities = {
+  accountRoute?: AccountRoute
   hasModelCatalog?: boolean
   hasApiKey?: boolean
   apiFormat?: string
   disableExperimentalBetas?: boolean
   credentialSource?: {
     kind: string
+    endpoint?: string
+    personal?: boolean
     models?: readonly { id: string; protocol: string }[]
     freeModels?: readonly string[]
   }
 }
 
 export type PairedProvider = ProviderCapabilities & { id: string }
+
+export function providerAccountRoute(provider: ProviderCapabilities): AccountRoute | undefined {
+  const source = provider.credentialSource
+  if (!source) return provider.accountRoute
+  if (source.kind === 'echoflow-main-free') return 'main-free'
+  if (source.kind === 'echoflowsihub-app-oauth') return 'dedicated-oauth'
+  if (source.kind !== 'echoflow-token') return
+  if (source.endpoint === 'main') return 'main-key'
+  return source.personal ? 'dedicated-key' : 'dedicated-legacy'
+}
+
+export function isProtectedProvider(provider: ProviderCapabilities) {
+  return hasProjectedCatalog(provider) || providerAccountRoute(provider) !== undefined
+}
 
 export function hasProjectedCatalog(provider: ProviderCapabilities) {
   return provider.hasModelCatalog === true

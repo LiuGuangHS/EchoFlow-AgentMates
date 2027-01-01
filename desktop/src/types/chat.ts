@@ -14,7 +14,7 @@ export type { StopTarget } from '../../../src/server/ws/events'
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clientMessageId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; clientMessageId?: string; runtimeRequestId?: string; selectedCommand?: PromptCommandSelection; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string
@@ -37,7 +37,7 @@ export type ClientMessage =
       response: ComputerUsePermissionResponse
     }
   | { type: 'set_permission_mode'; mode: PermissionMode }
-  | ({ type: 'set_runtime_config' } & RuntimeSelection)
+  | (Extract<WireClientMessage, { type: 'set_runtime_config' }> & RuntimeSelection)
   | Extract<WireClientMessage, { type: 'set_cli_runtime' }>
   | Extract<WireClientMessage, { type: 'open_native_agent' | 'get_native_delivery' }>
   | Extract<WireClientMessage, { type: 'open_antigravity' | 'set_antigravity_config' }>

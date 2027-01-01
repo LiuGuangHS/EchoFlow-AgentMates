@@ -16,12 +16,14 @@ import {
   siteCookieHeader,
   type EchoFlowLoginCredential,
   type EchoFlowLoginEndpoint,
+  type EchoFlowLoginResult,
   type EchoFlowLoginVerification,
   type EchoFlowLoginWindow,
   type SiteCookie,
 } from './services/echoFlowLogin'
 import { EchoFlowLoginViewHost } from './services/echoFlowLoginView'
 import { openEchoFlowSiHubLogin } from './services/echoFlowSiHubLogin'
+import { createSiHubLoginDiagnostics } from '../src/lib/siHubAuthorization'
 import { resolveSiteIdentity, type EchoFlowLoginIdentity } from './services/echoFlowSiteIdentity'
 import { readStoredDedicatedCredential } from './services/echoFlowDedicatedRestore'
 import { readSiteRestoreIdentity, readStoredSiteCredential } from './services/echoFlowSiteRestore'
@@ -223,10 +225,8 @@ const nativeMenuNavigation = createNativeMenuNavigation(
     }
   },
 )
-let echoflowsihubAttempt: { id: string; check: () => void } | undefined
 const deepLinkHandler = new DeepLinkHandler(
   () => mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.deepLink),
-  () => echoflowsihubAttempt?.check(),
 )
 let idlePowerRendererGeneration = 0
 let idlePowerService: IdlePowerService | null = null
@@ -517,24 +517,32 @@ async function clearEchoFlowSiteStorage(endpoint: EchoFlowLoginEndpoint = 'main'
   await session.fromPartition(profile.partition).clearStorageData({ storages: ['localstorage'] })
 }
 
-async function readStoredEchoFlowAccountIdentity(
+async function readStoredEchoFlowAccount(
   endpoint: EchoFlowLoginEndpoint,
   signal?: AbortSignal,
-): Promise<EchoFlowLoginIdentity | null> {
+) {
   try {
     const runtime = getServerRuntime()
     const serverUrl = await runtime.getServerUrl()
     const timeout = AbortSignal.timeout(10_000)
     const response = await fetch(`${serverUrl}/api/echoflow`, {
       headers: { Authorization: `Bearer ${runtime.getLocalAccessToken()}` },
+      cache: 'no-store', redirect: 'error',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
     if (!response.ok) return null
     const body = await response.json() as { accounts?: Record<string, Parameters<typeof readSiteRestoreIdentity>[0]> }
-    return readSiteRestoreIdentity(body.accounts?.[endpoint])
+    return body.accounts?.[endpoint]
   } catch {
     return null
   }
+}
+
+async function readStoredEchoFlowAccountIdentity(
+  endpoint: EchoFlowLoginEndpoint,
+  signal?: AbortSignal,
+): Promise<EchoFlowLoginIdentity | null> {
+  return readSiteRestoreIdentity(await readStoredEchoFlowAccount(endpoint, signal))
 }
 
 async function readEchoFlowLoginCredential(
@@ -591,7 +599,6 @@ async function bootstrapEchoFlowAccount(
   console.info('[echoFlowLogin] credential-verify:', JSON.stringify({
     endpoint,
     kind: credential.kind,
-    serverUrl,
     bridgeTokenPresent: Boolean(bridgeToken),
   }))
   if (fromRestore) {
@@ -622,14 +629,39 @@ async function bootstrapEchoFlowAccount(
   return verdict
 }
 
-const echoFlowLoginView = new EchoFlowLoginViewHost(partition => {
+// An embedded login and the external SiHub grant have independent lifetimes.
+const echoFlowLoginView = new EchoFlowLoginViewHost(createEchoFlowLoginView)
+const siHubLoginView = new EchoFlowLoginViewHost(createEchoFlowLoginView)
+type LoginControl = {
+  host: EchoFlowLoginViewHost
+  oauthResult?: Promise<EchoFlowLoginResult>
+  check?: () => void
+}
+const echoFlowLoginAttempts = new Map<string, LoginControl>()
+
+function createEchoFlowLoginView(partition: string) {
   const view = new WebContentsView({
     webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true },
   })
   view.setBackgroundColor(resolveStartupWindowBackground())
   configurePreviewSessionPermissions(view.webContents.session)
   return view
-})
+}
+
+async function siHubLoginConnection(signal: AbortSignal) {
+  // The sidecar startup can be shared by unrelated work. Only stop this caller's wait.
+  const runtime = getServerRuntime()
+  let cancel!: () => void
+  const cancelled = new Promise<null>(resolve => { cancel = () => resolve(null) })
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    const serverUrl = await Promise.race([runtime.getServerUrl(), cancelled])
+    if (signal.aborted || serverUrl === null) return null
+    return { serverUrl, localAccessToken: runtime.getLocalAccessToken() }
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
 
 function getEchoFlowLoginSession(): EchoFlowLoginSession {
   echoFlowLoginSession ??= new EchoFlowLoginSession({
@@ -658,20 +690,28 @@ function rehydrateEchoFlowSiteSession() {
   }
 }
 
-async function signOutEchoFlowSiteSession(endpoint: EchoFlowLoginEndpoint = 'main'): Promise<void> {
+async function signOutEchoFlowSiteSession(endpoint: EchoFlowLoginEndpoint = 'main', userId?: string): Promise<void> {
+  const failure = `Could not sign out of the ${ECHOFLOW_SIHUB_NAME} account.`
+  // clear() also stops an embedded login. Reject stale controls before touching it.
+  if (userId !== undefined && (await readStoredEchoFlowAccount(endpoint))?.userId !== userId) {
+    throw new Error(failure)
+  }
   await getEchoFlowLoginSession().clear(endpoint, async () => {
     const runtime = getServerRuntime()
     const serverUrl = await runtime.getServerUrl()
     const response = await fetch(`${serverUrl}/api/echoflow/account`, {
-      method: 'DELETE',
+      method: 'DELETE', redirect: 'error',
       headers: {
         Authorization: `Bearer ${runtime.getLocalAccessToken()}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ endpoint }),
+      // A submitted login may have completed while clear() waited for it.
+      body: JSON.stringify({ endpoint, userId }),
       signal: AbortSignal.timeout(10_000),
     })
-    if (!response.ok) throw new Error(`Could not sign out of the ${ECHOFLOW_SIHUB_NAME} account.`)
+    if (!response.ok) throw new Error(failure)
+    const result = await response.json().catch(() => null) as { ok?: unknown } | null
+    if (result?.ok !== true) throw new Error(failure)
   })
 }
 
@@ -895,6 +935,7 @@ function getRemoteHosts() {
     },
     changed: connection => {
       if (connection.activeId !== 'local') {
+        for (const [id, attempt] of echoFlowLoginAttempts) attempt.host.cancel(id)
         if (themeWindow && !themeWindow.isDestroyed()) themeWindow.close()
         closeBrowserWindows()
         workspaceBrowserAutomation?.reset()
@@ -1222,8 +1263,9 @@ function registerHandler<T>(
     if (channel.startsWith('desktop:public-access:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
       throw new Error('Public access management requires the main desktop window')
     }
-    if (channel.startsWith('desktop:echoflow:') && (senderWindow !== mainWindow || event.senderFrame !== event.sender.mainFrame)) {
-      throw new Error(`${ECHOFLOW_SIHUB_NAME} account actions require the main desktop window`)
+    if (channel.startsWith('desktop:echoflow:')) {
+      desktopSettingsWindow(event)
+      if (getRemoteHosts().activeId !== 'local') throw new Error('Local desktop required')
     }
     if (
       petWindowController?.owns(senderWindow) &&
@@ -1266,54 +1308,70 @@ function registerIpcHandlers() {
     if (event.senderFrame !== event.sender.mainFrame) throw new Error('Native navigation requires the main frame')
     return nativeMenuNavigation.take()
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, (event, payload) => {
+  registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, async (event, payload) => {
     const { endpoint, attemptId, bounds } = payload as { endpoint: EchoFlowLoginEndpoint | 'echoflowsihub'; attemptId: string; bounds: PreviewBounds | null }
-    if (endpoint === 'echoflowsihub') {
-      requireMainWindow(event)
-      if (event.senderFrame !== event.sender.mainFrame) throw new Error('Main frame required')
-      return echoFlowLoginView.open(currentWindow(event), attemptId, bounds, async signal => {
-        const runtime = getServerRuntime()
+    const owner = desktopSettingsWindow(event)
+    // Controls carry only an attempt id. Never let another endpoint claim a live id.
+    if (echoFlowLoginAttempts.has(attemptId)) return 'cancelled'
+    const host = endpoint === 'echoflowsihub' ? siHubLoginView : echoFlowLoginView
+    const attempt: LoginControl = { host }
+    echoFlowLoginAttempts.set(attemptId, attempt)
+    try {
+      if (endpoint !== 'echoflowsihub') {
+        return await host.open(owner, attemptId, bounds, signal => getEchoFlowLoginSession().open(endpoint, signal), endpoint)
+      }
+      attempt.oauthResult = host.open(owner, attemptId, null, async signal => {
+        const diagnostics = createSiHubLoginDiagnostics(line => appendHostDiagnostic(electronHostDiagnosticsFile(process.env), line))
+        const connection = await siHubLoginConnection(signal).catch(() => null)
+        if (signal.aborted) return 'cancelled'
+        if (!connection) return diagnostics.failure('start')
         return openEchoFlowSiHubLogin({
-          serverUrl: await runtime.getServerUrl(), localAccessToken: runtime.getLocalAccessToken(),
+          ...connection, diagnostics,
           bridgeToken: echoFlowSiteBridgeToken, signal,
           openExternal: openExternalUrl,
           onSyncFailed() {
-            if (!event.sender.isDestroyed()) event.sender.send(ELECTRON_EVENT_CHANNELS.echoflowsihubSyncFailed, attemptId)
+            if (!signal.aborted && !event.sender.isDestroyed() && event.senderFrame === event.sender.mainFrame) {
+              event.sender.send(ELECTRON_EVENT_CHANNELS.echoflowsihubSyncFailed, attemptId)
+            }
           },
           onCheck(check) {
-            const owner = currentWindow(event)
-            echoflowsihubAttempt = { id: attemptId, check }
-            owner.on('focus', check)
-            return () => {
-              owner.off('focus', check)
-              echoflowsihubAttempt = undefined
-            }
+            attempt.check = check
+            return () => { delete attempt.check }
           },
         })
       }, 'dedicated')
+      return await attempt.oauthResult
+    } finally {
+      echoFlowLoginAttempts.delete(attemptId)
     }
-    return echoFlowLoginView.open(currentWindow(event), attemptId, bounds, signal => getEchoFlowLoginSession().open(endpoint, signal), endpoint)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginSetBounds, (_event, payload) => {
     const { attemptId, bounds } = payload as { attemptId: string; bounds: PreviewBounds | null }
-    echoFlowLoginView.setBounds(attemptId, bounds)
+    echoFlowLoginAttempts.get(attemptId)?.host.setBounds(attemptId, bounds)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginCheck, (_event, payload) => {
-    if (echoflowsihubAttempt && echoflowsihubAttempt.id === (payload as { attemptId: string }).attemptId) {
-      echoflowsihubAttempt.check()
-    }
+    const { attemptId } = payload as { attemptId: string }
+    echoFlowLoginAttempts.get(attemptId)?.check?.()
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginCancel, (_event, payload) => {
-    echoFlowLoginView.cancel((payload as { attemptId: string }).attemptId)
+  registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginCancel, async (_event, payload) => {
+    const { attemptId } = payload as { attemptId: string }
+    const attempt = echoFlowLoginAttempts.get(attemptId)
+    if (!attempt) return
+    attempt.host.cancel(attemptId)
+    // A retry can arrive as soon as this IPC resolves. Wait for this specific
+    // local OAuth view to detach, independently of the server's cleanup.
+    await attempt.oauthResult
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowSignOut, async (_event, payload) => {
-    const requested = (payload as { endpoint?: unknown } | undefined)?.endpoint
-    await signOutEchoFlowSiteSession(requested === 'dedicated' ? 'dedicated' : 'main')
+    const target = payload as { endpoint: EchoFlowLoginEndpoint; userId?: string } | undefined
+    await signOutEchoFlowSiteSession(target?.endpoint, target?.userId)
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowWhenRestored, async (_event, payload) => {
     const endpoint = (payload as { endpoint: EchoFlowLoginEndpoint } | undefined)?.endpoint
     const pending = endpoint ? [echoFlowRestores.get(endpoint)] : [...echoFlowRestores.values()]
-    const outcomes = await Promise.all([...pending, echoFlowLoginView.whenAccountSettled(endpoint)])
+    const outcomes = await Promise.all([
+      ...pending, echoFlowLoginView.whenAccountSettled(endpoint), siHubLoginView.whenAccountSettled(endpoint),
+    ])
     return outcomes.some(Boolean)
   })
   const canReceiveConfigImport = (event: Electron.IpcMainInvokeEvent) =>

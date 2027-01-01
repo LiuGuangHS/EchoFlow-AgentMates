@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { LayoutTemplate } from 'lucide-react'
 import { mainStationExtApi, type HomeScene, type PlaybookItem } from '@/api/mainStationExt'
-import { ApiError } from '@/api/client'
-import { useTranslation } from '@/i18n'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { useTranslation, type TranslationKey } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -14,6 +14,7 @@ import { LoadingState } from '@/components/ui/LoadingState'
 import { SearchField } from '@/components/ui/SearchField'
 import { cx } from '@/lib/cx'
 import { EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
+import { isMainStationAuthRequired, MainStationAuthRequired } from './MainStationAuthRequired'
 
 export function ScenePlaybookMarket() {
   const t = useTranslation()
@@ -23,32 +24,39 @@ export function ScenePlaybookMarket() {
   const [scenes, setScenes] = useState<HomeScene[]>([])
   const [playbooks, setPlaybooks] = useState<PlaybookItem[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<TranslationKey | null>(null)
   const [query, setQuery] = useState('')
   const [preparingId, setPreparingId] = useState<number | null>(null)
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const request = useRef(0)
 
   const load = useCallback(async () => {
+    const id = ++request.current
     setLoading(true)
     setError(null)
+    setPreparingId(null)
+    setScenes([])
+    setPlaybooks([])
     try {
       const [sceneResult, playbookResult] = await Promise.all([
         mainStationExtApi.listHomeScenes(),
         mainStationExtApi.listPlaybooks(),
       ])
+      if (connection.aborted || id !== request.current) return
       setScenes(sceneResult.scenes ?? [])
       setPlaybooks(playbookResult.items ?? [])
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || (err.body as { error?: string })?.error === 'MAIN_STATION_AUTH_REQUIRED')) {
-        setError(t('mainStationExt.authRequired'))
-      } else {
-        setError(t('mainStationExt.loadFailed'))
-      }
+      if (connection.aborted || id !== request.current) return
+      setError(isMainStationAuthRequired(err) ? 'mainStationExt.authRequired' : 'mainStationExt.loadFailed')
     } finally {
-      setLoading(false)
+      if (!connection.aborted && id === request.current) setLoading(false)
     }
-  }, [t])
+  }, [connection])
 
-  useEffect(() => { void load() }, [load])
+  useLayoutEffect(() => {
+    void load()
+    return () => { request.current++ }
+  }, [load])
 
   const filteredPlaybooks = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -67,6 +75,7 @@ export function ScenePlaybookMarket() {
   }, [scenes, query])
 
   const openDraft = (text: string) => {
+    if (connection.aborted) return
     seedSceneDraft(text)
     useSessionStore.getState().setActiveSession(null)
     useTabStore.getState().setActiveTab(null)
@@ -74,14 +83,23 @@ export function ScenePlaybookMarket() {
   }
 
   const handlePlaybookCopy = async (item: PlaybookItem) => {
+    if (connection.aborted) return
+    const id = ++request.current
     setPreparingId(item.id)
     try {
       const prepared = await mainStationExtApi.preparePlaybook(item.id)
-      openDraft(prepared.prompt)
-    } catch {
-      addToast({ type: 'error', message: t('mainStationExt.prepareFailed') })
+      if (!connection.aborted && id === request.current) openDraft(prepared.prompt)
+    } catch (err) {
+      if (connection.aborted || id !== request.current) return
+      if (isMainStationAuthRequired(err)) {
+        setScenes([])
+        setPlaybooks([])
+        setError('mainStationExt.authRequired')
+      } else {
+        addToast({ type: 'error', message: t('mainStationExt.prepareFailed') })
+      }
     } finally {
-      setPreparingId(null)
+      if (!connection.aborted && id === request.current) setPreparingId(null)
     }
   }
 
@@ -102,8 +120,10 @@ export function ScenePlaybookMarket() {
         />
       </div>
       {loading ? <LoadingState label={t('mainStationExt.loadingScenes')} variant="block" /> : null}
-      {!loading && error ? (
-        <EmptyState title={error} action={{ label: t('mainStationExt.retry'), onClick: () => void load(), variant: 'secondary' }} />
+      {!loading && error === 'mainStationExt.authRequired' ? (
+        <MainStationAuthRequired onRetry={() => void load()} />
+      ) : !loading && error ? (
+        <EmptyState title={t(error)} action={{ label: t('mainStationExt.retry'), onClick: () => void load(), variant: 'secondary' }} />
       ) : null}
       {!loading && !error ? (
         <>

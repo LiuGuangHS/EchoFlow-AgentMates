@@ -11,9 +11,10 @@ import {
   buildSessionActivityModel,
   hasVisibleSessionActivity,
 } from '../components/activity/sessionActivityModel'
-import { useSessionRuntimeStore } from './sessionRuntimeStore'
+import { setSessionRuntimeOwner, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import { useExpertiseStore } from './expertiseStore'
+import { reconcileRuntimeSelection } from '../lib/runtimeSelection'
 import { wsManager } from '../api/websocket'
 import * as phone from '../lib/phoneWorkspace'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
@@ -101,7 +102,7 @@ const {
   sendSubagentMessageMock: vi.fn(async () => ({ ok: true })),
   tabStoreSnapshot: { tabs: [] as Tab[], activeTabId: null as string | null },
   tabStoreListeners: new Set<(state: any, previous: any) => void>(),
-  providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false },
+  providerStoreSnapshot: { providers: [] as SavedProvider[], activeId: null as string | null, hasLoadedProviders: false, isLoading: false },
 }))
 
 vi.mock('./teamPlanStore', () => ({ useTeamPlanStore: { getState: () => ({ bySession: teamPlansBySession, refresh: refreshTeamPlanMock }) } }))
@@ -11482,6 +11483,1079 @@ describe('chatStore history mapping', () => {
     expect(sendMock).toHaveBeenLastCalledWith(TEST_SESSION_ID, { type: 'set_runtime_config', ...disabled })
   })
 
+  describe('restored free route', () => {
+    const id = TEST_SESSION_ID
+    const saved = { providerId: crypto.randomUUID(), modelId: 'shared-model' }
+    const paid: SavedProvider = {
+      id: crypto.randomUUID(), name: 'Paid', presetId: 'custom', apiKey: 'fixture',
+      baseUrl: 'https://fixture.invalid', apiFormat: 'openai_chat',
+      models: { main: saved.modelId, haiku: '', sonnet: '', opus: '' },
+    }
+    const replacement = { providerId: paid.id, modelId: saved.modelId }
+    const free: SavedProvider = {
+      ...paid, id: saved.providerId, presetId: 'echoflowai', apiKey: '',
+      credentialSource: { kind: 'echoflow-main-free', tokenId: '9', tokenName: 'fixture', freeModels: [saved.modelId] },
+    }
+
+    beforeEach(() => {
+      providerStoreSnapshot.hasLoadedProviders = true
+      providerStoreSnapshot.activeId = paid.id
+      providerStoreSnapshot.providers = [paid]
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId,
+      } as SessionListItem])
+    })
+
+    afterEach(() => useChatStore.getState().disconnectSession(id))
+
+    function openDesktop() {
+      vi.stubGlobal('desktopHost', { isDesktop: true })
+      onTestFinished(() => { vi.unstubAllGlobals() })
+      const chat = useChatStore.getState()
+      chat.connectToSession(id)
+      connectionStateHandlers.get(id)!('connected')
+      return chat
+    }
+
+    const request = { type: 'set_runtime_config', ...saved, preserveProvider: true, runtimeRequestId: expect.any(String) }
+    const oauth: SavedProvider = {
+      ...free, presetId: 'echoflowsihub', apiFormat: 'openai_responses',
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth', subject: 'subject', bindingId: 'binding',
+        models: [{ id: saved.modelId, protocol: 'openai_responses' }],
+      },
+    }
+
+    function waitForAccount() {
+      providerStoreSnapshot.providers = [oauth, paid]
+      useSessionRuntimeStore.getState().setSelection(id, { ...saved })
+      const chat = openDesktop()
+      chat.sendMessage(id, 'held')
+      const row = chat.getSession(id).queuedUserMessages![0]!
+      const first = sendMock.mock.calls[0]![1]
+      expect(first).toMatchObject({ type: 'set_runtime_config', ...saved, preserveProvider: true })
+      return { chat, row, first }
+    }
+
+    it.each(['other request', 'older version', 'unrelated request id', 'new engine', 'editing'] as const)(
+      'does not release the first prompt on a stale or unrelated receipt (%s)', event => {
+        const { chat, row, first } = waitForAccount()
+        if (event === 'older version') {
+          chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, configVersion: 9 })
+        }
+        if (event === 'new engine') chat.handleServerMessage(id, { type: 'antigravity_session', state: 'active', modelId: 'other' })
+        if (event === 'editing') chat.setQueuedUserMessageEdit(id, row.id, { text: 'new', mentions: [] })
+        chat.handleServerMessage(id, {
+          type: 'runtime_config_applied', ...saved, configVersion: 8,
+          ...(event === 'other request' && { requestedConfig: replacement }),
+          runtimeRequestId: event === 'unrelated request id' ? 'wrong' : first.runtimeRequestId,
+        })
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'held', paused: true }])
+        if (event !== 'editing') expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+      },
+    )
+
+    it('deduplicates queue clicks and releases only the original, unedited input', () => {
+      const { chat, row, first } = waitForAccount()
+      chat.sendQueuedUserMessage(id, row.id)
+      chat.sendQueuedUserMessage(id, row.id)
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      chat.setQueuedUserMessageEdit(id, row.id, { text: 'new', mentions: [] })
+      chat.updateQueuedUserMessage(id, row.id, 'new')
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.sendQueuedUserMessage(id, row.id)).toBe(true)
+      expect(sendMock.mock.calls[1]?.[1]).toMatchObject({ type: 'user_message', content: 'new' })
+    })
+
+    it('ignores a previous runtime snapshot when the connected host supports request receipts', () => {
+      const { chat, first } = waitForAccount()
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: true })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1 })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1, runtimeRequestId: first.runtimeRequestId })
+      expect(sendMock.mock.calls[1]?.[1]).toMatchObject({ type: 'user_message', content: 'held' })
+    })
+
+    it.each([undefined, 0, 1])('keeps the original prompt through an untagged legacy snapshot and late correction (version %s)', configVersion => {
+      const { chat, row, first } = waitForAccount()
+      const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      onTestFinished(() => toast.mockRestore())
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion })
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+      expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+      expect(toast).toHaveBeenCalledWith({ type: 'error', message: t('remoteHost.incompatible') })
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, requestedConfig: saved, configVersion: 2 })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId, configVersion: 3 })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+    })
+
+    it.each(['different session', 'second handshake', 'clear', 'server clear'] as const)(
+      'retires a previous socket request on %s even when its exact receipt arrives later', event => {
+        const { chat, first } = waitForAccount()
+        if (event === 'clear') chat.clearMessages(id)
+        else if (event === 'server clear') chat.handleServerMessage(id, {
+          type: 'system_notification', subtype: 'session_cleared', message: 'cleared',
+        })
+        else {
+          if (event === 'second handshake') chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: true })
+          chat.handleServerMessage(id, {
+            type: 'connected', sessionId: event === 'different session' ? 'another' : id, runtimeRequestIds: true,
+          })
+        }
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+        expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+        expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        if (!event.endsWith('clear')) expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'held', paused: true }])
+      },
+    )
+
+    it('cancels an unwritten config synchronously when its account disappears during publication', () => {
+      providerStoreSnapshot.providers = [oauth, paid]
+      const chat = openDesktop()
+      const off = useChatStore.subscribe(state => {
+        if (!state.sessions[id]?.awaitingRuntime) return
+        off()
+        providerStoreSnapshot.providers = [paid]
+      })
+      onTestFinished(off)
+      chat.sendMessage(id, 'hold')
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+      expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'hold', paused: true }])
+      providerStoreSnapshot.providers = [oauth, paid]
+      chat.sendQueuedUserMessage(id, chat.getSession(id).queuedUserMessages![0]!.id)
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+    })
+
+    it.each(['CLI_RUNTIME_INVALID', 'CLI_RUNTIME_CHANGE_FAILED', 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', 'MIGRATION_IN_PROGRESS'])(
+      'cancels a pending release on %s without losing the original input', code => {
+        const { chat, first, row } = waitForAccount()
+        chat.handleServerMessage(id, { type: 'error', code, message: 'unavailable' })
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+        expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+      },
+    )
+
+    it.each([replacement, { ...saved, modelId: 'other' }])('retires the request if its actual target is %j even without requestedConfig', actual => {
+      const { chat, first, row } = waitForAccount()
+      const receipt = { type: 'runtime_config_applied' as const, runtimeRequestId: first.runtimeRequestId, configVersion: 1 }
+      chat.handleServerMessage(id, { ...receipt, ...actual })
+      chat.handleServerMessage(id, { ...receipt, ...saved })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+      expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+    })
+
+    it.each(['before hydration', 'before selection', 'same selection'] as const)(
+      'requires a new local request after an account snapshot %s', state => {
+        const runtime = useSessionRuntimeStore.getState()
+        if (state === 'before selection') runtime.clearSelection(id)
+        providerStoreSnapshot.hasLoadedProviders = state !== 'before hydration'
+        providerStoreSnapshot.providers = providerStoreSnapshot.hasLoadedProviders ? [oauth] : []
+        const chat = openDesktop()
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 0 })
+        if (state === 'before hydration') {
+          expect(chat.sendMessage(id, 'still loading')).toBe(false)
+          expect(sendMock).not.toHaveBeenCalled()
+        }
+        providerStoreSnapshot.hasLoadedProviders = true
+        providerStoreSnapshot.providers = [oauth]
+        chat.sendMessage(id, 'private')
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'private', paused: true }])
+      },
+    )
+
+    it('pins the opaque provider revision and sends the original request ID on the confirmed socket only', () => {
+      const editRevision = 'a'.repeat(64)
+      providerStoreSnapshot.providers = [{ ...oauth, editRevision }]
+      const selection = { ...saved, extension: 'keep-local', grantId: 'private-grant', tokenId: 'private-token' }
+      useSessionRuntimeStore.getState().setSelection(id, selection)
+      const chat = openDesktop()
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: true })
+      chat.sendMessage(id, 'private')
+      const runtimeRequestId = sendMock.mock.calls[0]![1].runtimeRequestId
+      expect(sendMock.mock.calls).toEqual([[id, { ...request, editRevision }]])
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId, configVersion: 1 })
+      expect(sendMock.mock.calls[1]).toEqual([id, expect.objectContaining({ type: 'user_message', runtimeRequestId, content: 'private' })])
+      expect(JSON.stringify(sendMock.mock.calls)).not.toContain('private-grant')
+      expect(JSON.stringify(sendMock.mock.calls)).not.toContain('private-token')
+      expect(localStorage.getItem('agentmates-session-runtime')).not.toContain(editRevision)
+    })
+
+    it('does not transfer a queued paired account request to another revision', () => {
+      const projected = { ...paid, id: saved.providerId, hasModelCatalog: true, editRevision: 'a'.repeat(64) }
+      providerStoreSnapshot.providers = [projected]
+      const chat = openDesktop()
+      chat.sendMessage(id, 'original')
+      const runtimeRequestId = sendMock.mock.calls[0]![1].runtimeRequestId
+      providerStoreSnapshot.providers = [{ ...projected, editRevision: 'b'.repeat(64) }]
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId, configVersion: 1 })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'original', paused: true }])
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+    })
+
+    it.each(['main-key', 'dedicated-key', 'dedicated-legacy'] as const)(
+      'requires the selected top-level revision before sending via a paired %s without a catalog', accountRoute => {
+        const editRevision = 'a'.repeat(64)
+        const paired = {
+          ...paid, id: saved.providerId, apiKey: '', hasApiKey: true, hasModelCatalog: false, accountRoute, editRevision,
+        }
+        providerStoreSnapshot.providers = [paired, paid]
+        const chat = openDesktop()
+        chat.sendMessage(id, 'via paired key')
+        expect(sendMock.mock.calls).toEqual([[id, { ...request, editRevision }]])
+        const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+        expect(sendMock.mock.calls[1]).toEqual([id, {
+          type: 'user_message', content: 'via paired key', runtimeRequestId, attachments: undefined,
+        }])
+        expect(JSON.stringify(sendMock.mock.calls)).not.toContain('accountRoute')
+      },
+    )
+
+    it.each(['projected', 'local'] as const)(
+      'keeps input paused after a %s same-ID account key replacement during confirmation', kind => {
+        const key: SavedProvider = {
+          ...paid, id: saved.providerId, editRevision: 'a'.repeat(64), apiKey: '',
+          ...(kind === 'projected'
+            ? { accountRoute: 'main-key' as const, hasApiKey: true, hasModelCatalog: false }
+            : { credentialSource: { kind: 'echoflow-token' as const, endpoint: 'main' as const, tokenId: '9', accountId: 'user' } }),
+        }
+        providerStoreSnapshot.providers = [key]
+        const chat = openDesktop()
+        chat.sendMessage(id, 'held')
+        expect(sendMock.mock.calls).toEqual([[id, { ...request, editRevision: key.editRevision }]])
+        providerStoreSnapshot.providers = [{ ...key, editRevision: 'b'.repeat(64) }]
+        const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'held', paused: true }])
+      },
+    )
+
+    it.each([false, true])('keeps a manually selected free model after removal and asks for another choice (settled %s)', settled => {
+      providerStoreSnapshot.providers = [free, paid]
+      const selected = { ...saved }
+      useSessionRuntimeStore.getState().setSelection(id, selected)
+      const other = {
+        ...free, models: { ...free.models, main: 'different' },
+        credentialSource: { kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'fixture', freeModels: ['different'] },
+      }
+      providerStoreSnapshot.providers = [other, paid]
+      const runtime = useSessionRuntimeStore.getState()
+      if (settled) runtime.settleSelection(id)
+      runtime.syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: 'different', runtimePreserveProvider: true,
+      } as SessionListItem])
+      const chat = openDesktop()
+      const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      onTestFinished(() => toast.mockRestore())
+      expect(chat.sendMessage(id, 'hold')).toBe(false)
+      expect(toast).toHaveBeenCalledWith({ type: 'error', message: t('echoflowsihub.modelUnavailable') })
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(selected)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('prevents a same-ID ordinary provider from taking over protected session metadata', () => {
+      const runtime = useSessionRuntimeStore.getState()
+      runtime.clearSelection(id)
+      providerStoreSnapshot.providers = [{ ...paid, id: saved.providerId }, paid]
+      runtime.syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId, runtimePreserveProvider: true,
+      } as SessionListItem])
+      const chat = openDesktop()
+      expect(chat.sendMessage(id, 'wait')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it.each(['RUNTIME_CONFIG_INVALID', 'CLI_RESTART_FAILED'])('requires explicit reselection after %s even on a late receipt', code => {
+      const { chat, row, first } = waitForAccount()
+      chat.handleServerMessage(id, { type: 'error', code, message: 'choose again' })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+      expect(chat.sendQueuedUserMessage(id, row.id)).toBe(false)
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+    })
+
+    it.each(['RUNTIME_CONFIG_INVALID', 'CLI_RESTART_FAILED', 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE'])(
+      'ignores the previous %s while waiting for a valid reselection and after it is confirmed', code => {
+        const { chat, row, first } = waitForAccount()
+        const second = { ...free, id: crypto.randomUUID() }
+        providerStoreSnapshot.providers = [oauth, second, paid]
+        const choice = { providerId: second.id, modelId: saved.modelId }
+        useSessionRuntimeStore.getState().setSelection(id, choice)
+        chat.setSessionRuntime(id, choice)
+        chat.sendQueuedUserMessage(id, row.id)
+        const { runtimeRequestId } = sendMock.mock.calls[1]![1]
+        expect(runtimeRequestId).not.toBe(first.runtimeRequestId)
+        const previous = { type: 'error' as const, code, message: 'rejected A', runtimeRequestId: first.runtimeRequestId }
+        chat.handleServerMessage(id, previous)
+        expect(chat.getSession(id).awaitingRuntime?.requestId).toBe(runtimeRequestId)
+        expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+        expect(chat.getSession(id).messages).toEqual([])
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...choice, configVersion: 2, runtimeRequestId })
+        chat.handleServerMessage(id, previous)
+        expect(chat.getSession(id).confirmedRuntimeRequestId).toBe(runtimeRequestId)
+        expect(sendMock.mock.calls.slice(2)).toEqual([
+          [id, { type: 'user_message', content: 'held', attachments: undefined, runtimeRequestId }],
+        ])
+        expect(chat.getSession(id).messages.map(message => message.type)).toEqual(['user_text'])
+      },
+    )
+
+    it('holds the draft when the refusal actually belongs to the waiting choice', () => {
+      const { chat, row, first } = waitForAccount()
+      const { runtimeRequestId } = first
+      chat.handleServerMessage(id, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'refused', runtimeRequestId })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+      expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+      expect(chat.sendQueuedUserMessage(id, row.id)).toBe(false)
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+    })
+
+    it('requires a distinct acknowledgement after same-account reauthorization and explicit reselection', () => {
+      const { chat, row, first } = waitForAccount()
+      if (oauth.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('missing fixture')
+      const source = { ...oauth.credentialSource, grantId: crypto.randomUUID() }
+      providerStoreSnapshot.providers = [{ ...oauth, credentialSource: source }, paid]
+      const select = { ...saved }
+      useSessionRuntimeStore.getState().setSelection(id, select)
+      chat.setSessionRuntime(id, select)
+      chat.sendQueuedUserMessage(id, row.id)
+      expect(sendMock).toHaveBeenCalledTimes(2)
+      const next = sendMock.mock.calls[1]![1]
+      expect(first.runtimeRequestId).toEqual(expect.any(String))
+      expect(next.runtimeRequestId).not.toBe(first.runtimeRequestId)
+      expect(JSON.stringify(sendMock.mock.calls)).not.toContain(source.grantId)
+      for (const runtimeRequestId of [first.runtimeRequestId, undefined]) {
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1, runtimeRequestId })
+        expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+        expect(sendMock).toHaveBeenCalledTimes(2)
+      }
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 2, runtimeRequestId: next.runtimeRequestId })
+      expect(sendMock.mock.calls[2]?.[1]).toMatchObject({ type: 'user_message', content: 'held' })
+    })
+
+    it('does not adopt a replacement grant when receipt or session-list metadata arrives late', () => {
+      const { chat, row, first } = waitForAccount()
+      if (oauth.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('missing fixture')
+      const source = { ...oauth.credentialSource, grantId: crypto.randomUUID() }
+      providerStoreSnapshot.providers = [{ ...oauth, credentialSource: source }, paid]
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId, runtimePreserveProvider: true,
+      } as SessionListItem])
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1, runtimeRequestId: first.runtimeRequestId })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.sendQueuedUserMessage(id, row.id)).toBe(false)
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+    })
+
+    it('clears a timed-out release and requires the retry receipt on the same connection', () => {
+      vi.useFakeTimers()
+      onTestFinished(() => { vi.useRealTimers() })
+      const { chat, row, first } = waitForAccount()
+      vi.advanceTimersByTime(30_000)
+      expect(chat.getSession(id).awaitingRuntime).toBeUndefined()
+      expect(chat.getSession(id).queuedUserMessages).toEqual([row])
+      chat.sendQueuedUserMessage(id, row.id)
+      expect(sendMock).toHaveBeenCalledTimes(2)
+      const next = sendMock.mock.calls[1]![1]
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+      expect(sendMock).toHaveBeenCalledTimes(2)
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: next.runtimeRequestId })
+      expect(sendMock.mock.calls[2]?.[1]).toMatchObject({ type: 'user_message', content: 'held' })
+    })
+
+    it('cannot confirm a replacement selection published synchronously while settling the previous choice', () => {
+      const { chat, first } = waitForAccount()
+      const off = useSessionRuntimeStore.subscribe(() => {
+        off()
+        useSessionRuntimeStore.getState().setSelection(id, { ...saved })
+      })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: first.runtimeRequestId })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      expect(chat.getSession(id).confirmedRuntime).toBeUndefined()
+    })
+
+    it.each(['available', 'late', 'missing', 'empty', 'retired'] as const)(
+      'recovers only the original provider for a provider-only legacy session (%s)', state => {
+        const runtime = useSessionRuntimeStore.getState()
+        runtime.clearSelection(id)
+        const provider: SavedProvider = {
+          ...(state === 'retired' ? oauth : paid), id: saved.providerId,
+          models: { ...paid.models, main: state === 'empty' ? ' ' : 'legacy-main' },
+        }
+        providerStoreSnapshot.providers = state === 'late' || state === 'missing' ? [paid] : [paid, provider]
+        providerStoreSnapshot.hasLoadedProviders = state !== 'late'
+        runtime.syncFromSessions([{ id, runtimeProviderId: saved.providerId, openAIFastMode: false } as SessionListItem])
+        const chat = openDesktop()
+        if (state === 'late') {
+          expect(chat.sendMessage(id, 'hold')).toBe(false)
+          providerStoreSnapshot.providers = [paid, provider]
+          providerStoreSnapshot.hasLoadedProviders = true
+        }
+        const result = chat.sendMessage(id, 'legacy')
+        if (state === 'available' || state === 'late') {
+          expect(sendMock.mock.calls[0]?.[1]).toEqual({ type: 'set_runtime_config', providerId: saved.providerId, modelId: 'legacy-main' })
+        } else {
+          expect(result).toBe(false)
+          expect(sendMock).not.toHaveBeenCalled()
+        }
+      },
+    )
+
+    it.each([['free', free], ['OAuth', oauth]] as const)(
+      'waits for the %s binding on the same connection before sending a first message once', (_, account) => {
+        providerStoreSnapshot.providers = [account, paid]
+        useSessionRuntimeStore.getState().setSelection(id, { ...saved })
+        const chat = openDesktop()
+        const attachments = [{ type: 'file' as const, path: '/fixture.txt' }]
+        const refs = [{ sessionId: 'referenced' }]
+        expect(chat.sendMessage(id, 'first', attachments, { displayContent: 'title', sessionReferences: refs })).not.toBe(false)
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        expect(chat.getSession(id).messages).toEqual([])
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'first', displayContent: 'title', paused: true }])
+        // Neither a stale list, nor another account's snapshot, authorizes this prompt.
+        useSessionRuntimeStore.getState().syncFromSessions([{
+          id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId,
+        } as SessionListItem])
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, configVersion: 0 })
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+        for (let round = 0; round < 2; round++) {
+          chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1, runtimeRequestId })
+        }
+        expect(sendMock.mock.calls).toEqual([
+          [id, request],
+          [id, { type: 'user_message', content: 'first', attachments, sessionReferences: refs, runtimeRequestId }],
+        ])
+        expect(chat.getSession(id).queuedUserMessages).toEqual([])
+        expect(chat.getSession(id).messages).toMatchObject([{ type: 'user_text', content: 'title' }])
+        expect(JSON.parse(localStorage.getItem('agentmates-session-runtime')!)[id]).toEqual(saved)
+      },
+    )
+
+    it.each([replacement, { ...saved, modelId: 'other' }])(
+      'holds the unsent draft when a legacy host corrects the route to %j', corrected => {
+        providerStoreSnapshot.providers = [oauth, paid]
+        const chat = openDesktop()
+        chat.sendMessage(id, 'private')
+        chat.handleServerMessage(id, {
+          type: 'runtime_config_applied', requestedConfig: saved, ...corrected, configVersion: 1,
+        })
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        expect(chat.getSession(id).messages).toEqual([])
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'private', paused: true }])
+        expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+        expect(chat.getSession(id).runtimeConfigReadyCount).toBe(0)
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 2 })
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        expect(chat.sendMessage(id, 'next')).toBe(false)
+      },
+    )
+
+    it.each(['disconnected', 'rejected', 'removed', 'changed', 'edited', 'cancelled', 'switched'] as const)(
+      'does not release an unsent prompt after the route or owner is %s', event => {
+        providerStoreSnapshot.providers = [oauth, paid]
+        const chat = openDesktop()
+        const row = chat.queueUserMessage(id, { content: 'hold', displayContent: 'hold' })
+        expect(chat.sendQueuedUserMessage(id, row)).toBe(false)
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        if (event === 'disconnected') {
+          connectionStateHandlers.get(id)!('reconnecting')
+          connectionStateHandlers.get(id)!('connected')
+        } else if (event === 'rejected') {
+          chat.handleServerMessage(id, { type: 'error', message: 'Missing', code: 'RUNTIME_CONFIG_INVALID' })
+        } else if (event === 'removed') {
+          providerStoreSnapshot.providers = [paid]
+        } else if (event === 'changed' && oauth.credentialSource?.kind === 'echoflowsihub-app-oauth') {
+          providerStoreSnapshot.providers = [
+            { ...oauth, credentialSource: { ...oauth.credentialSource, bindingId: 'other' } }, paid,
+          ]
+        } else if (event === 'edited') {
+          chat.setQueuedUserMessageEdit(id, row, { text: 'rewrite', mentions: [] })
+        } else if (event === 'cancelled') {
+          chat.removeQueuedUserMessage(id, row)
+        } else if (event === 'switched') {
+          useSessionRuntimeStore.getState().setSelection(id, replacement)
+        }
+        chat.handleServerMessage(id, {
+          type: 'runtime_config_applied', ...saved, configVersion: 1, runtimeRequestId: sendMock.mock.calls[0]![1].runtimeRequestId,
+        })
+        expect(sendMock.mock.calls).toEqual([[id, request]])
+        expect(chat.getSession(id).messages.some(item => item.type === 'user_text')).toBe(false)
+        if (event !== 'cancelled') {
+          expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ id: row, content: 'hold', paused: true }])
+        }
+      },
+    )
+
+    it('stops before sending a retired OAuth model even when a base model has the same name', () => {
+      providerStoreSnapshot.providers = [oauth, paid]
+      const retired = { ...saved, modelId: saved.modelId + '[1m]' }
+      useSessionRuntimeStore.getState().setSelection(id, retired)
+      const chat = openDesktop()
+      expect(reconcileRuntimeSelection(retired, providerStoreSnapshot)).toEqual(retired)
+      expect(chat.sendMessage(id, 'hold')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it.each([saved.modelId, 'different'])('recovers a known ordinary provider on desktop reconnect to %s', main => {
+      useSettingsStore.setState({ effortLevel: 'high' })
+      providerStoreSnapshot.providers = [{ ...paid, id: saved.providerId }, paid]
+      const chat = openDesktop()
+      chat.disconnectSession(id, { keepTranscript: true })
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main } }]
+      const stored = useSessionRuntimeStore.getState().selections[id]!
+      expect(reconcileRuntimeSelection(stored, providerStoreSnapshot)).toMatchObject({ providerId: paid.id, modelId: main })
+      chat.connectToSession(id)
+      connectionStateHandlers.get(id)!('connected')
+      expect(sendMock).not.toHaveBeenCalled()
+      chat.sendMessage(id, 'continue')
+      const expected = { providerId: paid.id, modelId: main, effortLevel: 'high' }
+      expect(sendMock.mock.calls).toEqual([
+        [id, { type: 'set_runtime_config', ...expected }],
+        [id, { type: 'user_message', content: 'continue', attachments: undefined }],
+      ])
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(expected)
+    })
+
+    it('accepts a default correction for a known ordinary provider after the list loads', () => {
+      providerStoreSnapshot.providers = [{ ...paid, id: saved.providerId }, paid]
+      const chat = openDesktop()
+      providerStoreSnapshot.providers = [paid]
+      chat.handleServerMessage(id, {
+        type: 'runtime_config_applied', requestedConfig: saved, ...replacement, configVersion: 2,
+      })
+      expect(chat.getSession(id).runtimeConfigReadyCount).toBe(1)
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(replacement)
+    })
+
+    it('retains the legacy correction path for an explicitly ordinary record before the old provider is listed', () => {
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId, runtimePreserveProvider: false, openAIFastMode: false,
+      } as SessionListItem])
+      const chat = openDesktop()
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id })
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, requestedConfig: saved })
+      expect(chat.getSession(id).confirmedRuntime).toEqual(replacement)
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(replacement)
+    })
+
+    it.each([false, undefined])('recovers a v0.7.7 unmarked ordinary route only after its numbered correction (Fast %s)', fast => {
+      const current = { ...paid, models: { ...paid.models, main: 'different' } }
+      providerStoreSnapshot.providers = [current]
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId,
+        ...(fast !== undefined && { openAIFastMode: fast }),
+      } as SessionListItem])
+      const chat = openDesktop()
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: true })
+      expect(chat.sendMessage(id, 'legacy')).not.toBe(false)
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      const frame = sendMock.mock.calls[0]![1]
+      expect(frame).toMatchObject({ type: 'set_runtime_config', ...saved, preserveProvider: false, runtimeRequestId: expect.any(String) })
+      expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject(saved)
+      const corrected = { providerId: current.id, modelId: current.models.main }
+      const ack = { type: 'runtime_config_applied' as const, ...corrected, configVersion: 1, requestedConfig: saved }
+      chat.handleServerMessage(id, ack)
+      chat.handleServerMessage(id, { ...ack, runtimeRequestId: 'another-user' })
+      expect(sendMock).toHaveBeenCalledTimes(1)
+      const { runtimeRequestId } = frame
+      chat.handleServerMessage(id, { ...ack, runtimeRequestId })
+      expect(sendMock.mock.calls.slice(1)).toEqual([
+        [id, { type: 'user_message', content: 'legacy', attachments: undefined, runtimeRequestId }],
+      ])
+      expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject(corrected)
+    })
+
+    function waitForLegacyCorrection() {
+      const current = { ...paid, models: { ...paid.models, main: 'different' } }
+      providerStoreSnapshot.providers = [current]
+      const chat = openDesktop()
+      chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: true })
+      chat.sendMessage(id, 'legacy draft')
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      const ack = {
+        type: 'runtime_config_applied' as const, providerId: current.id, modelId: current.models.main,
+        requestedConfig: saved, runtimeRequestId, configVersion: 1,
+      }
+      return { chat, current, ack }
+    }
+
+    it.each(['old ordinary', 'replacement'] as const)(
+      'keeps the numbered legacy correction pending through a list of the %s route', state => {
+        const { chat, ack } = waitForLegacyCorrection()
+        const selected = useSessionRuntimeStore.getState().selections[id]
+        const row = state === 'replacement' ? ack : saved
+        useSessionRuntimeStore.getState().syncFromSessions([{
+          id, runtimeProviderId: row.providerId, runtimeModelId: row.modelId,
+          runtimePreserveProvider: false, openAIFastMode: false,
+        } as SessionListItem])
+        expect(useSessionRuntimeStore.getState().selections[id]).toBe(selected)
+        expect(chat.sendMessage(id, 'another draft')).toBe(false)
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        chat.handleServerMessage(id, ack)
+        expect(sendMock.mock.calls.slice(1)).toEqual([
+          [id, { type: 'user_message', content: 'legacy draft', attachments: undefined, runtimeRequestId: ack.runtimeRequestId }],
+        ])
+      },
+    )
+
+    it.each(['account marker', 'missing owner', 'new default', 'new account', 'missing original', 'wrong original'] as const)(
+      'keeps the draft if the numbered legacy correction becomes ambiguous (%s)', state => {
+        const { chat, current, ack } = waitForLegacyCorrection()
+        if (state === 'account marker' || state === 'missing owner') {
+          useSessionRuntimeStore.getState().syncFromSessions([{
+            id, runtimePreserveProvider: true, runtimeModelId: saved.modelId,
+            ...(state === 'account marker' && { runtimeProviderId: saved.providerId }),
+          } as SessionListItem])
+        }
+        if (state === 'new default') providerStoreSnapshot.providers = [{ ...current, models: { ...paid.models, main: 'new' } }]
+        if (state === 'new account') providerStoreSnapshot.providers = [{ ...current, credentialSource: oauth.credentialSource }]
+        const requestedConfig = state === 'missing original' ? undefined : state === 'wrong original' ? replacement : saved
+        chat.handleServerMessage(id, { ...ack, requestedConfig })
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'legacy draft', paused: true }])
+        expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject(saved)
+      },
+    )
+
+    it.each(['older host', 'same model', 'protected', 'known account', 'missing metadata'] as const)(
+      'never routes an ambiguous restored selection directly to the default (%s)', state => {
+        if (state === 'known account') {
+          providerStoreSnapshot.providers = [free]
+          useSessionRuntimeStore.getState().setSelection(id, { ...saved })
+          useSessionRuntimeStore.getState().settleSelection(id)
+        }
+        if (state === 'protected') useSessionRuntimeStore.getState().syncFromSessions([{
+          id, runtimeProviderId: saved.providerId, runtimeModelId: saved.modelId, runtimePreserveProvider: true,
+        } as SessionListItem])
+        providerStoreSnapshot.providers = [{ ...paid, models: {
+          ...paid.models, main: state === 'same model' ? saved.modelId + '[1m]' : 'different',
+        } }]
+        const chat = openDesktop()
+        chat.handleServerMessage(id, { type: 'connected', sessionId: id, runtimeRequestIds: state !== 'older host' })
+        chat.sendMessage(id, 'private')
+        if (state === 'missing metadata') {
+          const frame = sendMock.mock.calls[0]![1]
+          expect(frame).toMatchObject({ type: 'set_runtime_config', ...saved, runtimeRequestId: expect.any(String) })
+          chat.handleServerMessage(id, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', runtimeRequestId: frame.runtimeRequestId, message: 'missing' })
+          expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'private', paused: true }])
+        } else {
+          expect(sendMock).not.toHaveBeenCalled()
+        }
+        expect(sendMock.mock.calls.some(([, frame]) => frame.type === 'user_message')).toBe(false)
+        expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject(saved)
+      },
+    )
+
+    it('keeps a queue on the implicit free default if it disappears before confirmation', () => {
+      useSessionRuntimeStore.getState().clearSelection(id)
+      providerStoreSnapshot.providers = [free, paid]
+      providerStoreSnapshot.activeId = free.id
+      const chat = openDesktop()
+      chat.sendMessage(id, 'first')
+      expect(sendMock.mock.calls[0]).toEqual([id, expect.objectContaining({ type: 'set_runtime_config', ...saved })])
+      const queued = chat.queueUserMessage(id, { content: 'next', displayContent: 'next' })
+      sendMock.mockClear()
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main: 'different' } }]
+      providerStoreSnapshot.activeId = paid.id
+      chat.handleServerMessage(id, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'first', paused: true }, { id: queued }])
+      expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject(saved)
+    })
+
+    it('keeps the rejected route through a matching list and a desktop reconnect', () => {
+      providerStoreSnapshot.providers = [free, paid]
+      const chat = openDesktop()
+      chat.sendMessage(id, 'first')
+      const queued = chat.queueUserMessage(id, { content: 'next', displayContent: 'next' })
+      chat.handleServerMessage(id, {
+        type: 'runtime_config_applied', requestedConfig: saved, ...replacement, configVersion: 2,
+      })
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: free.id, runtimeModelId: saved.modelId,
+      } as SessionListItem])
+      chat.disconnectSession(id, { keepTranscript: true })
+      sendMock.mockClear()
+      chat.connectToSession(id)
+      connectionStateHandlers.get(id)!('connected')
+      expect(chat.sendQueuedUserMessage(id, queued)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ content: 'first', paused: true }, { id: queued }])
+      useSessionRuntimeStore.getState().setSelection(id, replacement)
+      chat.setSessionRuntime(id, replacement)
+      // A fresh choice can resume the selected queue row without an optimistic first turn.
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.sendQueuedUserMessage(id, queued)).toBe(true)
+      expect(sendMock.mock.calls.map(([, frame]) => frame.type)).toEqual(['set_runtime_config', 'user_message'])
+      expect(sendMock.mock.calls[0]?.[1]).toEqual({ type: 'set_runtime_config', ...replacement })
+    })
+
+    it('keeps a pending free choice across desktop sidecar rediscovery', () => {
+      providerStoreSnapshot.providers = [free, paid]
+      useSessionRuntimeStore.getState().setSelection(id, saved)
+      const chat = openDesktop()
+      endConnection()
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main: 'different' } }]
+      expect(chat.sendMessage(id, 'continue')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('clears the confirmed account receipt of a side chat on sidecar rediscovery', () => {
+      const side = 'side-account-receipt'
+      vi.stubGlobal('desktopHost', { isDesktop: true })
+      providerStoreSnapshot.providers = [free, paid]
+      useSessionRuntimeStore.getState().setSelection(side, { ...saved })
+      const chat = useChatStore.getState()
+      onTestFinished(() => {
+        chat.disconnectSession(side)
+        vi.unstubAllGlobals()
+      })
+      chat.connectToSession(side, { minimalBootstrap: true, prewarm: false })
+      connectionStateHandlers.get(side)!('connected')
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(side, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+      expect(chat.getSession(side).confirmedRuntimeRequestId).toEqual(expect.any(String))
+      endConnection()
+      expect(chat.getSession(side).confirmedRuntimeRequestId).toBeUndefined()
+      expect(chat.getSession(side).confirmedRuntime).toBeUndefined()
+    })
+
+    it('requests reselection when a manually configured account default is retired before the first send', () => {
+      useSessionRuntimeStore.getState().clearSelection(id)
+      providerStoreSnapshot.activeId = free.id
+      providerStoreSnapshot.providers = [free, paid]
+      useSettingsStore.setState({
+        currentModel: { id: 'retired', name: 'Retired', context: '', description: '' }, activeProviderName: free.name,
+      })
+      const chat = openDesktop()
+      const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      onTestFinished(() => toast.mockRestore())
+      expect(chat.sendMessage(id, 'draft')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(toast).toHaveBeenCalledWith({ type: 'error', message: t('echoflowsihub.modelUnavailable') })
+      expect(useSessionRuntimeStore.getState().selections[id]).toMatchObject({ providerId: free.id, modelId: 'retired' })
+    })
+
+    it('does not use an earlier receipt for a different restored route before hydration', () => {
+      providerStoreSnapshot.providers = []
+      providerStoreSnapshot.hasLoadedProviders = false
+      useSessionRuntimeStore.getState().clearSelection(id)
+      const chat = openDesktop()
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, configVersion: 1 })
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: free.id, runtimeModelId: saved.modelId,
+      } as SessionListItem])
+      expect(chat.sendMessage(id, 'continue')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('stops a queued write when configuration receives a paid correction during preparation', () => {
+      providerStoreSnapshot.providers = [free, paid]
+      const chat = openDesktop()
+      const queued = chat.queueUserMessage(id, { content: 'next', displayContent: 'next' })
+      sendMock.mockImplementationOnce(() => chat.handleServerMessage(id, {
+        type: 'runtime_config_applied', requestedConfig: saved, ...replacement, configVersion: 2,
+      }))
+      expect(chat.sendQueuedUserMessage(id, queued)).toBe(false)
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+      expect(chat.getSession(id).queuedUserMessages).toMatchObject([{ id: queued }])
+      expect(chat.getSession(id).messages).toEqual([])
+    })
+
+    it.each([
+      { confirmed: true, loaded: true },
+      { confirmed: false, loaded: true },
+      { confirmed: false, loaded: false },
+    ])('refuses a paid reconnect snapshot for a missing binding ($confirmed, $loaded)', ({ confirmed, loaded }) => {
+      if (confirmed) {
+        providerStoreSnapshot.providers = [free, paid]
+        useSessionRuntimeStore.getState().setSelection(id, saved)
+      }
+      const chat = openDesktop()
+      if (confirmed) chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, configVersion: 1 })
+      chat.disconnectSession(id)
+      providerStoreSnapshot.providers = loaded ? [paid] : []
+      providerStoreSnapshot.hasLoadedProviders = loaded
+      chat.connectToSession(id)
+      connectionStateHandlers.get(id)!('connected')
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...replacement, configVersion: 0 })
+      providerStoreSnapshot.providers = [paid]
+      providerStoreSnapshot.hasLoadedProviders = true
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+      expect(chat.sendMessage(id, 'continue')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps the free draft binding when the provider disappears during session creation', () => {
+      const runtime = useSessionRuntimeStore.getState()
+      runtime.clearSelection(id)
+      providerStoreSnapshot.providers = [free, paid]
+      runtime.setSelection('__draft__', { ...saved })
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main: 'different' } }]
+      runtime.moveSelection('__draft__', id)
+      const stored = useSessionRuntimeStore.getState().selections[id]!
+      expect(reconcileRuntimeSelection(stored, providerStoreSnapshot)).toBe(stored)
+      const chat = openDesktop()
+      expect(chat.sendMessage(id, 'first')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+    })
+
+    it('keeps a transferred draft pinned through reconnect until its numbered confirmation', () => {
+      const host = 'h5:https://draft.invalid'
+      const storageKey = 'agentmates-session-runtime:' + host
+      onTestFinished(() => {
+        localStorage.removeItem(storageKey)
+        setSessionRuntimeOwner('desktop')
+        endConnection()
+      })
+      setSessionRuntimeOwner(host)
+      const original = {
+        ...paid, id: saved.providerId, apiKey: '', hasApiKey: true, hasModelCatalog: false,
+        accountRoute: 'main-key' as const, editRevision: 'a'.repeat(64),
+      }
+      providerStoreSnapshot.providers = [original]
+      const runtime = useSessionRuntimeStore.getState()
+      runtime.setSelection('__draft__', { ...saved })
+      runtime.moveSelection('__draft__', id)
+      setSessionRuntimeOwner('disconnected')
+      setSessionRuntimeOwner(host)
+      providerStoreSnapshot.providers = [{ ...original, editRevision: 'b'.repeat(64) }]
+      const chat = openDesktop()
+      chat.setComposerDraft(id, { input: 'pending first turn', attachments: [] })
+      expect(chat.sendMessage(id, 'pending first turn')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).composerDraft?.input).toBe('pending first turn')
+      providerStoreSnapshot.providers = [original]
+      chat.sendMessage(id, 'pending first turn')
+      expect(sendMock.mock.calls).toEqual([[id, { ...request, editRevision: original.editRevision }]])
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+      expect(sendMock.mock.calls[1]![1]).toMatchObject({ type: 'user_message', runtimeRequestId })
+      expect(JSON.parse(localStorage.getItem(storageKey)!)[id]).toEqual(saved)
+    })
+
+    it('keeps a transferred draft editable if a provider refresh races its first receipt', () => {
+      const provider = { ...free, editRevision: 'a'.repeat(64) }
+      providerStoreSnapshot.providers = [provider]
+      const runtime = useSessionRuntimeStore.getState()
+      runtime.setSelection('__draft__', { ...saved })
+      runtime.moveSelection('__draft__', id)
+      const chat = openDesktop()
+      chat.sendMessage(id, 'private draft')
+      const queued = chat.getSession(id).queuedUserMessages![0]!
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      providerStoreSnapshot.isLoading = true
+      try {
+        chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+        expect(sendMock).toHaveBeenCalledTimes(1)
+        expect(chat.getSession(id).queuedUserMessages).toEqual([queued])
+        expect(chat.sendQueuedUserMessage(id, queued.id)).toBe(false)
+        expect(sendMock).toHaveBeenCalledTimes(1)
+      } finally {
+        providerStoreSnapshot.isLoading = false
+      }
+      expect(chat.sendQueuedUserMessage(id, queued.id)).toBe(false)
+      const retry = sendMock.mock.calls[1]![1]
+      expect(retry).toMatchObject({ ...request, editRevision: provider.editRevision })
+      expect(retry.runtimeRequestId).not.toBe(runtimeRequestId)
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId: retry.runtimeRequestId })
+      expect(sendMock.mock.calls[2]![1]).toMatchObject({ type: 'user_message', content: 'private draft', runtimeRequestId: retry.runtimeRequestId })
+    })
+
+    it('requires a new choice after reconnecting a rejected transferred draft', () => {
+      const host = 'h5:https://refused-draft.invalid'
+      const storageKey = 'agentmates-session-runtime:' + host
+      onTestFinished(() => {
+        localStorage.removeItem(storageKey)
+        setSessionRuntimeOwner('desktop')
+        endConnection()
+      })
+      setSessionRuntimeOwner(host)
+      const original = { ...free, editRevision: 'a'.repeat(64) }
+      providerStoreSnapshot.providers = [original]
+      const runtime = useSessionRuntimeStore.getState()
+      runtime.setSelection('__draft__', { ...saved })
+      runtime.moveSelection('__draft__', id)
+      const chat = openDesktop()
+      chat.sendMessage(id, 'private draft')
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(id, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', runtimeRequestId, message: 'rejected' })
+      const queued = chat.getSession(id).queuedUserMessages![0]!
+      chat.disconnectSession(id, { keepTranscript: true })
+      setSessionRuntimeOwner('disconnected')
+      setSessionRuntimeOwner(host)
+      providerStoreSnapshot.providers = [{ ...original, editRevision: 'b'.repeat(64) }]
+      sendMock.mockClear()
+      chat.connectToSession(id)
+      connectionStateHandlers.get(id)!('connected')
+      expect(chat.sendQueuedUserMessage(id, queued.id)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).queuedUserMessages).toContainEqual(queued)
+      runtime.setSelection(id, { ...saved })
+      chat.setSessionRuntime(id, useSessionRuntimeStore.getState().selections[id]!)
+      expect(sendMock).toHaveBeenCalledWith(id, { ...request, editRevision: 'b'.repeat(64) })
+    })
+
+    it('rechecks the host after the last socket check on a busy guide', () => {
+      providerStoreSnapshot.providers = [free, paid]
+      const chat = useChatStore.getState()
+      chat.connectToSession(id, { prewarm: false })
+      connectionStateHandlers.get(id)!('connected')
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+      expect(chat.getSession(id).confirmedRuntimeRequestId).toBe(runtimeRequestId)
+      chat.handleServerMessage(id, { type: 'status', state: 'thinking' })
+      const queued = chat.queueUserMessage(id, { content: 'private', displayContent: 'private' })
+      sendMock.mockClear()
+      vi.mocked(wsManager.isConnected).mockImplementationOnce(() => {
+        endConnection()
+        useChatStore.setState({ sessions: { [id]: makeSession() } })
+        return true
+      })
+      expect(chat.sendQueuedUserMessage(id, queued)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).messages).toEqual([])
+    })
+
+    it('isolates a reused provider and session on another host', () => {
+      const chat = useChatStore.getState()
+      const runtime = useSessionRuntimeStore.getState()
+      onTestFinished(() => {
+        setSessionRuntimeOwner('desktop')
+        endConnection()
+      })
+      setSessionRuntimeOwner('h5:https://first.invalid')
+      endConnection()
+      providerStoreSnapshot.providers = [free]
+      runtime.setSelection(id, saved)
+      chat.connectToSession(id, { prewarm: false })
+      expect(sendMock).toHaveBeenCalledWith(id, request)
+      setSessionRuntimeOwner('h5:https://second.invalid')
+      endConnection()
+      providerStoreSnapshot.providers = [{ ...paid, id: saved.providerId }]
+      runtime.setSelection(id, saved)
+      sendMock.mockClear()
+      chat.connectToSession(id, { prewarm: false })
+      expect(sendMock.mock.calls).toEqual([[id, { type: 'set_runtime_config', ...saved }]])
+    })
+
+    it.each([false, true])('skips config and prewarm until the original provider is available (loaded=%s)', loaded => {
+      providerStoreSnapshot.hasLoadedProviders = loaded
+      sessionStoreSnapshot.sessions = [{
+        id, title: 'Saved', createdAt: '', modifiedAt: '', messageCount: 0,
+        workDir: '/repo', projectPath: '/repo', workDirExists: true,
+      }]
+      useChatStore.getState().connectToSession(id, { minimalBootstrap: true })
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+    })
+
+    it.each([saved.modelId, 'different'])('refuses a deleted route before delivery and allows explicit selection of %s', main => {
+      const chat = useChatStore.getState()
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main } }]
+      const choice = { ...replacement, modelId: main }
+      const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      onTestFinished(() => toast.mockRestore())
+      expect(chat.sendMessage(id, 'continue')).toBe(false)
+      expect(toast).toHaveBeenCalledWith({ type: 'error', message: t('delegation.unavailable') })
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(chat.getSession(id).messages).toEqual([])
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+
+      useSessionRuntimeStore.getState().setSelection(id, choice)
+      chat.setSessionRuntime(id, choice)
+      chat.sendMessage(id, 'continue')
+      expect(sendMock.mock.calls).toEqual([
+        [id, { type: 'set_runtime_config', ...choice }],
+        [id, { type: 'user_message', content: 'continue', attachments: undefined }],
+      ])
+    })
+
+    it('keeps an unconfirmed free choice when its provider disappears before the receipt', () => {
+      const chat = useChatStore.getState()
+      providerStoreSnapshot.providers = [paid, free]
+      useSessionRuntimeStore.getState().setSelection(id, saved)
+      chat.setSessionRuntime(id, saved)
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+      providerStoreSnapshot.providers = [{ ...paid, models: { ...paid.models, main: 'different' } }]
+      sendMock.mockClear()
+      expect(chat.sendMessage(id, 'continue')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+    })
+
+    it('keeps a queued guide when its route disappears during a turn', () => {
+      const queued = { id: 'queued', content: 'continue', displayContent: 'continue', createdAt: 1 }
+      useChatStore.setState({ sessions: { [id]: makeSession({ queuedUserMessages: [queued] }) } })
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+      expect(providerStoreSnapshot.hasLoadedProviders).toBe(true)
+      expect(providerStoreSnapshot.providers).toEqual([paid])
+      expect(useChatStore.getState().sendQueuedUserMessage(id, queued.id)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      expect(useChatStore.getState().sessions[id]?.queuedUserMessages).toEqual([queued])
+    })
+
+    it('binds the free route before the first prompt after provider hydration', () => {
+      const chat = useChatStore.getState()
+      providerStoreSnapshot.hasLoadedProviders = false
+      providerStoreSnapshot.providers = []
+      chat.connectToSession(id, { minimalBootstrap: true })
+      expect(sendMock).not.toHaveBeenCalled()
+      providerStoreSnapshot.hasLoadedProviders = true
+      providerStoreSnapshot.providers = [paid, free]
+      connectionStateHandlers.get(id)!('connected')
+      chat.sendMessage(id, 'continue')
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(id, { type: 'runtime_config_applied', ...saved, runtimeRequestId })
+      expect(sendMock.mock.calls).toEqual([
+        [id, request],
+        [id, { type: 'user_message', content: 'continue', attachments: undefined, runtimeRequestId }],
+      ])
+    })
+
+    it.each([false, true])('rejects a paid correction after quota exhaustion (stale provider list=%s)', stale => {
+      const chat = useChatStore.getState()
+      providerStoreSnapshot.providers = [paid, free]
+      chat.connectToSession(id, { minimalBootstrap: true })
+      expect(sendMock.mock.calls).toEqual([[id, request]])
+      sendMock.mockClear()
+      chat.handleServerMessage(id, { type: 'error', code: 'USER_TURN_FAILED', message: 'insufficient_quota' })
+      expect(sendMock).not.toHaveBeenCalled()
+      if (!stale) providerStoreSnapshot.providers = [paid]
+      chat.handleServerMessage(id, {
+        type: 'runtime_config_applied', requestedConfig: saved, ...replacement, configVersion: 2,
+      })
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id, runtimeProviderId: paid.id, runtimeModelId: saved.modelId,
+      } as SessionListItem])
+      expect(useSessionRuntimeStore.getState().selections[id]).toEqual(saved)
+      expect(chat.getSession(id).runtimeConfigReadyCount).toBe(0)
+      expect(chat.sendMessage(id, 'retry')).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+  })
+
   it.each(['reconnect', 'send'] as const)('recovers a removed provider before %s without replaying its stale model or effort', (action) => {
     useSettingsStore.setState({ effortLevel: 'high' })
     providerStoreSnapshot.hasLoadedProviders = true
@@ -11578,11 +12652,16 @@ describe('chatStore history mapping', () => {
         activeProviderName: 'Catalog', currentModel, effortLevel: 'high',
         availableModels: [{ ...currentModel, supportedReasoningEfforts: [...levels], defaultReasoningEffort: 'xhigh' }],
       })
-      useChatStore.getState().sendMessage(TEST_SESSION_ID, 'continue')
-      expect(sendMock.mock.calls[0]).toEqual([TEST_SESSION_ID, {
-        type: 'set_runtime_config', providerId: 'paired', modelId: 'extra', ...(effort && { effortLevel: effort }),
-      }])
-      expect(sendMock.mock.calls[1]).toEqual([TEST_SESSION_ID, expect.objectContaining({ type: 'user_message' })])
+      const chat = useChatStore.getState()
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ chatState: 'idle' }) } })
+      const selected = { providerId: 'paired', modelId: 'extra', ...(effort && { effortLevel: effort }) }
+      chat.sendMessage(TEST_SESSION_ID, 'continue')
+      expect(sendMock.mock.calls).toEqual([[TEST_SESSION_ID, {
+        type: 'set_runtime_config', ...selected, preserveProvider: true, runtimeRequestId: expect.any(String),
+      }]])
+      const { runtimeRequestId } = sendMock.mock.calls[0]![1]
+      chat.handleServerMessage(TEST_SESSION_ID, { type: 'runtime_config_applied', ...selected, runtimeRequestId })
+      expect(sendMock.mock.calls[1]).toEqual([TEST_SESSION_ID, expect.objectContaining({ type: 'user_message', runtimeRequestId })])
     } finally {
       useSettingsStore.setState(previous, true)
     }

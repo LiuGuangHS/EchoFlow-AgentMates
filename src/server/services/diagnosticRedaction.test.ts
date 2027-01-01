@@ -42,7 +42,7 @@ describe('diagnostic credential redaction', () => {
     }
   })
 
-  test.each(['app_id', 'AppID', 'appId', 'APP_SECRET', 'appSecret', 'token', 'tenant_access_token', 'API-Key', 'apiKey', 'Password', 'Authorization', 'Cookie', 'ANTHROPIC_AUTH_TOKEN'])('redacts %s in plain and nested serialized JSON', key => {
+  test.each(['app_id', 'AppID', 'appId', 'APP_SECRET', 'appSecret', 'token', 'tenant_access_token', 'API-Key', 'apiKey', 'Password', 'Authorization', 'Cookie', 'ANTHROPIC_AUTH_TOKEN', 'grantId', 'expectedGrantId'])('redacts %s in plain and nested serialized JSON', key => {
     const value = { method: 'post', status: 400, nested: [{ [key]: 'fixture-private-value' }], path: '/open-apis/auth/v3/tenant_access_token/internal' }
     let encoded = JSON.stringify(value)
     for (let depth = 0; depth < 4; depth++) {

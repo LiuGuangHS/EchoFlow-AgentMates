@@ -1,4 +1,5 @@
 import { parseExpertiseSelection } from '../../shared/expertise.js'
+import { baseProviderModelId, resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
 import { matchPromptCommand } from '../../shared/promptCommand.js'
 import { getCommandMetadata, readStoredPromptCommand } from '../../utils/commandMetadata.js'
 import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaudeFast, supportsClaudeXHigh, type FastModeStatus, type RuntimeConfig, type RuntimeModes } from '../../shared/runtimeModes.js'
@@ -62,10 +63,13 @@ import type { BrowserSummary } from '../services/browserUseService.js'
 import { SessionTurnOwnership } from '../services/sessionTurnOwnership.js'
 
 import { ApiError } from '../middleware/errorHandler.js'
+import { echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
 
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
 
-import { validateSessionRuntime, resolveSessionRuntime } from '../services/sessionModelCatalog.js'
+import {
+  hasCurrentProviderAccount, resolveSessionRuntime, runtimeProviderBinding, sessionRuntimeMetadata, validateSessionRuntime,
+} from '../services/sessionModelCatalog.js'
 
 import { resolveSessionReferenceContext, runtimeReferenceContext, splitSessionReferenceContext } from '../services/sessionReferenceContext.js'
 
@@ -116,7 +120,8 @@ import {
 import { SettingsService } from '../services/settingsService.js'
 import { getEchoFlowConfigDir } from '../services/echoFlowConfigRoot.js'
 
-import { ProviderService } from '../services/providerService.js'
+import { providerEditRevision, ProviderService } from '../services/providerService.js'
+import type { SavedProvider } from '../types/provider.js'
 
 import {
   getPresetDefaultEnv,
@@ -307,6 +312,13 @@ const sessionTitleState = new Map<string, {
 type RuntimeOverride = RuntimeModes & {
   providerId: string | null
   modelId: string
+  preserveProvider?: boolean
+  /** Exact source kind when known. Older unmarked records leave it undefined. */
+  requireAccount?: boolean
+  /** Server-only snapshot of the account that owns this selection. */
+  providerBinding?: string
+  /** Local session metadata, stable across host restarts. */
+  runtimeAccountRevision?: string
   effort?: string
   requestedConfig?: RuntimeConfig
   approvedPlan?: boolean
@@ -346,6 +358,8 @@ type ActiveUserTurnState = {
   planExecution?: true
   nativeDispatch?: 'writing' | 'stopped' | 'started'
   messageSent: boolean
+  /** Detect a runtime transition that starts and finishes during a provider read. */
+  runtimeRevision?: number
   collaborationAck?: 'queued' | 'consumed'
   sendStarted?: boolean
   interruptBoundaryPending?: boolean | 'lead-only'
@@ -400,7 +414,26 @@ const scheduledTurnResults = new WeakMap<object, {
 const sessionClearInProgress = new Set<string>()
 const sessionRewinds = new Set<string>()
 
-const deferredRuntimeRestarts = new Map<string, RuntimeOverride & { waitForInput?: boolean }>()
+// Legacy clients select accounts without request IDs. Their choice still
+// belongs to the requesting socket, even when a peer receives the same snapshot.
+type RuntimeRequest = { requester: SessionConnection; id?: string }
+// Null blocks a socket whose choice failed or was superseded before confirmation.
+const confirmedRuntimeRequests = new WeakMap<SessionConnection, {
+  id?: string
+  version: number
+  runtime: RuntimeOverride
+} | null>()
+// A passive reconnect error is not a rejected selection. Only a new request
+// on the socket that attempted this exact account change can confirm it.
+type AccountRevisionConflict = { providerId: string; saved: string; replacement: string }
+const rejectedAccountRequests = new WeakMap<SessionConnection, AccountRevisionConflict & { requestId?: string }>()
+const deferredRuntimeRestarts = new Map<string, {
+  runtime: RuntimeOverride
+  liveOwner?: RuntimeOverride
+  request?: RuntimeRequest
+  waitForInput?: boolean
+  queued?: boolean
+}>()
 
 const cliRuntimeOverrides = new Map<string, ClaudeCodeRuntimeId>()
 
@@ -1040,6 +1073,13 @@ function isPermissionMode(value: unknown): value is PermissionMode {
 }
 
 const runtimeTransitionPromises = new Map<string, Promise<void>>()
+// Concurrent reconnects can share a marker write, but never an explicit switch.
+const legacyAccountWrites = new WeakMap<Promise<void>, RuntimeOverride>()
+
+function hasRuntimeChange(sessionId: string) {
+  const pending = runtimeTransitionPromises.get(sessionId)
+  return !!pending && !legacyAccountWrites.has(pending)
+}
 
 type SideChatStartup = ReturnType<typeof captureSideChatStartup>
 
@@ -1276,7 +1316,7 @@ export const handleWebSocket = {
     const msg: ServerMessage = {
       type: 'connected', sessionId,
       ...(ws.data.clientKind !== 'pet' && {
-        stopTurnId: currentStopTurnId(sessionId), teamStopApproval: true, inputAttemptIds: true, clearReceipts: true,
+        stopTurnId: currentStopTurnId(sessionId), teamStopApproval: true, inputAttemptIds: true, clearReceipts: true, runtimeRequestIds: true,
       }),
     }
     sendMessage(ws, msg)
@@ -1392,7 +1432,8 @@ export const handleWebSocket = {
             sendMessage(ws, { type: 'status', state: 'idle' })
           }
         } else {
-          sendError(ws, 'Data migration is in progress', 'MIGRATION_IN_PROGRESS')
+          sendError(ws, 'Data migration is in progress', 'MIGRATION_IN_PROGRESS',
+            message.type === 'set_runtime_config' ? message.runtimeRequestId : undefined)
         }
         return
       }
@@ -1414,6 +1455,21 @@ export const handleWebSocket = {
         case 'user_message': {
           const { sessionId, runtimeHost } = ws.data
           const id = message.nativeMessageUuid
+          // Legacy clients can send a replacement and its body back-to-back.
+          // The CLI admission gate below waits for that transition and reports
+          // the original configuration error before it can release any input.
+          const waitForSelection = message.runtimeRequestId === undefined && message.guideId === undefined &&
+            !runtimeHost?.hasSession(sessionId) && (runtimeTransitionPromises.has(sessionId) || rejectedRuntimeConfigs.has(sessionId))
+          if (!waitForSelection && !matchesRuntimeRequest(ws, message.runtimeRequestId)) {
+            releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+            sendError(ws, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', message.runtimeRequestId)
+            sendMessage(ws, {
+              type: 'error', code: 'USER_TURN_FAILED', clientMessageId: cliInputId(ws, message),
+              message: RUNTIME_PROVIDER_UNAVAILABLE, retryable: true,
+            })
+            if (!hasLiveUserTurnForClient(sessionId)) sendMessage(ws, { type: 'status', state: 'idle' })
+            break
+          }
           if (message.expertise !== undefined) {
             const expertise = parseExpertiseSelection(message.expertise)
             if (!expertise || (!ws.data.localTrustedRequest && !ws.data.localRuntimeControl) ||
@@ -1446,7 +1502,7 @@ export const handleWebSocket = {
           }
           if (!ws.data.nativeAgentNode && runtimeHost?.driverOf(sessionId) === 'dsh-native') {
             releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
-            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE', message.clearRequestId)
+            sendMessage(ws, { type: 'error', message: 'This session requires the local desktop.', code: 'SESSION_ENGINE_UNAVAILABLE', clearRequestId: message.clearRequestId })
             sendMessage(ws, { type: 'status', state: 'idle' })
             break
           }
@@ -1532,9 +1588,7 @@ export const handleWebSocket = {
           break
 
         case 'set_runtime_config':
-          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message)).catch(() => {
-            sendError(ws, 'Unable to apply the session runtime settings.', 'RUNTIME_CONFIG_INVALID')
-          })
+          void migrationMaintenance.track(handleSetRuntimeConfig(ws, message))
           break
 
         case 'set_cli_runtime':
@@ -2095,7 +2149,7 @@ async function handleUserMessage(
 
   if (desktopSlashCommand?.commandName === 'clear') {
     if (isSideChatId(sessionId)) {
-      sendError(ws, 'Close the temporary chat instead of clearing it', 'SIDE_CHAT_CLEAR_UNAVAILABLE', message.clearRequestId)
+      sendMessage(ws, { type: 'error', message: 'Close the temporary chat instead of clearing it', code: 'SIDE_CHAT_CLEAR_UNAVAILABLE', clearRequestId: message.clearRequestId })
       sendMessage(ws, { type: 'status', state: 'idle' })
       return
     }
@@ -2161,7 +2215,6 @@ async function handleUserMessage(
   if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
   let admission: Awaited<ReturnType<typeof admitSessionUserTurn>> | undefined
   const admissionCurrent = () => admission?.isCurrent?.() ?? true
-  const canSendInput = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && admissionCurrent()
   function rejectChangedAdmission() {
     if (admissionCurrent() || activeTurn.messageSent || activeTurn.cliInputReplayed) return false
     if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return true
@@ -2338,18 +2391,19 @@ async function handleUserMessage(
     } catch (err) {
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
       const errMsg = err instanceof Error ? err.message : String(err)
-      const code =
-        err instanceof ConversationStartupError ? err.code : 'CLI_START_FAILED'
+      const unavailable = err instanceof ApiError && err.code === 'RUNTIME_CONFIG_INVALID'
+      if (unavailable) rejectRuntimeProvider(ws, message.runtimeRequestId)
+      const code = unavailable ? 'USER_TURN_FAILED'
+        : err instanceof ConversationStartupError ? err.code : 'CLI_START_FAILED'
       console.error(`[WS] CLI start failed for ${sessionId}: ${errMsg}`)
-      const diagnosticMessage = await buildSessionStartupDiagnosticMessage(sessionId, errMsg)
+      const diagnosticMessage = unavailable ? errMsg : await buildSessionStartupDiagnosticMessage(sessionId, errMsg)
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
       sendMessage(ws, {
         type: 'error', replyAnchor: message.replyAnchor,
         message: diagnosticMessage,
         code,
         clientMessageId: unsentCliInputId(ws, activeTurn),
-        retryable:
-          err instanceof ConversationStartupError ? err.retryable : false,
+        retryable: unavailable || (err instanceof ConversationStartupError && err.retryable),
       })
       sendMessage(ws, { type: 'status', state: 'idle' })
       failSessionChatActivity(sessionId)
@@ -2363,7 +2417,7 @@ async function handleUserMessage(
       return
     }
 
-    const startupRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, message, activeTurn)
+    const startupRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, message, activeTurn, { wasRunning: running })
     if (
       startupRuntimeTransition.ok &&
       activeUserTurns.get(sessionId) === activeTurn &&
@@ -2431,6 +2485,24 @@ async function handleUserMessage(
     // permission request that arrives after the disconnect.
     refreshDisconnectedTurnCleanupWatcher(sessionId)
 
+    // Attachment preparation may yield. A deferred selection belongs to the
+    // next turn, so compare the live CLI against this turn's captured owner.
+    const inputRuntime = runtimeOverrides.get(sessionId)
+    let ownerChanged = false
+    const canSendInput = () => {
+      if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled || !admissionCurrent()) return false
+      if (inputRuntime?.preserveProvider && !matchesRuntime(inputRuntime, conversationService.getSessionRuntimeSelection(sessionId))) {
+        ownerChanged = true
+      }
+      return !ownerChanged
+    }
+    const beforeSend = inputRuntime?.preserveProvider ? async () => {
+      if (!canSendInput()) return false
+      const runtime = await resolveCliRuntime(sessionId, inputRuntime, true).catch(() => 'invalid' as const)
+      if (!runtime || typeof runtime === 'string') ownerChanged = true
+      if (!canSendInput()) return false
+      return delivery?.beforeSend?.() ?? true
+    } : delivery?.beforeSend
     activeTurn.sendStarted = true
     const sent = delivery
       ? await (async () => {
@@ -2442,13 +2514,14 @@ async function handleUserMessage(
           let result: Record<string, unknown>
           try {
             result = await conversationService.requestControl(
-              sessionId, request, 10_000, delivery.signal, canSend, delivery.beforeSend,
+              sessionId, request, 10_000, delivery.signal, canSend, beforeSend,
               delivery.scheduledTask ? owner => bindScheduledDelivery(
                 sessionId, activeTurn, owner, removeActiveTurnOutputCallback, delivery.onDispatch,
               ) : undefined,
             )
           } catch (error) {
             const dispatched = activeTurn.scheduledDelivery
+            if (ownerChanged && !dispatched) return false
             const unknown = error instanceof ControlRequestOutcomeUnknownError
             if (unknown && dispatched?.consumed) {
               // A live receipt is stronger evidence than a lost queue acknowledgment.
@@ -2483,6 +2556,7 @@ async function handleUserMessage(
       message.attachments,
       {
         canSend: canSendInput,
+        ...(beforeSend && { beforeSend }),
         messageUuid: activeTurn.expectedReplayUuid,
         ...(content.trim() === PLAN_EXECUTION_CONTINUE_MESSAGE
           ? { planExecution: activeTurn.planExecution === true } : {}),
@@ -2517,15 +2591,17 @@ async function handleUserMessage(
       discardTitle()
       if (sent === false && rejectChangedAdmission()) return
       releaseUserTurnWithoutResult(sessionId, activeTurn)
+      if (ownerChanged) rejectRuntimeProvider(ws, message.runtimeRequestId)
       sendMessage(ws, {
         type: 'error', replyAnchor: message.replyAnchor,
-        message: 'CLI process is not running. The session may have ended or the process crashed.',
-        code: 'CLI_NOT_RUNNING',
+        message: ownerChanged ? RUNTIME_PROVIDER_UNAVAILABLE : 'CLI process is not running. The session may have ended or the process crashed.',
+        code: ownerChanged ? 'USER_TURN_FAILED' : 'CLI_NOT_RUNNING',
+        ...(ownerChanged ? { retryable: true } : {}),
         clientMessageId: sent === false ? unsentCliInputId(ws, activeTurn) : undefined,
       })
       sendMessage(ws, { type: 'status', state: 'idle' })
       failSessionChatActivity(sessionId)
-      if (!collaboration) emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'result', is_error: true, result: 'CLI process is not running.' } })
+      if (!collaboration) emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'result', is_error: true, result: ownerChanged ? RUNTIME_PROVIDER_UNAVAILABLE : 'CLI process is not running.' } })
       return
     }
 
@@ -2675,24 +2751,39 @@ async function getCliDeliveryLaunch(sessionId: string) {
   return saved
 }
 
+function hasAccountOwner(runtime: RuntimeOverride | undefined) {
+  return runtime?.requireAccount === true || runtime?.runtimeAccountRevision !== undefined
+}
+
 export async function getCollaborationRuntime(sessionId: string): Promise<SessionRuntimeSelection> {
   strictCollaborationRuntimeSessions.add(sessionId)
   const live = conversationService.getSessionRuntimeSelection(sessionId)
-  if (live) return resolveSessionRuntime({}, live)
-  const saved = await getCliDeliveryLaunch(sessionId)
-  const selected = runtimeOverrides.get(sessionId)
-  if (selected && !deferredRuntimeRestarts.has(sessionId)) return resolveSessionRuntime({}, {
-    providerId: selected.providerId, modelId: selected.modelId,
-    ...(selected.effort ? { effortLevel: selected.effort } : {}),
-    ...(selected.openAIFastMode !== undefined ? { openAIFastMode: selected.openAIFastMode } : {}),
+  let saved = live ? null : await getCliDeliveryLaunch(sessionId)
+  const deferred = live && deferredRuntimeRestarts.get(sessionId)
+  const owner = deferred ? deferred.liveOwner : runtimeOverrides.get(sessionId) ?? savedRuntimeSelection(saved)
+  const parent = live ?? (owner && {
+    providerId: owner.providerId, modelId: owner.modelId || 'default',
+    ...(owner.effort ? { effortLevel: owner.effort } : {}),
+    ...(owner.openAIFastMode !== undefined ? { openAIFastMode: owner.openAIFastMode } : {}),
   })
-  if (saved?.runtimeModelId) return resolveSessionRuntime({}, {
-    providerId: saved.runtimeProviderId ?? null, modelId: saved.runtimeModelId,
-    ...(saved.effortLevel ? { effortLevel: saved.effortLevel } : {}),
-    ...(saved.openAIFastMode !== undefined ? { openAIFastMode: saved.openAIFastMode } : {}),
-  })
-  const { activeId } = await providerService.listProviders()
-  return resolveSessionRuntime({ providerId: activeId }, { providerId: activeId, modelId: 'default' })
+  if (!parent) {
+    const { activeId } = await providerService.listProviders()
+    return resolveSessionRuntime({ providerId: activeId }, { providerId: activeId, modelId: 'default' })
+  }
+  const runtime = await resolveSessionRuntime({}, parent)
+  // Catalog resolution may have observed a different grant under the same ID.
+  // Return the original selection object so its host-only revision survives.
+  const { runtimeAccountRevision } = sessionRuntimeMetadata(runtime)
+  if (!runtimeAccountRevision && !hasAccountOwner(owner)) return runtime
+  // A deferred choice has already overwritten the launch metadata for the next turn.
+  if (deferred && !owner?.runtimeAccountRevision) throw unavailableRuntimeProvider()
+  if (live && !deferred) saved = await getCliDeliveryLaunch(sessionId)
+  const expected = owner ?? savedRuntimeSelection(saved) ?? { providerId: runtime.providerId, modelId: runtime.modelId }
+  const resolved = await resolveRuntimeProvider(expected, saved)
+  if (typeof resolved === 'string' || !matchesRuntime(resolved, runtime) ||
+      resolved.runtimeAccountRevision !== runtimeAccountRevision) throw unavailableRuntimeProvider()
+  await rememberLegacyAccount(sessionId, resolved, saved)
+  return runtime
 }
 
 export async function stopCollaborationRuntime(sessionId: string): Promise<void> {
@@ -2714,27 +2805,40 @@ export async function stopCollaborationRuntime(sessionId: string): Promise<void>
 
 export async function applyCollaborationRuntime(sessionId: string, selection: SessionRuntimeSelection): Promise<void> {
   await enqueueRuntimeTransition(sessionId, async () => {
-    await getCliDeliveryLaunch(sessionId)
+    const launchInfo = await getCliDeliveryLaunch(sessionId)
     strictCollaborationRuntimeSessions.add(sessionId)
     if (getSessionTurnState(sessionId) !== 'idle') throw ApiError.conflict('Wait for the session to stop before changing its model')
     const runtime = await validateSessionRuntime(selection)
+    const { runtimeAccountRevision } = sessionRuntimeMetadata(runtime)
+    const prior = runtimeOverrides.get(sessionId) ?? savedRuntimeSelection(launchInfo)
+    let override: RuntimeOverride = {
+      providerId: runtime.providerId, modelId: runtime.modelId,
+      ...(runtime.effortLevel ? { effort: runtime.effortLevel } : {}),
+      ...(runtime.openAIFastMode !== undefined ? { openAIFastMode: runtime.openAIFastMode } : {}),
+      ...(prior?.preserveProvider && { preserveProvider: false }),
+    }
+    if (runtimeAccountRevision || (hasAccountOwner(prior) && prior?.providerId === runtime.providerId)) {
+      // A delegated model change cannot authorize a replacement account.
+      const result = await normalizeRuntimeOverrideInput({ ...runtime, preserveProvider: true }, {
+        sessionId, launchInfo, strict: true,
+      })
+      if (!result.ok || !runtimeAccountRevision || runtimeAccountRevision !== result.override.runtimeAccountRevision) {
+        throw unavailableRuntimeProvider()
+      }
+      override = result.override
+    }
     if (getSessionTurnState(sessionId) !== 'idle') throw ApiError.conflict('Session started while validating its model')
     // Resolve the durable destination before stopping anything; a missing session
     // must not look like a successfully acknowledged selection.
     await resolveRuntimeRestartWorkDir(sessionId)
     await conversationService.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true, requireExit: true })
     endReplacedCliRun(sessionId)
-    const override: RuntimeOverride = {
-      providerId: runtime.providerId, modelId: runtime.modelId,
-      ...(runtime.effortLevel ? { effort: runtime.effortLevel } : {}),
-      ...(runtime.openAIFastMode !== undefined ? { openAIFastMode: runtime.openAIFastMode } : {}),
-    }
     await persistSessionRuntimeConfig(sessionId, override)
     runtimeOverrides.set(sessionId, override)
     runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
     deferredRuntimeRestarts.delete(sessionId)
     rejectedRuntimeConfigs.delete(sessionId)
-    broadcastAppliedRuntimeConfig(sessionId)
+    if (!await broadcastAppliedRuntimeConfig(sessionId)) throw unavailableRuntimeProvider()
   })
 }
 
@@ -3077,6 +3181,11 @@ function shouldDeferRuntimeRestartForActiveTurn(sessionId: string): boolean {
   return activeTurn?.sendStarted === true || activeTurn?.messageSent === true
 }
 
+function ownerBeforeRestart(sessionId: string, previous: RuntimeOverride | undefined, info: SessionLaunchInfo | null) {
+  const pending = deferredRuntimeRestarts.get(sessionId)
+  return pending ? pending.liveOwner : previous ?? savedRuntimeSelection(info)
+}
+
 function applyDeferredPermissionModeAfterActiveTurn(
   ws: SessionConnection,
   sessionId: string,
@@ -3098,34 +3207,39 @@ function applyDeferredRuntimeRestartAfterActiveTurn(
   const deferred = deferredRuntimeRestarts.get(sessionId)
   const deferredCliRuntime = deferredCliRuntimeRestarts.get(sessionId)
   if (!deferred && !deferredCliRuntime) return
-  if (deferred?.waitForInput && !activeUserTurns.has(sessionId)) return
+  if (deferred?.queued || (deferred?.waitForInput && !activeUserTurns.has(sessionId))) return
   if (shouldDeferRuntimeRestartForActiveTurn(sessionId)) return
 
-  deferredRuntimeRestarts.delete(sessionId)
+  // A replay already in the transition queue can still replace this request.
+  // Keep the pending restart visible until its own transition actually runs.
+  if (deferred) deferred.queued = true
   deferredCliRuntimeRestarts.delete(sessionId)
   void enqueueRuntimeTransition(sessionId, async () => {
-    const currentOverride = runtimeOverrides.get(sessionId)
-    const modelSelectionCurrent = deferred && currentOverride &&
-      currentOverride.providerId === deferred.providerId &&
-      currentOverride.modelId === deferred.modelId &&
-      currentOverride.effort === deferred.effort &&
-      sameRuntimeModes(currentOverride, deferred)
+    const pending = deferredRuntimeRestarts.get(sessionId)
+    const modelSelection = pending && pending === deferred && runtimeOverrides.get(sessionId) === pending.runtime &&
+      !rejectedRuntimeConfigs.has(sessionId) ? pending : undefined
+    if (pending && pending === deferred) deferredRuntimeRestarts.delete(sessionId)
     const cliSelection = deferredCliRuntime?.runtimeId === cliRuntimeOverrides.get(sessionId)
       ? deferredCliRuntime : undefined
-    if (!modelSelectionCurrent && !cliSelection) return
+    if (!modelSelection && !cliSelection) return
     if (!conversationService.hasSession(sessionId)) {
       if (cliSelection) {
         await commitCliRuntime(sessionId, cliSelection.runtimeId)
         rejectedCliRuntimeConfigs.delete(sessionId)
         sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId: cliSelection.runtimeId })
       }
+      if (modelSelection?.runtime.preserveProvider && !modelSelection.waitForInput) {
+        await broadcastAppliedRuntimeConfig(sessionId, { request: modelSelection.request })
+      }
       return
     }
-    await restartSessionWithRuntimeConfig(ws, sessionId, cliSelection?.requester)
+    const request = modelSelection?.request
+    await restartSessionWithRuntimeConfig(ws, sessionId, { errorRecipient: cliSelection?.requester ?? request?.requester, request })
   }).catch((error) => {
     if (deferredCliRuntime) rejectedCliRuntimeConfigs.set(sessionId, 'The CLI runtime selection could not be applied.')
     console.error(`[WS] Failed to apply deferred runtime for ${sessionId}:`, error)
-    sendMessage(deferredCliRuntime?.requester ?? ws, { type: 'error', message: 'Unable to apply the deferred runtime selection.', code: 'CLI_RESTART_FAILED' })
+    sendRuntimeTransitionError(deferredCliRuntime?.requester ?? deferred?.request?.requester ?? ws,
+      'Unable to apply the deferred runtime selection.', 'CLI_RESTART_FAILED', deferred?.request)
   })
 }
 
@@ -3153,10 +3267,9 @@ async function performDesktopClearCommand(
 ) {
   const { sessionId } = ws.data
   const native = ws.data.runtimeHost?.driverOf(sessionId) === 'dsh-native'
-  if (!ws.data.nativeAgentNode && (native ||
-      (!conversationService.hasSession(sessionId) &&
-        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native'))) {
-    sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE', clearRequestId)
+  const launchInfo = conversationService.hasSession(sessionId) ? null : await sessionService.getSessionLaunchInfo(sessionId)
+  if (!ws.data.nativeAgentNode && (native || launchInfo?.executionBinding?.driverId === 'dsh-native')) {
+    sendMessage(ws, { type: 'error', message: 'This session requires the local desktop.', code: 'SESSION_ENGINE_UNAVAILABLE', clearRequestId })
     sendMessage(ws, { type: 'status', state: 'idle' })
     return
   }
@@ -3200,6 +3313,19 @@ async function performDesktopClearCommand(
     if (runtime) {
       await host?.closeSession(sessionId, true)
       resume = { type: native ? 'native_agent_session' : 'antigravity_session', state: 'resume', modelId: runtime.modelId }
+    } else {
+      // /clear can enter the transition queue before the reconnect read finishes.
+      // Preserve an already identified owner even if its provider has since gone.
+      const known = runtimeOverrides.get(sessionId)
+      const saved = launchInfo ?? await sessionService.getSessionLaunchInfo(sessionId)
+      if (saved?.runtimeProviderId && saved.runtimeAccountRevision === undefined && saved.runtimePreserveProvider !== false &&
+          (!saved.executionBinding || saved.executionBinding.driverId === 'legacy-echoflow-runtime')) {
+        const stored = known ? { runtime: known } : await readRuntimeProvider(savedRuntimeSelection(saved)!, saved)
+        const account = typeof stored === 'object' ? stored.runtime : undefined
+        if (account?.providerId === saved.runtimeProviderId && account.runtimeAccountRevision) {
+          await persistLegacyAccount(sessionId, account, saved)
+        }
+      }
     }
     await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
   } catch (err) {
@@ -3486,6 +3612,7 @@ export async function notifyNativeAgentExit(sessionId: string) {
 async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promise<void> {
   const { sessionId } = ws.data
   const selection = runtimeOverrides.get(sessionId)
+  const version = runtimeOverrideVersions.get(sessionId)
   try {
     const running = conversationService.hasSession(sessionId)
     const launchInfo = running ? null : await sessionService.getSessionLaunchInfo(sessionId)
@@ -3516,25 +3643,50 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
     const cliRuntimeId = conversationService.hasSession(sessionId)
       ? conversationService.getSessionCliRuntimeId(sessionId) : launchInfo?.cliRuntimeId
     if (cliRuntimeId) sendMessage(ws, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
-    if (runtimeTransitionPromises.has(sessionId) && launchInfo?.executionBinding?.driverId !== 'antigravity-acp') return
-    if (!binding) {
-      let runtime = selection
-      if (!runtime && launchInfo?.runtimeModelId) {
-        runtime = {
-          providerId: launchInfo.runtimeProviderId ?? null,
-          modelId: launchInfo.runtimeModelId,
-          effort: launchInfo.effortLevel,
-          ...readRuntimeModes(launchInfo),
-        }
+    if (hasRuntimeChange(sessionId) && launchInfo?.executionBinding?.driverId !== 'antigravity-acp') return
+    if (!binding || binding.driverId === 'legacy-echoflow-runtime') {
+      if (rejectedRuntimeConfigs.get(sessionId) === RUNTIME_PROVIDER_UNAVAILABLE) {
+        sendError(ws, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID')
+        return
       }
-      if (!running && runtime && runtime.providerId !== null) {
-        const { providers } = await providerService.listProviders()
-        if (!isKnownRuntimeProviderId(runtime.providerId, providers)) runtime = undefined
-      }
-      // A selection made during either read sends its own acknowledgement.
-      if (runtime && activeSessions.get(sessionId)?.has(ws) &&
-          selection === runtimeOverrides.get(sessionId) && !runtimeTransitionPromises.has(sessionId) &&
+      const { stored, saved } = await readCliRuntime(sessionId, selection, running, launchInfo)
+      const runtime = typeof stored === 'object' ? stored.runtime : stored
+      // An explicit change during either read sends its own acknowledgement.
+      // Another window restoring the same account does not change the version.
+      if (runtime && activeSessions.get(sessionId)?.has(ws) && running === conversationService.hasSession(sessionId) &&
+          version === runtimeOverrideVersions.get(sessionId) && !hasRuntimeChange(sessionId) &&
           !deferredRuntimeRestarts.has(sessionId) && !rejectedRuntimeConfigs.has(sessionId)) {
+        const current = runtimeOverrides.get(sessionId)
+        if (current !== selection && (selection || !current || typeof runtime === 'string' ||
+            !matchesRuntime(runtime, current) || current.providerBinding !== runtime.providerBinding ||
+            current.runtimeAccountRevision !== runtime.runtimeAccountRevision)) return
+        // An old ordinary selection can still be recovered on explicit replay.
+        if (runtime === 'missing') return
+        if (runtime === 'invalid' || !matchesRuntimeOwner(sessionId, runtime, running, launchInfo)) {
+          if (runtime === 'invalid' || runtime.preserveProvider || !running || liveRuntimeSelection(sessionId)) rejectRuntimeProvider(ws)
+          return
+        }
+        if (!current && runtime.preserveProvider) runtimeOverrides.set(sessionId, runtime)
+        if (typeof stored === 'object' && stored.account) {
+          try {
+            // Mark legacy ownership even after sign-out. A later deletion must
+            // not make this session eligible for ordinary default recovery.
+            await rememberLegacyAccount(sessionId, runtime, saved)
+            if (!await providerCanRunModel(stored.account, runtime.modelId)) throw unavailableRuntimeProvider()
+          } catch {
+            if (activeSessions.get(sessionId)?.has(ws) && version === runtimeOverrideVersions.get(sessionId) &&
+                !hasRuntimeChange(sessionId)) rejectRuntimeProvider(ws)
+            return
+          }
+          if (!activeSessions.get(sessionId)?.has(ws) || runtimeTransitionPromises.has(sessionId) ||
+              version !== runtimeOverrideVersions.get(sessionId) || rejectedRuntimeConfigs.has(sessionId) ||
+              running !== conversationService.hasSession(sessionId) || !matchesRuntimeOwner(sessionId, runtime, running, saved)) return
+          // Only the first verified restore can establish an implicit owner.
+          // A later sync after another window's change cannot replace it.
+          if (!confirmedRuntimeRequests.has(ws)) {
+            confirmedRuntimeRequests.set(ws, { version: version ?? 0, runtime })
+          }
+        }
         sendMessage(ws, appliedRuntimeConfig(sessionId, runtime))
       }
     }
@@ -3917,6 +4069,7 @@ function rejectStartedSideChatProviderChange(
   ws: SessionConnection,
   requestedProviderId: string | null,
   decision?: Extract<ClientMessage, { type: 'permission_response' }>,
+  request?: RuntimeRequest,
 ): boolean {
   const { sessionId } = ws.data
   const side = getSideChat(sessionId)
@@ -3927,6 +4080,7 @@ function rejectStartedSideChatProviderChange(
     type: 'error',
     code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
     message: 'Open a new side chat to change provider or reasoning effort.',
+    ...(request && { runtimeRequestId: request.id }),
     ...(decision && {
       requestId: decision.requestId, requestInstanceId: decision.requestInstanceId, inputAttemptId: decision.inputAttemptId,
       permissionType: 'tool' as const, approvalOutcome: 'rejected' as const,
@@ -3954,14 +4108,14 @@ async function handlePlanApprovalWithRuntimeOverride(
   }
   if (!canApprove()) return
   if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message)) return
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
+  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
   if (!canApprove()) return
-  const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!, 'plan')
+  const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!, { sessionId, launchInfo, strict: true })
   if (!canApprove()) return
-  if (normalized.ok === false) {
+  const rejectSelection = (reason: RuntimeConfigFailure) => {
     sendApprovalError(ws, {
       type: 'error',
-      message: runtimeConfigError(normalized.reason),
+      message: runtimeConfigError(reason),
       code: 'RUNTIME_CONFIG_INVALID',
       requestId: message.requestId,
       requestInstanceId: message.requestInstanceId,
@@ -3969,8 +4123,8 @@ async function handlePlanApprovalWithRuntimeOverride(
       permissionType: 'tool',
       approvalOutcome: 'rejected',
     })
-    return
   }
+  if (normalized.ok === false) return rejectSelection(normalized.reason)
   let nextOverride: RuntimeOverride = { ...normalized.override, approvedPlan: true }
   const prevOverride = runtimeOverrides.get(sessionId)
   // Older ExitPlanMode clients only supply a model. Preserve the existing
@@ -4004,6 +4158,9 @@ async function handlePlanApprovalWithRuntimeOverride(
     currentEffort === nextOverride.effort &&
     sameRuntimeModes(prevOverride ?? launchInfo, nextOverride)
   ) {
+    if (nextOverride.preserveProvider && !matchesRuntime(nextOverride, conversationService.getSessionRuntimeSelection(sessionId))) {
+      return rejectSelection('provider')
+    }
     rejectedRuntimeConfigs.delete(sessionId)
     submitApproval()
     return
@@ -4041,13 +4198,20 @@ async function handlePlanApprovalWithRuntimeOverride(
     }
     if (!canApprove()) return
     const appliedOverride = nextOverride.effort === undefined && currentEffort
-      ? { ...nextOverride, effort: currentEffort, requestedConfig: nextOverride.requestedConfig ?? message.runtimeOverride }
+      ? { ...nextOverride, effort: currentEffort, requestedConfig: {
+          providerId: nextOverride.providerId, modelId: message.runtimeOverride!.modelId,
+          ...readRuntimeModes(message.runtimeOverride!),
+        } }
       : nextOverride
     rejectedRuntimeConfigs.delete(sessionId)
     runtimeOverrides.set(sessionId, appliedOverride)
     runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
     await persistSessionRuntimeConfig(sessionId, appliedOverride)
-    broadcastAppliedRuntimeConfig(sessionId)
+    if (!await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, rejectApproval: () => rejectSelection('provider') })) {
+      // set_model completed, but the approval was never sent.
+      submission.started = false
+      return
+    }
     submitApproval()
     return
   }
@@ -4076,6 +4240,7 @@ async function handlePlanApprovalWithRuntimeOverride(
     (!conversationService.hasPendingPermissionRequest(sessionId, message.requestId) || isPendingApproval(sessionId, submission))
   // A local owner can finish synchronously while receiving the decision or interrupt.
   const result = observePlanInterruption(sessionId, signal)
+  const liveOwner = ownerBeforeRestart(sessionId, prevOverride, launchInfo)
   let interrupted = false
   try {
     if (!submitApproval() || !canContinue()) return
@@ -4094,13 +4259,13 @@ async function handlePlanApprovalWithRuntimeOverride(
   runtimeOverrides.set(sessionId, nextOverride)
   runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
   if (interrupted && !cancelled()) {
-    const restarted = await restartSessionWithRuntimeConfig(ws, sessionId, ws, signal)
+    const restarted = await restartSessionWithRuntimeConfig(ws, sessionId, { signal })
     if (!canContinue() || (!restarted && !cancelled())) return
   }
   if (!interrupted || cancelled()) {
     // The approval was delivered. Keep the requested model for the next
     // explicit input, without starting work behind Stop.
-    deferredRuntimeRestarts.set(sessionId, { ...nextOverride, waitForInput: true })
+    deferredRuntimeRestarts.set(sessionId, { runtime: nextOverride, liveOwner, waitForInput: true })
     if (!cancelled()) sendToSession(sessionId, {
       type: 'error', code: 'CLI_RESTART_FAILED',
       message: 'The plan was approved, but interruption was not confirmed. Check the session before continuing.',
@@ -4259,8 +4424,27 @@ async function applyPermissionModeToActiveSession(
   }
 }
 
-function runtimeConfigError(reason: 'model' | 'effort' | 'fast' | 'ultracode'): string {
+const RUNTIME_PROVIDER_UNAVAILABLE = 'The selected provider or model is unavailable. Select a provider and model again.'
+type RuntimeConfigFailure = 'provider' | 'model' | 'effort' | 'fast' | 'ultracode'
+
+function rejectRuntimeProvider(ws: SessionConnection, runtimeRequestId?: string) {
+  rejectedRuntimeConfigs.set(ws.data.sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
+  sendError(ws, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', runtimeRequestId)
+}
+
+function sendRuntimeTransitionError(recipient: SessionConnection, message: string, code: string, request?: RuntimeRequest) {
+  // A deferred CLI change and a provider choice can originate on different sockets.
+  if (request && request.requester !== recipient) sendError(request.requester, message, code, request.id)
+  sendError(recipient, message, code, request?.requester === recipient ? request.id : undefined)
+}
+
+function unavailableRuntimeProvider() {
+  return new ApiError(409, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID')
+}
+
+function runtimeConfigError(reason: RuntimeConfigFailure): string {
   switch (reason) {
+    case 'provider': return RUNTIME_PROVIDER_UNAVAILABLE
     case 'model': return 'Runtime model selection is invalid.'
     case 'effort': return 'Runtime effort selection is invalid.'
     case 'fast': return 'Claude Fast requires Opus 4.8 or 4.6 on Claude Official.'
@@ -4269,13 +4453,26 @@ function runtimeConfigError(reason: 'model' | 'effort' | 'fast' | 'ultracode'): 
 }
 
 async function normalizeRuntimeOverrideInput(
-  input: RuntimeConfig,
-  source: 'selection' | 'plan' = 'selection',
+  input: RuntimeConfig & { preserveProvider?: boolean; editRevision?: string },
+  source: {
+    sessionId: string
+    launchInfo: SessionLaunchInfo | null
+    strict?: boolean
+    confirmedLive?: boolean
+    reselect?: AccountRevisionConflict
+  },
 ): Promise<
   | { ok: true; override: RuntimeOverride }
-  | { ok: false; reason: 'model' | 'effort' | 'fast' | 'ultracode' }
+  | { ok: false; reason: RuntimeConfigFailure; conflict?: AccountRevisionConflict }
 > {
   let modelId = typeof input.modelId === 'string' ? input.modelId.trim() : ''
+  if (input.providerId != null && typeof input.providerId !== 'string') return { ok: false, reason: 'provider' }
+  if (input.editRevision !== undefined && (input.preserveProvider !== true || typeof input.editRevision !== 'string')) {
+    return { ok: false, reason: 'provider' }
+  }
+  if (input.preserveProvider === true && (!modelId || typeof input.providerId !== 'string' || !input.providerId.trim())) {
+    return { ok: false, reason: 'provider' }
+  }
   if (!modelId) return { ok: false, reason: 'model' }
   if (input.claudeFastMode === true && (input.providerId !== null || !supportsClaudeFast(modelId))) {
     return { ok: false, reason: 'fast' }
@@ -4285,24 +4482,36 @@ async function normalizeRuntimeOverrideInput(
   }
   const requestedEffort =
     typeof input.effortLevel === 'string' ? input.effortLevel.trim() : undefined
+  const previous = runtimeOverrides.get(source.sessionId)
+  const saved = savedRuntimeSelection(source.launchInfo)
+  let selection: RuntimeOverride = {
+    providerId: input.providerId ?? null, modelId,
+    ...((saved?.preserveProvider || previous?.preserveProvider) && { preserveProvider: false }),
+  }
   if (typeof input.providerId === 'string') {
-    const { providers } = await providerService.listProviders()
-    if (!isKnownRuntimeProviderId(input.providerId, providers)) {
-      if (source === 'plan') return { ok: false, reason: 'model' }
+    const prior = previous?.providerId === input.providerId ? previous : undefined
+    const persisted = saved?.providerId === input.providerId ? saved : undefined
+    if (input.preserveProvider === true || prior?.preserveProvider || persisted?.preserveProvider) {
+      selection.preserveProvider = true
+    }
+    if (prior?.providerBinding || persisted?.requireAccount) selection.requireAccount = true
+    const stored = await readRuntimeProvider(selection)
+    const resolved = await currentRuntimeProvider(stored)
+    if (typeof resolved === 'string') {
+      if (source.strict) return { ok: false, reason: 'model' }
+      if (resolved === 'invalid' || selection.preserveProvider) return { ok: false, reason: 'provider' }
       // Reopened tabs can still hold a provider deleted in Settings. Resolve
       // the complete replacement before validating effort or acknowledging it:
       // an effort attached to the deleted provider cannot apply to the new one.
       if (requestedEffort !== undefined && !isModelReasoningEffort(requestedEffort)) {
         return { ok: false, reason: 'effort' }
       }
-      const defaults = await getDefaultRuntimeSettings()
-      const defaultModel = await resolveDefaultRuntimeModel(defaults)
+      const fallback = await legacyRuntimeFallback(source.sessionId, input.providerId, modelId, source.launchInfo)
+      if (!fallback) return { ok: false, reason: 'provider' }
       return {
         ok: true,
         override: {
-          providerId: defaults.providerId ?? null,
-          modelId: defaultModel,
-          ...(defaults.effort ? { effort: defaults.effort } : {}),
+          ...fallback.override,
           requestedConfig: {
             providerId: input.providerId,
             modelId,
@@ -4312,6 +4521,32 @@ async function normalizeRuntimeOverrideInput(
         },
       }
     }
+    // Reject a stale editor while retaining the exact conflict it observed.
+    // A fresh request on this socket may then confirm only that replacement.
+    const staleEdit = input.editRevision !== undefined &&
+      (typeof stored === 'string' || !stored.account || input.editRevision !== providerEditRevision(stored.account))
+    const canReplace = !source.strict && !getSideChat(source.sessionId)?.started
+    const canRebind = canReplace && !staleEdit && (input.editRevision !== undefined ||
+      rejectedRuntimeConfigs.get(source.sessionId) === RUNTIME_PROVIDER_UNAVAILABLE)
+    const savedRevision = persisted?.runtimeAccountRevision
+    if (savedRevision !== undefined && savedRevision !== resolved.runtimeAccountRevision) {
+      // A fresh editor revision authenticates today's catalog, not the account
+      // that originally ran this session. A cold restore must stop once.
+      const retry = source.reselect
+      const reselected = retry?.providerId === input.providerId && retry.saved === savedRevision &&
+        retry.replacement === resolved.runtimeAccountRevision
+      const liveChange = source.confirmedLive && prior?.runtimeAccountRevision === savedRevision
+      if (!canRebind || (!liveChange && !reselected)) {
+        const conflict = canReplace && resolved.runtimeAccountRevision
+          ? { providerId: input.providerId, saved: savedRevision, replacement: resolved.runtimeAccountRevision }
+          : undefined
+        return { ok: false, reason: 'provider', conflict }
+      }
+    }
+    if (staleEdit || (!canRebind && prior?.providerBinding && prior.providerBinding !== resolved.providerBinding)) {
+      return { ok: false, reason: 'provider' }
+    }
+    selection = resolved
   }
   if (isGrokOfficialProviderId(input.providerId)) {
     modelId = (await getGrokReasoningEfforts(modelId)).modelId
@@ -4323,7 +4558,7 @@ async function normalizeRuntimeOverrideInput(
   return {
     ok: true,
     override: {
-      providerId: input.providerId ?? null,
+      ...selection,
       modelId,
       ...(effortResolution.effort ? { effort: effortResolution.effort } : {}),
       ...(input.providerId === null
@@ -4692,67 +4927,127 @@ async function handleSetRuntimeConfig(
   message: Extract<ClientMessage, { type: 'set_runtime_config' }>
 ) {
   const { sessionId } = ws.data
+  let request: RuntimeRequest | undefined = typeof message.preserveProvider === 'boolean' && validRuntimeRequestId(message.runtimeRequestId)
+    ? { requester: ws, id: message.runtimeRequestId } : undefined
+  // A second frame already queued before the refusal cannot be a response to it.
+  const rejectedAtArrival = rejectedAccountRequests.get(ws)
   // Register the transition before remote model-catalog or provider validation.
   // A user message arriving in that async admission window must wait for the
   // selected runtime instead of entering the previous provider's CLI process.
-  await enqueueRuntimeTransition(sessionId, async () => {
-    if (ws.data.runtimeHost?.hasSession(sessionId) || (!conversationService.hasSession(sessionId) &&
-        (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native')) {
-      sendMessage(ws, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'This session uses its bound runtime model.' })
+  const apply = async () => {
+    const previousReceipt = confirmedRuntimeRequests.get(ws)
+    const confirmedLive = !!request && previousReceipt?.id !== undefined && previousReceipt.id !== request.id &&
+      conversationService.hasSession(sessionId) && matchesRuntimeRequest(ws, previousReceipt.id)
+    const rejected = rejectedAccountRequests.get(ws)
+    const reselect = rejected && rejected === rejectedAtArrival &&
+      rejectedRuntimeConfigs.get(sessionId) === RUNTIME_PROVIDER_UNAVAILABLE &&
+      (request ? request.id !== rejected.requestId : message.runtimeRequestId === undefined && rejected.requestId === undefined)
+      ? rejected : undefined
+    rejectedAccountRequests.delete(ws)
+    const bound = ws.data.runtimeHost?.hasSession(sessionId)
+    const launchInfo = bound ? null : await sessionService.getSessionLaunchInfo(sessionId)
+    if (bound || (launchInfo?.executionBinding && launchInfo.executionBinding.driverId !== 'legacy-echoflow-runtime')) {
+      sendError(ws, 'This session uses its bound runtime model.', 'RUNTIME_CONFIG_INVALID', request?.id)
       return
     }
     // A missing provider may fall back to the active default for durable chats,
     // but that must not disguise a forbidden provider change on a live side chat.
-    if (rejectStartedSideChatProviderChange(ws, message.providerId)) return
+    if (rejectStartedSideChatProviderChange(ws, message.providerId, undefined, request)) return
     if (strictCollaborationRuntimeSessions.has(sessionId)) {
       try { await validateSessionRuntime(message) }
       catch (error) {
         const detail = error instanceof Error ? error.message : 'Runtime selection is unavailable'
         rejectedRuntimeConfigs.set(sessionId, detail)
-        sendMessage(ws, { type: 'error', message: detail, code: 'RUNTIME_CONFIG_INVALID' })
+        sendError(ws, detail, 'RUNTIME_CONFIG_INVALID', request?.id)
         return
       }
     }
-    const normalized = await normalizeRuntimeOverrideInput(message)
+    const normalized = await normalizeRuntimeOverrideInput(message, { sessionId, launchInfo, confirmedLive, reselect })
     if (normalized.ok === false) {
-      const message = runtimeConfigError(normalized.reason)
-      rejectedRuntimeConfigs.set(sessionId, message)
-      sendMessage(ws, { type: 'error', message, code: 'RUNTIME_CONFIG_INVALID' })
+      confirmedRuntimeRequests.set(ws, null)
+      if (normalized.conflict) rejectedAccountRequests.set(ws, { ...normalized.conflict, requestId: request?.id })
+      const detail = runtimeConfigError(normalized.reason)
+      rejectedRuntimeConfigs.set(sessionId, detail)
+      sendError(ws, detail, 'RUNTIME_CONFIG_INVALID', request?.id)
       return
     }
 
-    sessionService.claimPlaceholder(sessionId)
     const nextOverride = normalized.override
+    if (message.preserveProvider === false && message.runtimeRequestId !== undefined) {
+      const original = savedRuntimeSelection(launchInfo)
+      const previous = runtimeOverrides.get(sessionId)
+      const recorded = original && !original.preserveProvider && matchesRuntime(message, original)
+      const replay = previous?.requestedConfig && matchesRuntime(message, previous.requestedConfig)
+      if (!request || (!recorded && !replay) || !nextOverride.requestedConfig || nextOverride.providerBinding) {
+        return rejectRuntimeProvider(ws, request?.id)
+      }
+      // Verify the replacement on the same connection, retaining ordinary
+      // provenance in metadata even though this one request needs an exact ACK.
+      nextOverride.preserveProvider = true
+      nextOverride.requireAccount = false
+    }
+    if (nextOverride.providerBinding && !request) request = { requester: ws }
+    // A peer may supersede a deferred choice or clear a session-wide error.
+    // Only our own applied selection can release this socket's account guard.
+    if (request) confirmedRuntimeRequests.set(ws, null)
+    else confirmedRuntimeRequests.delete(ws)
+    sessionService.claimPlaceholder(sessionId)
     const side = getSideChat(sessionId)
     if (side?.started) {
       const current = runtimeOverrides.get(sessionId)
       const provider = current?.providerId ?? side.launchInfo.runtimeProviderId ?? null
       const effort = current?.effort ?? side.launchInfo.effortLevel
       if (!conversationService.hasSession(sessionId) || provider !== nextOverride.providerId || (nextOverride.effort !== undefined && nextOverride.effort !== effort) || !sameRuntimeModes(current ?? side.launchInfo, nextOverride)) {
-        sendMessage(ws, { type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', message: 'A temporary side chat cannot restart without losing its history. Open a new side chat to change provider or reasoning effort.' })
+        sendError(ws, 'A temporary side chat cannot restart without losing its history. Open a new side chat to change provider or reasoning effort.',
+          'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', request?.id)
         return
       }
-      await conversationService.setModel(sessionId, nextOverride.modelId)
+      if (!await conversationService.setModel(sessionId, nextOverride.modelId)) {
+        throw ApiError.conflict(RUNTIME_PROVIDER_UNAVAILABLE)
+      }
       rejectedRuntimeConfigs.delete(sessionId)
       runtimeOverrides.set(sessionId, { ...nextOverride, ...(effort ? { effort } : {}) })
       await persistSessionRuntimeConfig(sessionId, runtimeOverrides.get(sessionId)!)
-      broadcastAppliedRuntimeConfig(sessionId)
+      await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })
       return
     }
     const wasRejected = rejectedRuntimeConfigs.delete(sessionId)
     const prevOverride = runtimeOverrides.get(sessionId)
+    // An initial sync can still be reading metadata when another window
+    // changes the owner. Its broadcast cannot authorize those older clients.
+    const prior = prevOverride ?? savedRuntimeSelection(launchInfo)
+    if (prior && hasAccountOwner(prior) && (!matchesRuntime(prior, nextOverride) ||
+        prior.runtimeAccountRevision !== nextOverride.runtimeAccountRevision)) {
+      for (const peer of activeSessions.get(sessionId) ?? []) {
+        if (peer !== ws && !confirmedRuntimeRequests.has(peer)) confirmedRuntimeRequests.set(peer, null)
+      }
+    }
     if (
       !wasRejected &&
       prevOverride &&
       prevOverride.providerId === nextOverride.providerId &&
       prevOverride.modelId === nextOverride.modelId &&
+      !!prevOverride.preserveProvider === !!nextOverride.preserveProvider &&
+      prevOverride.providerBinding === nextOverride.providerBinding &&
+      prevOverride.runtimeAccountRevision === nextOverride.runtimeAccountRevision &&
+      (!nextOverride.providerBinding || !launchInfo || launchInfo.runtimePreserveProvider) &&
       prevOverride.effort === nextOverride.effort &&
       sameRuntimeModes(prevOverride, nextOverride)
     ) {
       // Replayed selections still need confirmation, including the original
       // stale provider that this request resolved to the existing runtime.
+      if (nextOverride.runtimeAccountRevision && launchInfo &&
+          (launchInfo.runtimeAccountRevision === undefined || !launchInfo.runtimeModelId)) {
+        await persistSessionRuntimeConfig(sessionId, nextOverride)
+      }
       runtimeOverrides.set(sessionId, nextOverride)
-      if (!deferredRuntimeRestarts.has(sessionId)) broadcastAppliedRuntimeConfig(sessionId)
+      const deferred = deferredRuntimeRestarts.get(sessionId)
+      if (deferred) {
+        deferred.runtime = nextOverride
+        deferred.request = request
+      } else {
+        await broadcastAppliedRuntimeConfig(sessionId, { request })
+      }
       return
     }
 
@@ -4763,49 +5058,49 @@ async function handleSetRuntimeConfig(
     )
 
     if (shouldDeferRuntimeRestartForActiveTurn(sessionId)) {
-      deferredRuntimeRestarts.set(sessionId, nextOverride)
+      const liveOwner = ownerBeforeRestart(sessionId, prevOverride, launchInfo)
+      deferredRuntimeRestarts.set(sessionId, { runtime: nextOverride, liveOwner, request })
       await persistSessionRuntimeConfig(sessionId, nextOverride)
       return
     }
+    deferredRuntimeRestarts.delete(sessionId)
 
     // A spawned process is already registered before its SDK startup settles.
     // Wait for that startup before restarting, otherwise stopping it rejects
     // the first turn that is still awaiting the same startup promise.
     const pendingStartup = sessionStartupPromises.get(sessionId)
+    await persistSessionRuntimeConfig(sessionId, nextOverride)
     if (pendingStartup) {
       const startupRuntimeVersion = sessionStartupRuntimeVersions.get(sessionId) ?? 0
       const currentRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
       if (startupRuntimeVersion >= currentRuntimeVersion) {
-        await persistSessionRuntimeConfig(sessionId, nextOverride)
         await pendingStartup
-        broadcastAppliedRuntimeConfig(sessionId)
+        await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })
         return
       }
 
-      await persistSessionRuntimeConfig(sessionId, nextOverride)
+      // An unsuccessful prewarm leaves the newly configured placeholder as
+      // the launch owner. It still needs a confirmation for its first turn.
       await pendingStartup.catch(() => undefined)
-      const currentOverride = runtimeOverrides.get(sessionId)
-      if (
-        currentOverride?.providerId !== nextOverride.providerId ||
-        currentOverride.modelId !== nextOverride.modelId ||
-        currentOverride.effort !== nextOverride.effort ||
-        !sameRuntimeModes(currentOverride, nextOverride) ||
-        !conversationService.hasSession(sessionId)
-      ) {
-        return
-      }
-      await restartSessionWithRuntimeConfig(ws, sessionId)
-      return
+      if (runtimeOverrides.get(sessionId) !== nextOverride) return
     }
 
     if (conversationService.hasSession(sessionId)) {
-      await persistSessionRuntimeConfig(sessionId, nextOverride)
-      await restartSessionWithRuntimeConfig(ws, sessionId)
+      await restartSessionWithRuntimeConfig(ws, sessionId, { request })
       return
     }
 
-    await persistSessionRuntimeConfig(sessionId, nextOverride)
-    broadcastAppliedRuntimeConfig(sessionId)
+    await broadcastAppliedRuntimeConfig(sessionId, { request })
+  }
+  // Record failed reads and writes inside the transition. Waiting input must
+  // observe the rejection even when the previous process is still running.
+  await enqueueRuntimeTransition(sessionId, async () => {
+    try {
+      await apply()
+    } catch {
+      confirmedRuntimeRequests.set(ws, null)
+      rejectRuntimeProvider(ws, request?.id)
+    }
   })
 }
 
@@ -4898,6 +5193,46 @@ async function persistSessionPermissionMode(
   return true
 }
 
+async function persistLegacyAccount(sessionId: string, runtime: RuntimeOverride, info: SessionLaunchInfo) {
+  if (info.runtimeProviderId !== runtime.providerId || (info.runtimeModelId && info.runtimeModelId !== runtime.modelId) ||
+      (info.runtimeAccountRevision !== undefined && info.runtimeAccountRevision !== runtime.runtimeAccountRevision)) {
+    throw unavailableRuntimeProvider()
+  }
+  if (info.runtimeAccountRevision !== undefined) return info
+  // A marker-only patch preserves historical effort, modes and model aliases.
+  await sessionService.appendSessionMetadata(sessionId, {
+    workDir: info.workDir, runtimeProviderId: runtime.providerId,
+    runtimePreserveProvider: true, runtimeAccountRevision: runtime.runtimeAccountRevision,
+  })
+  const saved = await getCliDeliveryLaunch(sessionId)
+  if (!saved || saved.workDir !== info.workDir || saved.runtimeProviderId !== runtime.providerId ||
+      saved.runtimeAccountRevision !== runtime.runtimeAccountRevision ||
+      (saved.runtimeModelId && saved.runtimeModelId !== runtime.modelId)) throw unavailableRuntimeProvider()
+  return saved
+}
+
+async function rememberLegacyAccount(sessionId: string, runtime: RuntimeOverride, info: SessionLaunchInfo | null) {
+  if (!runtime.runtimeAccountRevision || !info?.runtimeProviderId) return
+  const pending = runtimeTransitionPromises.get(sessionId)
+  const owner = pending && legacyAccountWrites.get(pending)
+  if (owner) {
+    if (!matchesRuntime(runtime, owner) || owner.providerBinding !== runtime.providerBinding ||
+        owner.runtimeAccountRevision !== runtime.runtimeAccountRevision) throw unavailableRuntimeProvider()
+    return pending
+  }
+  if (info.runtimeAccountRevision !== undefined) return
+  const write = enqueueRuntimeTransition(sessionId, async () => {
+    const latest = await getCliDeliveryLaunch(sessionId)
+    if (!latest || migrationMaintenance.isActive || latest.workDir !== info.workDir ||
+        latest.runtimePreserveProvider === false) throw unavailableRuntimeProvider()
+    const saved = await persistLegacyAccount(sessionId, runtime, latest)
+    // An edit may have replaced the account while the metadata was written.
+    if (typeof await resolveRuntimeProvider(runtime, saved) === 'string') throw unavailableRuntimeProvider()
+  })
+  legacyAccountWrites.set(write, runtime)
+  return migrationMaintenance.track(write)
+}
+
 async function persistSessionRuntimeConfig(
   sessionId: string,
   runtime: RuntimeOverride,
@@ -4914,21 +5249,103 @@ async function persistSessionRuntimeConfig(
     ...(permissionMode ? { permissionMode } : {}),
     runtimeProviderId: runtime.providerId,
     runtimeModelId: runtime.modelId,
+    // The durable marker records an account, not an exact-match request
+    // made for an ordinary provider by an older client.
+    ...(runtime.preserveProvider !== undefined && { runtimePreserveProvider: !!runtime.providerBinding }),
+    ...(runtime.runtimeAccountRevision && { runtimeAccountRevision: runtime.runtimeAccountRevision }),
     ...(runtime.effort ? { effortLevel: runtime.effort } : {}),
     ...(runtime.providerId === null ? readRuntimeModes(runtime) : {}),
     openAIFastMode: isOpenAIOfficialProviderId(runtime.providerId) && runtime.openAIFastMode === true,
   })
 }
 
-function broadcastAppliedRuntimeConfig(sessionId: string): void {
-  const runtime = runtimeOverrides.get(sessionId)
-  if (!runtime) return
-  sendToSession(sessionId, appliedRuntimeConfig(sessionId, runtime))
+function matchesRuntime(runtime: RuntimeOverride, actual: Pick<RuntimeOverride, 'providerId' | 'modelId'> | undefined) {
+  return actual?.providerId === runtime.providerId && actual.modelId === runtime.modelId
 }
 
-function appliedRuntimeConfig(sessionId: string, runtime: RuntimeOverride): ServerMessage {
+function matchesRuntimeRequest(ws: SessionConnection, requestId: string | undefined): boolean {
+  const { sessionId } = ws.data
+  const receipt = confirmedRuntimeRequests.get(ws)
+  // An unnumbered body must still match the last account this socket chose.
+  if (receipt === undefined) return requestId === undefined
+  if (receipt === null) return false
+  // Switching only the CLI also increments the configuration version. Legacy
+  // sockets bind to the actual account and model, numbered receipts to both.
+  if (receipt.id !== undefined && receipt.version !== (runtimeOverrideVersions.get(sessionId) ?? 0)) return false
+  const selected = runtimeOverrides.get(sessionId)
+  return (requestId === undefined || receipt.id === requestId) && !!selected && activeSessions.get(sessionId)?.has(ws) === true &&
+    !ws.data.runtimeHost?.hasSession(sessionId) &&
+    receipt.runtime.providerBinding === selected.providerBinding &&
+    receipt.runtime.runtimeAccountRevision === selected.runtimeAccountRevision && matchesRuntime(receipt.runtime, selected)
+}
+
+function matchesRuntimeOwner(
+  sessionId: string, runtime: RuntimeOverride, running: boolean, info: SessionLaunchInfo | null,
+) {
+  if (running) return matchesRuntime(runtime, conversationService.getSessionRuntimeSelection(sessionId))
+  // Before the first transcript exists the validated WS override owns the next
+  // launch. A record with a provider alone inherits that provider's main model.
+  const saved = savedRuntimeSelection(info)
+  if (!saved) return !info?.transcriptMessageCount && matchesRuntime(runtime, runtimeOverrides.get(sessionId))
+  return saved.providerId === runtime.providerId && (!saved.modelId || matchesRuntime(runtime, saved))
+}
+
+async function readCliRuntime(
+  sessionId: string, selection: RuntimeOverride | undefined, wasRunning: boolean, launchInfo: SessionLaunchInfo | null = null,
+) {
+  const live = !selection ? liveRuntimeSelection(sessionId) : undefined
+  // A deferred model belongs to the next turn. Its metadata cannot replace
+  // the binding captured by a turn that is still preparing its attachments.
+  const readOwner = selection
+    ? selection.runtimeAccountRevision !== undefined && !deferredRuntimeRestarts.has(sessionId)
+    : wasRunning && (live || conversationService.getSessionWorkDir(sessionId))
+  const saved = launchInfo ?? (readOwner ? await sessionService.getSessionLaunchInfo(sessionId) : null)
+  const expected = selection ?? savedRuntimeSelection(saved) ?? live
+  return { stored: expected && await readRuntimeProvider(expected, saved), saved }
+}
+
+async function resolveCliRuntime(sessionId: string, selection: RuntimeOverride | undefined, wasRunning: boolean) {
+  const { stored } = await readCliRuntime(sessionId, selection, wasRunning)
+  return stored && currentRuntimeProvider(stored)
+}
+
+async function broadcastAppliedRuntimeConfig(
+  sessionId: string,
+  { requireLive, request, rejectApproval }: {
+    requireLive?: boolean
+    request?: RuntimeRequest
+    rejectApproval?: () => void
+  } = {},
+): Promise<boolean> {
+  const runtime = runtimeOverrides.get(sessionId)
+  if (!runtime || rejectedRuntimeConfigs.has(sessionId)) return true
+  const running = requireLive || conversationService.hasSession(sessionId)
+  const info = runtime.preserveProvider ? await sessionService.getSessionLaunchInfo(sessionId) : null
+  const available = runtime.preserveProvider ? await resolveRuntimeProvider(runtime, info) : runtime
+  const verify = runtime.preserveProvider || (running && conversationService.getSessionRuntimeSelection(sessionId))
+  if (typeof available === 'string' || (verify && !matchesRuntimeOwner(sessionId, runtime, running, info))) {
+    rejectedRuntimeConfigs.set(sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
+    if (rejectApproval) rejectApproval()
+    else if (request) sendError(request.requester, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', request.id)
+    else sendToSession(sessionId, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: RUNTIME_PROVIDER_UNAVAILABLE })
+    return false
+  }
+  const snapshot = appliedRuntimeConfig(sessionId, runtime)
+  for (const client of activeSessions.get(sessionId) ?? []) {
+    if (request?.requester === client) {
+      confirmedRuntimeRequests.set(client, { id: request.id, version: runtimeOverrideVersions.get(sessionId) ?? 0, runtime })
+      sendMessage(client, appliedRuntimeConfig(sessionId, runtime, request.id))
+    } else {
+      sendMessage(client, snapshot)
+    }
+  }
+  return true
+}
+
+function appliedRuntimeConfig(sessionId: string, runtime: RuntimeOverride, requestId?: string): ServerMessage {
   return {
     type: RUNTIME_CONFIG_APPLIED_EVENT,
+    ...(requestId && { runtimeRequestId: requestId }),
     configVersion: runtimeOverrideVersions.get(sessionId) ?? 0,
     ...(runtime.requestedConfig ? { requestedConfig: runtime.requestedConfig } : {}),
     providerId: runtime.providerId,
@@ -4963,8 +5380,11 @@ async function commitCliRuntime(
 async function restartSessionWithRuntimeConfig(
   ws: SessionConnection,
   sessionId: string,
-  errorRecipient = ws,
-  signal?: AbortSignal,
+  { errorRecipient = ws, signal, request }: {
+    errorRecipient?: SessionConnection
+    signal?: AbortSignal
+    request?: RuntimeRequest
+  } = {},
 ): Promise<boolean> {
   const cliRuntimeId = cliRuntimeOverrides.get(sessionId)
   try {
@@ -4976,7 +5396,7 @@ async function restartSessionWithRuntimeConfig(
       resolveClaudeCodeRuntimePath(runtimeSettings.cliRuntimeId)
     } catch {
       rejectedCliRuntimeConfigs.set(sessionId, 'The selected CLI runtime is unavailable.')
-      sendMessage(errorRecipient, { type: 'error', message: 'Unable to select the requested CLI runtime.', code: 'CLI_RUNTIME_INVALID' })
+      sendRuntimeTransitionError(errorRecipient, 'Unable to select the requested CLI runtime.', 'CLI_RUNTIME_INVALID', request)
       return false
     }
     const startupSettings = {
@@ -5006,31 +5426,32 @@ async function restartSessionWithRuntimeConfig(
     runtimeExitFailedSessions.delete(sessionId)
 
     if (cliRuntimeId) sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
-    broadcastAppliedRuntimeConfig(sessionId)
+    if (!await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })) return false
     sendMessage(ws, { type: 'status', state: 'idle' })
     console.log(`[WS] Restarted CLI for ${sessionId} with runtime override`)
     return true
   } catch (err) {
     if (signal?.aborted || migrationMaintenance.isActive) return false
+    if (err instanceof ApiError && err.code === 'RUNTIME_CONFIG_INVALID') {
+      rejectedRuntimeConfigs.set(sessionId, RUNTIME_PROVIDER_UNAVAILABLE)
+      sendRuntimeTransitionError(errorRecipient, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', request)
+      sendMessage(ws, { type: 'status', state: 'idle' })
+      return false
+    }
     const errMsg = err instanceof Error ? err.message : String(err)
+    const runtime = runtimeOverrides.get(sessionId)
     void diagnosticsService.recordEvent({
       type: 'runtime_config_restart_failed',
       severity: 'error',
       sessionId,
       summary: errMsg,
-      details: { runtimeOverride: runtimeOverrides.get(sessionId), error: err },
+      details: { runtimeOverride: runtime && appliedRuntimeConfig(sessionId, runtime), error: err },
     })
     console.error(`[WS] Failed to restart CLI for ${sessionId} after runtime override: ${errMsg}`)
     if (cliRuntimeId) rejectedCliRuntimeConfigs.set(sessionId, 'The CLI runtime selection could not be applied.')
     else rejectedRuntimeConfigs.set(sessionId, 'The execution model could not be applied.')
-    sendMessage(errorRecipient, {
-      type: 'error',
-      message: await buildSessionStartupDiagnosticMessage(
-        sessionId,
-        `Failed to switch provider/model: ${errMsg}`,
-      ),
-      code: 'CLI_RESTART_FAILED',
-    })
+    const detail = await buildSessionStartupDiagnosticMessage(sessionId, `Failed to switch provider/model: ${errMsg}`)
+    sendRuntimeTransitionError(errorRecipient, detail, 'CLI_RESTART_FAILED', request)
     sendMessage(ws, { type: 'status', state: 'idle' })
     return false
   } finally {
@@ -7338,8 +7759,12 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
   if (reconcile) syncPermissionRequests(ws, 'snapshot')
 }
 
-function sendError(ws: SessionConnection, message: string, code: string, clearRequestId?: string) {
-  sendMessage(ws, { type: 'error', message, code, clearRequestId })
+function validRuntimeRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value)
+}
+
+function sendError(ws: SessionConnection, message: string, code: string, runtimeRequestId?: string) {
+  sendMessage(ws, { type: 'error', message, code, ...(validRuntimeRequestId(runtimeRequestId) && { runtimeRequestId }) })
 }
 
 function getDisconnectCleanupDelayMs(sessionId: string): number {
@@ -7732,6 +8157,8 @@ function addActiveClient(
     clients = new Set()
     activeSessions.set(sessionId, clients)
   }
+  confirmedRuntimeRequests.delete(ws)
+  rejectedAccountRequests.delete(ws)
   clients.add(ws)
   syncPromptSuggestionClient(sessionId)
 }
@@ -7742,6 +8169,8 @@ function removeActiveClient(
 ): boolean {
   const clients = activeSessions.get(sessionId)
   if (!clients?.has(ws)) return false
+  confirmedRuntimeRequests.delete(ws)
+  rejectedAccountRequests.delete(ws)
   clients.delete(ws)
   if (clients.size === 0) {
     activeSessions.delete(sessionId)
@@ -8068,6 +8497,8 @@ type RuntimeSettings = RuntimeModes & {
   effort?: string
   thinking?: 'disabled'
   providerId?: string | null
+  runtimePreserveProvider?: boolean
+  runtimeAccountRevision?: string
 }
 
 async function getDefaultOpenAIReasoningEffort(modelId: string): Promise<string> {
@@ -8180,65 +8611,174 @@ async function normalizeSavedProviderRuntimeEffort(
   return normalizedEffort ?? profile?.defaultReasoningEffort ?? effort
 }
 
-function isKnownRuntimeProviderId(
-  providerId: string,
-  providers: Array<{ id: string }>,
-): boolean {
-  return (
-    isOpenAIOfficialProviderId(providerId) ||
-    isGrokOfficialProviderId(providerId) ||
-    isDeepSeekAccountProviderId(providerId) ||
-    providers.some((provider) => provider.id === providerId)
-  )
+function isOfficialRuntimeProvider(providerId: string): boolean {
+  return isOpenAIOfficialProviderId(providerId) || isGrokOfficialProviderId(providerId) ||
+    isDeepSeekAccountProviderId(providerId)
+}
+
+function savedRuntimeSelection(info: SessionLaunchInfo | null): RuntimeOverride | undefined {
+  if (!info) return
+  const preserveProvider = info.runtimePreserveProvider === true || info.runtimeAccountRevision !== undefined
+  if (!info.runtimeModelId && info.runtimeProviderId == null && !preserveProvider) return
+  return {
+    providerId: info.runtimeProviderId ?? null,
+    modelId: info.runtimeModelId ?? '',
+    effort: info.effortLevel,
+    ...readRuntimeModes(info),
+    preserveProvider,
+    requireAccount: preserveProvider ? true : info.runtimePreserveProvider,
+    runtimeAccountRevision: info.runtimeAccountRevision,
+  }
+}
+
+function liveRuntimeSelection(sessionId: string): RuntimeOverride | undefined {
+  const live = conversationService.getSessionRuntimeSelection(sessionId)
+  if (!live) return
+  return { providerId: live.providerId, modelId: live.modelId, effort: live.effortLevel, ...readRuntimeModes(live) }
+}
+
+// An old record can still identify its owner while the user is signed out.
+// Only use the saved mapping here, before marking that owner in session metadata.
+function matchesSavedProviderModel(provider: SavedProvider, modelId: string): boolean {
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflow-main-free') return source.freeModels.includes(modelId)
+  if (source?.kind === 'echoflowsihub-app-oauth') return !!resolveEchoFlowSiHubFormat(source, modelId)
+  if (source?.kind === 'echoflow-token') return !!provider.apiKey.trim()
+  // Compatible endpoints allow custom models outside the configured slots.
+  return true
+}
+
+// Recheck after asynchronous settings and metadata reads. A peer can publish
+// a narrower SiHub catalog without changing the grant or the provider file.
+async function providerCanRunModel(provider: SavedProvider, modelId: string): Promise<boolean> {
+  if (!await hasCurrentProviderAccount(provider)) return false
+  const source = provider.credentialSource
+  return source?.kind !== 'echoflowsihub-app-oauth' || echoFlowSiHubOAuthService.canRunModel(source, modelId)
+}
+
+function accountRuntimeSettings(runtime?: RuntimeOverride) {
+  return runtime?.providerBinding
+    ? { runtimePreserveProvider: true, runtimeAccountRevision: runtime.runtimeAccountRevision }
+    : {}
+}
+
+type RuntimeProviderSnapshot = { runtime: RuntimeOverride; account?: SavedProvider } | 'missing' | 'invalid'
+
+/** Identify the saved owner independently of whether it is still signed in. */
+async function readRuntimeProvider(
+  runtime: RuntimeOverride, owner?: SessionLaunchInfo | null,
+): Promise<RuntimeProviderSnapshot> {
+  const { providerId } = runtime
+  if (owner?.runtimeAccountRevision !== undefined && owner.runtimeAccountRevision !== runtime.runtimeAccountRevision) {
+    return 'invalid'
+  }
+  if (providerId === null) return runtime.preserveProvider && runtime.requireAccount !== false ? 'invalid' : { runtime }
+  if (!providerId.trim()) return 'invalid'
+  // A provider-only record can confirm only the model it would actually inherit.
+  const inheritMain = !runtime.modelId || (owner?.runtimeProviderId === providerId && !owner.runtimeModelId)
+  if (isOfficialRuntimeProvider(providerId)) {
+    if (runtime.requireAccount) return 'invalid'
+    if (!inheritMain) return { runtime }
+    const models = await providerService.getOfficialProviderModels(providerId).catch(() => undefined)
+    const modelId = models?.main.trim()
+    if (!modelId || (runtime.modelId && runtime.modelId !== modelId)) return 'invalid'
+    return { runtime: { ...runtime, modelId } }
+  }
+  const index = await providerService.listProviders().catch(() => undefined)
+  if (!index) return 'invalid'
+  const provider = index.providers.find(entry => entry.id === providerId)
+  if (!provider) return runtime.preserveProvider || !runtime.modelId ? 'invalid' : 'missing'
+  const binding = runtimeProviderBinding(provider)
+  if (runtime.requireAccount !== undefined && runtime.requireAccount !== !!binding) return 'invalid'
+  if (runtime.providerBinding && runtime.providerBinding !== binding?.providerBinding) return 'invalid'
+  if (runtime.runtimeAccountRevision !== undefined && runtime.runtimeAccountRevision !== binding?.runtimeAccountRevision) return 'invalid'
+  // Older launches could inherit ANTHROPIC_MODEL and persist only the ID.
+  const modelId = inheritMain ? resolveProviderSlotModelId(provider, 'main') : runtime.modelId
+  if (runtime.modelId && runtime.modelId !== modelId) return 'invalid'
+  if (!modelId.trim() || !matchesSavedProviderModel(provider, modelId)) return 'invalid'
+  if (!binding) return { runtime: { ...runtime, modelId } }
+  return { runtime: { ...runtime, modelId, ...binding, preserveProvider: true }, account: provider }
+}
+
+async function currentRuntimeProvider(stored: RuntimeProviderSnapshot) {
+  if (typeof stored === 'string') return stored
+  // A login change can leave both the provider and its edit revision intact.
+  // Only a missing legacy provider is eligible for compatibility recovery.
+  if (stored.account && !await providerCanRunModel(stored.account, stored.runtime.modelId)) return 'invalid' as const
+  return stored.runtime
+}
+
+async function resolveRuntimeProvider(runtime: RuntimeOverride, owner?: SessionLaunchInfo | null) {
+  return currentRuntimeProvider(await readRuntimeProvider(runtime, owner))
+}
+
+async function legacyRuntimeFallback(
+  sessionId: string, providerId: string, modelId: string, info: SessionLaunchInfo | null,
+): Promise<{ override: RuntimeOverride; settings: RuntimeSettings } | undefined> {
+  const saved = savedRuntimeSelection(info)
+  const selected = runtimeOverrides.get(sessionId)
+  if (!modelId || rejectedRuntimeConfigs.has(sessionId) || info?.executionBinding?.providerId ||
+      conversationService.getSessionRuntimeSelection(sessionId)) return
+  if (selected) {
+    // A repeat can confirm its own replacement, even if the default changed.
+    if (!matchesRuntime({ providerId, modelId }, selected.requestedConfig) ||
+        !matchesRuntimeOwner(sessionId, selected, false, info)) return
+    const override = await resolveRuntimeProvider(selected, info)
+    if (typeof override === 'string' || override.providerBinding) return
+    return { override, settings: {
+      providerId: override.providerId, model: override.modelId, effort: override.effort,
+    } }
+  }
+  if (!saved && !info?.transcriptMessageCount) return
+  if (saved && (saved.preserveProvider || !matchesRuntime({ providerId, modelId }, saved))) return
+
+  const { settings: defaults, account } = await getDefaultRuntimeSettings()
+  if (account) return
+  const model = await resolveDefaultRuntimeModel(defaults)
+  // The same model, including its 1M spelling, may be billed by another account.
+  if (!model?.trim() || baseProviderModelId(model) === baseProviderModelId(modelId)) return
+  const override: RuntimeOverride = { providerId: defaults.providerId ?? null, modelId: model, effort: defaults.effort }
+  return { override, settings: { ...defaults, model } }
 }
 
 export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSettings> {
-  const launchInfo = sessionId
-    ? await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
-    : null
+  if (sessionId && rejectedRuntimeConfigs.get(sessionId) === RUNTIME_PROVIDER_UNAVAILABLE) {
+    throw unavailableRuntimeProvider()
+  }
+  const launchInfo = sessionId ? await sessionService.getSessionLaunchInfo(sessionId) : null
   const cliRuntimeId = resolveClaudeCodeRuntimeId(
     (sessionId ? cliRuntimeOverrides.get(sessionId) : undefined) ?? launchInfo?.cliRuntimeId,
   )
-  const sessionPermissionMode = sessionId
-    ? launchInfo?.permissionMode ?? await getSessionPermissionMode(sessionId)
+  const sessionPermissionMode = launchInfo?.permissionMode
+  const selection = sessionId
+    ? runtimeOverrides.get(sessionId) ?? savedRuntimeSelection(launchInfo) ?? liveRuntimeSelection(sessionId)
     : undefined
-  const persistedRuntimeOverride =
-    launchInfo?.runtimeModelId
-      ? {
-          providerId: launchInfo.runtimeProviderId ?? null,
-          modelId: launchInfo.runtimeModelId,
-          ...(launchInfo.effortLevel ? { effort: launchInfo.effortLevel } : {}),
-          ...readRuntimeModes(launchInfo),
-        }
-      : undefined
-  const runtimeOverride: RuntimeOverride | undefined = sessionId
-    ? runtimeOverrides.get(sessionId) ?? persistedRuntimeOverride
-    : undefined
-  if (runtimeOverride) {
-    if (sessionId && strictCollaborationRuntimeSessions.has(sessionId)) {
-      await resolveSessionRuntime({}, { providerId: runtimeOverride.providerId, modelId: runtimeOverride.modelId,
-        ...(runtimeOverride.effort ? { effortLevel: runtimeOverride.effort } : {}),
-        ...(runtimeOverride.openAIFastMode !== undefined ? { openAIFastMode: runtimeOverride.openAIFastMode } : {}),
+  if (sessionId && selection) {
+    const strict = strictCollaborationRuntimeSessions.has(sessionId)
+    if (strict) {
+      await resolveSessionRuntime({}, { providerId: selection.providerId, modelId: selection.modelId || 'default',
+        ...(selection.effort ? { effortLevel: selection.effort } : {}),
+        ...(selection.openAIFastMode !== undefined ? { openAIFastMode: selection.openAIFastMode } : {}),
       })
     }
-    if (typeof runtimeOverride.providerId === 'string') {
-      const { providers } = await providerService.listProviders()
-      const providerExists = isKnownRuntimeProviderId(runtimeOverride.providerId, providers)
-      if (!providerExists) {
-        if (runtimeOverride.approvedPlan) throw ApiError.conflict('The approved provider is unavailable. Select an execution model again.')
-        if (sessionId && strictCollaborationRuntimeSessions.has(sessionId)) throw ApiError.conflict('The selected collaboration provider is unavailable; choose another model')
-        console.warn(
-          `[WS] Ignoring stale runtime provider id for ${sessionId}: ${runtimeOverride.providerId}`,
-        )
-        runtimeOverrides.delete(sessionId!)
-        const defaults = await getDefaultRuntimeSettings()
-        return {
-          ...defaults,
-          cliRuntimeId,
-          model: await resolveDefaultRuntimeModel(defaults),
-          permissionMode: sessionPermissionMode ?? defaults.permissionMode,
-        }
-      }
+    const running = conversationService.hasSession(sessionId)
+    const stored = await readRuntimeProvider(selection, launchInfo)
+    if (typeof stored === 'string') {
+      if (selection.approvedPlan) throw ApiError.conflict('The approved provider is unavailable. Select an execution model again.')
+      if (strict) throw ApiError.conflict('The selected collaboration provider is unavailable; choose another model')
+      const fallback = stored === 'missing' && selection.providerId && !selection.preserveProvider
+        ? await legacyRuntimeFallback(sessionId, selection.providerId, selection.modelId, launchInfo)
+        : undefined
+      if (!fallback) throw unavailableRuntimeProvider()
+      const { settings: defaults } = fallback
+      return { ...defaults, cliRuntimeId, permissionMode: sessionPermissionMode ?? defaults.permissionMode }
+    }
+    const runtimeOverride = stored.runtime
+    if (runtimeOverride.preserveProvider) {
+      const changing = runtimeTransitionPromises.has(sessionId) || deferredRuntimeRestarts.has(sessionId)
+      if (!changing && !matchesRuntimeOwner(sessionId, runtimeOverride, running, launchInfo)) throw unavailableRuntimeProvider()
+      // Remember a legacy account even if the provider is removed before startup.
+      if (!runtimeOverrides.has(sessionId)) runtimeOverrides.set(sessionId, runtimeOverride)
     }
 
     const userSettings = await settingsService.getUserSettings()
@@ -8258,7 +8798,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
         : model?.defaultReasoningEffort ?? 'medium'
     } else if (isGrokOfficialProviderId(runtimeOverride.providerId)) {
       const grokEffort = await getGrokReasoningEfforts(runtimeOverride.modelId)
-      if (sessionId && strictCollaborationRuntimeSessions.has(sessionId) && grokEffort.modelId !== runtimeOverride.modelId) throw ApiError.conflict('The selected collaboration model is unavailable; choose another model')
+      if (strict && grokEffort.modelId !== runtimeOverride.modelId) throw ApiError.conflict('The selected collaboration model is unavailable; choose another model')
       runtimeOverride.modelId = grokEffort.modelId
       effort = effort && grokEffort.supportedEfforts.includes(effort)
         ? effort
@@ -8275,13 +8815,16 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
       ) ?? runtimeOverride.modelId
     }
 
+    const permissionMode = sessionPermissionMode ?? await settingsService.getPermissionMode().catch(() => undefined)
+    if (stored.account && !await providerCanRunModel(stored.account, runtimeOverride.modelId)) throw unavailableRuntimeProvider()
     return {
       cliRuntimeId,
-      permissionMode: sessionPermissionMode ?? await settingsService.getPermissionMode().catch(() => undefined),
+      permissionMode,
       model: runtimeOverride.modelId,
       effort,
       thinking,
       providerId: runtimeOverride.providerId,
+      ...accountRuntimeSettings(runtimeOverride),
       ...(runtimeOverride.providerId === null ? readRuntimeModes(runtimeOverride) : {}),
       openAIFastMode: isOpenAIOfficialProviderId(runtimeOverride.providerId) && runtimeOverride.openAIFastMode === true,
     }
@@ -8291,18 +8834,14 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
     const { activeId } = await providerService.listProviders()
     await resolveSessionRuntime({ providerId: activeId }, { providerId: activeId, modelId: 'default' })
   }
-  const defaults = await getDefaultRuntimeSettings()
+  const { settings: defaults, account } = await getDefaultRuntimeSettings()
+  if (sessionId && account && !runtimeOverrides.has(sessionId)) runtimeOverrides.set(sessionId, account)
   return {
     ...defaults,
     cliRuntimeId,
     permissionMode: sessionPermissionMode ?? defaults.permissionMode,
     effort: launchInfo?.effortLevel ?? defaults.effort,
   }
-}
-
-async function getSessionPermissionMode(sessionId: string): Promise<string | undefined> {
-  const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
-  return launchInfo?.permissionMode
 }
 
 async function resolveDefaultRuntimeModel(runtime: RuntimeSettings): Promise<string> {
@@ -8313,18 +8852,19 @@ async function resolveDefaultRuntimeModel(runtime: RuntimeSettings): Promise<str
   return (await providerService.getOfficialProviderModels('claude-official')).main
 }
 
-async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
+async function getDefaultRuntimeSettings(): Promise<{ settings: RuntimeSettings; account?: RuntimeOverride }> {
   // Check if a custom provider is active
   const root = getEchoFlowConfigDir()
   const { providers, activeId } = await providerService.listProviders()
+  const activeProvider = providers.find(provider => provider.id === activeId)
   let resolvedActiveId = activeId
-  if (activeId && !isKnownRuntimeProviderId(activeId, providers)) {
+  if (activeId && !isOfficialRuntimeProvider(activeId) && !activeProvider) {
     console.warn(`[WS] Active provider id is stale, falling back to official provider: ${activeId}`)
     await providerService.activateOfficial(undefined, undefined, activeId)
     resolvedActiveId = null
   }
 
-  const { userSettings, modelSettings, assertCurrent } = await providerService.readActiveModelSettings(resolvedActiveId, root)
+  const { userSettings, modelSettings, assertCurrent } = await providerService.readActiveModelSettings(resolvedActiveId, root, activeProvider)
   const modelContext =
     typeof modelSettings.modelContext === 'string' && modelSettings.modelContext.trim()
       ? modelSettings.modelContext
@@ -8358,9 +8898,12 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
       model = model || DEEPSEEK_ACCOUNT_PROVIDER.models.main
       effort = await normalizeSavedProviderRuntimeEffort(resolvedActiveId, model, effort)
     } else {
-      const activeProvider = providers.find((provider) => provider.id === resolvedActiveId)
       if (activeProvider && !modelContext && isManagedProviderDefault(activeProvider, model, modelSettings.env)) {
         model = undefined
+      }
+      if (activeProvider?.credentialSource) {
+        model ??= resolveProviderSlotModelId(activeProvider, 'main')
+        if (!model || !matchesSavedProviderModel(activeProvider, model)) throw unavailableRuntimeProvider()
       }
       effort = await normalizeSavedProviderRuntimeEffort(
         resolvedActiveId,
@@ -8383,12 +8926,18 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
 
   const permissionMode = await settingsService.getPermissionMode().catch(() => undefined)
   await assertCurrent()
+  if (activeProvider?.credentialSource && (!model || !await providerCanRunModel(activeProvider, model))) throw unavailableRuntimeProvider()
+  // Its ID and model can survive a reauthorization during SDK startup.
+  const account = activeProvider?.credentialSource && model ? {
+    providerId: activeProvider.id, modelId: model, effort, preserveProvider: true,
+    ...runtimeProviderBinding(activeProvider),
+  } : undefined
   return {
-    permissionMode,
-    model,
-    effort,
-    thinking,
-    providerId: resolvedActiveId,
+    account,
+    settings: {
+      permissionMode, model, effort, thinking, providerId: resolvedActiveId,
+      ...accountRuntimeSettings(account),
+    },
   }
 }
 
@@ -8453,6 +9002,8 @@ function enqueueRuntimeTransition(
   sessionId: string,
   transition: () => Promise<void>,
 ): Promise<void> {
+  const turn = activeUserTurns.get(sessionId)
+  if (turn && !turn.sendStarted) turn.runtimeRevision = (turn.runtimeRevision ?? 0) + 1
   const previous = runtimeTransitionPromises.get(sessionId) ?? Promise.resolve()
   const next = previous
     .catch(() => {})
@@ -8470,6 +9021,7 @@ async function waitForRuntimeTransitionBeforeUserTurn(
   ws: SessionConnection,
   input: RuntimeInputMessage,
   turn?: ActiveUserTurnState,
+  verifyCli?: { wasRunning: boolean },
 ): Promise<{ ok: boolean; waited: boolean }> {
   const { sessionId } = ws.data
   const { replyAnchor } = input
@@ -8481,7 +9033,25 @@ async function waitForRuntimeTransitionBeforeUserTurn(
   applyDeferredRuntimeRestartAfterActiveTurn(ws, sessionId)
   let waited = false
   let pendingRuntimeTransition = runtimeTransitionPromises.get(sessionId)
-  while (pendingRuntimeTransition) {
+  while (pendingRuntimeTransition || verifyCli) {
+    if (!pendingRuntimeTransition && verifyCli) {
+      // A warm CLI skips startup settings. Validate only after the final
+      // transition, repeating the read if another selection raced it.
+      if (rejectedRuntimeConfigs.has(sessionId) || rejectedCliRuntimeConfigs.has(sessionId)) break
+      const revision = turn?.runtimeRevision
+      const selection = runtimeOverrides.get(sessionId)
+      const runtime = await resolveCliRuntime(sessionId, selection, verifyCli.wasRunning).catch(() => 'invalid' as const)
+      if (!isCurrent()) return { ok: false, waited }
+      pendingRuntimeTransition = runtimeTransitionPromises.get(sessionId)
+      if (pendingRuntimeTransition || revision !== turn?.runtimeRevision || selection !== runtimeOverrides.get(sessionId)) continue
+      const actual = conversationService.getSessionRuntimeSelection(sessionId)
+      if (typeof runtime === 'string' || (runtime && (actual || runtime.preserveProvider) && !matchesRuntime(runtime, actual))) {
+        rejectRuntimeProvider(ws, input.runtimeRequestId)
+      } else if (!selection && runtime?.preserveProvider) {
+        runtimeOverrides.set(sessionId, runtime)
+      }
+      break
+    }
     waited = true
     try {
       await pendingRuntimeTransition
@@ -8519,7 +9089,10 @@ async function waitForRuntimeTransitionBeforeUserTurn(
   }
 
   const rejectedCliRuntime = ws.data.nativeSelectionFailed ? NATIVE_OPEN_FAILED : rejectedCliRuntimeConfigs.get(sessionId)
-  const rejectedConfig = rejectedRuntimeConfigs.get(sessionId)
+  const rejection = rejectedRuntimeConfigs.get(sessionId)
+  const staleRequest = !rejection && !matchesRuntimeRequest(ws, input.runtimeRequestId)
+  if (staleRequest) sendError(ws, RUNTIME_PROVIDER_UNAVAILABLE, 'RUNTIME_CONFIG_INVALID', input.runtimeRequestId)
+  const rejectedConfig = staleRequest ? RUNTIME_PROVIDER_UNAVAILABLE : rejection
   if (rejectedCliRuntime || rejectedConfig) {
     const message = rejectedCliRuntime === NATIVE_OPEN_FAILED ? NATIVE_OPEN_FAILED : rejectedCliRuntime
       ? `The message was not sent. ${rejectedCliRuntime} Select a valid CLI runtime, then retry.`

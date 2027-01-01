@@ -55,7 +55,7 @@ Work through these in order; about twenty minutes gets you to a working first se
 
 2. **[Choose and connect a model](./models.md)**
 
-   Five access methods: the recommended EchoFlow SiHub service, official Claude/ChatGPT/Grok/DeepSeek sign-in, third-party API keys, local models via LM Studio or Ollama, and the Magpie gateway. Pick the one that matches what you already have; the full SiHub sign-in flow is in [Sign in to EchoFlow SiHub](./account.md).
+   [EchoFlow SiHub](./account.md) has separate sign-ins. Choose **Sign in for free models** on Main or **Sign in and start** on Dedicated. Confirm in your system browser. The desktop app checks the account and model, then opens a chat draft. You can also use a Claude, ChatGPT, Grok, or DeepSeek account, a third-party API key, a local model via LM Studio or Ollama, or the Magpie gateway.
 
 3. **[Run your first session](./first-session.md)**
 

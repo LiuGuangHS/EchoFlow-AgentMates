@@ -3,6 +3,7 @@ import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../sr
 import type { SessionListItem } from '../types/session'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideChatSessions'
+import { getProviderIntent } from '../lib/runtimeSelection'
 
 const EXPECTED_GROK_SELECTION = {
   providerId: 'grok-official',
@@ -64,6 +65,105 @@ describe('verified runtime ownership', () => {
     expect(runtime.getState().selections).toEqual({})
     await connect(first, 'fixture-first')
     expect(runtime.getState().selections.__draft__).toEqual(model)
+  })
+
+  it.each(['main-key', 'dedicated-key', 'main-free', 'dedicated-oauth', 'dedicated-legacy'] as const)(
+    'restores a %s draft only for its original host, route and version', async accountRoute => {
+      const { useSessionRuntimeStore: runtime, setSessionRuntimeOwner: owner, draftRuntimeKey } = await import('./sessionRuntimeStore')
+      const { useProviderStore } = await import('./providerStore')
+      const { canUseProviderSelection } = await import('../lib/runtimeSelection')
+      const provider = {
+        id: model.providerId, name: 'fixture', presetId: 'echoflowai', apiFormat: 'openai_chat' as const,
+        apiKey: '', baseUrl: 'https://fixture.invalid', models: { main: model.modelId, haiku: '', sonnet: '', opus: '' },
+        accountRoute, hasModelCatalog: accountRoute === 'main-free' || accountRoute === 'dedicated-oauth',
+        editRevision: 'a'.repeat(64),
+      }
+      const replacement = { ...provider, editRevision: 'b'.repeat(64) }
+      const draft = draftRuntimeKey('/project')
+      owner(`h5:${first}`)
+      useProviderStore.setState({ providers: [provider], hasLoadedProviders: true })
+      runtime.getState().setSelection(draft, { ...model })
+      owner(`h5:${second}`)
+      expect(runtime.getState().selections[draft]).toBeUndefined()
+      useProviderStore.setState({ providers: [replacement] })
+      runtime.getState().setSelection(draft, { ...model })
+      owner(`h5:${first}`)
+      const restored = runtime.getState().selections[draft]!
+      expect(restored).toEqual(model)
+      expect(canUseProviderSelection(restored, provider)).toBe(true)
+      expect(canUseProviderSelection(restored, replacement)).toBe(false)
+      expect(canUseProviderSelection(restored, { ...provider, editRevision: undefined })).toBe(false)
+      expect(canUseProviderSelection(restored, { ...provider, accountRoute: undefined })).toBe(false)
+      owner(`h5:${second}`)
+      expect(canUseProviderSelection(runtime.getState().selections[draft]!, replacement)).toBe(true)
+    },
+  )
+
+  it('keeps original draft versions separate when a second window reselects the same model before handoff', async () => {
+    const { useSessionRuntimeStore: runtime, setSessionRuntimeOwner: owner } = await import('./sessionRuntimeStore')
+    const { useProviderStore } = await import('./providerStore')
+    const { canUseProviderSelection } = await import('../lib/runtimeSelection')
+    const account = {
+      id: model.providerId, name: 'fixture', presetId: 'echoflowsihub', apiFormat: 'anthropic' as const,
+      apiKey: 'secret-key', baseUrl: 'https://fixture.invalid', models: { main: model.modelId, haiku: '', sonnet: '', opus: '' },
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth' as const, subject: 'secret-subject', bindingId: 'secret-binding', grantId: 'secret-grant',
+        models: [{ id: model.modelId, protocol: 'anthropic_messages' as const }],
+      },
+      editRevision: 'a'.repeat(64),
+    }
+    const next = {
+      ...account, editRevision: 'b'.repeat(64),
+      credentialSource: { ...account.credentialSource, grantId: 'secret-replacement' },
+    }
+    owner(`h5:${first}`)
+    useProviderStore.setState({ providers: [next] })
+    runtime.getState().setSelection('__draft__', { ...model })
+    const newer = localStorage.getItem(key)!
+    useProviderStore.setState({ providers: [account] })
+    runtime.getState().setSelection('__draft__', { ...model })
+    expect(localStorage.getItem(key)).not.toContain('secret-')
+    localStorage.setItem(key, newer)
+    runtime.getState().moveSelection('__draft__', 'created')
+    owner('disconnected')
+    owner(`h5:${first}`)
+    const { selections } = runtime.getState()
+    expect(selections.__draft__).toEqual(model)
+    expect(canUseProviderSelection(selections.__draft__!, next)).toBe(true)
+    expect(canUseProviderSelection(selections.created!, account)).toBe(true)
+    expect(canUseProviderSelection(selections.created!, next)).toBe(false)
+    expect(localStorage.getItem(key)).not.toContain('secret-')
+  })
+
+  it('keeps a reselected first turn pinned until confirmation and discards damaged draft versions', async () => {
+    const { useSessionRuntimeStore: runtime, setSessionRuntimeOwner: owner } = await import('./sessionRuntimeStore')
+    const { useProviderStore } = await import('./providerStore')
+    const { canUseProviderSelection } = await import('../lib/runtimeSelection')
+    const provider = {
+      id: model.providerId, name: 'fixture', presetId: 'echoflowai', apiFormat: 'openai_chat' as const,
+      apiKey: 'hidden-key', baseUrl: 'https://fixture.invalid', models: { main: model.modelId, haiku: '', sonnet: '', opus: '' },
+      credentialSource: {
+        kind: 'echoflow-token' as const, endpoint: 'main' as const, accountId: 'hidden-account',
+        tokenId: 'hidden-id', tokenName: 'hidden-name', keyRevision: 'hidden-revision',
+      },
+      editRevision: 'a'.repeat(64),
+    }
+    const replacement = { ...provider, editRevision: 'b'.repeat(64), apiKey: 'hidden-replacement' }
+    localStorage.setItem(key, JSON.stringify({
+      created: { ...model, draftProviderVersion: null },
+      __draft__: { ...model, draftProviderVersion: 'main-key:corrupt' },
+    }))
+    owner(`h5:${first}`)
+    useProviderStore.setState({ providers: [provider] })
+    expect(canUseProviderSelection(runtime.getState().selections.__draft__!, provider)).toBe(false)
+    expect(canUseProviderSelection(runtime.getState().selections.created!, provider)).toBe(false)
+    runtime.getState().setSelection('created', { ...model })
+    owner('disconnected')
+    owner(`h5:${first}`)
+    const pending = runtime.getState().selections.created!
+    expect(canUseProviderSelection(pending, provider)).toBe(true)
+    expect(canUseProviderSelection(pending, replacement)).toBe(false)
+    expect(localStorage.getItem(key)).not.toContain('hidden-')
   })
 
   it('separates browser ports, cookie and bearer roles while desktop sidecar ports share the original map', async () => {
@@ -309,6 +409,46 @@ describe('sessionRuntimeStore runtime cleanup', () => {
     expect(useSessionRuntimeStore.getState().selections.confirmed).toEqual(next)
     store.syncFromSessions([remote], useSessionRuntimeStore.getState().selections)
     expect(useSessionRuntimeStore.getState().selections.confirmed).toEqual({ providerId: 'kimi', modelId: 'k3' })
+  })
+
+  it.each([undefined, null, ''])('keeps protected metadata without an owner (%s) blocked until explicit selection', providerId => {
+    const store = useSessionRuntimeStore.getState()
+    store.syncFromSessions([{
+      id: 'incomplete', runtimeProviderId: providerId, runtimePreserveProvider: true, runtimeModelId: 'shared',
+    } as SessionListItem])
+    const blocked = useSessionRuntimeStore.getState().selections.incomplete!
+    expect(getProviderIntent(blocked)).toBe('rejected')
+    expect(localStorage.getItem('agentmates-session-runtime')).toBeNull()
+    const next = { providerId: 'ordinary', modelId: 'explicit' }
+    store.setSelection('incomplete', next)
+    expect(useSessionRuntimeStore.getState().selections.incomplete).toBe(next)
+  })
+
+  it('retains the account marker when an older metadata projection updates a provider-only record', () => {
+    const store = useSessionRuntimeStore.getState()
+    const row = { id: 'cold', runtimeProviderId: 'provider' }
+    store.syncFromSessions([{ ...row, runtimePreserveProvider: true } as SessionListItem])
+    expect(localStorage.getItem('agentmates-session-runtime')).toBeNull()
+    store.syncFromSessions([{ ...row, runtimeModelId: 'main', openAIFastMode: false } as SessionListItem])
+    const updated = useSessionRuntimeStore.getState().selections.cold!
+    expect(updated).toEqual({ providerId: 'provider', modelId: 'main' })
+    expect(getProviderIntent(updated)).toBe('protected')
+  })
+
+  it('honors an explicit ordinary marker without inferring it from legacy Fast flags or erasing an existing account', () => {
+    const store = useSessionRuntimeStore.getState()
+    const row = { runtimeProviderId: 'provider', runtimeModelId: 'shared', openAIFastMode: false }
+    store.syncFromSessions([
+      { ...row, id: 'account', runtimePreserveProvider: true },
+      { ...row, id: 'ordinary' },
+    ] as SessionListItem[])
+    expect(getProviderIntent(useSessionRuntimeStore.getState().selections.ordinary!)).toBe('restored')
+    store.syncFromSessions(['ordinary', 'account'].map(id => ({
+      ...row, id, runtimePreserveProvider: false,
+    } as SessionListItem)))
+    const { selections } = useSessionRuntimeStore.getState()
+    expect(getProviderIntent(selections.ordinary!)).toBe('ordinary')
+    expect(getProviderIntent(selections.account!)).toBe('protected')
   })
 
   it('preserves a moved draft choice and releases local ownership when cleared', () => {

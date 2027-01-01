@@ -73,4 +73,4 @@ For the full payload fields, validation rules and validity window, see [Deep lin
 
 - [Deep link protocol](./deep-link-protocol.md) — link format, payload fields and validation rules
 - [Connect a model service](../start/models.md) — API keys and official account login
-- [EchoFlow SiHub](../start/account.md) — recommended access and call tokens
+- [EchoFlow SiHub](../start/account.md) — sign in to Main and Dedicated separately, manage API keys, and choose a model for this chat

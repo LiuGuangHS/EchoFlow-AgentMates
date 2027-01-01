@@ -1093,6 +1093,7 @@ describe('local index coordinator', () => {
     const legacy = new Database(databasePath)
     try {
       legacy.exec(`
+        ALTER TABLE sessions DROP COLUMN runtime_preserve_provider;
         ALTER TABLE sessions DROP COLUMN claude_fast_mode;
         ALTER TABLE sessions DROP COLUMN ultracode;
         ALTER TABLE activity_sessions DROP COLUMN usage_claims;
@@ -1931,6 +1932,7 @@ describe('local index coordinator', () => {
         DROP TRIGGER sessions_revision_update;
         DROP TRIGGER sessions_revision_delete;
         DELETE FROM schema_meta WHERE key = 'session-read-revision';
+        ALTER TABLE sessions DROP COLUMN runtime_preserve_provider;
         ALTER TABLE sessions DROP COLUMN legacy_archived;
         ALTER TABLE sessions DROP COLUMN claude_fast_mode;
         ALTER TABLE sessions DROP COLUMN ultracode;

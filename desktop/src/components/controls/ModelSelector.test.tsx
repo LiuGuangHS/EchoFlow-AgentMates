@@ -53,6 +53,7 @@ import { wsManager } from '../../api/websocket'
 import { providersApi } from '../../api/providers'
 import * as phone from '../../lib/phoneWorkspace'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
+import { matchesProviderIntent, providerIntent, setProviderIntent } from '@/lib/runtimeSelection'
 import type { SavedProvider } from '@/types/provider'
 
 import { useSessionStore } from '@/stores/sessionStore'
@@ -298,6 +299,275 @@ describe('ModelSelector', () => {
     await clickByRole(/, EchoFlow SiHub$/)
     expect(shared()).toBeDisabled()
     expect(screen.getByRole('option', { name: /ordinary/ })).toBeEnabled()
+  })
+
+  describe('SiHub model availability', () => {
+    const account = { loggedIn: true, subject: 'user', bindingId: 'binding', grantId: 'current', expiresAt: 99999 } as const
+    const dedicated = {
+      ...siHubProvider('dedicated', account.subject, account.bindingId),
+      models: { main: 'gpt-5.5', haiku: 'gpt-5.5', sonnet: 'gpt-5.5', opus: 'gpt-5.5' },
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth', subject: account.subject, bindingId: account.bindingId, grantId: account.grantId,
+        models: ['gpt-5.5', 'gpt-5.4', 'gpt-5.4[1m]'].map(id => ({ id, protocol: 'openai_responses' as const })),
+      },
+    } satisfies SavedProvider
+    const ordinary = {
+      ...dedicated, id: 'custom', name: 'Custom', presetId: 'custom', credentialSource: undefined, apiKey: 'fixture',
+    }
+    const history = { providerId: dedicated.id, modelId: 'gpt-5.5', effortLevel: 'high' as const }
+    const picker = /, EchoFlow SiHub$/
+    const rows = () => within(screen.getByRole('group', { name: dedicated.name }))
+
+    beforeEach(() => {
+      useSettingsStore.setState({ locale: 'en' })
+      useProviderStore.setState({ activeId: dedicated.id, providers: [dedicated], hasLoadedProviders: true })
+      useSessionRuntimeStore.setState({ selections: { __draft__: history } })
+    })
+
+    it('keeps a retired history row selected until an explicit keyboard choice from the verified list', async () => {
+      const status = vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({
+        ...account, requiresModelSelection: true, availableModels: ['gpt-5.4', 'GPT-5.5', 'not-saved'],
+      })
+      const change = vi.fn()
+      render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={change} />)
+      expect(status).not.toHaveBeenCalled()
+      await clickByRole(picker)
+      const retired = rows().getByRole('option', { name: /^gpt-5\.5/ })
+      expect(retired).toHaveAttribute('aria-selected', 'true')
+      expect(retired).toBeDisabled()
+      expect(retired).toHaveTextContent(l('echoflowsihub.modelUnavailable'))
+      expect(rows().getByRole('option', { name: /\[1m\]/ })).toBeDisabled()
+      expect(rows().queryByRole('option', { name: /not-saved/ })).toBeNull()
+      fireEvent.click(retired)
+      const input = screen.getByRole('combobox')
+      fireEvent.change(input, { target: { value: '5.5' } })
+      fireEvent.keyDown(input, { key: 'Home' })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(change).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBe(history)
+      fireEvent.change(input, { target: { value: '' } })
+      fireEvent.keyDown(input, { key: 'Home' })
+      expect(input).toHaveAttribute('aria-activedescendant', rows().getByRole('option', { name: /^gpt-5\.4(?:\s|$)/ }).id)
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: dedicated.id, modelId: 'gpt-5.4' }))
+      expect(useSessionRuntimeStore.getState().selections.__draft__?.modelId).toBe('gpt-5.4')
+      expect(status).toHaveBeenCalledOnce()
+    })
+
+    it('rechecks non-default models on reopen without restricting a different provider with the same model ID', async () => {
+      const status = vi.spyOn(echoflowApi, 'echoflowsihubStatus')
+        .mockResolvedValueOnce({ ...account, requiresModelSelection: false, availableModels: ['gpt-5.5'] })
+        .mockResolvedValueOnce({ ...account, availableModels: [] })
+        .mockResolvedValueOnce({ ...account, availableModels: ['gpt-5.4'] })
+      useProviderStore.setState({ providers: [dedicated, ordinary] })
+      const change = vi.fn()
+      render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={change} />)
+      await clickByRole(picker)
+      expect(rows().getByRole('option', { name: /5\.5/ })).toBeEnabled()
+      for (const option of rows().getAllByRole('option', { name: /5\.4/ })) expect(option).toBeDisabled()
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+      await clickByRole(picker)
+      for (const option of rows().getAllByRole('option')) {
+        expect(option).toBeDisabled()
+        expect(option).toHaveTextContent(l('echoflowsihub.noModels'))
+      }
+      expect(within(screen.getByRole('group', { name: ordinary.name })).getByRole('option')).toBeEnabled()
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+      expect(screen.getByRole('button', { name: picker })).toHaveTextContent(history.modelId)
+      expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+      expect(change).not.toHaveBeenCalled()
+      await clickByRole(picker)
+      fireEvent.click(rows().getByRole('option', { name: /^gpt-5\.4(?:\s|$)/ }))
+      expect(change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ modelId: 'gpt-5.4' }))
+      expect(status).toHaveBeenCalledTimes(3)
+    })
+
+    it('keeps a removed off-slot selection visible and explains why its effort cannot be edited', async () => {
+      const old = { ...history, modelId: 'removed' }
+      useSessionRuntimeStore.setState({ selections: { __draft__: old } })
+      vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({ ...account, availableModels: ['gpt-5.5'] })
+      render(<ModelSelector runtimeKey="__draft__" />)
+      await clickByRole(picker)
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+      const trigger = screen.getByRole('button', { name: picker })
+      expect(trigger).toHaveTextContent('removed')
+      expect(trigger).toHaveAccessibleDescription(/previous model is unavailable/i)
+      expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBe(old)
+    })
+
+    it('requires a manual pick to use the same model on a renewed grant instead of rebinding through effort', async () => {
+      const oldProvider = {
+        ...dedicated, credentialSource: { ...dedicated.credentialSource, grantId: 'previous' },
+      }
+      const old = { ...history }
+      setProviderIntent(old, providerIntent(oldProvider))
+      useSessionRuntimeStore.setState({ selections: { __draft__: old } })
+      vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({ ...account, availableModels: [old.modelId] })
+      const change = vi.fn()
+      render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={change} />)
+      await clickByRole(picker)
+      expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBe(old)
+      expect(change).not.toHaveBeenCalled()
+      fireEvent.click(rows().getByRole('option', { name: /5\.5/ }))
+      const chosen = useSessionRuntimeStore.getState().selections.__draft__!
+      expect(change).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: dedicated.id, modelId: old.modelId }))
+      expect(matchesProviderIntent(chosen, dedicated)).toBe(true)
+      expect(matchesProviderIntent(chosen, oldProvider)).toBe(false)
+      expect(screen.getByRole('button', { name: /Effort:/ })).toBeEnabled()
+    })
+
+    it('prioritizes a stale grant over an empty catalog and keeps a controlled replacement picker independent', async () => {
+      const status = vi.spyOn(echoflowApi, 'echoflowsihubStatus')
+        .mockResolvedValue({ ...account, grantId: 'different', availableModels: [] })
+      const change = vi.fn()
+      const { rerender } = render(<ModelSelector runtimeKey="__draft__" />)
+      await clickByRole(picker)
+      for (const option of rows().getAllByRole('option')) {
+        expect(option).toBeDisabled()
+        expect(option).toHaveTextContent(l('echoflowsihub.loginRequired'))
+      }
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+      rerender(<ModelSelector value="alpha" models={MODELS} onChange={change} />)
+      await clickByRole('Alpha')
+      await clickByRole(/Beta/, 'option')
+      expect(status).toHaveBeenCalledOnce()
+      expect(change).toHaveBeenCalledExactlyOnceWith('beta')
+    })
+
+    it('checks a local default picker against the current SiHub catalog before accepting a manual replacement', async () => {
+      const read = Promise.withResolvers<EchoFlowSiHubStatus>()
+      vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockReturnValueOnce(read.promise)
+      const models = dedicated.credentialSource.models.map(({ id }) => ({ id, name: id, description: '', context: '' }))
+      vi.spyOn(providersApi, 'authStatus').mockResolvedValue({ hasAuth: true, source: 'agentmates-provider' })
+      vi.spyOn(modelsApi, 'list').mockResolvedValue({ provider: dedicated, models })
+      vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ providerId: dedicated.id, model: models[1]! })
+      const put = vi.spyOn(api, 'put').mockResolvedValue({ ok: true, model: 'gpt-5.4' })
+      useSettingsStore.setState({
+        availableModels: models, currentModel: models[0], modelCatalogProviderId: dedicated.id,
+        modelCatalogGrantId: account.grantId,
+      })
+      render(<ModelSelector lockedProviderId={dedicated.id} />)
+      await clickByRole('gpt-5.5')
+      const retired = screen.getByRole('option', { name: /5\.5/ })
+      expect(retired).toBeDisabled()
+      expect(retired).toHaveTextContent(l('common.loading'))
+      await act(async () => read.resolve({ ...account, requiresModelSelection: true, availableModels: ['gpt-5.4'] }))
+      expect(retired).toBeDisabled()
+      expect(retired).toHaveTextContent(l('echoflowsihub.modelUnavailable'))
+      expect(put).not.toHaveBeenCalled()
+      await clickByRole(/^gpt-5\.4$/, 'option')
+      expect(put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+        modelId: 'gpt-5.4', expectedProviderId: dedicated.id, expectedGrantId: account.grantId,
+      })
+      expect(useSettingsStore.getState().currentModel?.id).toBe('gpt-5.4')
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBe(history)
+    })
+  })
+
+  describe('account-bound effort edits', () => {
+    const modelId = 'gpt-5.5'
+    const linked: SavedProvider = {
+      id: 'linked', name: 'Linked', presetId: 'custom', baseUrl: 'https://fixture.invalid',
+      apiKey: '', apiFormat: 'openai_chat', editRevision: 'a'.repeat(64),
+      models: { main: modelId, haiku: '', sonnet: '', opus: '' },
+    }
+    const free = {
+      kind: 'echoflow-main-free' as const, tokenId: 'token', tokenName: 'fixture',
+      accountId: 'first', freeModels: [modelId],
+    }
+    const personal = {
+      kind: 'echoflow-token', endpoint: 'dedicated', personal: true, tokenId: 'token', keyRevision: 'first',
+    } as const
+    const cases: [string, Partial<SavedProvider>, Partial<SavedProvider>][] = [
+      ['main free', { credentialSource: free }, { credentialSource: { ...free, accountId: 'second' } }],
+      ['personal Key', { credentialSource: personal }, { credentialSource: { ...personal, keyRevision: 'second' } }],
+      ['paired main Key', { accountRoute: 'main-key', hasModelCatalog: false, hasApiKey: true }, {}],
+      ['paired personal Key', { accountRoute: 'dedicated-key', hasModelCatalog: false, hasApiKey: true }, {}],
+      ['paired OAuth', { accountRoute: 'dedicated-oauth', hasModelCatalog: true }, {}],
+      ['paired free', { accountRoute: 'main-free', hasModelCatalog: true }, {}],
+    ]
+
+    it.each(cases)('keeps the original %s until the user explicitly reselects the model', async (_, source, update) => {
+      const original = { ...linked, ...source }
+      const replacement = { ...original, ...update, editRevision: 'b'.repeat(64) }
+      vi.spyOn(api, 'get').mockImplementation(async path => path === '/api/models/catalog?provider=linked'
+        ? { hasAuth: true, models: [{ id: modelId, name: modelId, supportedReasoningEfforts: ['medium', 'high'] }] }
+        : { hasAuth: path.endsWith('providerId=linked') })
+      useSettingsStore.setState({ locale: 'en' })
+      useProviderStore.setState({ providers: [original], activeId: original.id, hasLoadedProviders: true })
+      const draft = () => useSessionRuntimeStore.getState().selections.__draft__!
+      useSessionRuntimeStore.getState().setSelection('__draft__', { providerId: original.id, modelId, effortLevel: 'high' })
+      const previous = draft()
+      const change = vi.fn()
+      render(<ModelSelector runtimeKey="__draft__" onRuntimeSelectionChange={change} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Effort: High' }))
+      const slider = screen.getByRole('slider')
+      // The store can change before React retires the open popover.
+      await act(async () => {
+        useProviderStore.setState({ providers: [replacement] })
+        fireEvent.keyDown(slider, { key: 'ArrowLeft' })
+      })
+      expect(matchesProviderIntent(draft(), replacement)).toBe(false)
+      expect(draft()).toBe(previous)
+      expect(change).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: /Effort:/ })).toBeNull()
+      expect(screen.getByRole('button', { name: /, Linked$/ })).toHaveAccessibleDescription(/account has changed/i)
+
+      await clickByRole(/, Linked$/)
+      await clickByRole(/gpt-5\.5/, 'option')
+      expect(matchesProviderIntent(draft(), original)).toBe(false)
+      expect(matchesProviderIntent(draft(), replacement)).toBe(true)
+      await clickByRole('Effort: High')
+      fireEvent.keyDown(screen.getByRole('slider'), { key: 'ArrowLeft' })
+      expect(draft().effortLevel).toBe('medium')
+      expect(matchesProviderIntent(draft(), replacement)).toBe(true)
+      expect(change).toHaveBeenCalledTimes(2)
+    })
+
+    it('retires an open effort slider when the implicit default changes accounts', async () => {
+      const original = { ...linked, credentialSource: free }
+      const replacement = { ...original, credentialSource: { ...free, accountId: 'second' } }
+      useSettingsStore.setState({ locale: 'en', effortLevel: 'high' })
+      useProviderStore.setState({ providers: [original], activeId: original.id, hasLoadedProviders: true })
+      render(<ModelSelector runtimeKey="__draft__" />)
+      await clickByRole('Effort: High')
+      const slider = screen.getByRole('slider')
+      act(() => useProviderStore.setState({ providers: [replacement] }))
+      fireEvent.keyDown(slider, { key: 'ArrowLeft' })
+      expect(useSessionRuntimeStore.getState().selections.__draft__).toBeUndefined()
+      expect(screen.queryByRole('slider')).toBeNull()
+    })
+
+    it('does not send an effort edit to a replacement main Key in an existing session', async () => {
+      const original: SavedProvider = {
+        ...linked, credentialSource: { kind: 'echoflow-token', endpoint: 'main', tokenId: 'token' },
+      }
+      const replacement = { ...original, editRevision: 'b'.repeat(64) }
+      const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      useSettingsStore.setState({ locale: 'en' })
+      useProviderStore.setState({ providers: [original], activeId: original.id, hasLoadedProviders: true })
+      useSessionRuntimeStore.getState().setSelection('running', { providerId: original.id, modelId, effortLevel: 'high' })
+      const previous = useSessionRuntimeStore.getState().selections.running
+      render(<ModelSelector runtimeKey="running" />)
+      await clickByRole('Effort: High')
+      const slider = screen.getByRole('slider')
+      act(() => useProviderStore.setState({ providers: [replacement] }))
+      fireEvent.keyDown(slider, { key: 'ArrowLeft' })
+      expect(send).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections.running).toBe(previous)
+      expect(screen.queryByRole('slider')).toBeNull()
+      await clickByRole(/, Linked$/)
+      await clickByRole(/gpt-5\.5/, 'option')
+      await clickByRole('Effort: High')
+      fireEvent.keyDown(screen.getByRole('slider'), { key: 'ArrowLeft' })
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenLastCalledWith('running', expect.objectContaining({
+        type: 'set_runtime_config', providerId: linked.id, modelId, effortLevel: 'medium',
+        editRevision: replacement.editRevision, preserveProvider: true, runtimeRequestId: expect.any(String),
+      }))
+    })
   })
 
   it('lists every model Magpie serves on the Magpie provider, not only its mapped slots', async () => {
@@ -1145,6 +1415,41 @@ describe('ModelSelector', () => {
     await clickByRole(/alpha/i)
     await clickByRole(/Beta/, 'option')
     expect(setModel).toHaveBeenCalledWith('beta')
+  })
+
+  it('pins the revision shown in the model picker for a main Key default', async () => {
+    const account = {
+      ...siHubProvider('main-paid', 'subject', 'binding'), apiKey: 'fixture', editRevision: 'b'.repeat(64),
+      credentialSource: { kind: 'echoflow-token' as const, endpoint: 'main' as const, accountId: 'u', tokenId: 't' },
+    }
+    const setModel = vi.fn(async () => {})
+    useProviderStore.setState({ activeId: account.id, providers: [account], hasLoadedProviders: true })
+    useSettingsStore.setState({
+      locale: 'en', availableModels: MODELS, currentModel: MODELS[0], setModel, modelCatalogProviderId: account.id,
+    })
+    render(<ModelSelector />)
+    await clickByRole(/alpha/i)
+    await clickByRole(/Beta/, 'option')
+    expect(setModel).toHaveBeenCalledExactlyOnceWith('beta', account.id, undefined, account.editRevision)
+  })
+
+  it('pins the rendered local SiHub grant when setting the default model', async () => {
+    const account = siHubProvider('dedicated', 'subject', 'binding')
+    if (account.credentialSource?.kind !== 'echoflowsihub-app-oauth') throw new Error('Expected OAuth fixture')
+    account.credentialSource.grantId = 'grant-at-open'
+    vi.spyOn(echoflowApi, 'echoflowsihubStatus').mockResolvedValue({
+      loggedIn: true, subject: 'subject', bindingId: 'binding', grantId: 'grant-at-open', expiresAt: Date.now() + 60_000,
+    })
+    const setModel = vi.fn(async () => {})
+    useProviderStore.setState({ activeId: account.id, providers: [account], hasLoadedProviders: true })
+    useSettingsStore.setState({
+      locale: 'en', availableModels: MODELS, currentModel: MODELS[0], setModel,
+      modelCatalogProviderId: account.id, modelCatalogGrantId: 'grant-at-open',
+    })
+    render(<ModelSelector />)
+    await clickByRole(/alpha/i)
+    await clickByRole(/Beta/, 'option')
+    expect(setModel).toHaveBeenCalledExactlyOnceWith('beta', account.id, 'grant-at-open')
   })
 
   it('filters models by name or description and shows a clearable empty state', async () => {
@@ -2593,7 +2898,7 @@ describe('ModelSelector provider availability', () => {
 
   it.each(['lan', 'remote'] as const)('sends the exact paired model and each effort change through the session store on %s', async target => {
     const account = {
-      ...legacy, hasModelCatalog: true, presetId: 'zhipuglm',
+      ...legacy, hasModelCatalog: true, presetId: 'zhipuglm', editRevision: 'paired-r1',
       models: { ...legacy.models, main: 'glm-5.3' },
       model1mSupport: { main: true, haiku: false, sonnet: false, opus: false, fable: false },
     }
@@ -2616,11 +2921,15 @@ describe('ModelSelector provider availability', () => {
     expect(useSessionRuntimeStore.getState().selections.paired).toEqual(exact)
     await clickByRole(/Exact/)
     await clickByRole(/Plain/, 'option')
+    const config = {
+      type: 'set_runtime_config', preserveProvider: true, editRevision: 'paired-r1', runtimeRequestId: expect.any(String),
+    }
     expect(send.mock.calls).toEqual([
-      ['paired', { type: 'set_runtime_config', ...exact, effortLevel: 'low' }],
-      ['paired', { type: 'set_runtime_config', ...exact }],
-      ['paired', { type: 'set_runtime_config', providerId: account.id, modelId: 'plain' }],
+      ['paired', { ...config, ...exact, effortLevel: 'low' }],
+      ['paired', { ...config, ...exact }],
+      ['paired', { ...config, providerId: account.id, modelId: 'plain' }],
     ])
+    expect(new Set(send.mock.calls.map(([, frame]) => frame.type === 'set_runtime_config' && frame.runtimeRequestId)).size).toBe(3)
     expect(useSessionRuntimeStore.getState().selections.paired).toEqual({ providerId: account.id, modelId: 'plain' })
     expect(useSettingsStore.getState().effortLevel).toBe('low')
     expect(useProviderStore.getState().activeId).toBe(saved.id)

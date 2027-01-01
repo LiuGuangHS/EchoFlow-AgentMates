@@ -161,6 +161,23 @@ it('ignores a late effort failure after the same phone reconnects', async () => 
   expect(addToast).not.toHaveBeenCalled()
 })
 
+it('allows an effort drag back to the confirmed value while the first save is pending', async () => {
+  const request = connect('lan')
+  const first = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(first.promise)
+  useSettingsStore.setState({ availableModels: [{ ...extra, supportedReasoningEfforts: ['low', 'high'] }] })
+  render(<RuntimeBehaviorSettings inline />)
+  fireEvent.click(screen.getByRole('button', { name: '默认推理强度：高' }))
+  const slider = screen.getByRole('slider', { name: '默认推理强度' })
+  fireEvent.keyDown(slider, { key: 'ArrowLeft' })
+  expect(slider).toHaveAttribute('aria-valuenow', '0')
+  fireEvent.keyDown(slider, { key: 'ArrowRight' })
+  expect(slider).toHaveAttribute('aria-valuenow', '1')
+  await act(async () => first.resolve(Response.json({ ok: true })))
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(useSettingsStore.getState().effortLevel).toBe('high')
+})
+
 it('waits for the active provider’s own effort catalog when two providers have the same name', () => {
   const request = connect('local')
   useProviderStore.setState({ providers: [{ ...account, hasApiKey: true, hasModelCatalog: undefined }] })

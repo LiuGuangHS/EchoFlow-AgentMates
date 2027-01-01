@@ -6,7 +6,7 @@ function isQuote(char: string | undefined): boolean {
 
 /** Shared only by adapter/host diagnostics and their export boundary. */
 export function isSensitiveDiagnosticKey(key: string): boolean {
-  return /(?:appid|apikey|token|secret|password|authorization|cookie|oauth)$/i.test(key.replace(/[^a-z0-9]/gi, ''))
+  return /(?:appid|apikey|grantid|token|secret|password|authorization|cookie|oauth)$/i.test(key.replace(/[^a-z0-9]/gi, ''))
 }
 
 function quotedEnd(text: string, start: number): number {

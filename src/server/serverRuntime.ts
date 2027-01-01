@@ -911,7 +911,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
             }
           }
           try {
-            const response = await handleProxyRequest(req, url)
+            const response = await handleProxyRequest(req, url, undefined, { clientAddress })
             return withCors(response, cors)
           } catch (error) {
             void diagnosticsService.recordEvent({

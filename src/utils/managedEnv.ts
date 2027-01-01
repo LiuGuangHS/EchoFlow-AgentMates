@@ -1,11 +1,8 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isRemoteManagedSettingsEligible } from '../services/remoteManagedSettings/syncCache.js'
-import {
-  activeProviderNeedsProxy,
-  mergeActiveProviderManagedEnv,
-} from '../server/services/providerRuntimeEnv.js'
-import { ensureStandaloneProviderProxy } from '../server/proxy/standaloneProviderProxy.js'
+import { managedModelId, mergeActiveProviderManagedEnv } from '../server/services/providerRuntimeEnv.js'
+import { standaloneProxyForProvider } from '../server/proxy/standaloneProviderProxy.js'
 import { clearCACertsCache } from './caCerts.js'
 import { getGlobalConfig } from './config.js'
 import { isEnvTruthy } from './envUtils.js'
@@ -92,6 +89,7 @@ const HOST_TEAM_ENV_KEYS = new Set([
 
 const HOST_OWNED_ENV_KEYS = new Set([
   'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+  ...envNamesWithLegacy('DESKTOP_SERVER_URL'),
   ...envNamesWithLegacy('LOCAL_ACCESS_TOKEN'),
 ])
 
@@ -109,7 +107,7 @@ function withoutHostOwnedEnvVars(
       key.toUpperCase() !== 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID' &&
       !(desktopSession && key.toUpperCase() === 'CLAUDE_CODE_RESUME_INTERRUPTED_TURN') &&
       !HOST_TEAM_ENV_KEYS.has(key) &&
-      !(hostManagedProvider && HOST_OWNED_ENV_KEYS.has(key)),
+      !(hostManagedProvider && HOST_OWNED_ENV_KEYS.has(key.toUpperCase())),
     ),
   )
 }
@@ -162,21 +160,21 @@ function assertProviderReady(): void {
 
 function getEchoFlowSettingsEnv(): Record<string, string> {
   const configDir = getEchoFlowConfigDir()
-  const serverPort =
-    !isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) &&
-    activeProviderNeedsProxy(configDir)
-      ? ensureStandaloneProviderProxy()
-      : undefined
   let settingsEnv: Record<string, string> = {}
+  let selectedModelId: string | undefined
   try {
     const internalSettings = join(getEchoFlowInternalDir(configDir), 'settings.json')
     const raw = decodeJsonText(readFileSync(internalSettings))
     const parsed = parseStoredJson(raw) as { env?: Record<string, string> }
     settingsEnv = normalizeLegacyDeepSeekManagedEnv(parsed.env ?? {}).env
+    selectedModelId = managedModelId(parsed)
   } catch {
     // A missing or unreadable settings file can still have a valid saved provider.
   }
-  const merged = mergeActiveProviderManagedEnv(settingsEnv, configDir, { serverPort })
+  const merged = mergeActiveProviderManagedEnv(settingsEnv, configDir, {
+    selectedModelId,
+    standaloneProxy: isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) ? undefined : standaloneProxyForProvider,
+  })
   assertProviderReady()
   return merged
 }

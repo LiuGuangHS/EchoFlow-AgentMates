@@ -168,9 +168,11 @@ export type PreviewBounds = {
 
 export type WorkspaceBrowserBounds = PreviewBounds
 
-/** An `echoflowcode://` import link received by the main process. */
 export type EchoFlowLoginEndpoint = 'main' | 'dedicated'
-export type EchoFlowLoginResult = 'authenticated' | 'cancelled' | 'failed' | 'unknown' | 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri'
+export type EchoFlowLoginResult =
+  | 'authenticated' | 'cancelled' | 'failed' | 'unknown' | 'no_models'
+  | 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri' | 'timeout'
+  | { status: 'authenticated'; grantId: string }
 
 export type DeepSeekHarnessState = 'unavailable' | 'installing' | 'starting' | 'running' | 'stopped' | 'error'
 
@@ -536,7 +538,7 @@ export type DesktopHost = {
     checkLogin?(attemptId: string): Promise<void>
     onEchoFlowSiHubSyncFailed?(handler: (attemptId: string) => void): Promise<DesktopHostUnlisten>
     cancelLogin(attemptId: string): Promise<void>
-    signOut(endpoint?: EchoFlowLoginEndpoint): Promise<void>
+    signOut(endpoint?: EchoFlowLoginEndpoint, userId?: string): Promise<void>
     /** Waits for account work to settle and reports whether the account snapshot should be reread. */
     whenAccountRestored(endpoint?: EchoFlowLoginEndpoint): Promise<boolean>
   }

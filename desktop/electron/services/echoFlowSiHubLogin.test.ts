@@ -23,7 +23,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function open(authorizeUrl = authorize.href, startError?: string, redirect = redirectUri, attemptState = state) {
+function open(authorizeUrl = authorize.href, startError?: string, redirect = redirectUri, attemptState = state, expiresAt?: number, grantId?: string) {
   const owner = Object.assign(new EventEmitter(), {
     webContents: new EventEmitter(), isDestroyed: () => false,
     contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
@@ -40,7 +40,7 @@ function open(authorizeUrl = authorize.href, startError?: string, redirect = red
   const host = new EchoFlowLoginViewHost(makeView)
   const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
     if (url === route + 'browser-start' && startError) return Response.json({ error: startError }, { status: 503 })
-    if (url === route + 'browser-start') return Response.json({ authorizeUrl, state: attemptState, redirectUri: redirect })
+    if (url === route + 'browser-start') return Response.json({ authorizeUrl, state: attemptState, redirectUri: redirect, expiresAt, grantId })
     return Response.json({ ok: true })
   })
   const result = host.open(owner as unknown as BrowserWindow, 'attempt', null, signal => openEchoFlowSiHubLogin({
@@ -53,6 +53,36 @@ function open(authorizeUrl = authorize.href, startError?: string, redirect = red
 }
 
 describe('echoflowsihub external browser', () => {
+  it('allows browser-start to wait for the previous rotation and account checks before opening once', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms)
+      return controller.signal
+    })
+    const expiresAt = Date.now() + 300_000
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (url === route + 'browser-start') {
+        // A rotation, /me and /channel can each take 15 s before the start broker runs.
+        await new Promise(resolve => setTimeout(resolve, 52_000))
+        init?.signal?.throwIfAborted()
+        return Response.json({ authorizeUrl: authorize.href, state, redirectUri, expiresAt })
+      }
+      return Response.json({ ok: true })
+    })
+    const openExternal = vi.fn(async () => {
+      deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    })
+    const result = openEchoFlowSiHubLogin({
+      serverUrl, localAccessToken: 'fixture-local', bridgeToken: 'fixture-bridge',
+      signal: new AbortController().signal, openExternal, onCheck: () => () => {}, onSyncFailed: vi.fn(),
+    })
+    vi.advanceTimersByTime(52_000)
+    await expect(result).resolves.toBe('authenticated')
+    expect(openExternal).toHaveBeenCalledOnce()
+    expect(request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback'])
+  })
+
   it('launches the browser and sends one complete callback to the local service', async () => {
     const login = open()
     expect(await login.loading).toBe(authorize.href)
@@ -70,6 +100,15 @@ describe('echoflowsihub external browser', () => {
       headers: expect.objectContaining({ Authorization: 'Bearer fixture-local', 'x-echoflow-site-session-bridge': 'fixture-bridge' }),
     }))
     expect(login.request.mock.calls.map(([url]) => url)).not.toContain(route + 'browser-claim')
+  })
+
+  it('returns the pending local grant version without exporting it in the browser URL', async () => {
+    const grantId = crypto.randomUUID()
+    const login = open(undefined, undefined, undefined, undefined, undefined, grantId)
+    expect(await login.loading).toBe(authorize.href)
+    deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    await expect(login.result).resolves.toEqual({ status: 'authenticated', grantId })
+    expect(login.request).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the attempt open to retry model sync without opening a second browser', async () => {
@@ -110,8 +149,14 @@ describe('echoflowsihub external browser', () => {
     const mismatch = open()
     await mismatch.loading
     new DeepLinkHandler(vi.fn()).handle('echoflowcode://oauth/callback?code=fixture-code&state=' + 'x'.repeat(43))
-    await expect(mismatch.result).resolves.toBe('failed')
-    expect(mismatch.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'cancel'])
+    await Promise.resolve()
+    expect(mismatch.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start'])
+    new DeepLinkHandler(vi.fn()).handle('echoflowcode://oauth/callback?code=matching-code&state=' + state)
+    await expect(mismatch.result).resolves.toBe('authenticated')
+    expect(mismatch.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback'])
+    expect(mismatch.request.mock.calls[1]?.[1]?.body).toBe(JSON.stringify({
+      callback: redirectUri + '?code=matching-code&state=' + state,
+    }))
 
     mismatch.request.mockRestore()
     const denied = open()
@@ -129,13 +174,34 @@ describe('echoflowsihub external browser', () => {
     }) })
   })
 
+  it('keeps an explicit denial terminal across a local callback timeout', async () => {
+    vi.useFakeTimers()
+    const login = open(authorize.href, undefined, redirectUri, state, Date.now() + 100)
+    await login.loading
+    login.request.mockImplementationOnce(() => new Promise(resolve => {
+      setTimeout(() => resolve(Response.json({ ok: true })), 200)
+    }))
+    deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?error=access_denied&state=' + state)
+    vi.advanceTimersByTime(200)
+    await expect(login.result).resolves.toBe('cancelled')
+    expect(login.onSyncFailed).not.toHaveBeenCalled()
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
+  })
+
   it('reports a rejected current callback immediately', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const login = open()
     await login.loading
-    login.request.mockResolvedValueOnce(Response.json({ error: 'invalid_callback' }, { status: 400 }))
+    login.request.mockResolvedValueOnce(Response.json({ error: 'invalid_callback', detail: 'fixture-sensitive' }, { status: 400 }))
     new DeepLinkHandler(vi.fn(), login.check).handle('echoflowcode://oauth/callback?code=invalid&state=' + state)
     await expect(login.result).resolves.toBe('failed')
     expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
+    const diagnostic = JSON.stringify(warn.mock.calls)
+    expect(diagnostic).toContain('callback')
+    expect(diagnostic).toContain('400')
+    expect(diagnostic).not.toContain(state)
+    expect(diagnostic).not.toContain('fixture-')
+    expect(diagnostic).not.toContain('code=')
   })
 
   it.each(['error=server_error', 'error=access_denied&code=mixed', 'error=access_denied&error=access_denied'])(
@@ -156,7 +222,7 @@ describe('echoflowsihub external browser', () => {
     await login.loading
     if (action === 'cancel') login.host.cancel('attempt')
     if (action === 'timeout') vi.advanceTimersByTime(300_000)
-    await expect(login.result).resolves.toBe(action === 'timeout' ? 'failed' : 'cancelled')
+    await expect(login.result).resolves.toBe(action === 'timeout' ? 'timeout' : 'cancelled')
     login.check()
     expect(login.request).toHaveBeenCalledTimes(2)
     expect(login.request).toHaveBeenLastCalledWith(route + 'cancel', expect.objectContaining({ body: JSON.stringify({ state: previous }) }))
@@ -214,7 +280,7 @@ describe('echoflowsihub external browser', () => {
     expect(login.makeView).not.toHaveBeenCalled()
   })
 
-  it.each(['not_configured', 'invalid_redirect_uri'])('reports %s before creating a login window', async code => {
+  it.each(['not_configured', 'invalid_redirect_uri', 'handoff_not_configured', 'timeout'])('reports %s before creating a login window', async code => {
     const login = open(authorize.href, code)
     await expect(login.result).resolves.toBe(code)
     expect(login.makeView).not.toHaveBeenCalled()
@@ -223,5 +289,66 @@ describe('echoflowsihub external browser', () => {
   it('keeps arbitrary server error text out of the renderer', async () => {
     const login = open(authorize.href, 'fixture-sensitive-detail')
     await expect(login.result).resolves.toBe('failed')
+  })
+
+  it.each([0, 700])('honors the server lifetime (%i ms) including during a sync retry', async remaining => {
+    vi.useFakeTimers()
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const login = open(authorize.href, undefined, redirectUri, state, Date.now() + remaining)
+    if (remaining > 0) {
+      await login.loading
+      login.request.mockResolvedValueOnce(Response.json({ pending: true, syncFailed: true }))
+      deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+      await login.syncFailed
+      vi.advanceTimersByTime(remaining)
+    } else {
+      // An already expired response settles during start, without a timer.
+      await login.result
+      expect(login.external).not.toHaveBeenCalled()
+    }
+    login.check()
+    login.host.cancel('attempt')
+    await expect(login.result).resolves.toBe('timeout')
+    expect(login.external).toHaveBeenCalledTimes(remaining > 0 ? 1 : 0)
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual(
+      remaining > 0 ? [route + 'browser-start', route + 'callback', route + 'cancel'] : [route + 'browser-start', route + 'cancel'],
+    )
+    const diagnostic = JSON.stringify(warning.mock.calls)
+    expect(diagnostic).toContain('timeout')
+    expect(diagnostic).not.toContain('fixture-')
+    expect(diagnostic).not.toContain(state)
+  })
+
+  it.each([
+    { ok: true, pending: true },
+    { pending: 'true', syncFailed: true },
+    { error: 'grant_changed' },
+  ])('reconciles ambiguous or superseded callbacks without replaying %j', async response => {
+    const login = open()
+    await login.loading
+    const status = 'error' in response ? 409 : 200
+    login.request.mockResolvedValueOnce(Response.json(response, { status }))
+    deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    login.check()
+    login.host.cancel('attempt')
+    await expect(login.result).resolves.toBe('unknown')
+    expect(login.onSyncFailed).not.toHaveBeenCalled()
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
+  })
+
+  it('ignores an old callback when its response arrives after cancellation', async () => {
+    const login = open()
+    await login.loading
+    let release!: (response: Response) => void
+    login.request.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture-code&state=' + state)
+    login.host.cancel('attempt')
+    await expect(login.result).resolves.toBe('cancelled')
+    release(Response.json({ pending: true, syncFailed: true }))
+    await Promise.resolve()
+    login.check()
+    expect(login.onSyncFailed).not.toHaveBeenCalled()
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
   })
 })

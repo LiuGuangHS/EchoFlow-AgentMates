@@ -315,6 +315,35 @@ test('pending and completed proxy writes and SDK retries pass a live guard to ea
   }
 })
 
+test.each([true, false])('CLI startup preserves the provider marker only in session metadata (placeholder %s)', async placeholder => {
+  const { ProviderService } = await import('./providerService.js')
+  const { SessionService } = await import('./sessionService.js')
+  const { start, sessionId, service, sessionService, spawn } = await fixture()
+  const providerId = 'fixture-account'
+  const model = 'account-model'
+  const runtimeAccountRevision = 'c'.repeat(64)
+  const provider = {
+    id: providerId, name: 'Test', presetId: 'custom', apiKey: 'fixture-key', baseUrl: 'http://127.0.0.1:1',
+    apiFormat: 'anthropic' as const, runtimeKind: 'anthropic_compatible' as const,
+    models: { main: model, opus: model, sonnet: model, haiku: model },
+  }
+  spyOn(ProviderService.prototype, 'refreshMagpieProvider').mockResolvedValue(undefined)
+  spyOn(ProviderService.prototype, 'resolveProcessProvider').mockResolvedValue({ provider, env: {} })
+  if (placeholder) {
+    await sessionService.clearSessionTranscript(sessionId, home)
+    await sessionService.appendSessionMetadata(sessionId, {
+      workDir: home, runtimeProviderId: providerId, runtimeModelId: model, runtimePreserveProvider: true, runtimeAccountRevision,
+    })
+  }
+  await start({ providerId, model, ...(!placeholder && { runtimePreserveProvider: true, runtimeAccountRevision }) })
+  expect(await new SessionService().getSessionLaunchInfo(sessionId)).toMatchObject({
+    runtimeProviderId: providerId, runtimeModelId: model, runtimePreserveProvider: true, runtimeAccountRevision,
+  })
+  expect(service.getSessionRuntimeSelection(sessionId)).toEqual({ providerId, modelId: model })
+  expect(JSON.stringify(spawn.mock.calls)).not.toContain('runtimePreserveProvider')
+  expect(JSON.stringify(spawn.mock.calls)).not.toContain(runtimeAccountRevision)
+})
+
 test('strict stop waits for all detached writers even after a newer CLI finishes', async () => {
   const { start, strict, service, sessionId } = await fixture()
   const first = await start()
@@ -334,6 +363,22 @@ test('strict stop waits for all detached writers even after a newer CLI finishes
   await strict()
   expect(first.signals).toEqual(['default'])
   expect(second.signals).toEqual(['default'])
+})
+
+test('the final provider check can refuse a prepared turn before SDK delivery', async () => {
+  const { start, service, sessionId } = await fixture()
+  const sent: string[] = []
+  const attach = service.attachSdkConnection.bind(service)
+  spyOn(service, 'attachSdkConnection').mockImplementationOnce(id => attach(id, {
+    send(frame) { sent.push(String(frame)); return 1 },
+  }))
+  await start()
+  const beforeSend = mock(async () => false)
+  const onCommitted = mock(() => {})
+  expect(await service.sendMessage(sessionId, 'blocked', undefined, { beforeSend, onCommitted })).toBe(false)
+  expect(beforeSend).toHaveBeenCalledTimes(1)
+  expect(onCommitted).not.toHaveBeenCalled()
+  expect(sent.some(frame => frame.includes('blocked'))).toBe(false)
 })
 
 test('a cancelled waiter cannot release a writer detached by ordinary asynchronous stop', async () => {

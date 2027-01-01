@@ -38,12 +38,15 @@ import { reconcileMemberReplies, useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
 import { useCLITaskStore, type CLITaskSnapshot } from './cliTaskStore'
 import { rootWorkflowTaskFilter, useWorkflowStore } from './workflowStore'
-import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
+import { isPendingRuntime, markRuntimePending, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionCliRuntimeStore, usesBundledCli } from './sessionCliRuntimeStore'
 import { useExpertiseStore } from './expertiseStore'
 import type { ClaudeCodeRuntimeId } from '../lib/desktopHost'
 import { useProviderStore } from './providerStore'
-import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection, resolveProviderSlotModelId } from '../lib/runtimeSelection'
+import {
+  bindProviderSelection, canUseProviderSelection, getProviderIntent, legacyRuntimeTarget, matchesProviderIntent,
+  providerIntent, reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection, resolveProviderSlotModelId, setProviderIntent,
+} from '../lib/runtimeSelection'
 import { useSettingsStore } from './settingsStore'
 import { isModelReasoningEffort } from '../../../src/shared/modelReasoning'
 import {
@@ -113,6 +116,7 @@ function reconcileProviderRuntimeSelection(sessionId: string, selection: Runtime
   return reconcileRuntimeSelection(selection, {
     ...providers,
     hasLoadedProviders: providers.hasLoadedProviders && !isSideChatSession(sessionId),
+    preserveProvider: !getProviderIntent(selection) && !isPendingRuntime(selection),
     currentModelId: settings.currentModel?.id,
     currentModel: matchingCatalog ? settings.currentModel : undefined,
     availableModels: matchingCatalog ? settings.availableModels : undefined,
@@ -120,11 +124,232 @@ function reconcileProviderRuntimeSelection(sessionId: string, selection: Runtime
   })
 }
 
-function sendCliRuntimeConfig(sessionId: string, selection: RuntimeSelection, onlyIfChanged = false) {
+function expectedLegacyCorrection(sessionId: string, selection: RuntimeSelection) {
+  if (getProviderIntent(selection) !== 'restored' || isSideChatSession(sessionId) ||
+      BUILT_IN_PROVIDER_IDS.some(id => id === selection.providerId)) return
+  const session = useChatStore.getState().sessions[sessionId]
+  if (!session?.runtimeRequestIds || session.connectionState !== 'connected') return
+  const { providers, activeId, hasLoadedProviders, isLoading, error } = useProviderStore.getState()
+  if (!hasLoadedProviders || isLoading || error) return
+  return legacyRuntimeTarget(selection, providers, activeId, useSettingsStore.getState().currentModel?.id)
+}
+
+function needsRuntimeReceipt(sessionId: string, selection: RuntimeSelection) {
+  return typeof getProviderIntent(selection) === 'object' || !!expectedLegacyCorrection(sessionId, selection)
+}
+
+function draftModelLoading(intent: ReturnType<typeof getProviderIntent>) {
+  if (typeof intent !== 'object' || intent.draftVersion === undefined) return false
+  const { isLoading, isActivating } = useProviderStore.getState()
+  return isLoading || isActivating
+}
+
+function unavailableCliRoute(sessionId: string, selection = useSessionRuntimeStore.getState().selections[sessionId]): boolean {
+  if (!selection) return false
+  const intent = getProviderIntent(selection)
+  if (intent === 'rejected' || draftModelLoading(intent)) return true
+  if (selection.providerId === null || BUILT_IN_PROVIDER_IDS.some(id => id === selection.providerId)) {
+    return typeof intent === 'object' || intent === 'protected'
+  }
+  const { providers, hasLoadedProviders } = useProviderStore.getState()
+  const provider = providers.find(item => item.id === selection.providerId)
+  if (provider) {
+    if (!canUseProviderSelection(selection, provider)) return true
+    bindProviderSelection(selection, provider)
+    return false
+  }
+  if (!selection.modelId || typeof intent === 'object' || intent === 'protected') return true
+  if (!intent && !isPendingRuntime(selection)) setProviderIntent(selection, 'restored')
+  if (!hasLoadedProviders) {
+    // Wait for the first list before replaying a cold selection to an older host.
+    return intent === 'restored' || !isPendingRuntime(selection)
+  }
+  if (getProviderIntent(selection) === 'restored') return !expectedLegacyCorrection(sessionId, selection)
+  return reconcileProviderRuntimeSelection(sessionId, selection).providerId === selection.providerId
+}
+
+function reportUnavailableCliRoute(sessionId: string): false {
+  const selection = useSessionRuntimeStore.getState().selections[sessionId]
+  const provider = useProviderStore.getState().providers.find(item => item.id === selection?.providerId)
+  const retiredModel = selection?.modelId && provider && matchesProviderIntent(selection, provider) &&
+    !canUseProviderSelection(selection, provider)
+  useUIStore.getState().addToast({
+    type: 'error', message: retiredModel ? t('echoflowsihub.modelUnavailable') : t('delegation.unavailable'),
+  })
+  return false
+}
+
+function rejectCliFallback(selection: RuntimeSelection, modelId: string, correction: boolean) {
+  const intent = getProviderIntent(selection)
+  if (typeof intent === 'object' || intent === 'protected' || intent === 'rejected') return true
+  if (intent === 'ordinary') return false
+  const { providers, hasLoadedProviders } = useProviderStore.getState()
+  const provider = providers.find(item => item.id === selection.providerId)
+  if (provider) return typeof providerIntent(provider) === 'object'
+  if (BUILT_IN_PROVIDER_IDS.some(id => id === selection.providerId)) return false
+  return hasLoadedProviders || intent === 'restored' || (correction && selection.modelId === modelId)
+}
+
+function rejectAccountSelection(sessionId: string, selection: RuntimeSelection) {
+  // Keep the original choice through delayed lists. Only the picker can
+  // replace it after a rejected configuration or a corrected account.
+  const blocked = { ...selection }
+  setProviderIntent(blocked, 'rejected')
+  useSessionRuntimeStore.getState().setSelection(sessionId, blocked)
+  if (useSessionRuntimeStore.getState().selections[sessionId] !== blocked) return
+  useChatStore.setState(state => ({
+    sessions: updateSessionIn(state.sessions, sessionId, () => EMPTY_RUNTIME_CONFIRMATION),
+  }))
+}
+
+function implicitCliSelection(sessionId: string) {
+  const { activeId, providers } = useProviderStore.getState()
+  const settings = useSettingsStore.getState()
+  const configured = resolveActiveProviderRuntimeSelection(
+    activeId, settings.activeProviderName, providers, settings.currentModel?.id,
+  )
+  if (!configured) return
+  return reconcileProviderRuntimeSelection(sessionId, { ...configured, effortLevel: settings.effortLevel }, true)
+}
+
+// Stored selections may contain extensions from other releases. Only runtime
+// configuration fields can travel on this socket, including plan approvals.
+function runtimeMessageFields(selection: RuntimeSelection): RuntimeSelection {
+  return {
+    providerId: selection.providerId,
+    modelId: selection.modelId,
+    ...(selection.effortLevel && { effortLevel: selection.effortLevel }),
+    ...readRuntimeModes(selection),
+  }
+}
+
+function confirmedAccountRequest(session: PerSessionState | undefined, selection: RuntimeSelection | undefined) {
+  if (session?.connectionState !== 'connected' || !selection || session.confirmedRuntime !== selection) return
+  return session.confirmedRuntimeRequestId
+}
+
+function sendCliRuntimeConfig(sessionId: string, selection: RuntimeSelection, message?: QueuedUserMessage) {
+  const owner = connectionSignal()
+  const lifecycle = currentHistoryLifecycle(sessionId)
   const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
-  if (onlyIfChanged && reconciled === selection) return
   if (reconciled !== selection) useSessionRuntimeStore.getState().setSelection(sessionId, reconciled)
-  wsManager.send(sessionId, { type: 'set_runtime_config', ...reconciled })
+  if (owner.aborted || !isCurrentHistoryLifecycle(sessionId, lifecycle)) return
+  const fields = runtimeMessageFields(reconciled)
+  const session = useChatStore.getState().sessions[sessionId]
+  const confirmed = confirmedAccountRequest(session, reconciled)
+  if (confirmed) return confirmed
+  const legacyTarget = expectedLegacyCorrection(sessionId, reconciled)
+  if (!legacyTarget && typeof getProviderIntent(reconciled) !== 'object') {
+    wsManager.send(sessionId, { type: 'set_runtime_config', ...fields })
+    return
+  }
+
+  if (unavailableCliRoute(sessionId, reconciled)) return
+  const editRevision = useProviderStore.getState().providers.find(provider => provider.id === reconciled.providerId)?.editRevision
+  const config = {
+    type: 'set_runtime_config' as const, ...fields, preserveProvider: !legacyTarget,
+    ...(editRevision !== undefined && { editRevision }),
+  }
+  if (!session) {
+    wsManager.send(sessionId, { ...config, runtimeRequestId: randomRequestId() })
+    return
+  }
+  const waiting = session.awaitingRuntime
+  if (waiting?.selection === reconciled && waiting.owner === owner) {
+    if (message && waiting.message !== message) {
+      useChatStore.setState(state => ({
+        sessions: updateSessionIn(state.sessions, sessionId, () => ({ awaitingRuntime: { ...waiting, message } })),
+      }))
+    }
+    return waiting.requestId
+  }
+
+  const requestId = randomRequestId()
+  markRuntimePending(reconciled)
+  const cancel = () => {
+    const pending = useChatStore.getState().sessions[sessionId]?.awaitingRuntime
+    if (pending?.requestId !== requestId) return
+    useChatStore.setState(state => ({
+      sessions: updateSessionIn(state.sessions, sessionId, () => ({ awaitingRuntime: undefined })),
+    }))
+    return pending
+  }
+  useChatStore.setState(state => ({
+    sessions: updateSessionIn(state.sessions, sessionId, () => ({
+      confirmedRuntime: undefined, confirmedRuntimeRequestId: undefined,
+      awaitingRuntime: { selection: reconciled, message, owner, requestId, legacyTarget },
+    })),
+  }))
+  if (useChatStore.getState().sessions[sessionId]?.awaitingRuntime?.requestId !== requestId) return
+  if (owner.aborted || !isCurrentHistoryLifecycle(sessionId, lifecycle) ||
+      useSessionRuntimeStore.getState().selections[sessionId] !== reconciled || unavailableCliRoute(sessionId, reconciled)) {
+    cancel()
+    return
+  }
+
+  // Leave the input in the editable queue if the host never acknowledges.
+  const timeout = setTimeout(() => {
+    if (cancel()?.message) reportSendFailure()
+  }, 15_000)
+  const unsubscribe = useChatStore.subscribe(state => {
+    if (state.sessions[sessionId]?.awaitingRuntime?.requestId === requestId) return
+    clearTimeout(timeout)
+    unsubscribe()
+  })
+  try {
+    wsManager.send(sessionId, { ...config, runtimeRequestId: requestId })
+    return requestId
+  } catch (error) {
+    cancel()
+    throw error
+  }
+}
+
+// The phone editor owns the draft until it can commit its native handoff.
+// Ordinary routes can proceed synchronously. Account routes need a receipt.
+export function requestPhoneAccountRuntime(sessionId: string) {
+  const runtime = useSessionRuntimeStore.getState()
+  const stored = runtime.selections[sessionId]
+  const selection = stored ?? implicitCliSelection(sessionId)
+  if (!selection) return
+  if (unavailableCliRoute(sessionId, selection)) return reportUnavailableCliRoute(sessionId)
+  if (!needsRuntimeReceipt(sessionId, selection)) return
+  if (!promptConnectionReady(sessionId)) return reportSendFailure()
+  if (!stored) runtime.setSelection(sessionId, selection)
+  if (useSessionRuntimeStore.getState().selections[sessionId] !== selection) return false
+  try {
+    return sendCliRuntimeConfig(sessionId, selection) ?? false
+  } catch {
+    return reportSendFailure()
+  }
+}
+
+export function isAccountRuntimeConfirmed(sessionId: string, requestId: string | undefined) {
+  const session = useChatStore.getState().sessions[sessionId]
+  const selection = useSessionRuntimeStore.getState().selections[sessionId]
+  return !!requestId && confirmedAccountRequest(session, selection) === requestId &&
+    !unavailableCliRoute(sessionId, selection)
+}
+
+export function waitForAccountRuntime(sessionId: string, requestId: string, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      unsubscribe()
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const check = () => {
+      const session = useChatStore.getState().sessions[sessionId]
+      const waiting = session?.awaitingRuntime
+      if (signal.aborted || session?.connectionState !== 'connected' || waiting?.requestId !== requestId ||
+          waiting.owner.aborted || waiting.selection !== useSessionRuntimeStore.getState().selections[sessionId]) finish()
+    }
+    const unsubscribe = useChatStore.subscribe(check)
+    signal.addEventListener('abort', finish)
+    // The store owns refusal, timeout and disconnect. The caller rechecks the
+    // exact receipt after every asynchronous draft write, including a fast ACK.
+    check()
+  })
 }
 
 // A timeout can arrive after the mailbox write. Only a definite refusal
@@ -473,6 +698,17 @@ export type PerSessionState = {
   /** Bumped when the server confirms the selected runtime is applied. */
   runtimeConfigReadyCount?: number
   runtimeConfigVersion?: number
+  runtimeRequestIds?: boolean
+  confirmedRuntime?: RuntimeSelection
+  confirmedRuntimeRequestId?: string
+  /** A queued row can be released once, by this connection's matching runtime receipt. */
+  awaitingRuntime?: {
+    selection: RuntimeSelection
+    owner: AbortSignal
+    requestId: string
+    message?: QueuedUserMessage
+    legacyTarget?: RuntimeSelection
+  }
   fastModeStatus?: FastModeStatus
   /**
    * Characters streamed by the assistant during the current turn (text,
@@ -779,6 +1015,7 @@ function interruptedPhoneInputs(id: string, session: PerSessionState) {
   }
 }
 
+const EMPTY_RUNTIME_CONFIRMATION = { awaitingRuntime: undefined, confirmedRuntime: undefined, confirmedRuntimeRequestId: undefined }
 const EMPTY_GENERATION = { liveGeneration: undefined, pendingRuntimeOutput: undefined, runtimeStartChars: undefined }
 const EMPTY_TEXT_STREAM = { streamingText: '', streamingMessageUuid: undefined }
 const EMPTY_TOOL_STREAM = { streamingToolInput: '', activeToolUseId: null, activeToolMessageUuid: undefined, activeToolName: null }
@@ -4381,7 +4618,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       // Even sessions whose history belongs to another store need a fresh
       // approval snapshot before a reused request ID becomes actionable.
       if (isSideChatSession(id) || useTeamStore.getState().getMemberBySessionId(id)) {
-        if (local) sessions[id] = { ...session, connectionSnapshotReady: false, runtimeApprovals: undefined }
+        if (local) sessions[id] = {
+          ...session, connectionSnapshotReady: false, runtimeApprovals: undefined,
+          ...EMPTY_RUNTIME_CONFIRMATION, runtimeRequestIds: undefined,
+        }
         continue
       }
       // Electron may just have rediscovered its own sidecar. Keep the visible
@@ -4390,6 +4630,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (boundary) terminalReconnectHistoryBoundaries.set(id, { ...boundary, lifecycleGeneration })
         sessions[id] = {
           ...session, connectionSnapshotReady: false, runtimeApprovals: undefined,
+          ...EMPTY_RUNTIME_CONFIRMATION, runtimeRequestIds: undefined,
           nativeDelivery: undefined, historyPageLoading: false,
           historyStatus: session.historyStatus === 'loading' ? 'idle' : session.historyStatus,
           historyRecoveryStatus: session.historyRecoveryStatus === 'loading' ? 'incomplete' : session.historyRecoveryStatus,
@@ -4555,8 +4796,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     // A desktop tab can reopen a bound session before its owner snapshot arrives.
     // Keep the CLI selection local until a CLI turn actually needs it.
     const local = isDesktopRuntime()
-    const deferRuntimeConfig = local && !options?.minimalBootstrap &&
-      !sessionId.startsWith('__') && !useTeamStore.getState().getMemberBySessionId(sessionId)
+    const deferRuntimeConfig = unavailableCliRoute(sessionId) || (local && !options?.minimalBootstrap &&
+      !sessionId.startsWith('__') && !useTeamStore.getState().getMemberBySessionId(sessionId))
     set((s) => ({
       sessions: {
         ...s.sessions,
@@ -4720,6 +4961,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           inputAttemptIds: false,
           runtimeApprovals: undefined,
           ...(connectionState !== 'connected' && {
+            ...EMPTY_RUNTIME_CONFIRMATION, runtimeRequestIds: undefined,
             browserActivities: undefined, ...recoverRuntimeInputs(session),
             // Only buffered prompts transfer to the next socket. A lost
             // connection before the thinking status leaves a write uncertain.
@@ -4832,7 +5074,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       set((s) => ({
         sessions: updateSessionIn(s.sessions, sessionId, current => ({
           connectionState: 'disconnected',
-          pendingStop: undefined,
+          ...EMPTY_RUNTIME_CONFIRMATION, runtimeRequestIds: undefined, pendingStop: undefined,
           pendingCliInputs: undefined,
           stopTurnId: undefined,
           connectionSnapshotReady: false,
@@ -4853,6 +5095,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   sendMessage: (sessionId, content, attachments, options) => {
+    const sendOwner = connectionSignal()
+    const lifecycle = currentHistoryLifecycle(sessionId)
+    const workspace = getPhoneWorkspace()
     const current = get().sessions[sessionId]
     if (isEngineUnresolved(current)) return false
     // A manual retry of a phone's first turn must not enter the offline queue.
@@ -4881,6 +5126,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       ? { ...userMessageFrame(content), nativeMessageUuid: randomRequestId() }
       : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode, options?.expertise, options?.selectedCommand)
     const runtime = !native && !isDirectAgentSession && current?.antigravity?.state === 'active'
+    if (!native && !runtime && !isDirectAgentSession && unavailableCliRoute(sessionId)) {
+      return reportUnavailableCliRoute(sessionId)
+    }
+    if (!native && !runtime && !isDirectAgentSession) {
+      const requestId = confirmedAccountRequest(current, useSessionRuntimeStore.getState().selections[sessionId])
+      if (requestId) frame.runtimeRequestId = requestId
+    }
     const cliPrompt = !native && !runtime && !isDirectAgentSession && !content.trimStart().startsWith('/')
     const prepared = options?.preparedCliInput
     const origin = prepared && preparedCliInputs.get(prepared)
@@ -4909,8 +5161,6 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return false
       }
     }
-    const sendOwner = connectionSignal()
-    const workspace = getPhoneWorkspace()
     const recovery = recovered || origin ? {
       paused: true, recoveredFromRewind: true as const,
       [rewindHost]: recovered?.[rewindHost] ?? origin?.host,
@@ -4936,7 +5186,55 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           isCurrentHistoryLifecycle(sessionId, queuedLifecycle)
       : undefined)
     if (runtime && !sendRuntimeFrame(sessionId, frame, onUnknown, beforeWrite)) return false
-    const writeBeforeCommit = !isDirectAgentSession && !runtime && !native && Boolean(queued || workspace)
+    const cli = !isDirectAgentSession && !runtime && !native
+    const stored = cli ? useSessionRuntimeStore.getState().selections[sessionId] : undefined
+    const selection = !cli ? undefined : stored ? reconcileProviderRuntimeSelection(sessionId, stored) : implicitCliSelection(sessionId)
+    const configure = selection && (selection !== stored || current?.deferRuntimeConfig)
+    if (selection && selection !== stored) useSessionRuntimeStore.getState().setSelection(sessionId, selection)
+    const stillOwnsInput = () => !sendOwner.aborted && workspace === getPhoneWorkspace() &&
+      isCurrentHistoryLifecycle(sessionId, lifecycle) && useSessionRuntimeStore.getState().selections[sessionId] === selection
+    if (cli && !stillOwnsInput()) return false
+    const protectedChoice = selection && needsRuntimeReceipt(sessionId, selection) ? selection : undefined
+    if (protectedChoice && !confirmedAccountRequest(current, protectedChoice)) {
+      // A legacy host may accept a deleted provider by silently switching to a
+      // different one. Keep the original input editable until its exact route
+      // is confirmed, even when both providers serve a model of the same name.
+      if (!current || sendOwner.aborted) return false
+      if (unavailableCliRoute(sessionId, protectedChoice)) return reportUnavailableCliRoute(sessionId)
+      const pending = current.awaitingRuntime?.selection === protectedChoice && current.awaitingRuntime.message
+      if (pending && current.queuedUserMessages?.includes(pending) && pending.id !== queued?.id) return false
+      // Rewind and phone drafts already have an owner and a recovery path.
+      if (workspace || origin || recovered || current.queuedEdit) {
+        sendCliRuntimeConfig(sessionId, protectedChoice)
+        return false
+      }
+      const rowId = queued?.id ?? get().queueUserMessage(sessionId, {
+        content, attachments, displayContent: options?.displayContent ?? content,
+        displayAttachments: options?.displayAttachments, hideDisplayContent: options?.hideDisplayContent,
+        selectedCommand: frame.selectedCommand, sessionReferences: options?.sessionReferences,
+        composer: options?.composer, ultracode: options?.ultracode, expertise: options?.expertise, paused: true,
+      })
+      let row = get().sessions[sessionId]?.queuedUserMessages?.find(item => item.id === rowId)
+      if (!row) return false
+      if (!row.paused) {
+        row = { ...row, paused: true }
+        const held = row
+        set(state => ({
+          sessions: updateSessionIn(state.sessions, sessionId, session => ({
+            queuedUserMessages: session.queuedUserMessages?.map(item => item.id === rowId ? held : item),
+          })),
+        }))
+      }
+      try {
+        sendCliRuntimeConfig(sessionId, protectedChoice, row)
+      } catch {
+        reportSendFailure()
+      }
+      // A newly typed prompt is now owned by the visible queue. A queue
+      // action only reports success when its body has actually been written.
+      return queued ? false : undefined
+    }
+    const writeBeforeCommit = cli && Boolean(queued || workspace || protectedChoice)
     const firstDraft = !queued && frame.clientMessageId ? workspace?.getPendingFirstDraft(sessionId) : undefined
     const firstSend = firstDraft && !firstDraft.pendingFirstUuid && !workspace?.isRecoveredDraft(firstDraft) && !phoneInputIds.has(firstDraft) &&
       (typeof firstDraft.pendingFirstSend === 'string' ? firstDraft.pendingFirstSend : firstDraft.input.trim()) === content
@@ -4944,10 +5242,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (writeBeforeCommit) {
       try {
         if (!wsManager.isConnected(sessionId) || !promptConnectionReady(sessionId)) return reportSendFailure()
-        prepareCliRuntime()
+        if (configure) sendCliRuntimeConfig(sessionId, selection)
         // Runtime selection publishes synchronously and can retire this socket.
-        if (sendOwner.aborted || workspace !== getPhoneWorkspace() ||
-            !(beforeWrite ? beforeWrite() : promptConnectionReady(sessionId))) {
+        if (!(beforeWrite ? beforeWrite() : promptConnectionReady(sessionId)) ||
+            !stillOwnsInput() || unavailableCliRoute(sessionId) ||
+            (protectedChoice && (!frame.runtimeRequestId ||
+              confirmedAccountRequest(get().sessions[sessionId], protectedChoice) !== frame.runtimeRequestId))) {
           return reportSendFailure()
         }
       } catch {
@@ -5181,30 +5481,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return
     }
     if (runtime || writeBeforeCommit) return
-    prepareCliRuntime()
+    if (cli && !stillOwnsInput()) return false
+    if (configure) sendCliRuntimeConfig(sessionId, selection)
+    if (cli && !stillOwnsInput()) return false
     if (origin && !isCurrentRewindHost(origin.host)) return false
     wsManager.send(sessionId, frame)
-
-    function prepareCliRuntime() {
-      const selection = useSessionRuntimeStore.getState().selections[sessionId]
-      if (selection) {
-        // A queued first prompt prepares its CLI before there is an optimistic row.
-        sendCliRuntimeConfig(sessionId, selection, !current?.deferRuntimeConfig)
-      } else {
-        const providers = useProviderStore.getState()
-        const settings = useSettingsStore.getState()
-        const configuredDefault = resolveActiveProviderRuntimeSelection(
-          providers.activeId, settings.activeProviderName, providers.providers, settings.currentModel?.id,
-        )
-        if (configuredDefault) {
-          const defaultSelection = reconcileProviderRuntimeSelection(sessionId, {
-            ...configuredDefault, effortLevel: settings.effortLevel,
-          }, true)
-          useSessionRuntimeStore.getState().setSelection(sessionId, defaultSelection)
-          sendCliRuntimeConfig(sessionId, defaultSelection)
-        }
-      }
-    }
   },
 
   respondToPermission: (sessionId, requestId, allowed, options) => {
@@ -5228,7 +5509,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
       ...(attachmentAttemptId && { attachmentAttemptId }),
       ...(options?.permissionUpdates?.length ? { permissionUpdates: options.permissionUpdates } : {}),
-      ...(options?.runtimeOverride ? { runtimeOverride: options.runtimeOverride } : {}),
+      ...(options?.runtimeOverride ? { runtimeOverride: runtimeMessageFields(options.runtimeOverride) } : {}),
     }
     // The native bridge validates the inner JSON, including the approval envelope
     // and attempt id. Once posted, a close alone cannot prove non-delivery.
@@ -5324,9 +5605,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
   setSessionRuntime: (sessionId, selection) => {
     const session = get().sessions[sessionId]
-    if (session?.nativeAgent || (session?.deferRuntimeConfig && !session.messages.length)) return
+    if (session?.nativeAgent) return
     const engine = session?.antigravity?.state
     if (engine === 'active' || engine === 'pending' || engine === 'resume') return
+    if (unavailableCliRoute(sessionId, selection)) return
+    if (session?.awaitingRuntime && !needsRuntimeReceipt(sessionId, selection)) {
+      set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => EMPTY_RUNTIME_CONFIRMATION) }))
+    }
+    if (session?.deferRuntimeConfig && !session.messages.length && !session.awaitingRuntime) return
     sendCliRuntimeConfig(sessionId, selection)
   },
 
@@ -6478,7 +6764,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       sessions: updateSessionIn(state.sessions, sessionId, (session) => {
         if (session.queuedEdit && session.queuedEdit.id !== messageId) return {}
         if (!session.queuedUserMessages?.some(message => message.id === messageId)) return {}
-        return { queuedEdit: edit && { ...session.queuedEdit, id: messageId, ...edit } }
+        return {
+          queuedEdit: edit && { ...session.queuedEdit, id: messageId, ...edit },
+          ...(edit && session.awaitingRuntime?.message?.id === messageId && {
+            awaitingRuntime: { ...session.awaitingRuntime, message: undefined },
+          }),
+        }
       }),
     }))
   },
@@ -6511,6 +6802,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => ({
         ...(session.queuedEdit?.id === messageId && { queuedEdit: undefined }),
+        ...(session.awaitingRuntime?.message?.id === messageId && {
+          awaitingRuntime: { ...session.awaitingRuntime, message: undefined },
+        }),
         queuedUserMessages: (session.queuedUserMessages ?? []).map((message) =>
           message.id === messageId
             ? {
@@ -6534,6 +6828,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => ({
         ...(session.queuedEdit?.id === messageId && { queuedEdit: undefined }),
+        ...(session.awaitingRuntime?.message?.id === messageId && {
+          awaitingRuntime: { ...session.awaitingRuntime, message: undefined },
+        }),
         queuedUserMessages: (session.queuedUserMessages ?? []).filter((message) => message.id !== messageId),
       })),
     }))
@@ -6547,6 +6844,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (draft && (queued.recoveredFromRewind || (queued.paused && workspace))) return false
     if (!promptConnectionReady(sessionId)) return false
     const runtime = session.antigravity?.state === 'active'
+    if (!runtime && unavailableCliRoute(sessionId)) return false
+    const choice = useSessionRuntimeStore.getState().selections[sessionId]
+    const requestId = !runtime && confirmedAccountRequest(session, choice)
+    if (!runtime && choice && needsRuntimeReceipt(sessionId, choice) &&
+        !requestId && (session.chatState !== 'idle' || draft)) return false
     const queuedMessage = queued.delivery && runtime ? { ...queued, id: randomRequestId(), delivery: undefined }
       : draft ? { ...draft, ...expertiseSnapshot(draft.expertise), id: queued.id, createdAt: queued.createdAt } : queued
     if (queuedMessage.expertise?.ids.length && !supportsSessionExpertise(sessionId, session)) {
@@ -6557,6 +6859,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       queuedMessage.content, queuedMessage.attachments, queuedMessage.sessionReferences,
       queuedMessage.ultracode, queuedMessage.expertise, queuedMessage.selectedCommand,
     )
+    if (requestId) frame.runtimeRequestId = requestId
     if (runtime && session.chatState !== 'idle') {
       frame.guideId = queuedMessage.id
     } else if (!runtime && session.chatState !== 'idle' && !frame.content.trimStart().startsWith('/')) {
@@ -6590,7 +6893,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const owner = connectionSignal()
     const sendGuide = frame.guideId ? sendRuntimeFrame : sendConnectedFrame
     const onUnknown = workspace ? () => uncertainQueueWrite(sessionId, messageId, workspace, owner, frame) : undefined
-    if (!sendGuide(sessionId, frame, onUnknown)) return false
+    if (!sendGuide(sessionId, frame, onUnknown, () => !owner.aborted && workspace === getPhoneWorkspace() &&
+        get().sessions[sessionId] === session && (runtime || (useSessionRuntimeStore.getState().selections[sessionId] === choice &&
+          !unavailableCliRoute(sessionId))))) return false
     if (!isCurrentPromptHost(owner, workspace)) return true
     const now = Date.now()
     set((state) => ({
@@ -6633,6 +6938,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     retiredAgentStreamIdsBySession.delete(sessionId)
     set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({
       messages: [],
+      ...EMPTY_RUNTIME_CONFIRMATION,
       scheduledTaskTurn: undefined,
       activeGoal: null,
       lastGeneration: undefined,
@@ -6705,10 +7011,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     switch (msg.type) {
       case 'connected':
         // A restarted server begins its own sequence of applied configurations.
-        update(() => ({
+        update(session => ({
           inputAttemptIds: msg.sessionId === sessionId && msg.inputAttemptIds === true,
+          runtimeRequestIds: msg.sessionId === sessionId && msg.runtimeRequestIds === true,
+          // An initial config can be queued at socket open, before the first
+          // handshake. A second handshake always retires that request.
+          ...((session.runtimeRequestIds !== undefined || msg.sessionId !== sessionId) && { awaitingRuntime: undefined }),
           runtimeApprovals: undefined,
-          runtimeConfigVersion: undefined, fastModeStatus: undefined, browserActivities: undefined, stopTurnId: msg.stopTurnId,
+          confirmedRuntime: undefined, confirmedRuntimeRequestId: undefined, runtimeConfigVersion: undefined,
+          fastModeStatus: undefined, browserActivities: undefined, stopTurnId: msg.stopTurnId,
         }))
         void useTeamPlanStore.getState().refresh(sessionId)
         // Team lifecycle broadcasts are transition-only. A reconnect must
@@ -7301,7 +7612,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             reason: msg.reason, repositoryLaunch: msg.repositoryLaunch ?? previous?.repositoryLaunch,
             resume: bound || previous?.resume,
           },
-          ...(bound && { repositoryLaunchDraft: null, antigravity: undefined, runtimeSnapshot: undefined, ...retireRuntimeApprovals(current) }),
+          ...(bound && {
+            ...EMPTY_RUNTIME_CONFIRMATION,
+            repositoryLaunchDraft: null, antigravity: undefined, runtimeSnapshot: undefined, ...retireRuntimeApprovals(current),
+          }),
         }))
         if (bound && msg.workDir) useSessionStore.getState().updateSessionWorkDir(sessionId, msg.workDir)
         // Opening the original worker may have settled a previously unknown input.
@@ -7326,7 +7640,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               localSkills: msg.localSkills,
               canConfigure: msg.canConfigure, configStatus: msg.configStatus,
             },
-            ...(msg.state !== 'available' && { nativeAgent: undefined }),
+            ...(msg.state !== 'available' && {
+              nativeAgent: undefined, ...EMPTY_RUNTIME_CONFIRMATION,
+            }),
             ...(permissionMode && { permissionMode }),
             runtimeSnapshot: msg.state === 'active' ? msg.snapshot : undefined,
             ...retireRuntimeApprovals(session, item => msg.state !== 'active' || (!!msg.snapshot && item.runId !== msg.snapshot.runId)),
@@ -7359,32 +7675,106 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         break
 
       case 'runtime_config_applied': {
+        const initial = get().sessions[sessionId]
         const selected = useSessionRuntimeStore.getState().selections[sessionId]
-        const version = get().sessions[sessionId]?.runtimeConfigVersion
-        if (msg.configVersion !== undefined && version !== undefined && msg.configVersion < version) break
+        const intent = selected && getProviderIntent(selected)
+        const waiting = initial?.awaitingRuntime
+        const version = initial?.runtimeConfigVersion
+        if (msg.runtimeRequestId !== undefined && msg.runtimeRequestId !== waiting?.requestId) break
+        if (typeof msg.modelId !== 'string' || !msg.modelId.trim() ||
+            (msg.providerId !== null && typeof msg.providerId !== 'string')) break
+        const owner = connectionSignal()
+        const lifecycle = currentHistoryLifecycle(sessionId)
+        const current = (expected: RuntimeSelection | undefined) =>
+          !owner.aborted && isCurrentHistoryLifecycle(sessionId, lifecycle) &&
+          useSessionRuntimeStore.getState().selections[sessionId] === expected &&
+          get().sessions[sessionId]?.awaitingRuntime === waiting
+        if (msg.configVersion !== undefined) {
+          if (!Number.isSafeInteger(msg.configVersion) || msg.configVersion < 0 ||
+              (version !== undefined && msg.configVersion < version)) break
+          // Even an unrelated newer snapshot supersedes older receipts.
+          if (msg.configVersion !== version) update(() => ({
+            runtimeConfigVersion: msg.configVersion,
+            ...(initial?.confirmedRuntimeRequestId && { confirmedRuntime: undefined, confirmedRuntimeRequestId: undefined }),
+          }))
+        }
+        if (!current(selected) || intent === 'rejected' || usesNativeAgent(initial) ||
+            isEngineUnresolved(initial) || initial?.antigravity?.state === 'active') break
         const matchesSelection = (runtime: RuntimeConfig) =>
-          Boolean(selected) && selected?.providerId === runtime.providerId &&
-          selected?.modelId === runtime.modelId && selected?.effortLevel === runtime.effortLevel &&
+          !!selected && selected.providerId === runtime.providerId &&
+          selected.modelId === runtime.modelId && selected.effortLevel === runtime.effortLevel &&
           sameRuntimeModes(selected, runtime)
         const matchesCurrentSelection = matchesSelection(msg)
         const correctsCurrentSelection = msg.requestedConfig && matchesSelection(msg.requestedConfig)
-        const adoptRemote = !isPendingRuntime(selected) && (msg.configVersion !== undefined || !msg.requestedConfig)
-        if (matchesCurrentSelection || correctsCurrentSelection || adoptRemote) {
-          if (!matchesCurrentSelection) {
-            useSessionRuntimeStore.getState().setSelection(sessionId, {
-              providerId: msg.providerId, modelId: msg.modelId,
-              ...(msg.effortLevel && isModelReasoningEffort(msg.effortLevel) ? { effortLevel: msg.effortLevel } : {}),
-              ...readRuntimeModes(msg),
-            })
+        if (waiting) {
+          if (!selected || waiting.owner !== owner || waiting.selection !== selected ||
+              (!waiting.legacyTarget && typeof intent !== 'object')) break
+          // An older host can replay a matching snapshot before correcting the
+          // request to a different provider. An untagged frame can only refuse.
+          if (!msg.runtimeRequestId && initial?.runtimeRequestIds === false && matchesCurrentSelection) {
+            update(() => ({ awaitingRuntime: undefined }))
+            if (waiting.message) useUIStore.getState().addToast({ type: 'error', message: t('remoteHost.incompatible') })
+            break
           }
-          useSessionRuntimeStore.getState().settleSelection(sessionId)
-          update((session) => ({
-            runtimeConfigReadyCount: (session.runtimeConfigReadyCount ?? 0) + 1,
-            runtimeConfigVersion: msg.configVersion ?? session.runtimeConfigVersion,
-            ...(msg.configVersion !== session.runtimeConfigVersion || !matchesCurrentSelection
-              ? { fastModeStatus: undefined, lastGeneration: undefined, pendingRuntimeOutput: undefined } : {}),
-            messages: session.messages.filter((message) => message.type !== 'error' || message.code !== 'RUNTIME_CONFIG_INVALID'),
-          }))
+          if (!msg.runtimeRequestId && (initial?.runtimeRequestIds || !correctsCurrentSelection || matchesCurrentSelection)) break
+          if (msg.runtimeRequestId && initial?.connectionState !== 'connected') break
+          const target = waiting.legacyTarget
+          const latest = target && expectedLegacyCorrection(sessionId, selected)
+          const matchesTarget = target
+            ? correctsCurrentSelection && target.providerId === msg.providerId && target.modelId === msg.modelId &&
+              latest?.providerId === target.providerId && latest.modelId === target.modelId
+            : matchesCurrentSelection && (!msg.requestedConfig || correctsCurrentSelection)
+          if (msg.runtimeRequestId && matchesTarget && draftModelLoading(intent)) {
+            // The new list may already be visible while its model is still being
+            // read. Leave the row paused for a fresh request after the refresh.
+            update(() => ({ awaitingRuntime: undefined }))
+            break
+          }
+          if (!msg.runtimeRequestId || !matchesTarget || unavailableCliRoute(sessionId, selected)) {
+            rejectAccountSelection(sessionId, selected)
+            useUIStore.getState().addToast({ type: 'error', message: t('delegation.unavailable') })
+            break
+          }
+        }
+        const adoptRemote = !waiting && !isPendingRuntime(selected) && (msg.configVersion !== undefined || !msg.requestedConfig)
+        if (!matchesCurrentSelection && !correctsCurrentSelection && !adoptRemote) break
+        if (!waiting?.legacyTarget && selected?.providerId && (
+          (selected.providerId !== msg.providerId && rejectCliFallback(selected, msg.modelId, !!correctsCurrentSelection)) ||
+          (typeof intent === 'object' && (selected.modelId !== msg.modelId || unavailableCliRoute(sessionId)))
+        )) {
+          rejectAccountSelection(sessionId, selected)
+          useUIStore.getState().addToast({ type: 'error', message: t('delegation.unavailable') })
+          break
+        }
+        // A remote window's snapshot cannot authorize a protected local send.
+        if (!waiting && (typeof intent === 'object' || intent === 'protected' || intent === 'restored')) break
+        if (!matchesCurrentSelection) {
+          const applied: RuntimeSelection = {
+            providerId: msg.providerId, modelId: msg.modelId,
+            ...(msg.effortLevel && isModelReasoningEffort(msg.effortLevel) ? { effortLevel: msg.effortLevel } : {}),
+            ...readRuntimeModes(msg),
+          }
+          useSessionRuntimeStore.getState().setSelection(sessionId, applied)
+          if (!current(applied)) break
+        }
+        const confirmedRuntime = useSessionRuntimeStore.getState().settleSelection(sessionId)
+        if (!current(confirmedRuntime) || (!waiting && confirmedRuntime && typeof getProviderIntent(confirmedRuntime) === 'object')) break
+        update((session) => ({
+          confirmedRuntime, confirmedRuntimeRequestId: waiting?.requestId, awaitingRuntime: undefined,
+          runtimeConfigReadyCount: (session.runtimeConfigReadyCount ?? 0) + 1,
+          ...(msg.configVersion !== version || !matchesCurrentSelection
+            ? { fastModeStatus: undefined, lastGeneration: undefined, pendingRuntimeOutput: undefined } : {}),
+          messages: session.messages.filter((message) => message.type !== 'error' || message.code !== 'RUNTIME_CONFIG_INVALID'),
+        }))
+        const session = get().sessions[sessionId]
+        if (waiting?.message && !owner.aborted && isCurrentHistoryLifecycle(sessionId, lifecycle) &&
+            session?.chatState === 'idle' && !session.queuedEdit && session.confirmedRuntime === confirmedRuntime &&
+            !usesNativeAgent(session) && !isEngineUnresolved(session) && session.antigravity?.state !== 'active' &&
+            !useTeamStore.getState().getMemberBySessionId(sessionId) &&
+            !useTabStore.getState().tabs.some(tab => tab.sessionId === sessionId && tab.type === 'subagent') &&
+            session.queuedUserMessages?.includes(waiting.message) && !hasPendingPermissionRequests(session) &&
+            useSessionRuntimeStore.getState().selections[sessionId] === confirmedRuntime) {
+          get().sendQueuedUserMessage(sessionId, waiting.message.id)
         }
         break
       }
@@ -8295,6 +8685,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'error': {
+        if (msg.runtimeRequestId !== undefined) {
+          const session = get().sessions[sessionId]
+          const waiting = session?.awaitingRuntime
+          const selected = useSessionRuntimeStore.getState().selections[sessionId]
+          if (waiting) {
+            if (waiting.requestId !== msg.runtimeRequestId || waiting.owner !== connectionSignal() ||
+                waiting.selection !== selected) break
+          } else if (confirmedAccountRequest(session, selected) !== msg.runtimeRequestId) break
+        }
         if (msg.permissionType === 'tool' && msg.requestId &&
             getPendingPermission(get().sessions[sessionId], msg.requestId)?.requestInstanceId !== msg.requestInstanceId) break
         if (msg.requestId && msg.permissionType && msg.approvalOutcome === 'rejected') {
@@ -8387,7 +8786,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               msg.attachmentAttemptId !== pending?.attachmentAttemptId) break
           if (!pending?.sourceConflict) restoreRejectedRuntimeSelection(sessionId, pending?.runtimeEcho)
         } else if (!msg.requestId && (msg.code === 'RUNTIME_CONFIG_INVALID' || msg.code === 'CLI_RESTART_FAILED')) {
-          useSessionRuntimeStore.getState().settleSelection(sessionId)
+          const selected = useSessionRuntimeStore.getState().selections[sessionId]
+          if (selected && (typeof getProviderIntent(selected) === 'object' || get().sessions[sessionId]?.awaitingRuntime?.legacyTarget)) {
+            rejectAccountSelection(sessionId, selected)
+          } else {
+            update(() => EMPTY_RUNTIME_CONFIRMATION)
+            useSessionRuntimeStore.getState().settleSelection(sessionId)
+          }
+        } else if (!msg.requestId && get().sessions[sessionId]?.awaitingRuntime &&
+            (cliSelectionRejected || msg.code === 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE' ||
+              msg.code === 'SESSION_ENGINE_UNAVAILABLE' || msg.code === 'MIGRATION_IN_PROGRESS')) {
+          // The CLI rejected this attempt. Keep its editable row until the
+          // user retries, even if an old successful snapshot arrives later.
+          update(() => ({ awaitingRuntime: undefined }))
         }
         const errorMessage = errorRow(msg)
         if (msg.requestId && (msg.permissionType === 'tool' || msg.permissionType === 'computer_use')) {
@@ -8625,6 +9036,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           if (session?.elapsedTimer) clearInterval(session.elapsedTimer)
           update(current => ({
             messages: [],
+            ...EMPTY_RUNTIME_CONFIRMATION,
             ...EMPTY_TEXT_STREAM,
             ...EMPTY_TOOL_STREAM,
             activeThinkingId: null,

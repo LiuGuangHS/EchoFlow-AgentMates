@@ -53,10 +53,14 @@ import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyConfig, ProviderProxyMode } from '../../types/provider'
-import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey, usesPairedProviderApi } from '../../lib/providerModels'
+import {
+  groupProviderModels, hasPhoneProviderKey, localSiHubGrantId, needsSiHubLogin, providerModelsErrorKey,
+  providerRevision, supportsSiHubSignIn, usesPairedProviderApi,
+} from '../../lib/providerModels'
 import { canChooseDefaultModel } from './settingsNavigation'
 import { resolveModelApiFormat, supportsClientIdentityOption, withoutClientIdentityOption } from '../../../../src/shared/modelApiFormats'
-import { hasProjectedCatalog, isAccountCatalog } from '../../../../src/shared/pairedProviderCatalog'
+import { isStationKey, stationKeyLabel } from '@/lib/echoFlowChannels'
+import { hasProjectedCatalog, isAccountCatalog, isProtectedProvider } from '../../../../src/shared/pairedProviderCatalog'
 import { baseProviderModelId as stripModel1mMarker, isFullProviderSettingsEnv } from '../../../../src/shared/providerModelSlots'
 import {
   getAutoCompactWindowErrorKey,
@@ -88,6 +92,10 @@ import {
 } from './providerListSearch'
 import { EchoFlowAPIOfficialLogin } from '../../components/settings/EchoFlowAPIOfficialLogin'
 import { ECHOFLOW_BASE_URLS, echoflowApi, type EchoFlowSiHubStatus, type EchoFlowTokenSource } from '../../api/echoflow'
+import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
+import { useSessionStore } from '@/stores/sessionStore'
+import { useTabStore } from '@/stores/tabStore'
+import type { RuntimeSelection } from '@/types/runtime'
 import { ClaudeOfficialLogin } from '../../components/settings/ClaudeOfficialLogin'
 import { ChatGPTOfficialLogin } from '../../components/settings/ChatGPTOfficialLogin'
 import { GrokOfficialLogin } from '../../components/settings/GrokOfficialLogin'
@@ -109,6 +117,7 @@ import { BUILT_IN_PROVIDER_IDS, CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PRO
 import { GROK_OFFICIAL_PROVIDER_ID } from '../../constants/grokOfficialProvider'
 import { DEEPSEEK_ACCOUNT_PROVIDER_ID } from '../../constants/deepseekAccountProvider'
 import { ApiError, getBaseUrl } from '../../api/client'
+import { canUseProviderSelection } from '../../lib/runtimeSelection'
 import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { ModelWriteConflictError } from '../../api/models'
 import { getDesktopHost } from '../../lib/desktopHost'
@@ -245,11 +254,13 @@ const OFFICIAL_PROVIDERS: Record<OfficialProviderKind, { title: TranslationKey; 
 type Translate = ReturnType<typeof useTranslation>
 
 function providerSubtitle(provider: SavedProvider): string {
+  if (isSiHubAccount(provider)) return provider.models.main
   return `${provider.baseUrl} · ${provider.models.main}`
 }
 
 /** The protocol badge: a path-bound gateway routes per model, so it gets "multi-protocol" rather than one format. */
 function providerFormatBadge(provider: SavedProvider, preset: ProviderPreset | undefined, t: Translate): string | null {
+  if (isSiHubAccount(provider)) return null
   if (preset?.modelApiFormats?.length) return t('settings.providers.multiProtocolBadge')
   if (!provider.apiFormat || provider.apiFormat === 'anthropic') return null
   const badges = {
@@ -271,7 +282,12 @@ function isSiHubAccount(provider: SavedProvider) {
 function providerBadge(provider: SavedProvider, preset: ProviderPreset | undefined, t: Translate) {
   const source = provider.credentialSource
   if (source?.kind === 'echoflow-token') {
-    return t(source.endpoint === 'main' ? 'echoflowsihub.main' : 'echoflowApiOfficialLogin.endpointDedicated')
+    if (!isStationKey(provider)) return ''
+    return t(source.endpoint === 'main' ? 'echoflowsihub.main' : 'echoflowsihub.expressName')
+  }
+  if (provider.accountRoute === 'main-key') return t('echoflowsihub.main')
+  if (provider.accountRoute === 'dedicated-key' || provider.accountRoute === 'dedicated-legacy') {
+    return t('echoflowsihub.expressName')
   }
   if (isSiHubAccount(provider)) return t('echoflowsihub.authGroup')
   if (source?.kind === 'echoflow-main-free' || (hasProjectedCatalog(provider) && provider.presetId === 'echoflowai'))
@@ -295,7 +311,7 @@ function savedProviderSearchFields(
     // The default card lists its role mappings as chips; the others show only the main model.
     ...MODEL_SLOTS.filter((slot) => slot !== 'main').map((slot) => ({
       value: provider.models[slot] ?? '',
-      visible: isActive,
+      visible: isActive && !isSiHubAccount(provider),
       label: slotLabels[slot],
     })),
     { value: provider.notes ?? '', visible: false, label: t('settings.providers.notes') },
@@ -507,7 +523,10 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
     setActionError(null)
     setSwitchingDefault(true)
     try {
-      await activateProvider(id)
+      const expectedGrantId = localSiHubGrantId(providers, id)
+      const expectedRevision = providerRevision(providers, id)
+      if (expectedGrantId === undefined && expectedRevision === undefined) await activateProvider(id)
+      else await activateProvider(id, { expectedGrantId, expectedRevision })
     } catch (error) {
       if (owner.aborted || request !== activationRequest.current) return
       setActionError(error instanceof ProviderCredentialsMissingError
@@ -576,6 +595,26 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
   const entryCount = savedProvidersOnly ? providers.length : providerItems.length
   const showSearch = entryCount >= PROVIDER_SEARCH_MIN_ITEMS || query !== ''
 
+  const settingsOwner = connectionSignal()
+  const startSiHubChat = (selection: RuntimeSelection) => {
+    if (settingsOwner.aborted) return
+    const state = useProviderStore.getState()
+    const target = state.providers.find(item => item.id === selection.providerId)
+    if (!state.hasLoadedProviders || state.isLoading || state.error || !target || !canUseProviderSelection(selection, target)) {
+      setActionError('echoflowsihub.accountChanged')
+      return
+    }
+    setActionError(null)
+    setSelectedTab(isSiHubAccount(target) ? 'official' : 'api')
+    setQuery('')
+    // Use the retained new-chat composer so existing text, project, and
+    // profile stay together until the first send materializes the session.
+    useUIStore.getState().startNewSessionDraft()
+    useSessionRuntimeStore.getState().setSelection(DRAFT_RUNTIME_SELECTION_KEY, selection)
+    useSessionStore.getState().setActiveSession(null)
+    useTabStore.getState().setActiveTab(null)
+  }
+
   const openEchoFlowProviderModal = (draft: EchoFlowTokenSource) => {
     setEchoFlowDraft(draft)
     setCreatePresetId(undefined)
@@ -590,7 +629,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
     setCreatePresetId(presetId)
     setShowCreateModal(true)
   }
-  const handleProviderSaved = async (refreshFailed: boolean) => {
+  const handleProviderSaved = async (refreshFailed: boolean, createdId?: string) => {
     const owner = connectionSignal()
     setActionError(null)
     if (showCreateModal && workspace) {
@@ -601,7 +640,12 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
       // Token creation goes through the account API and needs its own list refresh.
       if (echoFlowDraft) await fetchProviders()
       if (owner.aborted) return
-      if (refreshFailed || useProviderStore.getState().error) {
+      const state = useProviderStore.getState()
+      const source = createdId ? state.providers.find(item => item.id === createdId)?.credentialSource : undefined
+      const wrongBinding = echoFlowDraft && (source?.kind !== 'echoflow-token' || source.personal ||
+        source.endpoint !== echoFlowDraft.endpoint || source.tokenId !== echoFlowDraft.tokenId ||
+        (echoFlowDraft.userId !== undefined && source.accountId !== echoFlowDraft.userId))
+      if (refreshFailed || state.error || state.isLoading || !state.hasLoadedProviders || wrongBinding) {
         setActionError('settings.providers.savedRefreshFailed')
       } else if (showCreateModal && !workspace) {
         await useSettingsStore.getState().fetchAll()
@@ -617,11 +661,16 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
 
   const catalogName = useSettingsStore(state => state.activeProviderName)
   const catalogId = useSettingsStore(state => state.modelCatalogProviderId)
+  const catalogGrantId = useSettingsStore(state => state.modelCatalogGrantId)
+  const catalogRevision = useSettingsStore(state => state.modelCatalogRevision)
   const hasModels = useSettingsStore(state => state.availableModels.length > 0)
-  const defaultModelLabel = t('echoflowsihub.model')
-  const canChooseDefault = listArrived && !switchingDefault && canChooseDefaultModel(providerState, {
-    hasModels, catalogName, catalogId, workspace, restricted, oauthAccount,
-  })
+  const defaultModelLabel = t('settings.providers.defaultModel')
+  const grantId = localSiHubGrantId(providers, activeId)
+  const canChooseDefault = listArrived && !switchingDefault && (catalogGrantId === undefined || catalogGrantId === grantId) &&
+    catalogRevision === providerRevision(providers, activeId) &&
+    canChooseDefaultModel(providerState, {
+      hasModels, catalogName, catalogId, workspace, restricted, oauthAccount,
+    })
   useLayoutEffect(() => {
     onDefaultModelVisibilityChange?.(canChooseDefault)
     return () => onDefaultModelVisibilityChange?.(false)
@@ -687,7 +736,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
           </p>
         ) : null}
         statusLine={isMagpie && !restricted ? <MagpieStatusLine /> : null}
-        modelChips={isActive ? (
+        modelChips={isActive && !isSiHubAccount(provider) ? (
           isMagpie
             ? <MagpieModelChips provider={provider} />
             : <ProviderModelChips models={provider.models} labels={modelSlotLabels} />
@@ -770,27 +819,29 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
         <SettingsGroup className="mt-5">
           <SettingsRow title={defaultModelLabel} description={catalogName ?? t('settings.providers.officialName')}>
             <div className="w-full min-w-0 sm:w-64">
-              <ModelSelector key={activeId} appearance="field" ariaLabel={defaultModelLabel} lockedProviderId={activeId} />
+              <ModelSelector key={JSON.stringify([activeId, grantId])} appearance="field" ariaLabel={defaultModelLabel} lockedProviderId={activeId} />
             </div>
           </SettingsRow>
         </SettingsGroup>
       )}
-      {!restricted && (
+      {!restricted && supportsSiHubSignIn() && (
         <div
           data-testid="echoflow-api-official-provider"
-          className="relative mt-5 flex flex-col"
+          data-setting-title={t('echoflowsihub.sihubName')}
+          className="relative mt-5 flex min-w-0 flex-col"
         >
           <div className="flex items-center gap-2 pb-3">
             <span data-testid="echoflow-account-status" className={`h-2.5 w-2.5 shrink-0 rounded-full ${echoFlowHasAccount ? 'bg-[var(--color-success)]' : 'bg-[var(--color-text-tertiary)]'}`} />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--color-text-primary)]">{t('settings.providers.echoflowAPIOfficialName')}</span>
+                <span className="text-sm font-semibold text-[var(--color-text-primary)]">{t('echoflowsihub.sihubName')}</span>
                 <Badge tone="neutral" variant="outline" size="xs">{t('settings.providers.sponsoredBadge')}</Badge>
               </div>
             </div>
           </div>
           <div>
             <EchoFlowAPIOfficialLogin
+              onStart={startSiHubChat}
               onAddFromToken={openEchoFlowProviderModal}
               onOAuthChange={handleOAuthChange}
               onChannelSaved={kind => {
@@ -1206,7 +1257,7 @@ type ProviderFormProps = {
   browserMode?: boolean
   open: boolean
   onClose: () => void
-  onSaved: (refreshFailed: boolean) => void
+  onSaved: (refreshFailed: boolean, createdId?: string) => void
   onEditSubmitted?: () => void
   mode: 'create' | 'edit'
   provider?: SavedProvider
@@ -1654,6 +1705,17 @@ function openExternalUrl(url: string) {
     .catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
 }
 
+/** Model imports cannot reassign a saved account Key to another host. */
+function changesBoundConnection(env: Record<string, string> | undefined, baseUrl: string, proxyUrl: string) {
+  if (!env) return false
+  const endpoint = env.ANTHROPIC_BASE_URL?.trim()
+  if (endpoint && endpoint !== baseUrl && endpoint !== proxyUrl) return true
+  if (inferAuthStrategyFromEnv(env) === 'dual_dummy') return false
+  return [env.ANTHROPIC_AUTH_TOKEN, env.ANTHROPIC_API_KEY].some(key =>
+    !!key && key !== API_KEY_JSON_PLACEHOLDER && key !== '(your API key)' && !/^proxy[-_]managed$/i.test(key),
+  )
+}
+
 function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, provider, presets, initialPresetId, onPickMagpie, echoFlowDraft, browserMode = false }: ProviderFormProps) {
   const { createProvider, updateProvider, fetchProviders, testConfig, fetchModels } = useProviderStore()
   const [owner] = useState(connectionSignal)
@@ -1749,7 +1811,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
   const [name, setName] = useState(
     provider?.name ??
     (echoFlowDraft
-      ? `${echoFlowDraft.endpoint === 'main' ? t('echoflowApiOfficialLogin.endpointMain') : t('echoflowApiOfficialLogin.endpointDedicated')} · ${echoFlowDraft.tokenName}`
+      ? `${echoFlowDraft.endpoint === 'main' ? t('echoflowsihub.main') : t('echoflowsihub.expressName')} · ${stationKeyLabel(echoFlowDraft.endpoint, echoFlowDraft.tokenName, t)}`
       : presetLabel(initialPreset)),
   )
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? echoFlowBaseUrl)
@@ -1765,7 +1827,9 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
     selectedPreset.id !== MAGPIE_PRESET_ID && selectedPreset.id !== 'echoflowsihub' &&
     supportsClientIdentityOption(apiFormat, baseUrl)
   const [authStrategy, setAuthStrategy] = useState<ProviderAuthStrategy>(provider?.authStrategy ?? getPresetAuthStrategy(initialPreset))
-  const [apiKey, setApiKey] = useState(browserMode ? '' : provider?.apiKey ?? '')
+  const managedCredential = !!echoFlowDraft || (!!provider && isProtectedProvider(provider))
+  const [apiKey, setApiKey] = useState(browserMode || managedCredential ? '' : provider?.apiKey ?? '')
+  const probeKey = !browserMode && managedCredential && provider?.baseUrl === baseUrl ? provider.apiKey : apiKey
   const [showApiKey, setShowApiKey] = useState(false)
   const [keyEdited, setKeyEdited] = useState(false)
   const [proxyMode, setProxyMode] = useState<ProviderProxyMode>(provider?.proxy?.mode ?? 'follow_global')
@@ -1995,7 +2059,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
   const cloudKeyRequired = apiFormat === 'gemini' || apiFormat === 'azure_openai'
   const requiresApiKey = cloudKeyRequired || (!environmentAuth && selectedPreset.needsApiKey !== false)
   const keepSavedKey = mode === 'edit' && (browserMode || !cloudKeyRequired || (!keyEdited && provider?.apiFormat === apiFormat))
-  const hasCredential = Boolean(echoFlowDraft) || !requiresApiKey || !!apiKey.trim()
+  const hasCredential = managedCredential || !requiresApiKey || !!apiKey.trim()
   const autoCompactWindowErrorKey = getAutoCompactWindowErrorKey(autoCompactWindow)
   const modelContextWindowErrorSlots = MODEL_SLOTS.filter((slot) => getModelContextWindowErrorKey(modelContextInputs[slot]))
   const compatibilityInvalid = invalidCompatibilityNumber(compatibility.maxOutputTokens)
@@ -2231,7 +2295,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
     setSettingsJson((current) => updateSettingsJsonModelContextWindows(current, windows))
   }
   const hasModelsBaseUrl = Boolean(baseUrl.trim())
-  const hasModelsApiKey = Boolean(echoFlowDraft) || environmentAuth || Boolean(apiKey.trim())
+  const hasModelsApiKey = Boolean(echoFlowDraft) || environmentAuth || Boolean(probeKey.trim())
   const canFetchModels = !proxyUrlInvalid && hasModelsApiKey && (Boolean(echoFlowDraft) || hasModelsBaseUrl)
   const handleFetchModels = async () => {
     if (!canFetchModels || isFetchingModels) return
@@ -2251,7 +2315,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           })
         : await fetchModels({
             baseUrl: baseUrl.trim(),
-            apiKey: apiKey.trim(),
+            apiKey: probeKey.trim(),
             ...(apiFormat !== 'anthropic' && { apiFormat, authStrategy, presetId: selectedPreset.id }),
             ...(proxyFormValue && { proxy: proxyFormValue }),
           })
@@ -2356,13 +2420,14 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
       : undefined
     setIsSubmitting(true)
     setSaveError(null)
+    let createdId: string | undefined
     try {
       if (settingsJsonUserEdited && !originalSettings && !echoFlowDraft) {
         throw new Error('Unable to load shared provider settings')
       }
 
       if (mode === 'create' && echoFlowDraft) {
-        await echoflowApi.createProviderFromToken({
+        const result = await echoflowApi.createProviderFromToken({
           endpoint: echoFlowDraft.endpoint,
           tokenId: echoFlowDraft.tokenId,
           userId: echoFlowDraft.userId,
@@ -2386,6 +2451,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           ...(proxyFormValue && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         })
+        createdId = result?.provider?.id
       } else if (mode === 'create') {
         owner.throwIfAborted()
         await createProvider({
@@ -2447,7 +2513,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           ...(!keepSavedProxy && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         }
-        if (apiKey.trim() || (environmentAuth && keyEdited && !browserMode)) input.apiKey = apiKey.trim()
+        if (!managedCredential && (apiKey.trim() || (environmentAuth && keyEdited && !browserMode))) input.apiKey = apiKey.trim()
         // A rotation can keep the same preview and commit before a refresh fails.
         onEditSubmitted?.()
         await updateProvider(provider.id, input)
@@ -2473,7 +2539,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
     }
     if (owner.aborted) return
     onClose()
-    onSaved(false)
+    onSaved(false, createdId)
   }
 
   const handleClose = () => {
@@ -2501,7 +2567,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
           modelId: models.main.trim(),
         })
       } else {
-        if (requiresApiKey && !apiKey.trim() && !echoFlowDraft) return
+        if (requiresApiKey && !probeKey.trim() && !echoFlowDraft) return
         result = echoFlowDraft
           ? (await echoflowApi.testProviderFromToken({
               endpoint: echoFlowDraft.endpoint,
@@ -2518,7 +2584,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
             })).result
           : await testConfig({
               baseUrl: baseUrl.trim(),
-              apiKey: environmentAuth ? apiKey.trim() : apiKey.trim() || selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local',
+              apiKey: environmentAuth ? probeKey.trim() : probeKey.trim() || selectedPreset.defaultEnv?.ANTHROPIC_AUTH_TOKEN || 'local',
               modelId: models.main.trim(),
               authStrategy,
               apiFormat,
@@ -2634,14 +2700,15 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
               />
             </Tooltip>
           </div>
-          <Input id={baseUrlInputId} required value={baseUrl} onChange={(e) => handleBaseUrlChange(e.target.value)} placeholder={t('settings.providers.baseUrlPlaceholder')} className="font-mono text-[13px]" />
+          <Input id={baseUrlInputId} required value={baseUrl} readOnly={managedCredential}
+            onChange={event => { if (!managedCredential) handleBaseUrlChange(event.target.value) }} placeholder={t('settings.providers.baseUrlPlaceholder')} className="font-mono text-[13px]" />
         </div>
 
-        {echoFlowDraft ? (
+        {managedCredential ? (
           <div className="flex flex-col gap-1">
             <span className={FORM_FIELD_LABEL}>{t('settings.providers.apiKey')}</span>
             <div className={cx(FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES.lg, fieldStateClasses(false), 'flex items-center font-mono text-[13px] text-[var(--color-text-secondary)]')}>
-              {echoFlowDraft.keyPreview}
+              {echoFlowDraft?.keyPreview || t('echoflowsihub.credential')}
             </div>
             <p className="text-xs leading-5 text-[var(--color-text-tertiary)]">{t('settings.providers.tokenKeyManaged')}</p>
           </div>
@@ -2988,7 +3055,8 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
             label={t('settings.providers.settingsJson')}
             aria-describedby={jsonHintId}
             error={settingsJsonError
-              ? t('settings.providers.jsonError', { error: settingsJsonError })
+              ? settingsJsonError === 'settings.providers.tokenKeyManaged'
+                ? t(settingsJsonError) : t('settings.providers.jsonError', { error: settingsJsonError })
               : tokenSettingsUnsupported ? t('settings.providers.tokenSettingsUnsupported') : undefined}
             value={displayedSettingsJson}
             onChange={(e) => {
@@ -3000,6 +3068,12 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
                   throw new Error('settings.providers.compatibilityJsonError')
                 }
                 const env = parsed.env as Record<string, string> | undefined
+                if (managedCredential && changesBoundConnection(env, baseUrl, providerProxyBaseUrl)) {
+                  setSettingsJson(raw)
+                  setSettingsJsonError('settings.providers.tokenKeyManaged')
+                  setSettingsJsonEdit('fragment')
+                  return
+                }
                 const fullPreview = isFullProviderSettingsEnv(env)
                 setSettingsJsonEdit(fullPreview ? 'full' : 'fragment')
                 const parsedContextWindows = readModelContextWindowsEnv(env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY], t)
@@ -3017,7 +3091,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
                   let contextPreset = selectedPreset
                   const baseUrl = env.ANTHROPIC_BASE_URL?.trim()
                   const importedEndpoint = baseUrl && normalizeProviderBaseUrl(baseUrl) !== normalizeProviderBaseUrl(providerProxyBaseUrl)
-                  if (importedEndpoint) {
+                  if (importedEndpoint && !managedCredential) {
                     setBaseUrl(baseUrl)
                     // Auto-switch to matching preset or Custom
                     if (mode === 'create') {
@@ -3038,7 +3112,7 @@ function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, prov
                   // An external cc-switch proxy expects its literal placeholder.
                   // EchoFlow's own /proxy preview must preserve the upstream key and auth strategy.
                   const previewCredential = !importedEndpoint && /^proxy[-_]managed$/i.test(nextApiKey ?? '')
-                  if (nextApiKey && !previewCredential && nextApiKey !== '(your API key)' && nextApiKey !== API_KEY_JSON_PLACEHOLDER) {
+                  if (!managedCredential && nextApiKey && !previewCredential && nextApiKey !== '(your API key)' && nextApiKey !== API_KEY_JSON_PLACEHOLDER) {
                     setKeyEdited(true)
                     setApiKey(nextApiKey)
                   }

@@ -1,12 +1,17 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleApiRequest } from '../router.js'
 import { setExpertMarketClientForTests, type ExpertMarketClient } from '../api/expertMarket.js'
-import { MainStationContentClient, MainStationContentError } from '../services/mainStationContent/contentClient.js'
+import {
+  MAIN_STATION_CONTENT_AUTH_MESSAGE,
+  MainStationContentClient,
+  MainStationContentError,
+} from '../services/mainStationContent/contentClient.js'
 import { offlineFetch } from './helpers/offlineFetch.js'
+import { echoFlowAccountService } from '../services/echoflowApiService.js'
 import { buildSimpleArchive } from '../services/expertMarket/testTarBuilder.js'
 
 let configDir: string
@@ -24,6 +29,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  mock.restore()
   setExpertMarketClientForTests(null)
   globalThis.fetch = prevFetch
   if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
@@ -91,6 +97,7 @@ describe('expert-market API', () => {
     setExpertMarketClientForTests(baseClient())
     const catalogRes = await callApi('/api/expert-market/catalog')
     expect(catalogRes.status).toBe(200)
+    expect(catalogRes.headers.get('cache-control')).toContain('no-store')
     const catalog = await catalogRes.json() as Record<string, any>
     expect(catalog.items[0]).toMatchObject({ slug: 'solo-pro', categoryId: 3, categoryIds: [3], kind: 'single', installed: false })
     expect(catalog.items[0].iconUrl).toStartWith('/api/expert-market/asset?url=')
@@ -98,6 +105,7 @@ describe('expert-market API', () => {
 
     const detailRes = await callApi('/api/expert-market/experts/solo-pro')
     expect(detailRes.status).toBe(200)
+    expect(detailRes.headers.get('cache-control')).toContain('no-store')
     const detail = await detailRes.json() as Record<string, any>
     expect(detail.detail.prompts).toEqual(['详情提示'])
 
@@ -117,16 +125,76 @@ describe('expert-market API', () => {
     expect((await uninstallRes.json() as any).removedAgents).toContain('solo-pro')
   })
 
-  test('validates slugs and maps 400/401/404/409/422 errors', async () => {
+  test.each([
+    ['GET', '/api/expert-market/catalog', 'getJson', 401],
+    ['POST', '/api/expert-market/experts/solo-pro/install', 'postJson', 403],
+  ] as const)('%s %s explains how to enable a Main API Key independently of Dedicated', async (method, pathname, operation, status) => {
+    setExpertMarketClientForTests(baseClient({
+      [operation]: async () => { throw new MainStationContentError('auth_required', status) },
+    }))
+    const unauth = await callApi(pathname, method)
+    expect(unauth.status).toBe(401)
+    expect(await unauth.json()).toEqual({
+      error: 'EXPERT_MARKET_AUTH_REQUIRED',
+      message: MAIN_STATION_CONTENT_AUTH_MESSAGE,
+    })
+  })
+
+  test.each(['/expert-showcases', '/catalog/expert/solo-pro'])('does not hide authorization failures in optional %s data', async suffix => {
+    const client = baseClient()
+    setExpertMarketClientForTests(baseClient({
+      async getJson<T>(pathname: string) {
+        if (pathname.endsWith(suffix)) throw new MainStationContentError('auth_required', 403)
+        return client.getJson<T>(pathname)
+      },
+    }))
+    const response = await callApi('/api/expert-market/experts/solo-pro')
+    expect(response.status).toBe(401)
+    expect(await response.json()).toEqual({ error: 'EXPERT_MARKET_AUTH_REQUIRED', message: MAIN_STATION_CONTENT_AUTH_MESSAGE })
+  })
+
+  test('resolves a single existing Main key for the whole catalog and detail request', async () => {
+    const read = spyOn(echoFlowAccountService, 'getAccount').mockResolvedValue({
+      endpoint: 'main', userId: 'alice', tokens: [{ id: 'app', name: 'agentmates', hasKey: true, keyPreview: 'held' }],
+    })
+    const select = spyOn(echoFlowAccountService, 'selectAccountToken').mockResolvedValue({ key: 'sk-main', id: 'app', name: 'agentmates' })
+    const seen: (string | null)[] = []
+    globalThis.fetch = offlineFetch(async (_url, init) => {
+      seen.push(new Headers(init?.headers).get('authorization'))
+      return Response.json({ data: { items: [{ slug: 'solo-pro' }] } })
+    })
+    expect((await callApi('/api/expert-market/experts/solo-pro')).status).toBe(200)
+    expect(seen).toEqual(['Bearer sk-main', 'Bearer sk-main', 'Bearer sk-main'])
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(select).toHaveBeenCalledTimes(1)
+    expect(select).toHaveBeenCalledWith('main', 'app', 'alice')
+    read.mockResolvedValue(null)
+    expect((await callApi('/api/expert-market/catalog')).status).toBe(401)
+  })
+
+  test('authorization lost on a bundled skill stops installation before publishing the expert', async () => {
+    const client = baseClient()
+    setExpertMarketClientForTests(baseClient({
+      async getJson<T>(pathname: string) {
+        if (pathname.endsWith('/catalog/expert/solo-pro')) {
+          return { data: { skills: ['bundle'] } as T, stale: false, fromCache: false, fetchedAt: null }
+        }
+        return client.getJson<T>(pathname)
+      },
+      async postJson<T>(pathname: string) {
+        if (pathname.includes('/skill/')) throw new MainStationContentError('auth_required', 401)
+        return client.postJson<T>(pathname)
+      },
+    }))
+    const res = await callApi('/api/expert-market/experts/solo-pro/install', 'POST', {})
+    expect(res.status).toBe(401)
+    expect(await res.json()).toMatchObject({ error: 'EXPERT_MARKET_AUTH_REQUIRED' })
+    await expect(fs.access(path.join(configDir, 'agents', 'solo-pro.md'))).rejects.toThrow()
+  })
+
+  test('validates slugs and maps 400/404/409/422 errors', async () => {
     expect((await callApi('/api/expert-market/experts/Bad_Slug!')).status).toBe(400)
     expect((await callApi('/api/expert-market/experts/bad_slug!/install', 'POST')).status).toBe(400)
-
-    setExpertMarketClientForTests(baseClient({
-      getJson: async () => { throw new MainStationContentError('auth_required', 401) },
-    }))
-    const unauth = await callApi('/api/expert-market/catalog')
-    expect(unauth.status).toBe(401)
-    expect(((await unauth.json()) as any).error).toBe('EXPERT_MARKET_AUTH_REQUIRED')
 
     setExpertMarketClientForTests(baseClient())
     expect((await callApi('/api/expert-market/experts/not-in-catalog')).status).toBe(404)
@@ -175,10 +243,31 @@ describe('expert-market API', () => {
     const response = await callApi(`/api/expert-market/asset?url=${encodeURIComponent(url)}`)
     expect(response.status).toBe(200)
     expect(await response.text()).toBe('icon')
+    expect(response.headers.get('cache-control')).toBe('private, no-store')
     expect(requests).toEqual([
       { url, auth: null, redirect: 'error' },
       { url, auth: 'Bearer sk-market-test', redirect: 'error' },
     ])
+  })
+
+  test('does not borrow a new login for an asset retry after an anonymous probe', async () => {
+    const login = new AbortController()
+    spyOn(echoFlowAccountService, 'accountVersion').mockReturnValue({ signal: login.signal, pending: false, replaced: false })
+    const read = spyOn(echoFlowAccountService, 'getAccount').mockResolvedValue({
+      endpoint: 'main', userId: 'bob', tokens: [{ id: 'app', name: 'agentmates', hasKey: true, keyPreview: 'held' }],
+    })
+    const select = spyOn(echoFlowAccountService, 'selectAccountToken').mockResolvedValue({ key: 'sk-bob', id: 'app', name: 'agentmates' })
+    const headers: (string | null)[] = []
+    globalThis.fetch = offlineFetch(async (_url, init) => {
+      headers.push(new Headers(init?.headers).get('authorization'))
+      login.abort()
+      return new Response(null, { status: 401 })
+    })
+    const url = 'https://api.echoflowai.cc/api/desktop-content/assets/1/content'
+    await callApi(`/api/expert-market/asset?url=${encodeURIComponent(url)}`)
+    expect(headers).toEqual([null])
+    expect(read).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
   })
 
   test('accepts the origin from the public asset resolver and skips retries without a key', async () => {

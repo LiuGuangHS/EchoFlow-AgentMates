@@ -1,10 +1,12 @@
 // desktop/src/lib/providerModels.ts
 
 import type { EchoFlowSiHubStatus } from '@/api/echoflow'
-import { modelsApi } from '../api/models'
+import { ApiError } from '../api/client'
+import { isLocalSiHubHost, modelsApi } from '../api/models'
 import { providersApi } from '../api/providers'
 import { hasPhoneProviderKey, readPairedProviderAccess, type PairedProvider } from '../../../src/shared/pairedProviderCatalog'
 import { getServerBaseUrl, isDesktopRuntime, isLoopbackServerUrl } from './desktopRuntime'
+import { getDesktopHost } from './desktopHost'
 import { getPhoneWorkspace } from './phoneWorkspace'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 import { BUILT_IN_PROVIDER_IDS } from '../constants/openaiOfficialProvider'
@@ -16,6 +18,38 @@ export function usesPairedProviderApi(providers: PairedProvider[]) {
   if (workspace) return !workspace.projectRoot
   return providers.some(provider => provider.hasModelCatalog !== undefined) ||
     isPublicAccessRuntime() || (!isDesktopRuntime() && !isLoopbackServerUrl(getServerBaseUrl()))
+}
+
+export function supportsSiHubSignIn() {
+  const host = getDesktopHost()
+  return isLocalSiHubHost() && (host.capabilities.echoFlowAccount || !host.isDesktop)
+}
+
+/** Only a local SiHub record carries an expectation. Null pins a legacy grant. */
+export function localSiHubGrantId(providers: SavedProvider[], id: string | null | undefined) {
+  if (!id) return
+  const source = providers.find(provider => provider.id === id)?.credentialSource
+  if (source?.kind !== 'echoflowsihub-app-oauth' || !isLocalSiHubHost() || usesPairedProviderApi(providers)) return
+  return source.grantId ?? null
+}
+
+/** Preserve a host's grant expectation, including legacy accounts on a versioned host. */
+export function siHubGrantExpectation(status: Extract<EchoFlowSiHubStatus, { loggedIn: true }>) {
+  return status.grantId ?? (status.supportsGrantId ? null : undefined)
+}
+
+export function providerRevision(providers: SavedProvider[], id: string | null | undefined) {
+  return providers.find(provider => provider.id === id)?.editRevision
+}
+
+export function checkProviderRevision(expected: string | undefined, actual: string | undefined) {
+  if (expected !== actual) {
+    throw new ApiError(409, { error: 'CONFLICT', message: 'This provider changed. Reload it before retrying.' })
+  }
+}
+
+export function checkSiHubGrant(expected: string | null | undefined, actual: string | null | undefined) {
+  if (expected !== actual) throw new ApiError(409, { error: 'grant_changed' })
 }
 
 export function pairedProviderAccess(provider: SavedProvider) {
@@ -34,8 +68,19 @@ export function canUsePhoneDraftProvider(providerId: string | null, providers: S
 export function needsSiHubLogin(source: CredentialSource | undefined, account: EchoFlowSiHubStatus | null | undefined) {
   return source?.kind === 'echoflowsihub-app-oauth' && (
     account?.loggedIn !== true || !account.subject || !account.bindingId ||
-    account.subject !== source.subject || account.bindingId !== source.bindingId
+    account.subject !== source.subject || account.bindingId !== source.bindingId || account.grantId !== source.grantId
   )
+}
+
+export type SiHubProvider = SavedProvider & {
+  credentialSource: Extract<CredentialSource, { kind: 'echoflowsihub-app-oauth' }>
+}
+
+export function findSiHubProvider(providers: SavedProvider[], account: EchoFlowSiHubStatus | null, activeId: string | null) {
+  const matches = providers.filter((provider): provider is SiHubProvider =>
+    provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
+    !needsSiHubLogin(provider.credentialSource, account))
+  return matches.find(provider => provider.id === activeId) ?? matches[0]
 }
 
 export type ProviderModelGroup = {

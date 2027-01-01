@@ -7,41 +7,38 @@ order: 2
 
 # Connect a model
 
-Connect a model before starting a session. Official accounts, API keys, local models, and Magpie can be configured separately and kept together.
+Connect a model before starting a session. You can keep multiple connections and choose a model for each chat.
 
 Open **Settings → Model Settings** and choose an access method based on the account, key, or local service you already have:
 
 | Access method | What you need | Where to start |
 |---|---|---|
-| **EchoFlow SiHub** | An EchoFlow console account with credit | The recommended access card at the top |
-| **Official account** | A Claude, ChatGPT, Grok, or DeepSeek account | The four cards under **Official sign-in** |
+| **EchoFlow SiHub Main** | A Main account | **Sign in for free models**, or sign in first and choose paid models |
+| **EchoFlow SiHub Dedicated** | A Dedicated account | **Sign in and start** |
+| **Official account** | A Claude, ChatGPT, Grok, or DeepSeek account | The corresponding card under **Official sign-in** |
 | **API key** | A key issued by a provider console | **Add Model** at the top right |
 | **Local model** | LM Studio or Ollama running on this computer | The matching preset in **Add Model** |
 | **Magpie** | Magpie running on this computer | The detection banner under **API Key** |
 
-Keep multiple configurations and switch the default in the list. After completing any method, follow **After saving** to test and enable it.
+For connections created with **Add Model**, see **After saving** to test the connection and optionally set a default.
 
 ## EchoFlow SiHub
 
-For **EchoFlow SiHub Dedicated**, click **Sign in**, approve access in your browser, and return to the desktop app to select your **Default model**.
+Main and Dedicated have independent sign-ins. You can keep both connected and choose which account or allowance to use for each chat.
 
-For the main site, choose a call token as follows.
+- **Free models on Main** — Click **Sign in for free models** and sign in to Main in your system browser. The app checks your device eligibility and free allowance. The chat stops when the allowance runs out.
+- **Paid main models** — After signing in to Main, select **Use paid models** to send messages against your Main account balance. The first time you use Main models, the app creates an API key if needed. It has no expiry, per-key quota, or model restrictions.
+- **Dedicated** — Click **Sign in and start** and approve OAuth access with PKCE in your system browser. The app automatically retrieves a channel key. Messages use your Dedicated account's quota or balance.
 
-1. Click **Sign in to Main** and complete sign-in inside Settings.
-2. Choose a token from **Call tokens**. The Add Model dialog opens with the base URL fixed to the token's line and only a masked API key preview.
-3. Pick a model and click **Add**.
+Once the app confirms your account and model, it automatically opens a chat draft without changing your default. Click **Adjust** to choose a model and, where supported, the reasoning effort for this draft. Click **Start chat** to use that selection. Only **Set as default model for new chats** changes the default model.
 
-Refreshing the model list keeps sessions running when authorization and configuration are unchanged. Signing out or granting access again invalidates the old connection. Check the last task's result before reopening the session. On desktop restart, a previously selected free model stays selected if it is still available.
-
-After you switch dedicated accounts, models from the previous account stay unavailable even if their names match. Check that the current account is authorized, then reopen the model list.
-
-For the full flow, token management, and credential storage, see [Sign in to EchoFlow SiHub](./account.md).
+In **Advanced settings**, manage Main API keys, model groups, and routing priority, or add a Dedicated personal API key. You can still edit and test saved key configurations. Check the provider after switching accounts, even when model names match. For sign-in only, manual binding, model mapping, and sync retries, see [Sign in to EchoFlow SiHub](./account.md).
 
 > Models and services are offered only where the laws and regulations of your region permit them. Check your local compliance requirements and availability before use.
 
 ## Sign in with an official account
 
-Open the **Official sign-in** tab. Four cards are available:
+Open the **Official sign-in** tab and find the card for your account.
 
 | Card | What you need |
 |---|---|
@@ -68,7 +65,7 @@ With an API key in hand, this is the fastest route. Click **Add Model**, pick so
 
 The presets available in your version appear under **Add Model**.
 
-- **EchoFlow SiHub** — the access service above, also available here with a direct key.
+- **EchoFlow SiHub** — connect directly with a Main API key. To use the free allowance, choose **Sign in for free models** on Main instead.
 - **DeepSeek** · **Zhipu GLM** · **Kimi** · **MiniMax** — model vendors; the base URLs point at each one's Anthropic-compatible endpoint.
 - **OpenCode Go** — an aggregator for models from several vendors.
 - **OpenRouter** — select this preset manually and use your own OpenRouter API key.
@@ -129,7 +126,7 @@ How the Magpie address is resolved:
 
 **Base URL** (required) — the provider's API root, not its marketing site. Presets get this right. When entering it yourself, watch for duplicated path segments: if the URL already ends in `/anthropic`, don't also append `/v1/messages`.
 
-**API Key** (required except for local models) — Copy it from the provider's console and check for extra spaces. The key authenticates requests to the configured endpoint. Manually [syncing a third-party provider to a remote host](../desktop/remote-hosts.md) also transfers the selected configuration's key. EchoFlow SiHub token configurations show only a masked preview.
+**API Key** (required except for local models) — Copy it from the provider's console and check for extra spaces. The key authenticates requests to the configured endpoint. Manually [syncing a third-party provider to a remote host](../desktop/remote-hosts.md) also transfers the selected configuration's key. Call tokens linked through an EchoFlow SiHub account show only a masked preview.
 
 **Model Mapping** — five slots, each taking a **model ID**, not a product name:
 

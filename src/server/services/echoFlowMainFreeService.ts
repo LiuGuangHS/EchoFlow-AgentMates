@@ -6,14 +6,18 @@ import { getAppVersion } from '../../utils/userAgent.js'
 import { EchoFlowMainFreeSourceSchema, type EchoFlowMainFreeSource } from '../types/provider.js'
 import {
   echoFlowAccountService,
+  echoFlowRetryHeader,
   EchoFlowApiError,
   ECHOFLOW_BASE_URLS,
+  deviceTokenChoice,
+  safeGatewayDetail,
+  toTokenSummary,
   usableKey,
+  type DeviceTokenAttempt,
   type EchoFlowApiService,
 } from './echoflowApiService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { getNetworkProxyFetchOptions, loadNetworkSettings } from './networkSettings.js'
-import { PRODUCT_CLI_COMMAND } from '../../utils/productIdentity.generated.js'
 
 export const ECHOFLOW_MAIN_FREE_BASE_URL = `${ECHOFLOW_BASE_URLS.main}/desktop/v1`
 
@@ -28,6 +32,10 @@ const STATUS_TTL_MS = 30_000
 export type EchoFlowMainFreeErrorCode =
   | 'session_required'
   | 'token_unavailable'
+  | 'token_list_failed'
+  | 'status_failed'
+  | 'quota_exhausted'
+  | 'rate_limited'
   | 'free_not_enabled'
   | 'attest_failed'
   | 'catalog_failed'
@@ -39,6 +47,8 @@ export class EchoFlowMainFreeError extends Error {
     readonly code: EchoFlowMainFreeErrorCode,
     readonly status?: number,
     readonly detail?: string,
+    readonly retryAfter?: string,
+    readonly retryAfterMs?: string,
   ) {
     super(detail ? `${code}: ${detail}` : code)
     this.name = 'EchoFlowMainFreeError'
@@ -49,6 +59,8 @@ export type EchoFlowFreeTierSummary = {
   signedIn: boolean
   ready: boolean
   enabled: boolean
+  canPrepare: boolean
+  reason?: EchoFlowMainFreeErrorCode
   expiresAt?: number
   freeModels: string[]
   /** Kept for API compatibility; mirrors the authoritative free model catalog. */
@@ -117,6 +129,9 @@ export function chatCapableFreeModels(delivery: EchoFlowModelDelivery): string[]
 const storedStateSchema = z.object({
   schemaVersion: z.literal(1),
   deviceId: z.string().regex(/^[A-Za-z0-9._:-]{8,128}$/),
+  // Sources saved without accountId belong to the original device owner.
+  // null means no prior owner could be established.
+  legacyAccountId: z.string().min(1).nullable().optional(),
   attest: z.object({
     userId: z.string().min(1),
     key: z.string().startsWith(ATTEST_PREFIX),
@@ -127,7 +142,7 @@ const storedStateSchema = z.object({
 
 type StoredState = z.infer<typeof storedStateSchema>
 type StoredAttest = NonNullable<StoredState['attest']>
-type TokenCreation = { promise?: Promise<void> }
+type Allowance = NonNullable<z.infer<typeof freeTierEnvelopeSchema>['data']>
 
 export function mainFreeAttestHeaders(key: string): Record<string, string> {
   return { [MAIN_FREE_ATTEST_HEADER]: key }
@@ -159,21 +174,28 @@ export function attestExpiryMs(key: string): number | undefined {
   }
 }
 
-function isDisabledToken(status?: string): boolean {
-  return /^(?:0|2|3|4|disabled|expired|revoked|inactive|exhausted)$/i.test(status?.trim() ?? '')
+function allowanceFailure(data: Allowance, mayCreate = false): EchoFlowMainFreeErrorCode | undefined {
+  if (!data.enabled) return 'free_not_enabled'
+  if ((data.remaining_today !== undefined && data.remaining_today <= 0) ||
+      (data.per_user_daily_requests !== undefined && (data.used_today ?? 0) >= data.per_user_daily_requests)) {
+    return 'quota_exhausted'
+  }
+  if (data.per_user_rpm !== undefined && data.per_user_rpm <= 0) return 'rate_limited'
+  // Older stations omit the preview. An explicit empty list cannot justify
+  // issuing a new key. Existing keys still use the authoritative delivery.
+  if (mayCreate && data.free_models !== undefined && !uniqueNames(data.free_models).length) return 'catalog_failed'
+  return undefined
 }
 
 function inactiveStatus(): EchoFlowFreeTierSummary {
-  return { signedIn: false, ready: false, enabled: false, freeModels: [], chatFreeModels: [] }
+  return { signedIn: false, ready: false, enabled: false, canPrepare: false, reason: 'session_required', freeModels: [], chatFreeModels: [] }
 }
 
 export class EchoFlowMainFreeService {
   private readonly writes = new Map<string, Promise<void>>()
   private inflightAttest?: { force: boolean; signal: AbortSignal; result: Promise<StoredAttest> }
-  private tokenCreation: TokenCreation = {}
-  private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number }
-  private inflightStatus?: { signal: AbortSignal; promise: Promise<EchoFlowFreeTierSummary> }
-  private deliveryCache?: { delivery: EchoFlowModelDelivery; at: number }
+  private statusCache?: { summary: EchoFlowFreeTierSummary; fetchedAt: number; version: AbortSignal; tokenId?: string }
+  private inflightStatus?: { signal: AbortSignal; tokenId?: string; promise: Promise<EchoFlowFreeTierSummary> }
   private session?: { credential: AbortSignal; userId?: string; lifetime: AbortController }
 
   constructor(private readonly accounts: EchoFlowApiService = echoFlowAccountService) {}
@@ -181,10 +203,8 @@ export class EchoFlowMainFreeService {
   private invalidate() {
     this.session?.lifetime.abort()
     this.inflightAttest = undefined
-    this.tokenCreation = {}
     this.inflightStatus = undefined
     this.statusCache = undefined
-    this.deliveryCache = undefined
   }
 
   private sessionFor(userId?: string) {
@@ -229,7 +249,11 @@ export class EchoFlowMainFreeService {
     if (!result.success) {
       throw new EchoFlowMainFreeError('store_unreadable', undefined, 'local free-tier store failed validation')
     }
-    return result.data
+    const state = result.data
+    // Capture the old v1 owner before a renewal, 401 or logout replaces the grant.
+    // Reads stay side-effect free. The next device write persists the owner.
+    if (state.legacyAccountId === undefined) state.legacyAccountId = state.attest?.userId ?? null
+    return state
   }
 
   private async updateState(update: (state: StoredState) => StoredState, signal: AbortSignal): Promise<StoredState> {
@@ -255,6 +279,12 @@ export class EchoFlowMainFreeService {
     return next
   }
 
+  private safeDetail(message: unknown, bearer?: string): string | undefined {
+    const session = this.accounts.liveSessionCredential('main')
+    if (!session || (bearer && typeof message === 'string' && message.includes(bearer))) return undefined
+    return safeGatewayDetail(message, session)
+  }
+
   private async bearerJson<T>(
     pathname: string,
     bearer: string,
@@ -277,9 +307,15 @@ export class EchoFlowMainFreeService {
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       ...getNetworkProxyFetchOptions(await loadNetworkSettings(), url),
     }).catch((error) => {
-      if (signal?.aborted) throw error
-      throw new EchoFlowMainFreeError(failureCode, undefined, error instanceof Error ? error.message : String(error))
+      signal?.throwIfAborted()
+      throw new EchoFlowMainFreeError(failureCode, undefined, this.safeDetail(error instanceof Error ? error.message : error, bearer))
     })
+    if (response.status === 429) {
+      void response.body?.cancel().catch(() => {})
+      throw new EchoFlowMainFreeError('rate_limited', response.status, undefined,
+        echoFlowRetryHeader(response.headers.get('retry-after'), true),
+        echoFlowRetryHeader(response.headers.get('retry-after-ms')))
+    }
     const body = await response.json().catch(() => null) as T
     return { status: response.status, body }
   }
@@ -291,7 +327,8 @@ export class EchoFlowMainFreeService {
     )
     const envelope = deliveryEnvelopeSchema.safeParse(body)
     if (status < 200 || status >= 300 || !envelope.success || envelope.data.success !== true || !envelope.data.data) {
-      throw new EchoFlowMainFreeError('catalog_failed', status, envelope.success ? envelope.data.message : undefined)
+      if (status === 401 || status === 403) throw new EchoFlowMainFreeError('token_unavailable', status)
+      throw new EchoFlowMainFreeError('catalog_failed', status)
     }
     const data = envelope.data.data
     const intentChatModels = uniqueNames(data.intent?.chat_models)
@@ -308,7 +345,9 @@ export class EchoFlowMainFreeService {
     return (await this.fetchModelDelivery(skKey, signal)).freeModels
   }
 
-  private async issueAttest(userId: string, force: boolean, signal: AbortSignal): Promise<StoredAttest> {
+  private async issueAttest(
+    userId: string, force: boolean, signal: AbortSignal, initialLegacyOwner: string | null,
+  ): Promise<StoredAttest> {
     const existing = await this.readState()
     signal.throwIfAborted()
     if (!force && existing.attest && existing.attest.userId === userId &&
@@ -333,23 +372,26 @@ export class EchoFlowMainFreeService {
     } catch (error) {
       if (signal?.aborted) throw error
       if (error instanceof EchoFlowApiError) {
+        if (error.status === 429) {
+          throw new EchoFlowMainFreeError('rate_limited', 429, undefined, error.retryAfter, error.retryAfterMs)
+        }
         if (error.code === 'token_invalid') throw new EchoFlowMainFreeError('session_required', error.status)
-        if (error.status === 503) throw new EchoFlowMainFreeError('free_not_enabled', error.status, error.detail)
-        throw new EchoFlowMainFreeError('attest_failed', error.status, error.detail)
+        if (error.status === 503) throw new EchoFlowMainFreeError('free_not_enabled', error.status, this.safeDetail(error.detail))
+        throw new EchoFlowMainFreeError('attest_failed', error.status, this.safeDetail(error.detail))
       }
       if (error instanceof z.ZodError) throw new EchoFlowMainFreeError('attest_failed', undefined, 'invalid attest response')
-      throw new EchoFlowMainFreeError('attest_failed', undefined, error instanceof Error ? error.message : String(error))
+      throw new EchoFlowMainFreeError('attest_failed', undefined, this.safeDetail(error instanceof Error ? error.message : error))
     }
 
     if (status === 401 || status === 403) {
       throw new EchoFlowMainFreeError('session_required', status)
     }
     if (status === 503) {
-      throw new EchoFlowMainFreeError('free_not_enabled', status, parsed?.message ?? 'free models are not enabled on this station')
+      throw new EchoFlowMainFreeError('free_not_enabled', status, this.safeDetail(parsed.message))
     }
     const key = parsed?.data?.key
     if (status < 200 || status >= 300 || parsed?.success !== true || typeof key !== 'string' || !key.startsWith(ATTEST_PREFIX)) {
-      throw new EchoFlowMainFreeError('attest_failed', status, parsed?.message)
+      throw new EchoFlowMainFreeError('attest_failed', status, this.safeDetail(parsed.message, key))
     }
     const expiresAt = attestExpiryMs(key) ?? (parsed.data?.expires_at ? parsed.data.expires_at * 1000 : 0)
     if (!expiresAt || expiresAt <= Date.now()) {
@@ -357,132 +399,121 @@ export class EchoFlowMainFreeService {
     }
     const record: StoredAttest = { userId, key, expiresAt, savedAt: Date.now() }
     signal.throwIfAborted()
-    await this.updateState(state => ({ ...state, deviceId, attest: record }), signal)
+    await this.updateState(state => ({
+      ...state, deviceId, attest: record,
+      legacyAccountId: state.legacyAccountId === undefined ? initialLegacyOwner : state.legacyAccountId,
+    }), signal)
     signal.throwIfAborted()
     return record
   }
 
-  async ensureAttest(force = false, signal?: AbortSignal): Promise<StoredAttest> {
+  async ensureAttest(force = false, signal?: AbortSignal, accountId?: string): Promise<StoredAttest> {
     const session = this.accounts.liveSessionCredential('main')
-    if (!session) throw new EchoFlowMainFreeError('session_required')
+    if (!session || (accountId !== undefined && accountId !== session.userId)) {
+      throw new EchoFlowMainFreeError('session_required')
+    }
     signal = this.requestSignal(session.userId, signal)
     signal.throwIfAborted()
     const inflight = this.inflightAttest
     if (!force && inflight && !inflight.force && !inflight.signal.aborted) return inflight.result
-    const result = this.issueAttest(session.userId, force, signal).finally(() => {
+    // Keep standalone device registration compatible with pre-account callers.
+    // A grant issued for a specific account cannot claim an older unowned source.
+    const initialLegacyOwner = accountId === undefined ? session.userId : null
+    const result = this.issueAttest(session.userId, force, signal, initialLegacyOwner).finally(() => {
       if (this.inflightAttest?.result === result) this.inflightAttest = undefined
     })
     this.inflightAttest = { force, signal, result }
     return result
   }
 
-  private async candidateTokens(tokenId?: string): Promise<{ id: string; status?: string }[]> {
-    const account = await this.accounts.getAccount('main')
-    if (!account || account.live === false) throw new EchoFlowMainFreeError('session_required')
-    const tokens = account.tokens ?? []
-    const candidates = tokenId ? tokens.filter(token => token.id === tokenId) : tokens
-    return candidates.filter(candidate => !isDisabledToken(candidate.status))
-  }
-
-  private async candidateTokensWithAutoCreate(signal: AbortSignal, creation: TokenCreation) {
-    const candidates = await this.candidateTokens()
-    if (candidates.length) return candidates
+  private async readAllowance(attest: StoredAttest, signal: AbortSignal): Promise<Allowance> {
+    const { status, body } = await this.bearerJson<unknown>(
+      '/desktop/v1/free-tier/status', attest.key, {}, 8_000, signal, 'status_failed',
+    )
     signal.throwIfAborted()
-    try {
-      creation.promise ??= this.accounts.createAccountToken('main', PRODUCT_CLI_COMMAND).then(() => {})
-      await creation.promise
-    } catch (error) {
-      if (error instanceof EchoFlowApiError) {
-        if (error.code === 'token_invalid') throw new EchoFlowMainFreeError('session_required', error.status)
-        // A lost reply or failed refresh can still mean a token was issued.
-        if (error.rejectedOperation === 'create_token' && this.tokenCreation === creation) this.tokenCreation = {}
-      }
-      throw new EchoFlowMainFreeError('token_unavailable', undefined, error instanceof Error ? error.message : String(error))
+    if (status === 401) {
+      await this.updateState(state => {
+        if (state.attest?.userId !== attest.userId || state.attest.key !== attest.key ||
+            state.attest.savedAt !== attest.savedAt) return state
+        const { attest: _removed, ...rest } = state
+        return rest
+      }, signal).catch(() => {})
     }
+    const envelope = freeTierEnvelopeSchema.safeParse(body)
+    if (status < 200 || status >= 300 || !envelope.success || envelope.data.success !== true ||
+        typeof envelope.data.data?.enabled !== 'boolean') {
+      const message = envelope.success ? envelope.data.message : undefined
+      throw new EchoFlowMainFreeError('status_failed', status, this.safeDetail(message, attest.key) ?? `status_${status}`)
+    }
+    return envelope.data.data
+  }
+
+  private async selectSkKey(tokenId: string, accountId: string, signal: AbortSignal): Promise<string> {
+    const selected = await this.accounts.selectAccountToken('main', tokenId, accountId).catch(() => null)
     signal.throwIfAborted()
-    return this.candidateTokens()
+    const key = usableKey(selected?.key)
+    if (!key) throw new EchoFlowMainFreeError('token_unavailable')
+    return key.startsWith('sk-') ? key : `sk-${key}`
   }
 
-  private async selectSkKey(
-    tokenId?: string,
-    accountId?: string,
-    signal?: AbortSignal,
-  ): Promise<{ key: string; tokenId: string; tokenName: string }> {
-    const candidates = await this.candidateTokens(tokenId)
-    signal?.throwIfAborted()
-    let lastError: unknown
-    for (const candidate of candidates) {
-      try {
-        const selected = await this.accounts.selectAccountToken('main', candidate.id, accountId)
-        const key = usableKey(selected.key)
-        if (key) return { key: key.startsWith('sk-') ? key : `sk-${key}`, tokenId: selected.id, tokenName: selected.name }
-      } catch (error) {
-        lastError = error
-      }
-    }
-    throw new EchoFlowMainFreeError('token_unavailable', undefined,
-      lastError instanceof Error ? lastError.message : 'no stored call token with a complete key is available')
-  }
-
-  /** Resolve and verify everything needed to configure a free-tier provider. */
+  /** Only the explicit setup route may request an application key. */
   async prepareProvider(
-    input: { tokenId?: string; model?: string },
+    input: { userId?: string; tokenId?: string; model?: string },
     signal?: AbortSignal,
+    attempt?: DeviceTokenAttempt,
   ): Promise<{ source: EchoFlowMainFreeSource; main: string; baseUrl: string }> {
     const session = this.accounts.liveSessionCredential('main')
-    if (!session) throw new EchoFlowMainFreeError('session_required')
-    signal = this.requestSignal(session.userId, signal)
-    // Capture the attempt before I/O so a slower concurrent caller cannot retry a refusal.
-    const creation = this.tokenCreation
-    const account = await this.accounts.getAccount('main')
-    signal.throwIfAborted()
-    if (!account || account.live === false || account.userId !== session.userId) throw new EchoFlowMainFreeError('session_required')
-    await this.ensureAttest(false, signal)
-    signal.throwIfAborted()
-    const candidates = input.tokenId
-      ? await this.candidateTokens(input.tokenId)
-      : await this.candidateTokensWithAutoCreate(signal, creation)
-    signal.throwIfAborted()
-    if (!candidates.length) throw new EchoFlowMainFreeError('token_unavailable', undefined, 'no enabled call token is available')
-
-    let lastError: unknown
-    for (const candidate of candidates) {
-      signal.throwIfAborted()
-      try {
-        const selected = await this.accounts.selectAccountToken('main', candidate.id, account.userId)
-        signal.throwIfAborted()
-        const rawKey = usableKey(selected.key)
-        if (!rawKey) continue
-        const key = rawKey.startsWith('sk-') ? rawKey : `sk-${rawKey}`
-        const delivery = await this.fetchModelDelivery(key, signal)
-        signal.throwIfAborted()
-        const deliveryModels = delivery.freeModels
-        if (!deliveryModels.length) {
-          throw new EchoFlowMainFreeError('free_not_enabled', undefined, 'the station currently offers no free models')
-        }
-        if (input.model && !deliveryModels.includes(input.model)) {
-          throw new EchoFlowMainFreeError('model_not_free', 400, 'the selected model is no longer available for free')
-        }
-        return {
-          source: EchoFlowMainFreeSourceSchema.parse({
-            kind: 'echoflow-main-free',
-            tokenId: selected.id,
-            tokenName: selected.name,
-            accountId: account.userId,
-            freeModels: deliveryModels,
-            chatFreeModels: deliveryModels,
-          }),
-          main: input.model ?? deliveryModels[0],
-          baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
-        }
-      } catch (error) {
-        if (signal.aborted) throw error
-        if (error instanceof EchoFlowMainFreeError && (error.code === 'free_not_enabled' || error.code === 'model_not_free')) throw error
-        lastError = error
-      }
+    if (!session || (input.userId !== undefined && session.userId !== input.userId)) {
+      throw new EchoFlowMainFreeError('session_required')
     }
-    throw new EchoFlowMainFreeError('token_unavailable', undefined,
-      lastError instanceof Error ? lastError.message : 'no stored call token with a complete key is available')
+    const request = this.requestSignal(session.userId, signal)
+    request.throwIfAborted()
+    this.inflightStatus = undefined
+    if (this.statusCache) this.statusCache.fetchedAt = 0
+    const selected = await this.accounts.getOrPrepareDeviceToken('main', {
+      userId: session.userId,
+      tokenId: input.tokenId,
+      createIfNeeded: true,
+      signal: request,
+      authorize: async mayCreate => {
+        const attest = await this.ensureAttest(false, request, session.userId)
+        request.throwIfAborted()
+        const data = await this.readAllowance(attest, request)
+        const reason = allowanceFailure(data, mayCreate)
+        if (reason) throw new EchoFlowMainFreeError(reason)
+      },
+    }, attempt).catch(error => {
+      if (!(error instanceof EchoFlowApiError) || error.code === 'grant_changed') throw error
+      if (error.code === 'token_invalid') throw new EchoFlowMainFreeError('session_required', error.status)
+      if (error.status === 429) {
+        throw new EchoFlowMainFreeError('rate_limited', 429, undefined, error.retryAfter, error.retryAfterMs)
+      }
+      if (error.code === 'token_list_failed') throw new EchoFlowMainFreeError('token_list_failed', error.status)
+      throw new EchoFlowMainFreeError('token_unavailable', error.status)
+    })
+    request.throwIfAborted()
+    const key = usableKey(selected.key)
+    if (!key) throw new EchoFlowMainFreeError('token_unavailable')
+    const current = AbortSignal.any([request, this.accounts.accountSignal('main')])
+    const { freeModels } = await this.fetchModelDelivery(key.startsWith('sk-') ? key : `sk-${key}`, current)
+    current.throwIfAborted()
+    if (!freeModels.length) throw new EchoFlowMainFreeError('catalog_failed')
+    if (input.model && !freeModels.includes(input.model)) {
+      throw new EchoFlowMainFreeError('model_not_free', 400, 'the selected model is no longer available for free')
+    }
+    this.statusCache = undefined
+    return {
+      source: EchoFlowMainFreeSourceSchema.parse({
+        kind: 'echoflow-main-free',
+        tokenId: selected.id,
+        tokenName: selected.name,
+        accountId: session.userId,
+        freeModels,
+        chatFreeModels: freeModels,
+      }),
+      main: input.model ?? freeModels[0]!,
+      baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
+    }
   }
 
   /** Resolve the per-request sk- and free-tier credential for the local proxy. */
@@ -502,16 +533,23 @@ export class EchoFlowMainFreeService {
       throw new EchoFlowMainFreeError('session_required')
     }
     const signal = this.requestSignal(accountId)
-    const sk = await this.selectSkKey(source.tokenId, accountId, signal)
-    const delivery = await this.fetchModelDelivery(sk.key, signal)
+    if (!source.accountId) {
+      const state = await this.readState()
+      if (signal.aborted || state.legacyAccountId !== accountId) {
+        throw new EchoFlowMainFreeError('attest_failed', 401, 'Select the original main account or configure free access again.')
+      }
+    }
+    const skKey = await this.selectSkKey(source.tokenId, accountId, signal)
+    const delivery = await this.fetchModelDelivery(skKey, signal)
     if (signal.aborted) throw new EchoFlowMainFreeError('session_required')
     if (!delivery.freeModels.includes(modelId)) {
       throw new EchoFlowMainFreeError('model_not_free', 400, `model "${modelId}" is no longer in the free model list`)
     }
     let attest: StoredAttest
     try {
-      attest = await this.ensureAttest(false)
+      attest = await this.ensureAttest(false, signal, accountId)
     } catch (error) {
+      if (error instanceof EchoFlowMainFreeError && error.status === 429) throw error
       const cached = await this.readState().then(state => state.attest).catch(() => undefined)
       if (cached && cached.expiresAt > Date.now() && cached.userId === accountId) {
         attest = cached
@@ -523,156 +561,192 @@ export class EchoFlowMainFreeService {
       throw new EchoFlowMainFreeError('session_required', undefined, 'signed-in account differs from the provider account')
     }
     return {
-      skKey: sk.key,
+      skKey,
       headers: mainFreeAttestHeaders(attest.key),
       baseUrl: ECHOFLOW_MAIN_FREE_BASE_URL,
     }
   }
 
-  async status(force = false, signal?: AbortSignal): Promise<EchoFlowFreeTierSummary> {
+  async status(force = false, signal?: AbortSignal, tokenId?: string): Promise<EchoFlowFreeTierSummary> {
     const session = this.accounts.liveSessionCredential('main')
     const { signal: credential, pending } = this.accounts.accountVersion('main')
     if (pending) return inactiveStatus()
     const userId = session?.userId ?? (await this.accounts.getAccount('main'))?.userId
     if (!userId || credential.aborted) return inactiveStatus()
-    signal = this.requestSignal(userId, signal)
+    const version = session ? this.accounts.accountSignal('main') : credential
+    signal = AbortSignal.any([this.requestSignal(userId, signal), version])
     if (signal.aborted) return inactiveStatus()
+    const cache = this.statusCache
+    if (cache && (cache.version.aborted || cache.tokenId !== tokenId)) this.statusCache = undefined
     if (!force && this.statusCache && Date.now() - this.statusCache.fetchedAt < STATUS_TTL_MS) {
       return this.statusCache.summary
     }
-    if (this.inflightStatus && !this.inflightStatus.signal.aborted) return this.inflightStatus.promise
-    const promise = this.fetchStatus(force, userId, Boolean(session), signal).finally(() => {
+    const inflight = this.inflightStatus
+    if (inflight && !inflight.signal.aborted && inflight.tokenId === tokenId) return inflight.promise
+    const promise = this.fetchStatus(force, userId, Boolean(session), signal, tokenId).then(summary => {
+      if (this.inflightStatus?.promise === promise && !signal.aborted) {
+        // Keep the quota snapshot for display but never cache a failure as ready.
+        this.statusCache = { summary, fetchedAt: summary.message ? 0 : Date.now(), tokenId, version }
+      }
+      return summary
+    }).finally(() => {
       if (this.inflightStatus?.promise === promise) this.inflightStatus = undefined
     })
-    this.inflightStatus = { signal, promise }
+    this.inflightStatus = { signal, tokenId, promise }
     return promise
   }
 
-  private async fetchStatus(force: boolean, userId: string, signedIn: boolean, signal: AbortSignal): Promise<EchoFlowFreeTierSummary> {
-    const stored = await this.readState().catch(() => undefined)
-    const cached = stored?.attest
+  private async fetchStatus(
+    force: boolean, userId: string, signedIn: boolean, signal: AbortSignal, tokenId?: string,
+  ): Promise<EchoFlowFreeTierSummary> {
     let attest: StoredAttest | undefined
-    let message: string | undefined
+    let failure: EchoFlowMainFreeError | undefined
     try {
-      attest = await this.ensureAttest(force, signal)
+      if (force && signedIn) {
+        const cached = (await this.readState()).attest
+        if (cached?.userId === userId && cached.expiresAt > Date.now()) attest = cached
+      }
+      attest ??= await this.ensureAttest(false, signal, userId)
     } catch (error) {
       if (signal.aborted) return inactiveStatus()
-      attest = cached?.userId === userId && cached.expiresAt > Date.now() ? cached : undefined
-      if (error instanceof EchoFlowMainFreeError) {
-        if (error.code === 'free_not_enabled') {
-          const delivery = await this.fetchDeliverySafely(userId, signal)
-          if (signal.aborted) return inactiveStatus()
-          return {
-            signedIn, ready: false, enabled: false,
-            freeModels: delivery.freeModels, chatFreeModels: chatCapableFreeModels(delivery),
-            message: error.detail ?? error.code,
-          }
-        }
-        if (!attest) message = error.code
-      } else if (!attest && error instanceof Error) {
-        message = error.name
+      failure = error instanceof EchoFlowMainFreeError ? error : new EchoFlowMainFreeError('attest_failed')
+      if (failure.code !== 'free_not_enabled' && failure.code !== 'rate_limited') {
+        const cached = await this.readState().then(state => state.attest).catch(() => undefined)
+        if (cached?.userId === userId && cached.expiresAt > Date.now()) attest = cached
       }
     }
-
     if (signal.aborted) return inactiveStatus()
-
-    const deliveryCache = this.deliveryCache
-    const needDelivery = !attest || force || !deliveryCache || Date.now() - deliveryCache.at >= STATUS_TTL_MS
-    const delivery = needDelivery ? await this.fetchDeliverySafely(userId, signal) : deliveryCache.delivery
-    if (signal.aborted) return inactiveStatus()
-    if (needDelivery) this.deliveryCache = { delivery, at: Date.now() }
-    const freeModels = delivery.freeModels
-    const chatFreeModels = chatCapableFreeModels(delivery)
-
-    if (!attest) {
-      const summary: EchoFlowFreeTierSummary = {
-        signedIn, ready: false, enabled: false, freeModels, chatFreeModels,
-        ...(message ? { message } : {}),
-      }
-      this.statusCache = { summary, fetchedAt: Date.now() }
-      return summary
-    }
-
-    try {
-      const { status, body } = await this.bearerJson<unknown>(
-        '/desktop/v1/free-tier/status', attest.key, {}, 8_000, signal, 'attest_failed',
-      )
-      if (signal.aborted) return inactiveStatus()
-      const envelope = freeTierEnvelopeSchema.safeParse(body)
-      if (status >= 200 && status < 300 && envelope.success && envelope.data.success === true && envelope.data.data) {
-        const data = envelope.data.data
-        const summary: EchoFlowFreeTierSummary = {
-          signedIn, ready: data.enabled === true, enabled: data.enabled === true,
-          expiresAt: attest.expiresAt,
-          freeModels: freeModels.length ? freeModels : uniqueNames(data.free_models),
-          chatFreeModels: freeModels.length ? chatFreeModels : uniqueNames(data.free_models),
-          ...(data.per_user_rpm !== undefined ? { perMinute: data.per_user_rpm } : {}),
-          ...(data.per_user_daily_requests !== undefined ? { perDay: data.per_user_daily_requests } : {}),
-          ...(data.used_today !== undefined ? { usedToday: data.used_today } : {}),
-          ...(data.remaining_today !== undefined ? { remainingToday: Math.max(0, data.remaining_today) } : {}),
-          ...(data.daily_reset_at !== undefined ? { resetAt: data.daily_reset_at * 1000 } : {}),
-        }
-        this.statusCache = { summary, fetchedAt: Date.now() }
-        return summary
-      }
-      const reason = envelope.success ? envelope.data.message : undefined
-      if (status === 401) {
-        const rejected = attest
-        await this.updateState(state => {
-          if (state.attest?.userId !== userId || state.attest.key !== rejected.key || state.attest.savedAt !== rejected.savedAt) return state
-          const { attest: _removed, ...rest } = state
-          return rest
-        }, signal).catch(() => {})
-        if (signal.aborted) return inactiveStatus()
-        attest = undefined
-      }
-      const last = this.statusCache?.summary
-      return {
-        signedIn, ready: false, enabled: false,
-        ...(attest ? { expiresAt: attest.expiresAt } : {}),
-        freeModels: last?.freeModels.length ? last.freeModels : freeModels,
-        chatFreeModels: last?.chatFreeModels.length ? last.chatFreeModels : chatFreeModels,
-        ...(last?.remainingToday !== undefined ? { remainingToday: last.remainingToday } : {}),
-        ...(last?.perDay !== undefined ? { perDay: last.perDay } : {}),
-        ...(last?.perMinute !== undefined ? { perMinute: last.perMinute } : {}),
-        message: reason ?? `status_${status}`,
-      }
-    } catch (error) {
-      if (signal.aborted) return inactiveStatus()
-      const last = this.statusCache?.summary
-      return {
-        signedIn, ready: false, enabled: false,
-        ...(attest ? { expiresAt: last?.expiresAt ?? attest.expiresAt } : {}),
-        freeModels: last?.freeModels.length ? last.freeModels : freeModels,
-        chatFreeModels: last?.chatFreeModels.length ? last.chatFreeModels : chatFreeModels,
-        ...(last?.remainingToday !== undefined ? { remainingToday: last.remainingToday } : {}),
-        ...(last?.perDay !== undefined ? { perDay: last.perDay } : {}),
-        ...(last?.perMinute !== undefined ? { perMinute: last.perMinute } : {}),
-        message: error instanceof EchoFlowMainFreeError && error.detail ? error.detail : (error instanceof Error ? error.message : 'unavailable'),
-      }
-    }
-  }
-
-  private async fetchDeliverySafely(userId: string, signal: AbortSignal): Promise<EchoFlowModelDelivery> {
-    const candidates = await this.candidateTokens().catch(() => [])
-    for (const candidate of candidates) {
+    let allowance: Allowance | undefined
+    if (attest) {
       try {
-        if (signal.aborted) break
-        const selected = await this.accounts.selectAccountToken('main', candidate.id, userId)
-        if (signal.aborted) break
-        const rawKey = usableKey(selected.key)
-        if (!rawKey) continue
-        return await this.fetchModelDelivery(rawKey.startsWith('sk-') ? rawKey : `sk-${rawKey}`, signal)
-      } catch {
-        // Try the next stored call token.
+        allowance = await this.readAllowance(attest, signal)
+      } catch (error) {
+        if (signal.aborted) return inactiveStatus()
+        failure = error instanceof EchoFlowMainFreeError ? error : new EchoFlowMainFreeError('status_failed')
+        if (failure.status === 401) attest = undefined
       }
     }
-    return { freeModels: [] }
+    const blocked = allowance ? allowanceFailure(allowance) : failure?.code
+    const catalog = await this.readCatalog(userId, tokenId, signal, !blocked && signedIn)
+    if (signal.aborted) return inactiveStatus()
+    const expires = attest ? { expiresAt: attest.expiresAt } : {}
+    if (!allowance) {
+      const last = this.statusCache?.summary
+      const fallback = {
+        signedIn, ready: false, enabled: false, canPrepare: false, reason: failure?.code, ...expires,
+        ...(last?.remainingToday !== undefined ? { remainingToday: last.remainingToday } : {}),
+        ...(last?.perDay !== undefined ? { perDay: last.perDay } : {}),
+        ...(last?.perMinute !== undefined ? { perMinute: last.perMinute } : {}),
+      }
+      let message = failure?.detail ?? failure?.code
+      let freeModels = catalog.freeModels
+      try {
+        if (last?.freeModels.length) freeModels = last.freeModels
+      } catch (error) {
+        if (error instanceof Error) message = this.safeDetail(error.message) ?? message
+        freeModels = last?.chatFreeModels ?? freeModels
+      }
+      return { ...fallback, freeModels, chatFreeModels: freeModels, message }
+    }
+    // The activity list can be displayed while setup is pending, but only
+    // model-delivery proves that the chosen key can access those models.
+    const freeModels = catalog.freeModels.length || catalog.reason === 'catalog_failed'
+      ? catalog.freeModels : uniqueNames(allowance.free_models)
+    const reason = signedIn ? allowanceFailure(allowance, !catalog.freeModels.length && catalog.canPrepare) ?? catalog.reason : 'session_required'
+    const ready = !reason && catalog.freeModels.length > 0
+    return {
+      signedIn, enabled: allowance.enabled === true, ready, ...expires,
+      canPrepare: ready || (signedIn && reason === 'token_unavailable' && catalog.canPrepare),
+      ...(reason ? { reason } : {}),
+      freeModels, chatFreeModels: freeModels,
+      ...(allowance.per_user_rpm !== undefined ? { perMinute: allowance.per_user_rpm } : {}),
+      ...(allowance.per_user_daily_requests !== undefined ? { perDay: allowance.per_user_daily_requests } : {}),
+      ...(allowance.used_today !== undefined ? { usedToday: allowance.used_today } : {}),
+      ...(allowance.remaining_today !== undefined ? { remainingToday: Math.max(0, allowance.remaining_today) } : {}),
+      ...(allowance.daily_reset_at !== undefined ? { resetAt: allowance.daily_reset_at * 1000 } : {}),
+    }
   }
 
-  async hasLocalCredential(userId?: string): Promise<boolean> {
-    const stored = await this.readState().then(state => state.attest).catch(() => undefined)
-    return Boolean(stored && stored.expiresAt > Date.now() && (!userId || stored.userId === userId))
+  private async readCatalog(
+    userId: string, tokenId: string | undefined, signal: AbortSignal, checkList: boolean,
+  ): Promise<{ freeModels: string[]; reason?: EchoFlowMainFreeErrorCode; canPrepare: boolean }> {
+    try {
+      const account = await this.accounts.getAccount('main')
+      signal.throwIfAborted()
+      if (!account || account.userId !== userId || account.live === false) {
+        return { freeModels: [], reason: 'session_required', canPrepare: false }
+      }
+      const pending = tokenId ? undefined : await this.accounts.pendingDeviceRequest('main', userId)
+      signal.throwIfAborted()
+      const choice = deviceTokenChoice(account.tokens, tokenId, pending?.name, pending?.tokenId)
+      if (pending || !choice.token) {
+        let canPrepare = false
+        const missing = tokenId && !account.tokens?.some(token => token.id === tokenId)
+        if (checkList && (missing || pending || choice.pendingListing || choice.canCreate)) {
+          // Observe the gateway without creating, deleting, or binding keys.
+          const list = await this.accounts.listTokensWithCredential('main', userId)
+          const current = deviceTokenChoice(list.map(toTokenSummary), tokenId, pending?.name, pending?.tokenId)
+          canPrepare = !!current.token || current.canCreate
+        }
+        return { freeModels: [], reason: 'token_unavailable', canPrepare }
+      }
+      const key = await this.selectSkKey(choice.token.id, userId, signal)
+      const { freeModels } = await this.fetchModelDelivery(key, signal)
+      if (!freeModels.length) throw new EchoFlowMainFreeError('catalog_failed')
+      return { freeModels, canPrepare: true }
+    } catch (error) {
+      if (error instanceof EchoFlowMainFreeError) return { freeModels: [], reason: error.code, canPrepare: false }
+      const limited = error instanceof EchoFlowApiError && error.status === 429
+      return { freeModels: [], reason: limited ? 'rate_limited' : 'token_list_failed', canPrepare: false }
+    }
+  }
+
+  /** The original device owner survives renewal, account switches and revocation. */
+  async legacyOwner(): Promise<string | null> {
+    const state = await this.readState().catch(() => null)
+    return state?.legacyAccountId ?? null
+  }
+
+  private async localAttest(userId?: string, tokenId?: string): Promise<StoredAttest | null> {
+    const { signal, pending } = this.accounts.accountVersion('main')
+    if (pending) return null
+    const state = await this.readState().catch(() => null)
+    if (signal.aborted || !state?.attest || state.attest.expiresAt <= 0 || state.attest.key.length <= ATTEST_PREFIX.length) return null
+    const stored = state.attest
+    if (tokenId === undefined) return userId === undefined || stored.userId === userId ? stored : null
+    if ((userId ?? state.legacyAccountId) !== stored.userId) return null
+    const account = await this.accounts.getAccount('main').catch(() => null)
+    if (signal.aborted || !account || account.live === false || account.userId !== stored.userId ||
+        !deviceTokenChoice(account.tokens, tokenId).token) return null
+    try {
+      const tokens = this.accounts.accountSignal('main')
+      await this.selectSkKey(tokenId, stored.userId, tokens)
+      // A different process can revoke the device while the token file is locked.
+      const current = await this.readState()
+      if (signal.aborted || tokens.aborted || !current.attest || current.attest.key !== stored.key ||
+          current.attest.userId !== stored.userId || current.attest.expiresAt !== stored.expiresAt ||
+          (userId ?? current.legacyAccountId) !== stored.userId) return null
+      return current.attest
+    } catch {
+      return null
+    }
+  }
+
+  async localCredential(userId?: string, tokenId?: string): Promise<{ expiresAt: number } | null> {
+    const stored = await this.localAttest(userId, tokenId)
+    return stored && stored.expiresAt > Date.now() ? { expiresAt: stored.expiresAt } : null
+  }
+
+  async hasLocalCredential(userId?: string, tokenId?: string): Promise<boolean> {
+    return (await this.localCredential(userId, tokenId)) !== null
+  }
+
+  /** Only inference can renew a naturally expired grant. This check stays local. */
+  async canResolveInference(userId?: string, tokenId?: string): Promise<boolean> {
+    if (!tokenId) return false
+    const stored = await this.localAttest(userId, tokenId)
+    if (!stored) return false
+    return stored.expiresAt > Date.now() || this.accounts.liveSessionCredential('main')?.userId === stored.userId
   }
 
   /** Revoke this device's free-tier credential on the station and remove it locally. */

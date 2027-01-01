@@ -12,7 +12,11 @@ import {
   GROK_OFFICIAL_MODELS,
   GROK_OFFICIAL_PROVIDER_ID,
 } from '../constants/grokOfficialProvider'
-import { normalizeRuntimeSelection } from '../lib/runtimeSelection'
+import {
+  canUseProviderSelection, getProviderIntent, inheritProviderIntent, normalizeRuntimeSelection,
+  pinDraftProvider, providerIntent, readDraftProviderVersion, resetProviderIntents, setProviderIntent,
+} from '../lib/runtimeSelection'
+import { useProviderStore } from './providerStore'
 import { readRuntimeModes, sameRuntimeModes } from '../../../src/shared/runtimeModes'
 
 const STORAGE_KEY = 'agentmates-session-runtime'
@@ -26,6 +30,10 @@ let activePhone: PhoneWorkspace | null = null
 // lets callers discard list responses started before a choice/confirmation.
 // This transient state follows moveSelection without changing persisted JSON.
 const pendingRuntimes = new WeakSet<RuntimeSelection>()
+
+export function markRuntimePending(selection: RuntimeSelection) {
+  pendingRuntimes.add(selection)
+}
 
 export function isPendingRuntime(selection: RuntimeSelection | undefined): boolean {
   return !!selection && pendingRuntimes.has(selection)
@@ -57,7 +65,7 @@ type SessionRuntimeStore = {
   setSelection: (key: string, selection: RuntimeSelection) => void
   clearSelection: (key: string) => void
   moveSelection: (fromKey: string, toKey: string) => void
-  settleSelection: (key: string) => void
+  settleSelection: (key: string) => RuntimeSelection | undefined
   syncFromSessions: (sessions: SessionListItem[], startedWith?: Record<string, RuntimeSelection>) => void
 }
 
@@ -91,25 +99,47 @@ function normalizeSelection(selection: RuntimeSelection): RuntimeSelection | nul
   }
 }
 
+// Capture the owner of a choice while it exists. A later refresh can remove
+// the account before the draft is moved, or replace it under the same ID.
+function rememberProvider(
+  selection: RuntimeSelection, previous: RuntimeSelection | undefined, origin: 'draft' | 'session' | 'restored',
+) {
+  if (!selection.providerId) return
+  const provider = useProviderStore.getState().providers.find(item => item.id === selection.providerId)
+  const previousIntent = previous && getProviderIntent(previous)
+  if (!getProviderIntent(selection)) {
+    if (provider) setProviderIntent(selection, providerIntent(provider))
+    else if (previousIntent && previous?.providerId === selection.providerId) setProviderIntent(selection, previousIntent)
+    else if (origin === 'restored') setProviderIntent(selection, 'restored')
+  }
+  // A reselected first turn already has a session ID but no confirmed owner.
+  const replacingDraft = previousIntent === 'rejected' ||
+    (typeof previousIntent === 'object' && previousIntent.draftVersion !== undefined)
+  if (origin === 'draft' || (origin === 'session' && replacingDraft)) pinDraftProvider(selection, provider)
+}
+
 function normalizeSelections(
-  selections: Record<string, RuntimeSelection>,
-): { selections: Record<string, RuntimeSelection>; changed: boolean } {
-  let changed = false
+  selections: Record<string, RuntimeSelection & { draftProviderVersion?: unknown }>,
+): { selections: Record<string, RuntimeSelection>; changedKeys: string[] } {
+  const changedKeys: string[] = []
   const normalized: Record<string, RuntimeSelection> = {}
-  for (const [key, selection] of Object.entries(selections)) {
-    if (isSideChatSession(key)) {
-      changed = true
-      continue
+  for (const [key, stored] of Object.entries(selections)) {
+    const { draftProviderVersion: draftVersion, ...selection } = stored
+    const next = isSideChatSession(key) ? null : normalizeSelection(selection)
+    if (next !== selection) changedKeys.push(key)
+    if (!next) continue
+    if (draftVersion !== undefined) {
+      // An unversioned account selected in this release is distinct from an
+      // old selection that never recorded whether it belonged to an account.
+      const version = readDraftProviderVersion(draftVersion)
+      setProviderIntent(next, version ? { binding: null, draftVersion: version } : 'rejected')
+      markRuntimePending(next)
+    } else if (next.providerId) {
+      setProviderIntent(next, 'restored')
     }
-    const next = normalizeSelection(selection)
-    if (!next) {
-      changed = true
-      continue
-    }
-    if (next !== selection) changed = true
     normalized[key] = next
   }
-  return { selections: normalized, changed }
+  return { selections: normalized, changedKeys }
 }
 
 function matchesSelection(current: RuntimeSelection | null | undefined, selection: RuntimeSelection): boolean {
@@ -137,8 +167,8 @@ function loadSelections(): Record<string, RuntimeSelection> {
     const parsed = JSON.parse(raw) as Record<string, RuntimeSelection>
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || 'version' in parsed || 'schemaVersion' in parsed) return {}
     const normalized = normalizeSelections(parsed)
-    if (writable && current !== null && normalized.changed) {
-      persistSelections(normalized.selections, Object.keys(parsed).filter(key => parsed[key] !== normalized.selections[key]))
+    if (writable && current !== null && normalized.changedKeys.length) {
+      persistSelections(normalized.selections, normalized.changedKeys)
     }
     const unscoped = normalized.selections[DRAFT_RUNTIME_SELECTION_KEY]
     if (activePhone && unscoped) {
@@ -156,7 +186,9 @@ function loadSelections(): Record<string, RuntimeSelection> {
   }
 }
 
-function persistSelections(selections: Record<string, RuntimeSelection>, keys: string[], movedFrom?: string): boolean {
+function persistSelections(
+  selections: Record<string, RuntimeSelection>, keys: string[], movedFrom?: string, settling?: RuntimeSelection,
+): boolean {
   if (!activeStorageKey) return true
   if (activePhone && (!activePhone.connected || activePhone !== getPhoneWorkspace())) return false
   if (typeof localStorage === 'undefined') return false
@@ -176,14 +208,29 @@ function persistSelections(selections: Record<string, RuntimeSelection>, keys: s
         continue
       }
       let stored = previous[key] ?? {}
+      const intent = getProviderIntent(selection)
+      // A refusal must survive a reconnect until the user chooses again.
+      const draftVersion = typeof intent === 'object' ? intent.draftVersion
+        : intent === 'rejected' && stored.draftProviderVersion !== undefined ? null : undefined
+      if (settling) {
+        const pending = getProviderIntent(settling)
+        if (typeof pending !== 'object' || stored.draftProviderVersion !== pending.draftVersion ||
+            !matchesSelection(stored, settling)) return false
+      }
       const source = movedFrom === undefined ? undefined : previous[movedFrom]
-      if (movedFrom !== undefined && source && matchesSelection(normalizeSelection(source), selection)) {
+      // Pre-version drafts acquire their first marker at submission time.
+      if (movedFrom !== undefined && source &&
+          (source.draftProviderVersion === undefined || source.draftProviderVersion === draftVersion) &&
+          matchesSelection(normalizeSelection(source), selection)) {
         stored = { ...source, ...stored }
         updated.delete(movedFrom)
       }
-      const { providerId: _provider, modelId: _model, effortLevel: _effort,
+      const { providerId: _provider, modelId: _model, effortLevel: _effort, draftProviderVersion: _version,
         openAIFastMode: _oauth, claudeFastMode: _fast, ultracode: _ultra, ...extensions } = stored
-      updated.set(key, { ...selection, ...extensions })
+      updated.set(key, {
+        providerId: selection.providerId, modelId: selection.modelId, effortLevel: selection.effortLevel,
+        ...readRuntimeModes(selection), ...extensions, draftProviderVersion: draftVersion,
+      })
     }
     localStorage.setItem(activeStorageKey, JSON.stringify(Object.fromEntries(updated)))
     return true
@@ -200,7 +247,8 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
       const normalized = normalizeSelection(selection)
       const selections = { ...state.selections }
       if (normalized) {
-        pendingRuntimes.add(normalized)
+        rememberProvider(normalized, selections[key], isDraftRuntimeKey(key) ? 'draft' : 'session')
+        markRuntimePending(normalized)
         selections[key] = normalized
       } else delete selections[key]
       persistSelections(selections, [key])
@@ -219,7 +267,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
     set((state) => {
       const selection = state.selections[fromKey]
       if (!selection) return state
-      if (isDraftRuntimeKey(fromKey)) pendingRuntimes.add(selection)
+      if (isDraftRuntimeKey(fromKey)) markRuntimePending(selection)
       const selections = { ...state.selections, [toKey]: selection }
       if (fromKey !== toKey && !isSideChatSession(toKey) && persistSelections(selections, [toKey], fromKey)) {
         delete selections[fromKey]
@@ -227,13 +275,25 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
       return { selections }
     }),
 
-  settleSelection: (key) =>
+  settleSelection: (key) => {
+    let settled: RuntimeSelection | undefined
     set((state) => {
       const current = state.selections[key]
+      settled = current
       if (!current || !pendingRuntimes.has(current)) return state
       // A new identity invalidates requests started before confirmation/failure.
-      return { selections: { ...state.selections, [key]: { ...current } } }
-    }),
+      settled = inheritProviderIntent(current, { ...current })
+      const selections = { ...state.selections, [key]: settled }
+      const intent = getProviderIntent(current)
+      if (typeof intent === 'object' && intent.binding && intent.draftVersion !== undefined && !isDraftRuntimeKey(key)) {
+        // The session metadata now owns the account check across restarts.
+        setProviderIntent(settled, { binding: intent.binding })
+        persistSelections(selections, [key], undefined, current)
+      }
+      return { selections }
+    })
+    return settled
+  },
 
   syncFromSessions: (sessions, startedWith) =>
     set((state) => {
@@ -243,17 +303,50 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
       for (const session of sessions) {
         const current = selections[session.id]
         if (startedWith && startedWith[session.id] !== current) continue
-        if (!session.runtimeModelId || session.runtimeProviderId === undefined) continue
+        const intent = current && getProviderIntent(current)
+        const pending = current && pendingRuntimes.has(current)
+        if (intent === 'rejected') continue
+        if (pending && intent === 'restored') {
+          // A list can arrive between the host's write and its numbered reply.
+          // Keep the request owner, but honor evidence that rules out fallback.
+          if (session.runtimePreserveProvider && (!session.runtimeProviderId?.trim() || session.runtimeProviderId === current.providerId)) {
+            setProviderIntent(current, 'protected')
+          }
+          continue
+        }
+        if (session.runtimePreserveProvider && !session.runtimeProviderId?.trim()) {
+          if (pending) continue
+          // An incomplete account record cannot become an implicit default
+          // or a Claude Official selection. Leave the original storage alone.
+          const blocked = current ? { ...current } : { providerId: null, modelId: session.runtimeModelId ?? '' }
+          setProviderIntent(blocked, 'rejected')
+          if (selections === state.selections) selections = { ...state.selections }
+          selections[session.id] = blocked
+          continue
+        }
+        if (session.runtimeProviderId === undefined || (!session.runtimeModelId && !session.runtimeProviderId)) continue
+        // Older launches may only name the provider. Resolve its main slot
+        // after hydration, without saving a guessed model or the global default.
+        const sameProvider = current?.providerId === session.runtimeProviderId
+        if (!session.runtimeModelId && sameProvider && current?.modelId && !session.runtimePreserveProvider) continue
         const selection = normalizeSelection({
           providerId: session.runtimeProviderId,
-          modelId: session.runtimeModelId,
+          modelId: session.runtimeModelId || (sameProvider && current?.modelId) || '',
           ...(session.effortLevel ? { effortLevel: session.effortLevel } : {}),
           ...(current?.providerId === session.runtimeProviderId && current.modelId === session.runtimeModelId
             ? readRuntimeModes(current) : {}),
           ...readRuntimeModes(session),
         })
         const matchesCurrent = selection && matchesSelection(current, selection)
-        const pending = current && pendingRuntimes.has(current)
+        // A matching session list cannot authorize a queued write on this socket.
+        // A correction to a different account must wait for an explicit choice.
+        const protectedChoice = typeof intent === 'object' || intent === 'protected'
+        if (protectedChoice && (pending || !sameProvider)) continue
+        if (protectedChoice && current?.modelId && current.modelId !== selection?.modelId) {
+          // A metadata refresh cannot silently replace a retired manual choice.
+          const provider = useProviderStore.getState().providers.find(entry => entry.id === current.providerId)
+          if (!provider || !canUseProviderSelection(current, provider)) continue
+        }
         if (pending && !matchesCurrent) continue
         if (!selection) {
           if (!(session.id in selections)) continue
@@ -262,15 +355,22 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
           changedKeys.push(session.id)
           continue
         }
-        if (matchesCurrent && !pending) {
-          continue
-        }
+        const gainedMarker = (session.runtimePreserveProvider === true && !protectedChoice) ||
+          (session.runtimePreserveProvider === false && intent === 'restored')
+        if (matchesCurrent && !pending && !gainedMarker) continue
         if (selections === state.selections) selections = { ...state.selections }
+        if (current && protectedChoice) inheritProviderIntent(current, selection)
+        rememberProvider(selection, current, 'restored')
+        if (session.runtimePreserveProvider && typeof getProviderIntent(selection) !== 'object') {
+          setProviderIntent(selection, 'protected')
+        } else if (session.runtimePreserveProvider === false && getProviderIntent(selection) === 'restored') {
+          setProviderIntent(selection, 'ordinary')
+        }
         selections[session.id] = selection
-        changedKeys.push(session.id)
+        if (selection.modelId) changedKeys.push(session.id)
       }
       if (selections === state.selections) return state
-      persistSelections(selections, changedKeys)
+      if (changedKeys.length) persistSelections(selections, changedKeys)
       return { selections }
     }),
 }))
@@ -290,6 +390,7 @@ export function setSessionRuntimeOwner(owner: SessionRuntimeOwner) {
   } else if (owner === 'disconnected') activeStorageKey = null
   else activeStorageKey = `${STORAGE_KEY}:${owner}`
   ownerSnapshots = new WeakSet()
+  if (previous !== activeStorageKey || previousPhone !== activePhone) resetProviderIntents()
   // Renewing a credential invalidates outstanding lists, but keeps pending model choices.
   const selections = activeStorageKey && previous === activeStorageKey && previousPhone === activePhone
     ? { ...useSessionRuntimeStore.getState().selections }

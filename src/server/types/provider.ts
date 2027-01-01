@@ -167,13 +167,24 @@ const EchoFlowTokenSourceSchema = z.object({
   tokenName: z.string().min(1),
   accountId: z.string().min(1).optional(),
   personal: z.literal(true).optional(),
+  keyRevision: z.uuid().optional(),
 })
+export type EchoFlowTokenSource = z.infer<typeof EchoFlowTokenSourceSchema>
+// Only the host can advance a saved binding. Older editors may echo the source.
+export const EchoFlowTokenInputSchema = EchoFlowTokenSourceSchema.omit({ keyRevision: true })
+
+// Opaque host-local version from the provider list, never part of a saved record.
+export const ProviderEditRevisionSchema = z.string().regex(/^[0-9a-f]{64}$/)
+
 export const EchoFlowSiHubModelSchema = z.object({
   id: z.string().trim().min(1),
   protocol: z.enum(['anthropic_messages', 'openai_responses']),
 })
+// Null in a request pins a legacy grant. Persisted legacy references omit the field.
+export const EchoFlowSiHubGrantIdSchema = z.uuid()
 export const EchoFlowSiHubSourceSchema = z.object({
   kind: z.literal('echoflowsihub-app-oauth'),
+  grantId: EchoFlowSiHubGrantIdSchema.optional(),
   subject: z.string().min(1),
   bindingId: z.string().min(1),
   models: z.array(EchoFlowSiHubModelSchema).min(1),
@@ -184,6 +195,7 @@ export const EchoFlowMainFreeSourceSchema = z.object({
   tokenId: z.string().min(1),
   tokenName: z.string().min(1),
   accountId: z.string().min(1).optional(),
+  keyRevision: z.uuid().optional(),
   freeModels: z.array(z.string().trim().min(1)).min(1),
   /**
    * Free models the station also delivers for chat, captured when the provider
@@ -234,7 +246,7 @@ export const CreateProviderSchema = z.object({
   presetId: z.string().min(1),
   name: z.string().min(1),
   apiKey: z.string(),
-  credentialSource: EchoFlowTokenSourceSchema.optional(),
+  credentialSource: EchoFlowTokenInputSchema.optional(),
   authStrategy: ProviderAuthStrategySchema.optional(),
   baseUrl: z.string(),
   apiFormat: ApiFormatSchema.default('anthropic'),
@@ -256,7 +268,7 @@ export const CreateProviderSchema = z.object({
 export const UpdateProviderSchema = z.object({
   name: z.string().min(1).optional(),
   apiKey: z.string().optional(),
-  credentialSource: EchoFlowTokenSourceSchema.nullable().optional(),
+  credentialSource: EchoFlowTokenInputSchema.nullable().optional(),
   authStrategy: ProviderAuthStrategySchema.optional(),
   baseUrl: z.string().optional(),
   apiFormat: ApiFormatSchema.optional(),

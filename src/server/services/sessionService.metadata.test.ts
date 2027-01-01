@@ -233,7 +233,8 @@ test('large bodies preserve system turn counts, isMeta exclusion, and explicit w
 
 test('cold launch retains a CLI runtime pin from oversized metadata without leaking it into summaries or lists', async () => {
   await seed([
-    { type: 'session-meta', workDir: directory, cliRuntimeId: 'installed', unknownRuntimeField: { body } },
+    { type: 'session-meta', workDir: directory, cliRuntimeId: 'installed', unknownRuntimeField: { body },
+      runtimeProviderId: 'account', runtimeModelId: 'first', runtimePreserveProvider: true, runtimeAccountRevision: 'd'.repeat(64) },
     { type: 'user', uuid: 'fixture-user', cwd: directory, message: { role: 'user', content: 'Keep this conversation' } },
   ])
   const before = await readFile(file)
@@ -250,6 +251,14 @@ test('cold launch retains a CLI runtime pin from oversized metadata without leak
   }
   expect(launchInfo).not.toHaveProperty('unknownRuntimeField')
   expect(launchInfo).toMatchObject({ filePath: file, workDir: directory, transcriptMessageCount: 1, cliRuntimeId: 'installed' })
+  for (const result of [launchInfo, summary, listed]) expect(result?.runtimePreserveProvider).toBe(true)
+  expect(launchInfo?.runtimeAccountRevision).toBe('d'.repeat(64))
+  for (const result of [summary, listed]) expect(result).not.toHaveProperty('runtimeAccountRevision')
+  await service.clearSessionTranscript(sessionId, directory)
+  expect((await new SessionService().getSessionLaunchInfo(sessionId))?.runtimePreserveProvider).toBe(true)
+  const metadata = JSON.parse((await readFile(file, 'utf8')).trim().split('\n').at(-1)!)
+  expect(metadata.unknownRuntimeField.body === body).toBe(true)
+  expect(metadata.runtimeAccountRevision).toBe('d'.repeat(64))
 })
 
 test('oversized metadata preserves a bounded execution binding through a cold read', async () => {
@@ -296,7 +305,7 @@ test('indexed workspace reads verify the saved directory without replaying large
   await writeFile(join(directory, 'note.txt'), 'original')
   await writeFile(join(moved, 'note.txt'), 'moved')
   await seed([
-    { type: 'session-meta', workDir: directory, runtimeModelId: 'first' },
+    { type: 'session-meta', workDir: directory, runtimeProviderId: 'account', runtimePreserveProvider: true, runtimeModelId: 'first' },
     { type: 'user', cwd: moved, message: { role: 'user', content: 'open note' } },
     { type: 'assistant', message: { role: 'assistant', content: body } },
     { type: 'session-meta', runtimeModelId: 'second' },
@@ -321,6 +330,8 @@ test('indexed workspace reads verify the saved directory without replaying large
       expect(await service.getSessionWorkDir(sessionId)).toBe(content === 'original' ? directory : moved)
       expect(bytes()).toBe(0)
       expect((await service.getSessionLaunchInfo(sessionId))?.runtimeModelId).toBe('second')
+      expect((await service.getSessionSummary(sessionId))?.runtimePreserveProvider).toBe(true)
+      expect((await service.listSessions()).sessions.find(row => row.id === sessionId)?.runtimePreserveProvider).toBe(true)
       if (content === 'original') {
         await appendFile(file, JSON.stringify({ type: 'session-meta', workDir: moved }) + '\n')
         // While the index still lags, the file is authoritative.

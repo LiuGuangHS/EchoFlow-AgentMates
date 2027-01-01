@@ -1,5 +1,5 @@
 import { describe, expect, test, spyOn, mock } from 'bun:test'
-import { buildSessionModelCatalog, resolveSessionRuntimeFromCatalog, listSessionModels } from './sessionModelCatalog.js'
+import { buildSessionModelCatalog, resolveSessionRuntimeFromCatalog, listSessionModels, runtimeProviderBinding } from './sessionModelCatalog.js'
 import type { SavedProvider } from '../types/provider.js'
 import { ProviderService } from './providerService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
@@ -12,6 +12,20 @@ const accounts = { claude: false, openai: false, grok: false, deepseek: false }
 const parent = { providerId: 'first', modelId: 'shared-model', effortLevel: 'high' }
 
 describe('session model catalog and strict runtime identity', () => {
+  test('a legacy editor replacing just the key invalidates the persisted account revision', () => {
+    const saved: SavedProvider = {
+      ...provider('billing'), credentialSource: {
+        kind: 'echoflow-token', endpoint: 'main', accountId: 'owner', tokenId: '7', tokenName: 'app',
+      },
+    }
+    const original = runtimeProviderBinding(saved)!
+    const unchanged = runtimeProviderBinding({ ...saved, name: 'renamed' })!
+    const rotated = runtimeProviderBinding({ ...saved, apiKey: 'replacement' })!
+    expect(unchanged.runtimeAccountRevision).toBe(original.runtimeAccountRevision)
+    expect(rotated.runtimeAccountRevision).not.toBe(original.runtimeAccountRevision)
+    expect(JSON.stringify([original, rotated])).not.toMatch(/secret-key|replacement|owner/)
+  })
+
   test('keeps free models bound to the free provider and excludes retired slot aliases', () => {
     const free: SavedProvider = {
       ...provider('free'),

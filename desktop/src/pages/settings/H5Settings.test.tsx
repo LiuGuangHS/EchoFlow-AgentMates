@@ -62,6 +62,25 @@ it('opens the trusted sign-in panel from the remote desktop provider page', asyn
     history.replaceState(null, '', original)
   }
 })
+it('binds H5 reasoning effort to the selected Key revision', async () => {
+  const provider = { ...saved, accountRoute: 'main-key' as const, editRevision: 'c'.repeat(64), hasApiKey: true }
+  const snapshot = { providers: [provider], activeId: provider.id }
+  useProviderStore.setState(snapshot)
+  vi.mocked(providersApi.list).mockResolvedValue(snapshot)
+  useSettingsStore.setState({ modelCatalogProviderId: provider.id, modelCatalogRevision: provider.editRevision })
+  const effort = vi.spyOn(modelsApi, 'setEffort').mockResolvedValue({ ok: true, level: 'low' })
+  try {
+    render(<H5Settings />)
+    fireEvent.change(screen.getByLabelText('Reasoning effort'), { target: { value: 'low' } })
+    await waitFor(() => expect(effort).toHaveBeenCalledTimes(1))
+    expect(effort).toHaveBeenCalledWith('low', provider.id, provider.editRevision)
+    await waitFor(() => expect(useSettingsStore.getState().effortLevel).toBe('low'))
+  } finally {
+    cleanup()
+    useSettingsStore.setState({ modelCatalogProviderId: undefined, modelCatalogRevision: undefined })
+  }
+})
+
 it('shows one grouped list: connection, provider, phone-editable preferences, and computer-only settings read-only', async () => {
   useUIStore.setState({ activeSettingsTab: 'terminal' })
   render(<H5Settings />)

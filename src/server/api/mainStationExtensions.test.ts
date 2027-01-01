@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleApiRequest } from '../router.js'
-import { MainStationContentClient } from '../services/mainStationContent/contentClient.js'
+import { echoFlowAccountService } from '../services/echoflowApiService.js'
+import { MAIN_STATION_CONTENT_AUTH_MESSAGE, MainStationContentClient } from '../services/mainStationContent/contentClient.js'
 
 let tmpDir: string
 let previousConfigDir: string | undefined
@@ -16,6 +17,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  mock.restore()
   globalThis.fetch = originalFetch
   if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
@@ -31,7 +33,7 @@ describe('main-station-ext API routing', () => {
     globalThis.fetch = mock(async () => { throw new Error('unexpected network call') }) as unknown as typeof fetch
     const response = await callApi('/api/main-station-ext/connectors')
     expect(response.status).toBe(401)
-    expect(await response.json()).toEqual({ error: 'MAIN_STATION_AUTH_REQUIRED' })
+    expect(await response.json()).toEqual({ error: 'MAIN_STATION_AUTH_REQUIRED', message: MAIN_STATION_CONTENT_AUTH_MESSAGE })
   })
 
   test('lists connectors and home scenes via router', async () => {
@@ -50,11 +52,30 @@ describe('main-station-ext API routing', () => {
     const client = new MainStationContentClient(async () => 'sk-test', 'https://station.test')
     const r1 = await handleMainStationExtensionsApi(new Request('http://x/api/main-station-ext/connectors'), new URL('http://x/api/main-station-ext/connectors'), ['api', 'main-station-ext', 'connectors'], {}, { createClient: () => client })
     expect(r1.status).toBe(200)
+    expect(r1.headers.get('cache-control')).toContain('no-store')
     expect((await r1.json()).items[0]).toMatchObject({ slug: 'notion', name: 'Notion' })
 
     const r2 = await handleMainStationExtensionsApi(new Request('http://x/api/main-station-ext/home-scenes'), new URL('http://x/api/main-station-ext/home-scenes'), ['api', 'main-station-ext', 'home-scenes'], {}, { createClient: () => client })
     expect(r2.status).toBe(200)
+    expect(r2.headers.get('cache-control')).toContain('no-store')
     expect((await r2.json()).scenes[0]).toMatchObject({ slug: 'write' })
+  })
+
+  test('a connector request cannot use a login that replaced its owner while reading the body', async () => {
+    const { handleMainStationExtensionsApi } = await import('./mainStationExtensions.js')
+    let owner = new AbortController()
+    spyOn(echoFlowAccountService, 'accountVersion').mockImplementation(() => ({
+      signal: owner.signal, pending: false, replaced: false,
+    }))
+    const read = spyOn(echoFlowAccountService, 'getAccount').mockResolvedValue(null)
+    const url = new URL('http://localhost/api/main-station-ext/connectors/example/install')
+    const pending = handleMainStationExtensionsApi(
+      new Request(url, { method: 'POST', body: '{}' }), url, ['api', 'main-station-ext', 'connectors', 'example', 'install'],
+    )
+    owner.abort()
+    owner = new AbortController()
+    expect((await pending).status).toBe(401)
+    expect(read).not.toHaveBeenCalled()
   })
 
   test('validates slug and playbook id, and restricts connector install in remoteBrowser', async () => {

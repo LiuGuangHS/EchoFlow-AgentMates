@@ -9,6 +9,7 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { statSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import { stringifyJsonUpdate } from '../../utils/jsonRead.js'
 import { PROVIDER_DERIVED_ENV_KEYS } from '../../utils/managedEnvConstants.js'
@@ -43,8 +44,10 @@ import {
 } from './openaiOfficialProvider.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
-import { ECHOFLOWSIHUB_OAUTH, echoFlowSiHubOAuthService } from './echoFlowSiHubOAuthService.js'
-import { echoFlowAccountService } from './echoflowApiService.js'
+import {
+  ECHOFLOWSIHUB_OAUTH, EchoFlowSiHubError, echoFlowSiHubOAuthService, sameSiHubGrant, siHubGrantChanged,
+} from './echoFlowSiHubOAuthService.js'
+import { ECHOFLOW_BASE_URLS, echoFlowAccountService } from './echoflowApiService.js'
 import { ECHOFLOW_MAIN_FREE_BASE_URL, echoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import {
   GROK_MODEL_CATALOG_ENV_KEY,
@@ -81,6 +84,7 @@ import {
   ensureSettingsFileUpgraded,
 } from './persistentStorageMigrations.js'
 import {
+  accountProxyRevision,
   assertProviderIndexWritable,
   buildProviderAuthEnv,
   buildProviderManagedEnv,
@@ -90,12 +94,14 @@ import {
   getPresetModelApiFormats,
   getPresetReasoningProviderKind,
   getPresetUpstreamHeaders,
+  managedModelId,
   normalizeImageGeneration,
   normalizeModelMapping,
   normalizeProviderProxyConfig,
   normalizeProvidersIndex,
   normalizeSavedProvider,
   providerEnvForWrite,
+  readSavedProviderRuntime,
   runtimeModelMapping,
   runtimeProviderProxy,
   providerNeedsProxy,
@@ -124,6 +130,7 @@ import { normalizeModelStringForAPI } from '../../utils/model/model.js'
 import { sequential } from '../../utils/sequential.js'
 import type {
   SavedProvider,
+  EchoFlowTokenSource,
   EchoFlowSiHubSource,
   EchoFlowMainFreeSource,
   ProviderProxyConfig,
@@ -146,6 +153,8 @@ import {
   ECHOFLOWSIHUB_DISPLAY_NAME,
   EchoFlowSiHubSourceSchema,
   EchoFlowMainFreeSourceSchema,
+  EchoFlowTokenInputSchema,
+  ProviderEditRevisionSchema,
   CLAUDE_OFFICIAL_PROVIDER_ID,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
   GROK_OFFICIAL_PROVIDER_ID,
@@ -189,6 +198,7 @@ export type ProviderProcessBinding = {
   proxy?: ProviderProxyConfig
   updateRecordingPermission?: (canRecordInput?: boolean) => boolean
   prepareKeyRefresh: () => Promise<(() => void) | undefined>
+  validateKey?: () => void
   onRevoke?: () => void
 }
 
@@ -207,7 +217,7 @@ export function beginProviderTrace(sessionId: string | null, canRecord: () => bo
   }
 }
 
-type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke' | 'updateRecordingPermission'> & {
+type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke' | 'updateRecordingPermission' | 'validateKey'> & {
   nativeModelId?: string
 }
 // Native grants share revocation with CLI bindings, but a symbol can never
@@ -304,7 +314,12 @@ function mergeSavedOrderIntoDisplayOrder(providerOrder: string[], savedOrder: st
 // Older service callers rely on the same API format default as CreateProviderSchema.
 type ProviderDraft = Omit<CreateProviderInput, 'apiFormat'> & { apiFormat?: ApiFormat }
 type ProviderCreate = ProviderDraft & { activateOnSave?: boolean }
-type ProviderEdit = UpdateProviderInput & { activateOnSave?: boolean; expectedRevision?: string }
+type ProviderEdit = UpdateProviderInput & {
+  activateOnSave?: boolean
+  expectedRevision?: string
+  expectedCredentialSource?: UpdateProviderInput['credentialSource']
+}
+export type ExpectedEchoFlowProvider = { providerId: string; expectedRevision?: string }
 type CatalogUpdate = { previousRevision: string; editRevision: string }
 
 // Include redacted credentials in the comparison without exposing a reusable
@@ -315,14 +330,85 @@ export function providerEditRevision(provider: SavedProvider): string {
   return createHmac('sha256', editRevisionKey).update(JSON.stringify(provider)).digest('hex')
 }
 
+export function parseExpectedRevision(value: unknown): string | undefined {
+  if (value === undefined) return
+  const parsed = ProviderEditRevisionSchema.safeParse(value)
+  if (!parsed.success) throw ApiError.badRequest('Invalid "expectedRevision" in request body')
+  return parsed.data
+}
+
+export function assertProviderRevision(provider: SavedProvider | undefined, expectedRevision?: string) {
+  if (expectedRevision !== undefined && (!provider || providerEditRevision(provider) !== expectedRevision)) {
+    throw ApiError.conflict('This provider changed. Reload it before retrying.')
+  }
+}
+
+function savedTokenSource(input: EchoFlowTokenSource, apiKey: string, existing?: SavedProvider): EchoFlowTokenSource {
+  const { keyRevision: _ignored, ...source } = input
+  if (!existing) return source
+  const previous = existing.credentialSource
+  const sameKey = existing.apiKey === apiKey
+  // Attaching a legacy source to an account requires the same full key.
+  const sameBinding = previous?.kind === source.kind && previous.endpoint === source.endpoint &&
+    previous.tokenId === source.tokenId && previous.personal === source.personal &&
+    (previous.accountId === source.accountId || (sameKey && (!previous.accountId || !source.accountId)))
+  const next = sameBinding ? { ...previous, ...source } : source
+  if (sameBinding && sameKey) return next
+  return { ...next, keyRevision: crypto.randomUUID() }
+}
+
+function assertTokenEdit(existing: SavedProvider, input: ProviderEdit) {
+  const source = existing.credentialSource
+  const expected = input.expectedCredentialSource
+  if (expected !== undefined && !isDeepStrictEqual(expected, source ? EchoFlowTokenInputSchema.safeParse(source).data : null)) {
+    throw ApiError.badRequest('Manage EchoFlow credentials through the account controls')
+  }
+  // An initial server-side binding may reuse the canonical URL of a manual
+  // provider. Replacing an existing binding also requires its saved revision.
+  if (input.credentialSource) {
+    if (existing.presetId !== 'echoflowai' || !input.apiKey?.trim() || (source && input.expectedRevision === undefined) ||
+        (input.baseUrl ?? existing.baseUrl) !== ECHOFLOW_BASE_URLS[input.credentialSource.endpoint]) {
+      throw ApiError.badRequest('Invalid EchoFlow account binding')
+    }
+    return
+  }
+  if (source?.kind !== 'echoflow-token') return
+  if (input.credentialSource === null ||
+      (input.apiKey !== undefined && input.apiKey !== existing.apiKey) ||
+      (input.baseUrl !== undefined && input.baseUrl !== existing.baseUrl) ||
+      (input.runtimeKind !== undefined && input.runtimeKind !== existing.runtimeKind)) {
+    throw ApiError.badRequest('Manage EchoFlow credentials through the account controls')
+  }
+}
+
+// Image generation inherits the text key unless it has its own credential.
+// Preserve old destinations on unrelated edits, but never redirect a saved key.
+function assertTokenImageDestination(
+  provider: Pick<SavedProvider, 'credentialSource' | 'imageGeneration' | 'baseUrl' | 'apiKey'>,
+  existing?: SavedProvider,
+) {
+  const image = provider.imageGeneration
+  if (provider.credentialSource?.kind !== 'echoflow-token' || !image) return
+  const destination = image.baseUrl || provider.baseUrl
+  const key = image.apiKey || provider.apiKey
+  const previous = existing?.imageGeneration
+  const previousDestination = previous?.baseUrl || existing?.baseUrl
+  if (previous && destination === previousDestination && key === (previous.apiKey || existing?.apiKey)) return
+  if ((destination !== provider.baseUrl && key === provider.apiKey) ||
+      (previous?.apiKey && key === previous.apiKey && destination !== previousDestination)) {
+    throw ApiError.badRequest('Use a separate image API key for a different destination')
+  }
+}
+
 function buildSavedProvider(input: ProviderDraft): SavedProvider {
   const imageGeneration = normalizeImageGeneration(input.imageGeneration)
+  assertTokenImageDestination({ ...input, imageGeneration })
   return {
     id: crypto.randomUUID(),
     presetId: input.presetId,
     name: input.name,
     apiKey: input.apiKey,
-    ...(input.credentialSource !== undefined && { credentialSource: input.credentialSource }),
+    ...(input.credentialSource && { credentialSource: savedTokenSource(input.credentialSource, input.apiKey) }),
     ...(input.authStrategy !== undefined && { authStrategy: input.authStrategy }),
     baseUrl: input.baseUrl,
     apiFormat: input.apiFormat ?? 'anthropic',
@@ -427,12 +513,85 @@ function applySettingsChanges(settings: Record<string, unknown>, changes: Provid
   return next
 }
 
+export function siHubSource(provider?: SavedProvider | null) {
+  const source = provider?.credentialSource
+  return source?.kind === 'echoflowsihub-app-oauth' ? source : undefined
+}
+
+export function findSiHubProvider(
+  { providers, activeId }: Pick<ProvidersIndex, 'providers' | 'activeId'>,
+  source: Pick<EchoFlowSiHubSource, 'subject' | 'bindingId' | 'grantId'>,
+  allowRebinding = false,
+) {
+  const accounts = providers.filter(provider => siHubSource(provider)?.subject === source.subject)
+  const matching = accounts.filter(provider => siHubSource(provider)?.bindingId === source.bindingId)
+  const current = matching.filter(provider => sameSiHubGrant(siHubSource(provider), source))
+  const preferred = (entries: SavedProvider[]) => entries.find(provider => provider.id === activeId) ?? entries[0]
+  // A duplicate saved before reauthorization may still have the same binding.
+  // Keep a stale match visible to the writer so it can reject it under lease.
+  return preferred(current) ?? preferred(matching) ?? (allowRebinding ? preferred(accounts) : undefined)
+}
+
+function freeModelUnavailable() {
+  return new ApiError(409, 'Choose an available main station free model.', 'model_unavailable')
+}
+
+// A token can back several saved mappings. The order in the picker does not
+// indicate which mapping the user meant to edit.
+function boundEchoFlowProvider(matches: SavedProvider[], index: ProvidersIndex, expected?: ExpectedEchoFlowProvider) {
+  if (expected !== undefined) {
+    // A targeted refresh must still own the exact row after a catalog lookup.
+    const [target, duplicate] = index.providers.filter(provider => provider.id === expected.providerId)
+    if (!target?.id || duplicate || !matches.includes(target)) {
+      throw ApiError.conflict('The EchoFlow provider changed. Reload it before retrying.')
+    }
+    assertProviderRevision(target, expected.expectedRevision)
+    return target
+  }
+  if (matches.length < 2) return matches[0]
+  const active = matches.find(provider => provider.id === index.activeId)
+  if (!active) throw ApiError.conflict('Multiple EchoFlow providers match. Activate the intended provider before saving.')
+  return active
+}
+
+function needsFreeModelSelection(source: EchoFlowMainFreeSource, main: string, pick?: string) {
+  return !source.freeModels.includes(main) || (pick !== undefined && !source.freeModels.includes(pick))
+}
+
+function assertCatalogSelection(provider: SavedProvider | undefined, id: string | undefined, effectiveId?: string) {
+  if (!provider) return
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflow-main-free') {
+    const { data } = EchoFlowMainFreeSourceSchema.safeParse(source)
+    if (!data || needsFreeModelSelection(data, id ?? provider.models.main, effectiveId)) throw freeModelUnavailable()
+    return
+  }
+  if (source?.kind !== 'echoflowsihub-app-oauth') return
+  if (id === undefined) {
+    if (!echoFlowSiHubOAuthService.modelFormat(source, effectiveId ?? provider.models.main)) {
+      throw new ApiError(409, 'Choose an available EchoFlow SiHub model before activation.', 'model_unavailable')
+    }
+  } else if (!echoFlowSiHubOAuthService.modelFormat(source, id)) {
+    throw ApiError.badRequest('Unknown EchoFlow SiHub model')
+  }
+}
+
+function siHubNeedsMain(source: EchoFlowSiHubSource, settings: Record<string, unknown>): boolean {
+  const id = managedModelId(settings)
+  if (!id) return true
+  // A sync can replace the catalog, but only the user can replace a paid model.
+  if (!resolveEchoFlowSiHubFormat(source, id)) throw new EchoFlowSiHubError('model_unavailable')
+  return false
+}
+
 type ProviderCommit = {
   // Omitted leaves managed settings alone. Null removes the current overrides.
   provider?: SavedProvider | null
   selectMain?: boolean
   selectedModelId?: string
   followMainFrom?: string
+  refreshedCatalog?: EchoFlowSiHubSource
+  validateActivation?: (effectiveId?: string) => void
   officialModels?: ModelMapping
   changes?: ProviderSettingsChange[]
   editingActive?: boolean
@@ -444,6 +603,58 @@ type ProviderIndexWrite = {
   index: ProvidersIndex
   commit: (options?: ProviderCommit) => Promise<string | undefined>
   verifyIndex: () => Promise<void>
+}
+
+type SelectionTarget = {
+  id: string | null
+  source?: EchoFlowSiHubSource
+  free?: EchoFlowMainFreeSource
+  editRevision?: string
+}
+type SelectionWrite = ProviderIndexWrite & { targetId: string | null; verifyGrant?: () => void }
+
+// Legacy requests can omit the revision. Pin key-backed records across the
+// request body read, just as OAuth already pins the grant before parsing.
+export function selectionTarget(id: string | null, provider?: SavedProvider | null): SelectionTarget {
+  const kind = provider?.credentialSource?.kind
+  const editRevision = provider && (kind === 'echoflow-token' || kind === 'echoflow-main-free')
+    ? providerEditRevision(provider) : undefined
+  const free = provider?.credentialSource?.kind === 'echoflow-main-free' ? provider.credentialSource : undefined
+  return { id, source: siHubSource(provider), free, editRevision }
+}
+
+// A login can change without touching the provider row. Check the local key
+// before taking the provider lease (personal key saves lock the account first).
+// File identities also catch a different process replacing the login or device.
+async function withFreeSelection<T>(
+  directory: string,
+  source: EchoFlowMainFreeSource,
+  legacy: boolean,
+  write: (verify: () => void) => Promise<T>,
+) {
+  const account = path.join(directory, 'echoflow-account.json')
+  const device = path.join(directory, 'echoflow-main-free.json')
+  const snapshot = () => [account, device].map(file => {
+    const stat = statSync(file, { bigint: true, throwIfNoEntry: false })
+    return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs]
+  })
+  const changed = () => ApiError.conflict('Main station credentials changed. Reload the account.')
+  const { signal, pending } = echoFlowAccountService.accountVersion('main')
+  const { data } = EchoFlowMainFreeSourceSchema.safeParse(source)
+  if (!data || pending) throw changed()
+  // The first account read may upgrade v2 storage. Capture the resulting files.
+  const login = await echoFlowAccountService.getAccount('main').catch(() => { throw changed() })
+  const previous = snapshot()
+  // Pre-account configuration calls can restore an unowned mapping offline.
+  // HTTP writes always pin a revision, including calls from older clients.
+  const offline = legacy && !data.accountId && !login && !data.keyRevision && previous.every(file => !file)
+  // An omitted accountId tells the device service to check the original owner.
+  const credential = offline ? undefined : await echoFlowMainFreeService.localCredential(data.accountId, data.tokenId)
+  if (credential === null) throw changed()
+  return withJsonFileLease(account, () => write(() => {
+    if (credential && credential.expiresAt <= Date.now()) throw changed()
+    if (signal.aborted || !isDeepStrictEqual(previous, snapshot())) throw changed()
+  }))
 }
 
 export class ProviderService {
@@ -515,7 +726,7 @@ export class ProviderService {
         const commit = async (options: ProviderCommit = {}) => {
           assertSupportedSchema(index, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
           const contents = Buffer.from(stringifyJsonUpdate(index, snapshot.raw) + '\n')
-          const update = { filePath, previous: snapshot.raw, contents, beforePublish: options.beforePublish }
+          const update = { filePath, previous: snapshot.raw, contents }
           const committedModelId = await this.commitSelection(root, update, options, signal)
           published = true
           options.onCommitted?.()
@@ -543,6 +754,45 @@ export class ProviderService {
     })
   }
 
+  async readSelectionTarget(id?: string | null): Promise<SelectionTarget> {
+    if (id === null || isBuiltInProviderId(id)) return { id }
+    const { activeId, providers } = await this.listProviders()
+    const target = id ?? activeId
+    return selectionTarget(target, providers.find(provider => provider.id === target))
+  }
+
+  // Both stations publish under the account lease before the provider index.
+  // Capture the target first, then verify the exact source under both leases.
+  private async withSelectionWrite<T>(
+    id: string | null | undefined,
+    expectedGrantId: string | null | undefined,
+    expectedRevision: string | undefined,
+    change: (write: SelectionWrite) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    signal?.throwIfAborted()
+    const file = this.getIndexPath()
+    const { id: targetId, source, free, editRevision } = await this.readSelectionTarget(id)
+    if (expectedGrantId !== undefined && (!source || expectedGrantId !== (source.grantId ?? null))) {
+      throw siHubGrantChanged()
+    }
+    const write = (verifyGrant?: () => void) => this.withProviderWrite(async transaction => {
+      if (this.getIndexPath() !== file) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+      const provider = transaction.index.providers.find(entry => entry.id === targetId)
+      if (!sameSiHubGrant(source, siHubSource(provider))) throw siHubGrantChanged()
+      if (provider?.credentialSource?.kind === 'echoflow-main-free' && !free) {
+        throw ApiError.conflict('The provider changed. Select the model again.')
+      }
+      assertProviderRevision(provider, expectedRevision)
+      if (free) assertProviderRevision(provider, editRevision)
+      verifyGrant?.()
+      return change({ ...transaction, targetId, verifyGrant })
+    }, signal)
+    if (source) return echoFlowSiHubOAuthService.withSelectionGrant(source, expectedGrantId === undefined, write)
+    if (free) return withFreeSelection(this.getInternalStorageDir(), free, expectedRevision === undefined, write)
+    return write()
+  }
+
   private async commitSelection(
     root: string,
     index: JsonFileUpdate,
@@ -552,10 +802,18 @@ export class ProviderService {
     const { provider, officialModels, selectMain, selectedModelId } = options
     let committed = false
     let committedModelId: string | undefined
-    const commit = async (managed?: JsonFileUpdate, managedModelId?: string) => {
+    const commit = async (managed?: JsonFileUpdate, managedModelId?: string, retainedId?: string) => {
+      // A reactivation retains the pick read under the settings lease. A newer
+      // verified catalog can invalidate it even while the files are staged.
+      const validate = () => options.validateActivation?.(managedModelId ?? retainedId)
+      validate()
+      const beforePublish = () => {
+        options.beforePublish?.()
+        validate()
+      }
       const publish = async (user?: JsonFileUpdate) => {
         if (this.getConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
-        await commitProviderSettings(root, index, managed, user, signal)
+        await commitProviderSettings(root, { ...index, beforePublish }, managed, user, signal)
         committed = true
         committedModelId = officialModels && selectMain ? selectedModelId ?? officialModels.main : managedModelId
       }
@@ -576,7 +834,7 @@ export class ProviderService {
         return committedModelId
       }
       signal?.throwIfAborted()
-      if (error instanceof ApiError) throw error
+      if (error instanceof ApiError || error instanceof EchoFlowSiHubError) throw error
       throw ApiError.internal(`Failed to write providers index: ${error}`)
     } finally {
       clearingProviderAt = undefined
@@ -588,19 +846,27 @@ export class ProviderService {
     return this.managedSettingsService.readSettings(undefined, snapshot)
   }
 
-  async readActiveModelSettings(expectedId: string | null, root: string) {
+  async assertActiveModelCurrent(expected: SelectionTarget, root: string, snapshot: JsonFileSnapshot) {
+    const current = await this.readSelectionTarget()
+    if (this.getConfigDir() !== root || current.id !== expected.id) {
+      throw ApiError.conflict('The active provider changed. Reload the model list.')
+    }
+    // Reauthorization can preserve the ID and every byte of the settings.
+    if (!sameSiHubGrant(expected.source, current.source)) throw siHubGrantChanged()
+    if (expected.editRevision !== current.editRevision) {
+      throw ApiError.conflict('The active provider changed. Reload the model list.')
+    }
+    // An A → B → A switch can restore the ID after we read B's model.
+    if (expected.id) await assertJsonFileUnchanged(path.join(getEchoFlowInternalDir(root), 'settings.json'), snapshot.raw)
+  }
+
+  async readActiveModelSettings(expectedId: string | null, root: string, provider?: SavedProvider) {
+    const target = provider ? selectionTarget(provider.id, provider) : await this.readSelectionTarget(expectedId)
+    if (target.id !== expectedId) throw ApiError.conflict('The active provider changed. Reload the model list.')
     const userSettings = await this.settingsService.getUserSettings()
     const snapshot: JsonFileSnapshot = {}
     const modelSettings = expectedId ? await this.getManagedSettings(snapshot) : userSettings
-    const assertCurrent = async () => {
-      if (this.getConfigDir() !== root || (await this.listProviders()).activeId !== expectedId) {
-        throw ApiError.conflict('The active provider changed. Reload the model list.')
-      }
-      // An A → B → A switch can restore the ID after we read B's model.
-      if (expectedId) {
-        await assertJsonFileUnchanged(path.join(getEchoFlowInternalDir(root), 'settings.json'), snapshot.raw)
-      }
-    }
+    const assertCurrent = () => this.assertActiveModelCurrent(target, root, snapshot)
     return { userSettings, modelSettings, assertCurrent }
   }
 
@@ -652,32 +918,72 @@ export class ProviderService {
     }, undefined, commitProvider)
   }
 
-  async setCurrentModel(id: string, expectedId?: string | null, beforePublish?: () => void): Promise<void> {
+  async setCurrentModel(
+    id: string,
+    expectedId?: string | null,
+    beforePublish?: () => void,
+    expectedGrantId?: string | null,
+    expectedRevision?: string,
+  ): Promise<void> {
     const selection = modelSelection(id)
-    const activeId = expectedId === undefined ? (await this.listProviders()).activeId : expectedId
-    await this.updateCurrentModel(activeId, selection, attributionHeaderEnvForModel(selection.model), beforePublish)
+    await this.updateCurrentModel(expectedId, selection, attributionHeaderEnvForModel(selection.model), beforePublish, expectedGrantId, expectedRevision)
   }
 
   async updateCurrentModel(
-    expectedId: string | null,
+    expectedId: string | null | undefined,
     settings: Record<string, unknown>,
     envPatch: Record<string, string>,
     beforePublish?: () => void,
+    expectedGrantId?: string | null,
+    expectedRevision?: string,
   ): Promise<void> {
+    return this.writeSelectionSettings(expectedId, expectedGrantId, expectedRevision, beforePublish,
+      (targetId, publish) => targetId
+        ? this.updateManagedSettings(settings, envPatch, publish)
+        : this.settingsService.updateUserSettings(settings, publish),
+      managedModelId(settings))
+  }
+
+  async saveBoundEffort(
+    level: string,
+    expectedId: string | null,
+    beforePublish: () => void,
+    expectedGrantId?: string | null,
+    expectedRevision?: string,
+  ) {
+    // Effort belongs to user settings even for an active managed model.
+    return this.writeSelectionSettings(expectedId, expectedGrantId, expectedRevision, beforePublish,
+      (_targetId, publish) => this.settingsService.updateUserSettings({ effort: level }, publish))
+  }
+
+  private async writeSelectionSettings(
+    expectedId: string | null | undefined,
+    expectedGrantId: string | null | undefined,
+    expectedRevision: string | undefined,
+    beforePublish: (() => void) | undefined,
+    save: (targetId: string | null, publish: CommitJsonUpdate) => Promise<void>,
+    model?: string,
+  ) {
     let committed = false
     try {
-      await this.withProviderWrite(async ({ index, verifyIndex }) => {
-        if (index.activeId !== expectedId) throw ApiError.conflict('The active provider changed. Select the model again.')
+      await this.withSelectionWrite(expectedId, expectedGrantId, expectedRevision, async ({ index, targetId, verifyIndex, verifyGrant }) => {
+        if (index.activeId !== targetId) throw ApiError.conflict('The active provider changed. Select the model again.')
+        const provider = index.providers.find(entry => entry.id === targetId)
+        if (model !== undefined) assertCatalogSelection(provider, model)
         const publish: CommitJsonUpdate = async update => {
-          await replaceSnapshot({ ...update, beforePublish }, undefined, verifyIndex)
+          const checkSelection = () => {
+            beforePublish?.()
+            verifyGrant?.()
+            if (model !== undefined) assertCatalogSelection(provider, model)
+          }
+          await replaceSnapshot({ ...update, beforePublish: checkSelection }, undefined, verifyIndex)
           committed = true
         }
-        if (expectedId) return this.updateManagedSettings(settings, envPatch, publish)
-        await this.settingsService.updateUserSettings(settings, publish)
+        await save(targetId, publish)
       })
     } catch (error) {
       if (!committed) throw error
-      console.warn('[provider] The model selection committed, but releasing a storage lease failed.')
+      console.warn('[provider] The selection committed, but releasing a storage lease failed.')
     }
   }
 
@@ -781,17 +1087,45 @@ export class ProviderService {
 
   async configureEchoFlowSiHub(
     source: EchoFlowSiHubSource,
-    main: string,
+    requested: string | { initialModel: string } | undefined,
     signal: AbortSignal,
     change: EchoFlowProviderChange = 'authorize',
+    expectedProviderId?: string | null,
+    verifyGrant?: () => void,
+    expectedRevision?: string,
   ): Promise<void> {
     return this.withProviderWrite(async write => {
       const { index } = write
-      const existing = index.providers.find(provider =>
-        provider.credentialSource?.kind === source.kind && provider.credentialSource.subject === source.subject)
-      if (change === 'authorize' && existing && resolveEchoFlowSiHubFormat(source, existing.models.main)) main = existing.models.main
-      const apiFormat = resolveEchoFlowSiHubFormat(source, main)
-      if (!apiFormat) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
+      const existing = findSiHubProvider(index, source, change === 'authorize')
+      const pinned = expectedProviderId ? index.providers.find(entry => entry.id === expectedProviderId) : existing
+      if (change !== 'authorize' && pinned && !sameSiHubGrant(siHubSource(pinned), source)) {
+        throw siHubGrantChanged()
+      }
+      assertProviderRevision(existing, expectedRevision)
+      if ((change === 'sync' && !existing) || (expectedProviderId !== undefined && (existing?.id ?? null) !== expectedProviderId)) {
+        throw new EchoFlowSiHubError('model_unavailable')
+      }
+      if (change === 'select' && !existing && findSiHubProvider(index, source, true)) throw new EchoFlowSiHubError('invalid_grant')
+      // Resolve the saved pick under the lease. The gateway's initial model is
+      // only for creation, never consent to replace an existing paid default.
+      let main = typeof requested === 'object' ? requested.initialModel : requested
+      if (existing && change !== 'select') {
+        const previous = existing.models.main
+        // Existing service callers may refresh a retired slot explicitly while
+        // a separate, still-available managed pick remains in use.
+        const refreshSlot = typeof requested === 'string' && index.activeId === existing.id &&
+          !resolveEchoFlowSiHubFormat(source, previous)
+        const pick = refreshSlot ? managedModelId(await this.getManagedSettings()) : undefined
+        if (!pick || !resolveEchoFlowSiHubFormat(source, pick)) main = previous
+      }
+      let apiFormat: ApiFormat | undefined = main ? resolveEchoFlowSiHubFormat(source, main) : undefined
+      if (!apiFormat && change === 'sync') throw new EchoFlowSiHubError('model_unavailable')
+      // A retired ID has no current protocol. Keep the old mapping metadata
+      // for display only. Proxy routing always requires a verified catalog ID.
+      if (!apiFormat && change === 'authorize' && existing && main === existing.models.main && source.models.length) {
+        apiFormat = existing.apiFormat
+      }
+      if (!apiFormat || !main) throw ApiError.badRequest('Unknown EchoFlow SiHub model')
       const provider: SavedProvider = {
         ...existing,
         id: existing?.id ?? crypto.randomUUID(),
@@ -805,26 +1139,53 @@ export class ProviderService {
         models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
         credentialSource: { ...existing?.credentialSource, ...source },
       }
-      await this.saveEchoFlowProvider(write, existing, provider, signal, change)
+      await this.saveEchoFlowProvider(write, existing, provider, signal, change, verifyGrant)
     }, signal)
   }
 
   async configureEchoFlowMainFree(
-    source: EchoFlowMainFreeSource,
+    input: EchoFlowMainFreeSource,
     main: string,
     signal: AbortSignal,
     displayName: string | undefined,
     change: 'sync' | 'select' = 'select',
+    expected?: ExpectedEchoFlowProvider,
   ): Promise<string> {
-    return this.withProviderWrite(async write => {
+    // A catalog read can predate a key reset. Only use the revision under the lease.
+    const { keyRevision: _ignored, ...source } = input
+    const result = await this.withProviderWrite(async write => {
       const { index } = write
-      const existing = index.providers.find(provider =>
+      const matching = index.providers.filter(provider =>
+        provider.presetId === 'echoflowai' && provider.baseUrl === ECHOFLOW_MAIN_FREE_BASE_URL &&
         provider.credentialSource?.kind === source.kind &&
         provider.credentialSource.tokenId === source.tokenId &&
         provider.credentialSource.accountId === source.accountId)
-      if (existing && (!main || (change === 'sync' && source.freeModels.includes(existing.models.main)))) {
-        main = existing.models.main
+      const existing = boundEchoFlowProvider(matching, index, expected)
+      if (existing && (change === 'sync' || !main)) {
+        // The server's first recommendation is only for a new configuration.
+        // Publish the verified list even after removal so a restart or a stale
+        // process cannot re-enable a retired model. Never write the picker here.
+        const active = existing.id === index.activeId
+        const refresh = async () => {
+          const pick = active ? managedModelId(await this.getManagedSettings()) : undefined
+          signal.throwIfAborted()
+          const needsSelection = needsFreeModelSelection(source, existing.models.main, pick)
+          const updated = {
+            ...existing,
+            name: displayName ?? existing.name,
+            credentialSource: { ...existing.credentialSource, ...source },
+          }
+          if (!isDeepStrictEqual(existing, updated)) {
+            index.providers[index.providers.indexOf(existing)] = updated
+            await write.commit({ onCommitted: () => revokeProcessProxies(existing.id) })
+          } else {
+            await write.verifyIndex()
+          }
+          return { id: existing.id, needsSelection }
+        }
+        return active ? withJsonFileLease(path.join(this.getInternalStorageDir(), 'settings.json'), refresh) : refresh()
       }
+      if (!source.freeModels.includes(main)) throw freeModelUnavailable()
       const provider: SavedProvider = {
         ...existing,
         id: existing?.id ?? crypto.randomUUID(),
@@ -838,9 +1199,11 @@ export class ProviderService {
         models: normalizeModelMapping({ main, sonnet: main, opus: main, haiku: main }, existing?.models),
         credentialSource: { ...existing?.credentialSource, ...source },
       }
-      await this.saveEchoFlowProvider(write, existing, provider, signal, change)
-      return provider.id
+      await this.saveEchoFlowProvider(write, existing, provider, signal)
+      return { id: provider.id, needsSelection: false }
     }, signal)
+    if (result.needsSelection) throw freeModelUnavailable()
+    return result.id
   }
 
   async updateEchoFlowAccountTokenKey(
@@ -848,46 +1211,79 @@ export class ProviderService {
     tokenId: string,
     accountId: string,
     apiKey: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     return this.withProviderWrite(async ({ index, commit }) => {
-      if (endpoint === 'main') {
-        for (const provider of index.providers) {
-          const source = provider.credentialSource
-          if (source?.kind === 'echoflow-main-free' && source.tokenId === tokenId && source.accountId === accountId) {
-            revokeProcessProxies(provider.id)
-          }
-        }
-      }
-      const linked = index.providers.filter(provider => {
+      signal?.throwIfAborted()
+      const changed: string[] = []
+      let legacyOwner: string | null | undefined
+      for (const provider of index.providers) {
         const source = provider.credentialSource
-        return source?.kind === 'echoflow-token' && source.personal !== true &&
-          source.endpoint === endpoint && source.tokenId === tokenId && source.accountId === accountId
+        if (source?.kind !== 'echoflow-token' && source?.kind !== 'echoflow-main-free') continue
+        if (source.tokenId !== tokenId) continue
+        if (source.kind === 'echoflow-main-free') {
+          // Free providers hold a reference only. Never copy a call key into them.
+          if (endpoint !== 'main') continue
+          // Token sync may already hold the account lease. Read only device
+          // ownership, once per transaction, including an unknown owner (null).
+          if (source.accountId === undefined && legacyOwner === undefined) {
+            legacyOwner = await echoFlowMainFreeService.legacyOwner()
+            signal?.throwIfAborted()
+          }
+          const owner = source.accountId === undefined ? legacyOwner : source.accountId
+          if (!owner || owner !== accountId) continue
+        } else {
+          if (source.accountId !== accountId || source.personal || source.endpoint !== endpoint ||
+              provider.apiKey === apiKey) continue
+          // An older editor could retain the source after changing the destination.
+          if (provider.presetId !== 'echoflowai' || provider.baseUrl !== ECHOFLOW_BASE_URLS[endpoint]) continue
+          provider.apiKey = apiKey
+        }
+        source.keyRevision = crypto.randomUUID()
+        changed.push(provider.id)
+      }
+      if (!changed.length) return
+      // Refresh a managed image key inherited from the active text provider as
+      // part of the same transaction. A free provider stores only a reference.
+      const active = index.providers.find(provider => provider.id === index.activeId &&
+        provider.credentialSource?.kind === 'echoflow-token' && changed.includes(provider.id))
+      await commit({
+        provider: active,
+        onCommitted: () => {
+          for (const id of changed) revokeProcessProxies(id)
+        },
       })
-      if (!linked.length) return
-      for (const provider of linked) provider.apiKey = apiKey
-      await commit()
-      for (const provider of linked) revokeProcessProxies(provider.id)
-    })
+    }, signal)
   }
 
-  async configureEchoFlowKey(input: CreateProviderInput, signal: AbortSignal) {
+  async configureEchoFlowKey(input: CreateProviderInput, signal: AbortSignal, expected?: ExpectedEchoFlowProvider | null) {
     const source = input.credentialSource
     if (!source) throw ApiError.badRequest('Missing credential source')
     return this.withProviderWrite(async write => {
       const { index } = write
-      const existing = index.providers.find(provider => {
+      const matching: SavedProvider[] = []
+      const legacy: SavedProvider[] = []
+      for (const provider of index.providers) {
         const saved = provider.credentialSource
-        return provider.presetId === input.presetId && provider.baseUrl === input.baseUrl &&
-          saved?.kind === 'echoflow-token' && saved.endpoint === source.endpoint &&
-          saved.tokenId === source.tokenId && saved.personal === source.personal &&
-          (saved.accountId === source.accountId || (!saved.accountId && provider.apiKey === input.apiKey))
-      })
+        if (provider.presetId !== input.presetId || provider.baseUrl !== input.baseUrl ||
+            saved?.kind !== 'echoflow-token' || saved.endpoint !== source.endpoint ||
+            saved.tokenId !== source.tokenId || saved.personal !== source.personal) continue
+        // An unowned legacy row is a fallback, never a match ahead of the actual owner.
+        if (!saved.accountId && !saved.personal) {
+          if (provider.apiKey === input.apiKey) legacy.push(provider)
+        } else if (saved.accountId === source.accountId) {
+          matching.push(provider)
+        }
+      }
+      // A verified legacy row is still eligible for migration on first use.
+      if (expected === null && matching.length) throw ApiError.conflict('This Key is already configured. Reload before saving.')
+      const existing = boundEchoFlowProvider(matching.length ? matching : legacy, index, expected ?? undefined)
       const provider = existing ? {
         ...existing,
         apiKey: input.apiKey,
         apiFormat: input.apiFormat,
         models: { ...existing.models, main: input.models.main },
-        credentialSource: { ...existing.credentialSource, ...source },
+        credentialSource: savedTokenSource(source, input.apiKey, existing),
       } : buildSavedProvider(input)
       if (existing) {
         for (const slot of ['haiku', 'sonnet', 'opus', 'fable'] as const) {
@@ -905,23 +1301,35 @@ export class ProviderService {
     provider: SavedProvider,
     signal: AbortSignal,
     change: EchoFlowProviderChange = 'select',
+    beforePublish?: () => void,
   ) {
     signal.throwIfAborted()
-    if (change === 'sync' && isDeepStrictEqual(existing, provider)) return
+    const active = existing && index.activeId === existing.id
+    const catalog = siHubSource(provider)
+    const unchanged = change === 'sync' && isDeepStrictEqual(existing, provider)
+    // Older syncs could publish the catalog while leaving a removed pick in managed settings.
+    if (unchanged && (!active || !catalog || !siHubNeedsMain(catalog, await this.getManagedSettings()))) {
+      beforePublish?.()
+      return
+    }
     if (existing) {
       index.providers[index.providers.indexOf(existing)] = provider
     } else {
       index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
       index.providers.push(provider)
     }
-    const active = existing && index.activeId === existing.id
     await commit({
       provider: active ? provider : undefined,
-      selectMain: active && existing.models.main !== provider.models.main,
+      selectMain: active && (catalog || provider.credentialSource?.kind === 'echoflow-main-free'
+        ? change === 'select' : existing.models.main !== provider.models.main),
+      // Reauthorization must be able to commit a replacement grant even if a
+      // previous default was retired. The picker will require a new choice.
+      refreshedCatalog: change === 'sync' ? catalog : undefined,
+      beforePublish,
       onCommitted: () => {
         // A new authorization supersedes the previous grant even for the same subject.
         if (change === 'authorize') this.revokeEchoFlowSiHubBindings()
-        else if (existing) revokeProcessProxies(existing.id)
+        else if (existing && !unchanged) revokeProcessProxies(existing.id)
       },
     })
   }
@@ -998,6 +1406,7 @@ export class ProviderService {
       if (existing.credentialSource?.kind === 'echoflow-main-free') {
         throw ApiError.badRequest('Manage this provider through the main-station free-tier controls')
       }
+      assertTokenEdit(existing, input)
       const imageGeneration = input.imageGeneration
         ? normalizeImageGeneration({
           ...existing.imageGeneration,
@@ -1010,7 +1419,6 @@ export class ProviderService {
         ...existing,
         ...(input.name !== undefined && { name: input.name }),
         ...(input.apiKey !== undefined && { apiKey: input.apiKey }),
-        ...(input.credentialSource !== undefined && input.credentialSource !== null && { credentialSource: input.credentialSource }),
         ...(input.authStrategy !== undefined && { authStrategy: input.authStrategy }),
         ...(input.baseUrl !== undefined && { baseUrl: input.baseUrl }),
         ...(input.apiFormat !== undefined && { apiFormat: input.apiFormat }),
@@ -1028,8 +1436,11 @@ export class ProviderService {
         ...(input.proxy && { proxy: normalizeProviderProxyConfig({ ...existing.proxy, ...input.proxy, url: input.proxy.url }) }),
         ...(input.notes !== undefined && { notes: input.notes }),
       }
-      if (input.credentialSource === null) {
+      const source = input.credentialSource === undefined ? existing.credentialSource : input.credentialSource
+      if (source === null) {
         delete updated.credentialSource
+      } else if (source?.kind === 'echoflow-token') {
+        updated.credentialSource = savedTokenSource(source, updated.apiKey, existing)
       }
       if (input.proxy === null) {
         delete updated.proxy
@@ -1055,6 +1466,7 @@ export class ProviderService {
       if (imageGeneration === null) {
         delete updated.imageGeneration
       }
+      assertTokenImageDestination(updated, existing)
 
       // Only the provider that already owned the preview may remove omitted fields.
       const editingActive = index.activeId === id
@@ -1072,7 +1484,7 @@ export class ProviderService {
           if ((existing.apiKey && !updated.apiKey) ||
               existing.credentialSource?.kind !== updated.credentialSource?.kind ||
               (existing.credentialSource?.kind === 'echoflow-token' && updated.credentialSource?.kind === 'echoflow-token' &&
-                (existing.credentialSource.tokenId !== updated.credentialSource.tokenId || existing.credentialSource.endpoint !== updated.credentialSource.endpoint))) {
+                existing.credentialSource.keyRevision !== updated.credentialSource.keyRevision)) {
             revokeProcessProxies(id)
           } else {
             // A native grant cannot refresh credentials or switch endpoints between turns.
@@ -1142,8 +1554,14 @@ export class ProviderService {
 
   // --- Activation ---
 
-  async activateProvider(id: string, signal?: AbortSignal, selectedModelId?: string): Promise<string | undefined> {
-    return this.withProviderWrite(async ({ index, commit }) => {
+  async activateProvider(
+    id: string,
+    signal?: AbortSignal,
+    selectedModelId?: string,
+    expectedGrantId?: string | null,
+    expectedRevision?: string,
+  ): Promise<string | undefined> {
+    return this.withSelectionWrite(id, expectedGrantId, expectedRevision, async ({ index, commit, verifyGrant }) => {
       const provider = isOpenAIOfficialProviderId(id)
         ? {
             ...OPENAI_OFFICIAL_PROVIDER,
@@ -1170,6 +1588,8 @@ export class ProviderService {
         provider: !officialAccount && provider.presetId === 'official' ? null : provider,
         selectMain: switching || officialAccount,
         selectedModelId,
+        validateActivation: effectiveId => assertCatalogSelection(provider, selectedModelId, effectiveId),
+        beforePublish: verifyGrant,
       })
     }, signal)
   }
@@ -1320,7 +1740,19 @@ export class ProviderService {
       if (read.revoked || (read.siHubRevoked && provider.credentialSource?.kind === 'echoflowsihub-app-oauth')) {
         throw ApiError.conflict('Provider binding expired. Reopen the session.')
       }
-      return { provider, env: this.buildProviderRuntimeEnv(provider, capture) }
+      const env = this.buildProviderRuntimeEnv(provider, capture)
+      if (capture?.binding && provider.credentialSource?.kind === 'echoflow-token') {
+        // The standalone CLI and Agent have their own AccountProxyRoutes.
+        // Host processes must also detect older peers that only replace apiKey.
+        const { binding } = capture
+        const root = this.getConfigDir()
+        const revision = accountProxyRevision(provider)
+        binding.validateKey = () => {
+          const current = root === this.getConfigDir() && readSavedProviderRuntime(root, id)
+          if (!current || accountProxyRevision(current.provider) !== revision) revokeProcessBinding(binding)
+        }
+      }
+      return { provider, env }
     } finally {
       pendingProviderReads.delete(read)
     }
@@ -1336,10 +1768,14 @@ export class ProviderService {
     if (!config) throw ApiError.badRequest('Invalid provider proxy configuration')
     const reference = (config.echoflowMainFree ? FREE_BUDGET_REFERENCE : PROCESS_PROXY_PREFIX) + crypto.randomUUID()
     const controller = new AbortController()
-    // Only the credential can change between user turns. Each proxy request
-    // takes its own copy, so a retry inside that request keeps its original key.
+    // Only manually keyed providers refresh credentials between turns. Account
+    // keys stay with their original binding, including during retries.
     const prepareKeyRefresh = async () => {
-      if (config.echoflowsihub || controller.signal.aborted) return
+      if (controller.signal.aborted) return
+      if (provider.credentialSource) {
+        binding.validateKey?.()
+        return
+      }
       const current = await this.getProvider(provider.id).catch(() => null)
       if (!current || controller.signal.aborted ||
           current.baseUrl !== provider.baseUrl || current.presetId !== provider.presetId ||
@@ -1445,10 +1881,11 @@ export class ProviderService {
 
   private async syncToSettings(
     provider: SavedProvider | null | undefined,
-    commit: (update: JsonFileUpdate, selectedModelId?: string) => Promise<void>,
-    { selectMain, followMainFrom, selectedModelId: requested, changes, editingActive = false }: ProviderCommit,
+    commit: (update: JsonFileUpdate, selectedModelId?: string, retainedId?: string) => Promise<void>,
+    { selectMain, followMainFrom, refreshedCatalog, selectedModelId: requested, changes, editingActive = false }: ProviderCommit,
   ): Promise<void> {
     let selectedModelId: string | undefined
+    let currentId: string | undefined
     await this.managedSettingsService.updateSettings(current => {
       const settings = changes?.length ? applySettingsChanges(current, changes, editingActive) : current
       if (provider === undefined) return { settings, result: undefined }
@@ -1464,11 +1901,11 @@ export class ProviderService {
 
       // Only a pick still following the main slot should track a tier-only
       // change. Read the effective pick while holding the settings lease.
-      const currentModel = typeof settings.model === 'string' ? settings.model : undefined
-      const currentId = settings.modelContext ? `${currentModel}:${settings.modelContext}` : currentModel
-      const followMain = followMainFrom !== undefined && (!currentModel || currentId === followMainFrom)
+      currentId = managedModelId(settings)
+      const followMain = followMainFrom !== undefined && (!currentId || currentId === followMainFrom)
+      const needsMain = refreshedCatalog && siHubNeedsMain(refreshedCatalog, settings)
       selectedModelId = provider
-        ? requested ?? (selectMain || followMain ? providerEnv.ANTHROPIC_MODEL : undefined)
+        ? requested ?? (selectMain || followMain || needsMain ? providerEnv.ANTHROPIC_MODEL : undefined)
         : undefined
       const selection = selectedModelId !== undefined ? modelSelection(selectedModelId) : undefined
       const model = selection ? selection.model : settings.model
@@ -1485,7 +1922,7 @@ export class ProviderService {
         },
         result: undefined,
       }
-    }, undefined, update => commit(update, selectedModelId))
+    }, undefined, update => commit(update, selectedModelId, currentId))
   }
 
   // --- Auth status ---
@@ -1562,12 +1999,17 @@ export class ProviderService {
 
     const provider = index.providers.find(p => p.id === id)
     if (provider?.credentialSource?.kind === 'echoflow-main-free') {
-      const hasAuth = provider.credentialSource.freeModels.length > 0 && await echoFlowMainFreeService.hasLocalCredential(provider.credentialSource.accountId)
+      const { data } = EchoFlowMainFreeSourceSchema.safeParse(provider.credentialSource)
+      const hasAuth = !!data && await echoFlowMainFreeService.hasLocalCredential(data.accountId, data.tokenId)
       return { hasAuth, source: hasAuth ? provider.credentialSource.kind : 'none', activeProvider: provider.name }
     }
     if (provider?.credentialSource?.kind === 'echoflowsihub-app-oauth') {
       const hasAuth = provider.credentialSource.models.length > 0 && Boolean(await echoFlowSiHubOAuthService.accessToken(provider.credentialSource))
       return { hasAuth, source: hasAuth ? provider.credentialSource.kind : 'none', activeProvider: provider.name }
+    }
+    // A key cleared by a legacy editor must not inherit proxy or ambient auth.
+    if (provider?.credentialSource?.kind === 'echoflow-token' && !provider.apiKey?.trim()) {
+      return { hasAuth: false, source: 'none', activeProvider: provider.name }
     }
     if (provider) {
       const presetDefaultEnv = getPresetDefaultEnv(provider.presetId)
@@ -1616,6 +2058,7 @@ export class ProviderService {
   // --- Proxy support ---
 
   private toProxyConfig(provider: SavedProvider): ProxyProvider | null {
+    if (provider.credentialSource?.kind === 'echoflow-token' && !provider.apiKey?.trim()) return null
     if (provider.credentialSource?.kind === 'echoflow-main-free') {
       const parsed = EchoFlowMainFreeSourceSchema.safeParse(provider.credentialSource)
       if (!parsed.success || provider.presetId !== 'echoflowai') return null
@@ -1661,9 +2104,12 @@ export class ProviderService {
     if (providerId && isProcessProxyReference(providerId)) {
       const entry = processProxies.get(providerId)
       if (!entry) return null
+      entry.binding.validateKey?.()
+      const bindingSignal = entry.binding.controller.signal
+      if (bindingSignal.aborted) return null
       return {
         ...entry.config,
-        bindingSignal: entry.binding.controller.signal,
+        bindingSignal,
         allowLocalRecording: entry.binding.updateRecordingPermission?.(),
         canRecordLocally: entry.binding.updateRecordingPermission,
       }

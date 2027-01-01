@@ -76,6 +76,19 @@ test('the landing page renders independent task and feature tabs and localized d
   }
 })
 
+test('the home page offers both SiHub accounts and directs content users to a Main key', () => {
+  for (const [locale, content] of Object.entries(landingContent)) {
+    const en = locale === 'en'
+    const models = content.features.find(feature => feature.id === 'models').body
+    const skills = content.features.find(feature => feature.id === 'skills').body
+    assert.match(models, en ? /SiHub.*Main.*free models.*Dedicated/i : /SiHub.*主站.*福利.*专线/)
+    assert.match(models, en ? /browser.*draft/i : /浏览器.*草稿/)
+    assert.match(skills, en ? /Main API key.*expert/i : /主站 API Key.*专家/)
+    const setup = content.workflowSteps.find(step => step.route.endsWith('/start/models'))
+    assert.match(setup.body, en ? /optionally set a default/i : /按需设置新会话默认模型/)
+  }
+})
+
 test('the first task links to the session guide and shows how to check a reply with combined expertise', async t => {
   const vite = await loadSite(t)
   const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')
