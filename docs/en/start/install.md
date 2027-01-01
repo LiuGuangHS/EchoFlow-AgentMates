@@ -9,10 +9,10 @@ order: 1
 
 Install and go. You don't need Node.js, Python, or any external CLI tool — the CLI engine and the ripgrep binary used for file search are both bundled inside the installer.
 
-The product is now called **EchoFlow AgentMates**. You can upgrade the desktop app directly from v0.7.7 to v0.9.1. Save your work, quit the app completely and back up important data first. Keep the previous directories until migration completes and you have checked your projects, sessions, model settings and sign-in state.
+The product is now called **EchoFlow AgentMates**. Once the stable v0.9.1 installer is available, you can upgrade directly from desktop v0.7.7. Save your work, quit the app completely and back up important data first. Keep the previous directories until migration completes and you have checked your projects, sessions, model settings and sign-in state.
 
 :::warning
-Desktop v0.8.0 has been withdrawn. If it fails to start, keep the original installation and data directories and back up important files. Quit the app completely, then upgrade in place using the stable v0.9.1 or later installer for your processor. Do not downgrade to v0.7.7. Reopen an existing chat to check its messages, attachments and project directory.
+Desktop v0.8.0 has been withdrawn. If it fails to start, quit the app completely. Keep the original installation and data directories and back up important files. Once the release page lists a stable v0.9.1 installer for your processor, upgrade in place. Avoid downgrading to v0.7.7. Reopen an existing chat to check its messages, attachments and project directory.
 :::
 
 ### Recover files from the old shared directory
@@ -64,6 +64,8 @@ If the digest differs, do not install the file. Download it again from the offic
 SmartScreen may warn about an unsigned installer. Check the release notes and target architecture. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath 'path to installer'` and compare the digest with the matching asset on the official release page. Stop if you cannot verify the source, the digest differs or your system policy blocks installation.
 
 When upgrading in place, the installer inspects user data in the old install directory. If it reports that the program is still running, quit the main window and the tray icon, give the background sidecar, terminal, and IM adapter processes a few seconds to exit, then run the installer again. Don't delete the old install directory by hand first.
+
+If the installer reports a pending import, follow the [startup and recovery guide](./troubleshooting.md) to back up both sets of directories and the migration records before proceeding.
 
 ## Linux
 

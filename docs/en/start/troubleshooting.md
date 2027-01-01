@@ -57,7 +57,7 @@ First, one check: make sure you're on the latest stable build from [GitHub Relea
 **What to do**
 
 1. Fully quit the app (not just close the window) and reopen it.
-2. If the screen stays blank, quit the app completely. Confirm the [actual data location](../desktop/settings.md), including any custom or portable directory. Back up your data and follow the [installation guide](./install.md). Desktop v0.8.0 has been withdrawn. Upgrade it in place with the stable v0.9.1 installer and avoid downgrading.
+2. If the screen stays blank, quit the app completely. Confirm the [actual data location](../desktop/settings.md), including any custom or portable directory. Back up your data and follow the [installation guide](./install.md). Desktop v0.8.0 has been withdrawn. Upgrade in place once the release page lists the stable v0.9.1 installer. Avoid downgrading.
 3. Still blank after that, it's failing during startup. File an issue at [GitHub Issues](https://github.com/LiuGuangHS/EchoFlow-AgentMates/issues) with your OS version, CPU architecture, and installer filename.
 
 :::warning
@@ -67,6 +67,14 @@ Keep the current data directory, legacy directories and migration records. Other
 ### The installer asks me to finish recovery or the app reports an unavailable data directory
 
 Quit the app from the tray, close the CLI and stop background services using the same directory. Keep the installation directory. Back up the old and new data directories, lock files and migration records, then retry with the original launch options. If `Finish storage recovery`, `PROFILE_CONFLICT` or `Unknown storage process receipt` persists, keep those files and send the maintainers your OS version, processor architecture, app version and redacted error message. Leave locks, receipts and directories intact.
+
+### Windows reports an unfinished import
+
+Pause the upgrade if you see `Windows profile import is pending` or `Windows indexed sessions changed after snapshot`. The first message means an import is unfinished. The second means the app cannot verify that the copied sessions match the original files.
+
+1. Quit the tray app, the CLI and background services using the same directories. Keep your existing installation and any pre-upgrade backups.
+2. Copy the old and new data directories to a separate location, including lock files, migration records and database companion files. Check the app directories used under `%LOCALAPPDATA%` and `%APPDATA%`, `%USERPROFILE%\.claude`, and any custom or portable directories.
+3. Send the maintainers the old and new versions, system architecture, the step that failed and the redacted error message. Keep the original names and directory structure for review. Leave `pending.json` and the index intact and keep the session files separate.
 
 ### My session list is empty after updating
 

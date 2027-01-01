@@ -57,7 +57,7 @@ order: 4
 **怎么办**
 
 1. 完全退出应用（不是关窗口），重新打开。
-2. 如果仍然白屏，完全退出应用，核对[实际数据目录](../desktop/settings.md)，包括自定义或便携目录。备份后按[安装指南](./install.md)重新安装。v0.8.0 已撤回，请用 v0.9.1 正式安装包覆盖升级，避免降级。
+2. 如果仍然白屏，完全退出应用，核对[实际数据目录](../desktop/settings.md)，包括自定义或便携目录。备份后按[安装指南](./install.md)重新安装。v0.8.0 已撤回，请等发布页提供 v0.9.1 正式安装包后覆盖升级，避免降级。
 3. 仍然白屏，说明卡在启动阶段。带上系统版本、CPU 架构、安装包文件名去 [GitHub Issues](https://github.com/LiuGuangHS/EchoFlow-AgentMates/issues) 提一条。
 
 :::warning
@@ -67,6 +67,14 @@ order: 4
 ### 安装器要求完成恢复，或启动时提示数据目录不可用
 
 先退出托盘里的应用、命令行和使用同一目录的后台服务。保留安装目录，备份新旧数据目录、锁文件和迁移记录，用原有启动参数重试。若出现 `Finish storage recovery`、`PROFILE_CONFLICT` 或 `Unknown storage process receipt`，且重试仍失败，请保留现场，向维护者提供系统版本、处理器架构、应用版本和脱敏后的错误提示。请勿自行删锁、修改回执或清空目录。
+
+### Windows 提示旧版数据导入尚未完成
+
+看到 `Windows profile import is pending` 或 `Windows indexed sessions changed after snapshot` 时，暂停覆盖安装。前者表示上次导入尚未完成，后者表示应用无法核实旧会话与导入副本是否一致。
+
+1. 退出托盘、命令行和共用数据目录的后台程序。保留旧安装和升级前的备份。
+2. 把新旧数据目录完整复制到其他位置，包括锁文件、迁移记录和数据库旁的文件。核对 `%LOCALAPPDATA%` 和 `%APPDATA%` 中用过的应用目录、`%USERPROFILE%\.claude`、自定义和便携目录。
+3. 向维护者提供升级前后的版本、系统架构、出错步骤和脱敏后的提示。保留原文件名和目录结构，等维护者核对后再恢复。请勿删除 `pending.json`、重建索引或手工拼接会话。
 
 ### 升级后会话列表空了
 
