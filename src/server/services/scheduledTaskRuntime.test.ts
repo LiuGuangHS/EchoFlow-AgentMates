@@ -374,6 +374,16 @@ describe('session occurrence order', () => {
     expect((await readScheduledTaskReceipts()).map(item => item.taskId).sort()).toEqual(['left', 'right'])
   })
 
+  test('upgrades a legacy row without a schedule but never runs it or a damaged neighbor', async () => {
+    const legacy = { id: 'old', extension: { keep: true } }
+    const damaged = { id: 'broken', cron: 42 }
+    await fs.writeFile(file(), JSON.stringify({ tasks: [legacy, damaged] }))
+    expect((await ensurePersistentStorageUpgraded()).failures).toEqual([])
+    await scan(0)
+    expect(deliveries).toEqual([])
+    expect(JSON.parse(await fs.readFile(file(), 'utf8')).tasks).toEqual([{ ...legacy, revision: 1 }, damaged])
+  })
+
   test('a malformed legacy rule cannot claim a stored wait on a healthy target', async () => {
     const bad = {
       id: 'broken', revision: 1, execution, prompt: 'bad', cron: 42, createdAt: Date.now(),

@@ -56,8 +56,9 @@ export function migrateScheduledTasks(value: unknown): Record<string, unknown> {
         throw new Error('Invalid scheduled task record')
       }
       validateReviewRecord(task)
-      // Leave a damaged row intact when migrating or updating its neighbors.
-      if (hasInvalidLegacyCron(task)) return task
+      // Early records may have no clock yet. Migrate their revision, but leave
+      // a malformed explicit rule intact when updating neighboring tasks.
+      if (task.cron !== undefined && hasInvalidLegacyCron(task)) return task
       return { ...task, revision: task.revision ?? 1 }
     }),
   }
