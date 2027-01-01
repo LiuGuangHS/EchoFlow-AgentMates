@@ -55,20 +55,37 @@ function installStorage(name: 'localStorage' | 'sessionStorage'): void {
     // An opaque jsdom origin may not expose storage; use the in-memory fallback.
   }
 
-  let usable = false
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, name)
+  if (typeof window === 'undefined' && name === 'localStorage' && descriptor?.get && descriptor.configurable) {
+    // Probing Node's lazy getter warns even in tests that never use storage.
+    // Restore it on first access so configured storage and its setter still work.
+    Object.defineProperty(globalThis, name, {
+      ...descriptor,
+      get() {
+        Object.defineProperty(globalThis, name, descriptor)
+        return ensureStorage(name)
+      },
+    })
+    return
+  }
+  ensureStorage(name)
+}
+
+function ensureStorage(name: 'localStorage' | 'sessionStorage'): Storage {
   try {
-    const existing = (globalThis as Record<string, unknown>)[name] as Storage | undefined
-    usable = typeof existing?.setItem === 'function' && typeof existing?.clear === 'function'
+    const existing = globalThis[name]
+    if (typeof existing?.setItem === 'function' && typeof existing?.clear === 'function') return existing
   } catch {
     // Node's accessor throws when web storage is unavailable — treat as missing.
   }
-  if (usable) return
 
+  const storage = new MemoryStorage()
   Object.defineProperty(globalThis, name, {
-    value: new MemoryStorage(),
+    value: storage,
     configurable: true,
     writable: true,
   })
+  return storage
 }
 
 installStorage('localStorage')

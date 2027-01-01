@@ -2,7 +2,7 @@ import React from 'react'
 import ReactDOM, { type Root } from 'react-dom/client'
 import { DESKTOP_PERSISTENCE_VERSION_KEY } from './legacyPreferenceMigration'
 import { act, screen } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CURRENT_DESKTOP_PERSISTENCE, INTERMEDIATE_DESKTOP_STORAGE_KEYS, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 
 const mocks = vi.hoisted(() => ({
@@ -34,7 +34,8 @@ vi.mock('../stores/uiStore', () => ({ initializeTheme: vi.fn(), useUIStore: { ge
 vi.mock('../components/ErrorBoundary', () => ({
   ErrorBoundary: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }))
-vi.mock('../App', async () => {
+
+async function editorApp() {
   const { useOpenTargetStore } = await import('../stores/openTargetStore')
   return {
     App: () => {
@@ -43,19 +44,44 @@ vi.mock('../App', async () => {
       return <output aria-label="preferred editor">{editor ?? 'automatic'}</output>
     },
   }
-})
+}
 
 let root: Root | undefined
 
 afterEach(async () => {
   vi.unstubAllGlobals()
-  await act(async () => root?.unmount())
+  if (root) {
+    await act(async () => root?.unmount())
+    root = undefined
+    mocks.renderedEditors.length = 0
+    vi.doUnmock('../App')
+    vi.resetModules()
+  }
   document.body.innerHTML = ''
   localStorage.clear()
   delete window.__AGENTMATES_BOOTSTRAPPED__
   delete window.__AGENTMATES_SHOW_STARTUP_ERROR__
   vi.restoreAllMocks()
 })
+
+async function bootDesktop() {
+  // Bind the renderer to this launch's store after vi.resetModules().
+  vi.doMock('../App', editorApp)
+  document.body.innerHTML = '<div id="root"></div>'
+  const createRoot = ReactDOM.createRoot
+  vi.spyOn(ReactDOM, 'createRoot').mockImplementation((...args) => {
+    root = createRoot(...args)
+    return root
+  })
+
+  const main = await act(async () => {
+    const entry = await import('../main')
+    await vi.dynamicImportSettled()
+    return entry
+  })
+  expect(window.__AGENTMATES_BOOTSTRAPPED__).toBe(true)
+  return main
+}
 
 it('shows the migrated editor on the first render even when its store was imported before main', async () => {
   localStorage.clear()
@@ -66,16 +92,7 @@ it('shows the migrated editor on the first render even when its store was import
 
   // Static imports may hydrate this store before main runs its migration body.
   const { readOpenTargetPreferences } = await import('../stores/openTargetStore')
-  document.body.innerHTML = '<div id="root"></div>'
-  const createRoot = ReactDOM.createRoot
-  vi.spyOn(ReactDOM, 'createRoot').mockImplementation((...args) => {
-    root = createRoot(...args)
-    return root
-  })
-
-  await act(async () => {
-    await import('../main')
-  })
+  await bootDesktop()
 
   // A copied key alone is insufficient: the already-loaded store must refresh.
   expect(readOpenTargetPreferences().editorTargetId).toBe('sublime')
@@ -85,6 +102,18 @@ it('shows the migrated editor on the first render even when its store was import
   expect(fetch).not.toHaveBeenCalled()
   expect(mocks.list).not.toHaveBeenCalled()
   expect(mocks.open).not.toHaveBeenCalled()
+})
+
+describe('primary-window gate', () => {
+  it('only the main window owns the workspace document', async () => {
+    const { isPrimaryWorkspaceWindow } = await bootDesktop()
+
+    expect(isPrimaryWorkspaceWindow('')).toBe(true)
+    // The pet window shares this origin and loads the same entry. The
+    // document is written whole, so a second writer would overwrite the main
+    // window's state with whatever it hydrated when it opened.
+    expect(isPrimaryWorkspaceWindow('?petWindow=1')).toBe(false)
+  })
 })
 
 it.each([
