@@ -1,8 +1,8 @@
 import { readAndroidDownload } from '../src/lib/androidRelease.js'
+import { releaseInstallerPrefix } from '../src/lib/releaseDownload.js'
 
 const releaseApiBase = 'https://api.github.com/repos/LiuGuangHS/EchoFlow-AgentMates/releases'
 const releaseTagPattern = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
-const assetPrefix = 'EchoFlow-AgentMates-'
 const requiredAssetKeys = ['win-x64', 'win-arm64', 'mac-arm64', 'mac-x64', 'linux-x86_64', 'linux-arm64']
 
 function normalizeArch(arch) {
@@ -25,7 +25,8 @@ function isInstallerName(name) {
   return /\.(?:exe|dmg|AppImage|deb|rpm)$/i.test(name)
 }
 
-export function buildReleaseManifest(release) {
+export function buildReleaseManifest(release, requestedTag) {
+  const assetPrefix = releaseInstallerPrefix(requestedTag, { ...release, tagName: release.tag_name })
   const assets = {}
   const extras = {}
   for (const asset of release.assets ?? []) {
@@ -59,13 +60,12 @@ function jsonResponse(value, status = 200, cacheControl = 'public, max-age=60, s
   })
 }
 
-function resolveReleaseApiUrl(env) {
-  const releaseTag = typeof env?.RELEASE_TAG === 'string' ? env.RELEASE_TAG.trim() : ''
+function resolveReleaseApiUrl(releaseTag, allowLatest) {
   if (releaseTag) {
     if (!releaseTagPattern.test(releaseTag)) throw new Error('invalid release tag')
     return `${releaseApiBase}/tags/${encodeURIComponent(releaseTag)}`
   }
-  if (env?.ALLOW_LATEST_RELEASE === 'true') return `${releaseApiBase}/latest`
+  if (allowLatest) return `${releaseApiBase}/latest`
   throw new Error('RELEASE_TAG is required')
 }
 
@@ -73,9 +73,10 @@ export async function onRequest({ request, env, fetchImpl = fetch }) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } })
   }
+  const requestedTag = typeof env?.RELEASE_TAG === 'string' ? env.RELEASE_TAG.trim() : ''
   let releaseApiUrl
   try {
-    releaseApiUrl = resolveReleaseApiUrl(env)
+    releaseApiUrl = resolveReleaseApiUrl(requestedTag, env?.ALLOW_LATEST_RELEASE === 'true')
   } catch {
     return jsonResponse({ error: 'release_misconfigured' }, 500, 'no-store')
   }
@@ -92,8 +93,10 @@ export async function onRequest({ request, env, fetchImpl = fetch }) {
     })
     if (!response.ok) return jsonResponse({ error: 'release_unavailable' }, response.status === 404 ? 404 : 502, 'no-store')
     const release = await response.json()
-    if (release.draft || release.prerelease) return jsonResponse({ error: 'release_unavailable' }, 404, 'no-store')
-    const manifest = buildReleaseManifest(release)
+    if (release.draft || release.prerelease || (requestedTag && release.tag_name !== requestedTag)) {
+      return jsonResponse({ error: 'release_unavailable' }, 404, 'no-store')
+    }
+    const manifest = buildReleaseManifest(release, requestedTag)
     let androidReadIncomplete = false
     manifest.android = await readAndroidDownload(manifest.tag, release.assets, async asset => {
       androidReadIncomplete = true

@@ -122,6 +122,50 @@ test('rejects an installer from the old release identity', () => {
   )
 })
 
+test('serves the original six v0.7.7 installers only when explicitly pinned', async () => {
+  const original = {
+    id: 447165522, tag_name: 'v0.7.7', draft: false, prerelease: false,
+    assets: assets.map(({ name }) => ({ name: name.replace('EchoFlow-AgentMates-0.8.0-', 'EchoFlow-Code-0.7.7-') })),
+  }
+  async function load(env, release = original) {
+    return onRequest({
+      request: new Request('https://agentmates.echoflow.cn/download/manifest.json'),
+      env,
+      fetchImpl: async () => Response.json(release),
+    })
+  }
+  const pin = { RELEASE_TAG: 'v0.7.7' }
+  const response = await load(pin)
+  assert.equal(response.status, 200)
+  const manifest = await response.json()
+  assert.equal(manifest.tag, pin.RELEASE_TAG)
+  assert.equal(Object.keys(manifest.assets).length, 6)
+  assert.equal(manifest.assets['win-x64'], 'EchoFlow-Code-0.7.7-win-x64.exe')
+  assert.equal(manifest.extras['rpm-arm64'], 'EchoFlow-Code-0.7.7-linux-aarch64.rpm')
+  for (const invalid of [
+    await load({ ALLOW_LATEST_RELEASE: 'true' }),
+    await load({ RELEASE_TAG: 'v0.9.1' }),
+    await load(pin, { ...original, id: 1 }),
+    await load(pin, { ...original, id: 1, assets }),
+    await load(pin, { ...original, assets }),
+    await load(pin, { ...original, draft: true }),
+    await load(pin, { ...original, prerelease: true }),
+  ]) {
+    assert.equal(invalid.ok, false)
+    assert.equal(invalid.headers.get('cache-control'), 'no-store')
+  }
+})
+
+test('rejects a public response for a different pinned version', async () => {
+  const response = await onRequest({
+    request: new Request('https://agentmates.echoflow.cn/download/manifest.json'),
+    env: { RELEASE_TAG: 'v0.9.1' },
+    fetchImpl: async () => Response.json({ tag_name: 'v0.8.0', assets }),
+  })
+  assert.equal(response.status, 404)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+})
+
 test('a withdrawn or pre-release version cannot populate the public download cache', async () => {
   for (const upstream of [
     new Response(null, { status: 404 }),

@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readAndroidDownload } from '../site/src/lib/androidRelease.js'
+import { releaseInstallerPrefix } from '../site/src/lib/releaseDownload.js'
 
 export type SiteReleaseAsset = {
   name: string
@@ -60,7 +61,7 @@ type DownloadManifest = {
 }
 
 export const PRIMARY_RELEASE_REPOSITORY = 'LiuGuangHS/EchoFlow-AgentMates'
-export const PRIMARY_RELEASE_ASSET_PREFIX = 'EchoFlow-AgentMates-'
+export { PRIMARY_RELEASE_ASSET_PREFIX } from '../site/src/lib/releaseDownload.js'
 
 // latest.yml 是 Windows 更新通道的硬依赖，缺了就该红；其余平台 yml 尽量镜像，
 // 老发布缺哪份就少哪份，客户端会按兜底链回退 GitHub。
@@ -141,10 +142,7 @@ function isInstallerName(name: string): boolean {
 function buildDownloadManifest(release: SiteReleaseInfo, requestedTag: string): DownloadManifest {
   const assets: Record<string, string> = {}
   const extras: Record<string, string> = {}
-  // Only the pinned, original pre-rename release can supply rollback installers.
-  const original = requestedTag === 'v0.7.7' && release.tagName === requestedTag &&
-    release.id === 447165522 && release.draft === false && release.prerelease === false
-  const prefix = original ? 'EchoFlow-Code-0.7.7-' : PRIMARY_RELEASE_ASSET_PREFIX
+  const prefix = releaseInstallerPrefix(requestedTag, release)
 
   for (const asset of release.assets) {
     if (!isInstallerName(asset.name)) continue

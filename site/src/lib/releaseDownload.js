@@ -16,6 +16,17 @@ export const DOWNLOAD_MANIFEST_PATH = '/download/manifest.json'
 export const DOWNLOAD_PAGE_PATH = '/download'
 export const GITHUB_REPOSITORY = 'LiuGuangHS/EchoFlow-AgentMates'
 export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPOSITORY}/releases`
+export const PRIMARY_RELEASE_ASSET_PREFIX = 'EchoFlow-AgentMates-'
+
+// The Pages mirror and the live manifest must accept the same pre-rename installers.
+export function releaseInstallerPrefix(requestedTag, release) {
+  if (requestedTag !== 'v0.7.7') return PRIMARY_RELEASE_ASSET_PREFIX
+  if (release.tagName !== requestedTag || release.id !== 447165522 ||
+      release.draft !== false || release.prerelease !== false) {
+    throw new Error('Installer inventory is not branded for the original v0.7.7 release')
+  }
+  return 'EchoFlow-Code-0.7.7-'
+}
 
 // The production download feed can point to a different tag than the site checkout.
 export function downloadSummary(manifest, locale, highlights) {
