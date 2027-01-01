@@ -342,8 +342,10 @@ describe('main-station application credentials', () => {
     expect(station.creations()).toBe(0)
     const saved = await providers.getProvider(original.id)
     expect(receipt).toMatchObject({ providerId: saved.id, editRevision: providerEditRevision(saved) })
+    const source = original.credentialSource
+    if (source?.kind !== 'echoflow-token' || source.endpoint !== 'main') throw new Error('Expected a legacy main key')
     expect(saved).toEqual({
-      ...original, credentialSource: { ...original.credentialSource, accountId: '851842' },
+      ...original, credentialSource: { ...source, accountId: '851842' },
     })
     expect(await providers.getManagedSettings()).toEqual(settings)
     expect((await providers.listProviders()).activeId).toBe(original.id)

@@ -677,7 +677,7 @@ describe('SiHubDedicatedLogin', () => {
 
   it('reopens the same authorization from the dedicated button only while waiting for its return', async () => {
     hostMocks.openLogin.mockReturnValue(new Promise(() => {}))
-    render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />) })
     fireEvent.click(signIn())
     const id = hostMocks.openLogin.mock.calls[0]![1]
     const notify = hostMocks.onEchoFlowSiHubBrowserOpened.mock.calls[0]![0]
