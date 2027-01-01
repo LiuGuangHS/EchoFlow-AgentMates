@@ -63,11 +63,15 @@ function callbackPage(origin, state, code, denied) {
   const browserCallbackUrl = JSON.stringify(callbackUrl.href).replace(/</g, '\\u003c')
   const handoff = String.raw`history.replaceState(null,"",location.pathname)
     if (window.opener && !window.opener.closed) {
+      document.getElementById('desktop').hidden = true
+      document.getElementById('browser').hidden = false
+      // A stale opener may never claim the callback. Keep the manual app link available.
       const receive = event => {
         if (event.source !== window.opener || event.data?.source !== 'echoflow-sihub-oauth-request') return
         if (event.data.state !== ${JSON.stringify(state)}) return
         if (!/^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$/.test(event.origin)) return
         window.removeEventListener('message', receive)
+        document.getElementById('fallback').hidden = true
         window.opener.postMessage({ source: 'echoflow-sihub-oauth', callback: ${browserCallbackUrl} }, event.origin)
         setTimeout(() => window.close(), 50)
       }
@@ -77,8 +81,11 @@ function callbackPage(origin, state, code, denied) {
   const html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1"><title>EchoFlow AgentMates</title>' +
     '<style nonce="' + nonce + '">body{color-scheme:light dark;font:16px/1.6 system-ui;color:CanvasText;background:Canvas;margin:15vh auto;padding:24px;max-width:430px}h1{font-size:24px}a{display:inline-block;border-radius:24px;padding:10px 22px;background:CanvasText;color:Canvas;text-decoration:none}</style>' +
-    '<h1>EchoFlow AgentMates</h1><p>正在返回桌面应用。若未自动打开，请点击下方按钮。<br><span lang="en">Returning to the desktop app. If it does not open, use the button below.</span></p>' +
-    '<a id="open-app" href="' + escapeHtmlAttribute(wakeUrl) + '">打开应用 / <span lang="en">Open app</span></a>' +
+    '<h1>EchoFlow AgentMates</h1>' +
+    (denied ? '<p>已取消授权。<br><span lang="en">Authorization cancelled.</span></p>' : '') +
+    '<p id="browser" hidden>请返回发起登录的页面查看结果。<br><span lang="en">Return to the tab where you started signing in.</span></p>' +
+    '<p id="desktop">正在返回桌面应用。若未自动打开，请点击下方按钮。<br><span lang="en">Returning to the desktop app. If it does not open, use the button below.</span></p>' +
+    '<div id="fallback"><a id="open-app" href="' + escapeHtmlAttribute(wakeUrl) + '">打开应用 / <span lang="en">Open app</span></a></div>' +
     '<script nonce="' + nonce + '">' + handoff + '</script></html>'
 
   return new Response(html, {

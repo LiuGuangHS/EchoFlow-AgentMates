@@ -270,7 +270,13 @@ async function checkBrowserCallback(host) {
     removeEventListener: (name, listener) => listeners.delete(listener),
     close() {},
   }
-  runInNewContext(script, { window, history: { replaceState() {} }, location: { pathname: '/oauth/callback' }, setTimeout() {} })
+  const desktop = { hidden: false }
+  const browser = { hidden: true }
+  const fallback = { hidden: false }
+  const document = { getElementById: id => ({ desktop, browser, fallback })[id] }
+  runInNewContext(script, { window, document, history: { replaceState() {} }, location: { pathname: '/oauth/callback' }, setTimeout() {} })
+  assert.equal(desktop.hidden, true)
+  assert.equal(browser.hidden, false)
   assert.deepEqual(sent, [{ source: 'echoflow-sihub-oauth-ready', target: '*' }])
   const localOrigin = 'http://127.0.0.1:1420'
   const confirm = (origin, value = state, source = opener) => {
@@ -280,9 +286,11 @@ async function checkBrowserCallback(host) {
   confirm(localOrigin, 'stale')
   confirm(localOrigin, state, {})
   assert.equal(sent.length, 1)
+  assert.equal(fallback.hidden, false)
   confirm(localOrigin)
   confirm(localOrigin)
   assert.equal(sent.length, 2)
+  assert.equal(fallback.hidden, true)
   assert.deepEqual(sent[1], {
     source: 'echoflow-sihub-oauth',
     callback: host + '/oauth/callback?code=fixture-code&state=' + state,
@@ -300,6 +308,8 @@ test('callback denial forwards only access_denied and state', async () => {
   const response = await callback('state=' + state + '&error=access_denied&error_description=' + description)
   assert.equal(response.status, 200)
   const html = await response.text()
+  assert.match(html, /已取消授权/)
+  assert.match(html, /Authorization cancelled/)
   const openIndex = html.indexOf('location.assign(')
   const wake = new URL(JSON.parse(html.slice(openIndex + 'location.assign('.length, html.indexOf(')</script>', openIndex))))
   assert.deepEqual([...wake.searchParams.entries()], [['error', 'access_denied'], ['state', state]])
