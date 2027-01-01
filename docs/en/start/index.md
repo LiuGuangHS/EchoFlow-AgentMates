@@ -55,7 +55,7 @@ Work through these in order; about twenty minutes gets you to a working first se
 
 2. **[Choose and connect a model](./models.md)**
 
-   [EchoFlow SiHub](./account.md) has separate sign-ins. On Main, choose **Sign in for free models** and sign in on the embedded page. On Dedicated, choose **Sign in and start** and confirm in your system browser. The desktop app checks the account and model, then opens a chat draft. You can also use a Claude, ChatGPT, Grok, or DeepSeek account, a third-party API key, a local model via LM Studio or Ollama, or the Magpie gateway.
+   [EchoFlow SiHub](./account.md) has separate sign-ins. Choose **Sign in for free models** on Main to use the embedded page, or **Sign in and start** on Dedicated to authorize access in your system browser. The desktop app checks the account and model, then opens a chat draft. You can also use a Claude, ChatGPT, Grok, or DeepSeek account, a third-party API key, a local model via LM Studio or Ollama, or the Magpie gateway.
 
 3. **[Run your first session](./first-session.md)**
 

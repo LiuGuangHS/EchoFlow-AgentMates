@@ -19,7 +19,7 @@ Open **Settings → Model Settings** in the [desktop app](./install.md). **EchoF
 
 If the app restores a previous Main sign-in, check the account before selecting **Use free models** or **Start chat** in the free models section. To use another Main account, choose **More actions → Switch account** and confirm the account in your system browser.
 
-For sign-in only, click **Sign in to Main** or **More actions** (…) → **Sign in with browser only**. You can click **Use free models** later.
+To sign in without activating free models, click **Sign in to Main** to use the embedded page or choose **More actions → Sign in with browser only** to use your system browser. You can click **Use free models** later.
 
 To use your system browser, choose **More actions → Sign in with browser for free models**. The primary button opens your browser directly when embedded sign-in is unavailable. Check your account and approve the desktop request (`desktop-auth`) on Main. **If you land on the Main dashboard**, return to the app, click **Continue authorization**, and approve the original request in the same browser. Start a new sign-in if the request expires.
 
