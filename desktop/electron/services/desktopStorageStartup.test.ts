@@ -81,6 +81,30 @@ async function withLocalAppData(directory: string, run: () => Promise<void>) {
 }
 
 describe('desktop cold storage discovery', () => {
+  it.each(roamingNames)('opens v0.7.7 Local with only Chromium cache in Windows Roaming %s', async name => {
+    const { app, env, home, put, hooks } = fixture()
+    const local = path.join(env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
+    const roaming = path.join(env.APPDATA!, name)
+    put(local, 'app.json', JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, keep: 42 }))
+    put(local, 'settings.json', '{"custom":true}')
+    put(roaming, 'Cache/data_0', 'cache')
+    const discover = () => discoverDesktopStorage(app, env, 'win32', home)
+    await withLocalAppData(env.LOCALAPPDATA!, async () => {
+      const windows = { ...hooks, platform: 'win32' as const }
+      const lease = await initializeDesktopStorage(discover(), windows, async () => {})
+      try { expect(lease.binding.root).toBe(local) }
+      finally { await lease.release() }
+      expect(JSON.parse(readFileSync(path.join(local, 'app.json'), 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), keep: 42 })
+      expect(readFileSync(path.join(local, 'settings.json'), 'utf8')).toBe('{"custom":true}')
+      expect(readFileSync(path.join(roaming, 'Cache/data_0'), 'utf8')).toBe('cache')
+      expect(readdirSync(roaming)).toEqual(['Cache'])
+      const restart = discover()
+      expect(restart.sources).toEqual([])
+      put(roaming, 'Cache/unknown', 'keep')
+      await expect(initializeDesktopStorage(restart, windows, async () => {})).rejects.toThrow('Unproven or future storage ownership')
+    })
+  })
+
   it('keeps the markerless Windows browser profile in place across adoption and relaunch', async () => {
     const { app, env, home, put } = fixture()
     const local = path.join(env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
@@ -209,6 +233,13 @@ describe('desktop cold storage discovery', () => {
     expect(f.discover).toThrow('Linked or invalid previous Windows profile')
     expect(readFileSync(path.join(f.local, 'app.json'), 'utf8')).toBe(f.original.marker)
     expect(readFileSync(path.join(f.roaming, 'app.json'), 'utf8')).toBe(f.retained.marker)
+  })
+
+  it('keeps owned Windows slug profiles in migration alongside a retained v0.7.7 pair', () => {
+    const f = previousWindowsProfiles()
+    const slug = path.join(f.env.APPDATA!, 'echoflow-code')
+    f.owned(slug, { 'Cache/data_0': 'owned' })
+    expect(f.discover().sources).toEqual([{ directory: slug, markerRoot: slug }])
   })
 
   it('limits v0.7.7 retention to verified Local and Roaming profiles', () => {

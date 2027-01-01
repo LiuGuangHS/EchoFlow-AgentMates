@@ -78,6 +78,49 @@ describe('central product storage identity', () => {
     expect(new Set(names).size).toBe(names.length)
   })
 
+  test('limits Windows cache-only retention to verified Local and unlinked Chromium files', () => {
+    const homeDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'windows-cache-')))
+    const env = { LOCALAPPDATA: path.join(homeDir, 'Local'), APPDATA: path.join(homeDir, 'Roaming') }
+    const local = path.join(env.LOCALAPPDATA, PRODUCT_IDENTITY.name)
+    const roaming = path.join(env.APPDATA, 'echoflow-code')
+    const cache = path.join(roaming, 'Cache')
+    const marker = path.join(local, 'app.json')
+    const retained = () => retainedWindowsProfile(local, { platform: 'win32', env, homeDir })?.roaming
+    try {
+      mkdirSync(local, { recursive: true })
+      mkdirSync(cache, { recursive: true })
+      writeFileSync(path.join(cache, 'data_0'), 'cache')
+      expect(retained()).toBeUndefined()
+      writeFileSync(marker, JSON.stringify({ ...buildEchoFlowOwnershipMarker(), schemaVersion: 2 }))
+      expect(retained()).toBeUndefined()
+      writeFileSync(marker, JSON.stringify(buildEchoFlowOwnershipMarker()))
+      expect(retained()).toBe(roaming)
+      const sameParent = { ...env, APPDATA: env.LOCALAPPDATA }
+      mkdirSync(path.join(env.LOCALAPPDATA, 'echoflow-code', 'Cache'), { recursive: true })
+      writeFileSync(path.join(env.LOCALAPPDATA, 'echoflow-code', 'Cache/data_0'), 'local')
+      expect(retainedWindowsProfile(local, { platform: 'win32', env: sameParent, homeDir })?.roaming).toBeUndefined()
+      for (const name of ['unknown', 'settings.json', 'app-mode.json', 'data-migration-v1.json', 'Cache/session.jsonl', 'Cache/index.sqlite-wal']) {
+        const file = path.join(roaming, name)
+        writeFileSync(file, '{}')
+        expect(retained()).toBeUndefined()
+        unlinkSync(file)
+      }
+      const owner = path.join(roaming, 'app.json')
+      writeFileSync(owner, 'null')
+      expect(retained()).toBeUndefined()
+      for (const schemaVersion of [1, 2]) {
+        writeFileSync(owner, JSON.stringify({ ...buildEchoFlowOwnershipMarker(), schemaVersion }))
+        expect(retained()).toBeUndefined()
+      }
+      unlinkSync(owner)
+      linkSync(path.join(cache, 'data_0'), path.join(homeDir, 'alias'))
+      expect(retained()).toBeUndefined()
+      unlinkSync(path.join(homeDir, 'alias'))
+      symlinkSync(cache, path.join(roaming, 'GPUCache'), 'junction')
+      expect(retained()).toBeUndefined()
+    } finally { rmSync(homeDir, { recursive: true, force: true }) }
+  })
+
   test('requires verified Windows Local and a known, separate Chromium-only Roaming profile', () => {
     const homeDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'windows-browser-profile-')))
     const env = { LOCALAPPDATA: path.join(homeDir, 'Local'), APPDATA: path.join(homeDir, 'Roaming') }

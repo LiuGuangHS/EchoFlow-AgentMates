@@ -106,10 +106,13 @@ function namedDefaultRoot(local: string, platform: 'win32' | 'darwin'): string {
   return isPreviousMarker(value) || isEchoFlowOwnershipMarker(value) ? previous : current
 }
 
+const browserCaches = new Set([
+  'Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'ShaderCache', 'GrShaderCache',
+])
 const browserDirectories = new Set([
-  'Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'Dictionaries',
+  ...browserCaches, 'Dictionaries',
   'Local Storage', 'Network', 'Partitions', 'Session Storage', 'Shared Dictionary', 'blob_storage',
-  'IndexedDB', 'WebStorage', 'ShaderCache', 'GrShaderCache', 'Crashpad',
+  'IndexedDB', 'WebStorage', 'Crashpad',
 ])
 const browserFiles = new Set([
   '.updaterId', 'Local State', 'Preferences', 'lockfile', 'DIPS', 'DIPS-wal', 'DIPS-shm', 'DIPS-journal',
@@ -141,9 +144,26 @@ export function retainedWindowsBrowserProfile(root: string, options: ResolveOpti
   if (!required.size) return browser
 }
 
+// Portable v0.7.7 also put project logs under Cache. Recognize only Chromium block files.
+function hasOnlyBrowserCaches(directory: string): boolean {
+  const entries = readdirSync(directory)
+  if (!entries.length || entries.some(name => !browserCaches.has(name))) return false
+  return entries.every(name => {
+    const cache = path.join(directory, name)
+    if (!lstatSync(cache).isDirectory()) return false
+    return readdirSync(cache).every(file => {
+      if (!/^(?:index|data_[0-3]|f_[0-9a-f]{6})$/.test(file)) return false
+      const stat = lstatSync(path.join(cache, file))
+      return stat.isFile() && stat.nlink === 1
+    })
+  })
+}
+
+const legacyProfileNames = new Set([...LEGACY_OWNERSHIP_NAMES, ...PRODUCT_IDENTITY.legacyDesktopPackageNames])
+
 /** Match the Windows installer's profile candidates, including competing current names. */
 export function desktopStorageProfileNames(platform: NodeJS.Platform): string[] {
-  const names = new Set([...LEGACY_OWNERSHIP_NAMES, ...PRODUCT_IDENTITY.legacyDesktopPackageNames])
+  const names = new Set(legacyProfileNames)
   if (platform === 'win32') {
     names.add(PRODUCT_NAME)
     names.add(PRODUCT_IDENTITY.slug)
@@ -170,20 +190,30 @@ export function retainedWindowsProfile(root: string, options: ResolveOptions = {
   const home = options.homeDir ?? os.homedir()
   const localParent = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
   const roamingParent = env.APPDATA || path.join(home, 'AppData', 'Roaming')
-  const local = path.join(localParent, PRODUCT_IDENTITY.storageName)
-  if (root !== local || !path.isAbsolute(local) || !path.isAbsolute(roamingParent)) return
-  if (lstatSync(path.join(localParent, PRODUCT_NAME), { throwIfNoEntry: false })) return
-  const marker = readWindowsProfileMarker(local)
-  if (!isPreviousMarker(marker) && !(isEchoFlowOwnershipMarker(marker, local) && marker.owner === PRODUCT_NAME)) return
+  const current = path.join(localParent, PRODUCT_NAME)
+  const previousLocal = root === path.join(localParent, PRODUCT_IDENTITY.storageName)
+  if (!path.isAbsolute(root) || !path.isAbsolute(roamingParent) || path.relative(localParent, roamingParent) === '') return
+  if (!previousLocal && root !== current) return
+  if (previousLocal && lstatSync(current, { throwIfNoEntry: false })) return
+  const marker = readWindowsProfileMarker(root)
+  const currentMarker = isEchoFlowOwnershipMarker(marker) && marker.owner === PRODUCT_NAME
+  if (!currentMarker && !(previousLocal && isPreviousMarker(marker))) return
   let roaming: string | undefined
-  for (const name of [PRODUCT_IDENTITY.legacyDesktopPackageNames[0], PRODUCT_IDENTITY.storageName]) {
+  for (const name of legacyProfileNames) {
     const candidate = path.join(roamingParent, name)
     const previous = readWindowsProfileMarker(candidate)
     if (previous === undefined) continue
-    if (roaming || candidate === local || candidate.startsWith(local + path.sep) || local.startsWith(candidate + path.sep)) return
-    if (!isPreviousMarker(previous) && retainedWindowsBrowserProfile(root, options) !== candidate) return
+    const cacheOnly = previous === null && hasOnlyBrowserCaches(candidate)
+    if (!cacheOnly) {
+      // The old package slug is a normal migration source outside the cache-only case.
+      if (name !== PRODUCT_IDENTITY.legacyDesktopPackageNames[0] && name !== PRODUCT_IDENTITY.storageName) continue
+      if (!previousLocal) return
+      if (!isPreviousMarker(previous) && retainedWindowsBrowserProfile(root, options) !== candidate) return
+    }
+    if (roaming || candidate === root || candidate.startsWith(root + path.sep) || root.startsWith(candidate + path.sep)) return
     roaming = candidate
   }
+  if (!previousLocal) return roaming ? { roaming } : undefined
   const shared = path.join(home, '.claude')
   return { roaming, sharedHost: hasOnlyLegacyHostState(shared) ? shared : undefined }
 }

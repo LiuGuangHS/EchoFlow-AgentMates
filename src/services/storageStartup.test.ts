@@ -40,6 +40,28 @@ afterEach(() => {
 })
 
 describe('headless storage startup', () => {
+  test('initializes v0.7.7 Windows Local beside a cache-only Roaming profile', async () => {
+    const { env } = fixture()
+    const local = join(env.LOCALAPPDATA!, PRODUCT_IDENTITY.storageName)
+    const roaming = join(env.APPDATA!, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+    mkdirSync(local, { recursive: true })
+    mkdirSync(join(roaming, 'Cache'), { recursive: true })
+    writeFileSync(join(local, 'app.json'), JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1 }))
+    writeFileSync(join(local, 'settings.json'), '{"custom":true}')
+    writeFileSync(join(roaming, 'Cache', 'data_0'), 'cache')
+    const result = await child(['--eval', prelude + `
+      import assert from 'node:assert/strict'
+      Object.defineProperty(process, 'platform', { value: 'win32' })
+      await initializeProcessStorage()
+      try { assert.equal(getEchoFlowConfigDir(), ${JSON.stringify(local)}) }
+      finally { await releaseProcessStorage() }
+    `], { ...env, CLAUDE_CONFIG_DIR: local })
+    expect(result).toEqual({ code: 0, stdout: '', stderr: '' })
+    expect(readFileSync(join(local, 'settings.json'), 'utf8')).toBe('{"custom":true}')
+    expect(readdirSync(roaming)).toEqual(['Cache'])
+    expect(readFileSync(join(roaming, 'Cache', 'data_0'), 'utf8')).toBe('cache')
+  })
+
   test('does not adopt a Windows browser profile as headless app data', async () => {
     const { home, env } = fixture()
     const local = join(home, 'Local')
