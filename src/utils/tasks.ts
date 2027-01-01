@@ -521,8 +521,9 @@ async function updateTaskUnsafe(
   taskListId: string,
   taskId: string,
   updates: Partial<Omit<Task, 'id'>>,
+  lockedTask?: Task,
 ): Promise<Task | null> {
-  const existing = await getTask(taskListId, taskId)
+  const existing = lockedTask ?? await getTask(taskListId, taskId)
   if (!existing) {
     return null
   }
@@ -560,6 +561,17 @@ export type AtomicTaskUpdateResult = {
 export type AtomicTaskUpdateOptions = {
   addBlocks?: string[]
   addBlockedBy?: string[]
+  requireCompletedDependencies?: boolean
+}
+
+type BlockedTaskUpdate = {
+  task: null
+  updated: false
+  blockedByTasks: string[]
+}
+
+function matchesTaskFile(task: Task, id: string): boolean {
+  return id.length > 0 && id === sanitizePathComponent(id) && task.id === id
 }
 
 /**
@@ -574,7 +586,7 @@ export async function updateTaskAtomically(
     current: Readonly<Task>,
   ) => Partial<Omit<Task, 'id'>> | undefined,
   options: AtomicTaskUpdateOptions = {},
-): Promise<AtomicTaskUpdateResult | null> {
+): Promise<AtomicTaskUpdateResult | BlockedTaskUpdate | null> {
   if (!isTaskListLifecycleLockHeld(taskListId)) {
     return withActiveTaskListLifecycleLock(taskListId, () => (
       updateTaskAtomically(taskListId, taskId, resolveUpdates, options)
@@ -586,7 +598,7 @@ export async function updateTaskAtomically(
   return withTaskLock(lockPath, async () => {
     if (!await getTask(taskListId, taskId)) return null
     const change = await withTaskLock(taskPath, updateTarget)
-    if (!change) return null
+    if (!change?.task) return change
     const { relatedUpdates, ...result } = change
 
     // Release the target before taking reciprocal file locks, still under the list lock.
@@ -610,7 +622,9 @@ export async function updateTaskAtomically(
 
   async function updateTarget() {
     const current = await getTask(taskListId, taskId)
-    if (!current) return null
+    if (!current || (options.requireCompletedDependencies && !matchesTaskFile(current, taskId))) {
+      return null
+    }
     const previous: Task = {
       ...current,
       blocks: [...current.blocks],
@@ -619,7 +633,7 @@ export async function updateTaskAtomically(
     }
     const updates = { ...(resolveUpdates(previous) ?? {}) }
     const nextBlocks = [...previous.blocks]
-    const nextBlockedBy = [...previous.blockedBy]
+    const nextBlockedBy = [...(updates.blockedBy ?? previous.blockedBy)]
     const relatedUpdates = new Map<
       string,
       { blocks?: string[]; blockedBy?: string[] }
@@ -642,11 +656,29 @@ export async function updateTaskAtomically(
       }
     }
 
-    for (const blockerTaskId of uniq(options.addBlockedBy ?? [])) {
+    // Hooks may have changed both ends of an edge. Check the merged ids under
+    // the list lock, including requested edges whose files cannot be read.
+    const checkDependencies = options.requireCompletedDependencies &&
+      (updates.status === 'in_progress' || updates.status === 'completed') &&
+      updates.status !== current.status
+    const addedBlockers = new Set(options.addBlockedBy)
+    const blockerIds = checkDependencies
+      ? new Set([...nextBlockedBy, ...addedBlockers])
+      : addedBlockers
+    const blockedByTasks: string[] = []
+    for (const blockerTaskId of blockerIds) {
       const blockerTask = blockerTaskId === taskId
         ? previous
         : await getTask(taskListId, blockerTaskId)
-      if (!blockerTask) continue
+      if (checkDependencies && (
+        blockerTaskId === taskId ||
+        blockerTask?.status !== 'completed' ||
+        !matchesTaskFile(blockerTask, blockerTaskId)
+      )) {
+        blockedByTasks.push(blockerTaskId)
+        continue
+      }
+      if (!blockerTask || !addedBlockers.has(blockerTaskId)) continue
       if (!nextBlockedBy.includes(blockerTaskId)) nextBlockedBy.push(blockerTaskId)
       if (blockerTaskId === taskId) {
         if (!nextBlocks.includes(taskId)) nextBlocks.push(taskId)
@@ -657,6 +689,10 @@ export async function updateTaskAtomically(
         related.blocks = [...blockerTask.blocks, taskId]
         relatedUpdates.set(blockerTaskId, related)
       }
+    }
+
+    if (blockedByTasks.length > 0) {
+      return { task: null, updated: false as const, blockedByTasks }
     }
 
     if (JSON.stringify(nextBlocks) !== JSON.stringify(previous.blocks)) {
@@ -678,7 +714,7 @@ export async function updateTaskAtomically(
       ? await bumpTaskListRevisionLocked(taskListId)
       : await readTaskListRevisionLocked(taskListId)
     const updated = targetChanged
-      ? await updateTaskUnsafe(taskListId, taskId, updates)
+      ? await updateTaskUnsafe(taskListId, taskId, updates, current)
       : current
     if (!updated) return null
 

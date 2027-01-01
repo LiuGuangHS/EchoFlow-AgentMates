@@ -91,6 +91,17 @@ type OutputSchema = ReturnType<typeof outputSchema>
 
 export type Output = z.infer<OutputSchema>
 
+function blockedTask(taskId: string, waitingOn: string[]): { data: Output } {
+  return {
+    data: {
+      success: false,
+      taskId,
+      updatedFields: [],
+      error: `Task #${taskId} waits on ${waitingOn.map(id => `#${id}`).join(', ')}, not completed yet. Do not work on it or change its status until then; TaskList shows which of your tasks are ready.`,
+    },
+  }
+}
+
 export const TaskUpdateTool = buildTool({
   name: TASK_UPDATE_TOOL_NAME,
   searchHint: 'update a task',
@@ -143,6 +154,8 @@ export const TaskUpdateTool = buildTool({
     context,
   ) {
     const taskListId = getTaskListId(context?.agentId)
+    const requireCompletedDependencies = isTeammate() &&
+      (status === 'in_progress' || status === 'completed')
 
     // Auto-expand task list when updating tasks
     context.setAppState(prev => {
@@ -159,7 +172,7 @@ export const TaskUpdateTool = buildTool({
         return { data: { success: false, taskId, updatedFields: [], error: 'The team is awaiting human review. Submit the plan with TeamPlan and wait for approval before executing tasks.' } }
       }
     }
-    if (!existingTask) {
+    if (!existingTask || (requireCompletedDependencies && existingTask.id !== taskId)) {
       return {
         data: {
           success: false,
@@ -193,28 +206,15 @@ export const TaskUpdateTool = buildTool({
       }
     }
 
-    // A teammate cannot start or finish a task ahead of the tasks it waits on;
-    // without this the list's dependencies are only a suggestion, and a member
-    // marks its blocked task in progress while the work it needs is unwritten.
-    // The lead is not held to it: it coordinates, and may decide a dependency
-    // no longer matters.
-    if (
-      isTeammate() &&
-      (status === 'in_progress' || status === 'completed') &&
-      status !== existingTask.status &&
-      existingTask.blockedBy.length > 0
-    ) {
-      const { completedIds } = await readTaskDependencySnapshot(taskListId)
-      const waitingOn = existingTask.blockedBy.filter(id => !completedIds.has(id))
-      if (waitingOn.length > 0) {
-        return {
-          data: {
-            success: false,
-            taskId,
-            updatedFields: [],
-            error: `Task #${taskId} waits on ${waitingOn.map(id => `#${id}`).join(', ')}, not completed yet. Do not work on it or change its status until then; TaskList shows which of your tasks are ready.`,
-          },
-        }
+    // Skip completion hooks for known blockers. The locked commit rechecks
+    // teammate transitions after hooks. The lead can override dependencies.
+    if (requireCompletedDependencies && status !== existingTask.status) {
+      const blockers = new Set([...existingTask.blockedBy, ...(addBlockedBy ?? [])])
+      if (addBlocks?.includes(taskId)) blockers.add(taskId)
+      if (blockers.size > 0) {
+        const { completedIds } = await readTaskDependencySnapshot(taskListId)
+        const waitingOn = [...blockers].filter(id => id === taskId || !completedIds.has(id))
+        if (waitingOn.length > 0) return blockedTask(taskId, waitingOn)
       }
     }
 
@@ -292,9 +292,10 @@ export const TaskUpdateTool = buildTool({
       if (activeForm !== undefined && activeForm !== current.activeForm) {
         updates.activeForm = activeForm
       }
+      const alreadyCompleted = status === 'completed' && current.status === 'completed'
       if (owner !== undefined && owner !== current.owner) {
         updates.owner = owner
-      } else if (owner === undefined && automaticOwner && !current.owner) {
+      } else if (automaticOwner && !current.owner && !alreadyCompleted) {
         updates.owner = automaticOwner
       }
       if (metadata !== undefined) {
@@ -312,6 +313,7 @@ export const TaskUpdateTool = buildTool({
     }, {
       addBlocks,
       addBlockedBy,
+      requireCompletedDependencies,
     })
     if (!mutation) {
       return {
@@ -323,6 +325,7 @@ export const TaskUpdateTool = buildTool({
         },
       }
     }
+    if (!mutation.task) return blockedTask(taskId, mutation.blockedByTasks)
     const committedTask = mutation.task
     const previousTask = mutation.previous
     if (previousTask.subject !== committedTask.subject) updatedFields.push('subject')
