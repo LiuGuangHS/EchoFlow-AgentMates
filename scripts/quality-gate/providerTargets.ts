@@ -147,10 +147,6 @@ export function loadProviderIndex(configDir?: string): ProviderIndex {
 }
 
 function resolveProviderReference(reference: string, index: ProviderIndex) {
-  if (reference === 'current' || reference === 'official') {
-    return null
-  }
-
   const normalized = reference.toLowerCase()
   const slug = slugifyProviderName(reference)
   const matches = index.providers.filter((provider) => {
@@ -173,7 +169,7 @@ function resolveProviderReference(reference: string, index: ProviderIndex) {
   throw new Error(`Unknown provider "${reference}". Run "bun run quality:providers" to list available --provider-model values.`)
 }
 
-export function parseBaselineTargetValues(values: string[], index: ProviderIndex = loadProviderIndex()): BaselineTarget[] {
+export function parseBaselineTargetValues(values: string[], index?: ProviderIndex): BaselineTarget[] {
   return values
     .flatMap((value) => value.split(','))
     .map((value) => value.trim())
@@ -185,8 +181,7 @@ export function parseBaselineTargetValues(values: string[], index: ProviderIndex
       }
 
       const { providerRef, modelAndLabel } = target
-      const provider = resolveProviderReference(providerRef, index)
-      if (!provider) {
+      if (providerRef === 'current' || providerRef === 'official') {
         const { modelId, label } = splitModelAndLabel(modelAndLabel)
         return {
           providerId: null,
@@ -195,6 +190,8 @@ export function parseBaselineTargetValues(values: string[], index: ProviderIndex
         }
       }
 
+      index ??= loadProviderIndex()
+      const provider = resolveProviderReference(providerRef, index)
       const { modelId, label } = resolveProviderModel(provider, modelAndLabel)
       const providerSlug = slugifyProviderName(provider.name) || provider.id.slice(0, 8)
       return {

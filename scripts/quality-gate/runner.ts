@@ -6,10 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ImpactPlan } from '../pr/impact-report'
 import { localCheckCommands, localChecks } from '../pr/local-checks'
 import { baselineCases } from './baseline/cases'
-import { executeBaselineCase } from './baseline/execute'
-import { executeDesktopSmoke } from './desktop-smoke/execute'
 import { lanesForMode } from './modes'
-import { executeProviderSmoke } from './provider-smoke/execute'
 import { reportFiles, writeReport } from './reporter'
 import type {
   CandidateFingerprint,
@@ -192,17 +189,18 @@ async function pipeToLog(
   }
 }
 
-function skippedCommand(lane: LaneDefinition, options: RunOptions, skipReason: string): LaneResult {
+function skippedLane(lane: LaneDefinition, options: RunOptions, skipReason: string): LaneResult {
+  const result: LaneResult = { id: lane.id, title: lane.title, status: 'skipped', durationMs: 0, skipReason }
+  if (lane.kind !== 'command') return result
+
   const logPath = join(options.runOutputDir, 'logs', `${sanitizeId(lane.id)}.log`)
   const command = lane.command ?? []
   mkdirSync(dirname(logPath), { recursive: true })
   writeFileSync(logPath, `$ ${command.join(' ')}\n[quality-gate] skipped: ${skipReason}\n`)
-  return { id: lane.id, title: lane.title, command, status: 'skipped', durationMs: 0, skipReason, logPath }
+  return { ...result, command, logPath }
 }
 
 async function runCommandLane(lane: LaneDefinition, options: RunOptions): Promise<LaneResult> {
-  if (options.dryRun) return skippedCommand(lane, options, 'dry run')
-
   const started = Date.now()
   const command = lane.command ?? []
   const logPath = join(options.runOutputDir, 'logs', `${sanitizeId(lane.id)}.log`)
@@ -265,6 +263,7 @@ async function runBaselineCaseLane(lane: LaneDefinition, options: QualityGateOpt
   }
 
   const artifactRoot = options.runOutputDir ?? join(options.rootDir, 'artifacts', 'quality-runs', options.runId ?? 'current')
+  const { executeBaselineCase } = await import('./baseline/execute')
   return executeBaselineCase(
     testCase,
     options.rootDir,
@@ -291,6 +290,7 @@ async function runLane(lane: LaneDefinition, options: RunOptions): Promise<LaneR
     }
 
     const artifactRoot = options.runOutputDir ?? join(options.rootDir, 'artifacts', 'quality-runs', options.runId ?? 'current')
+    const { executeDesktopSmoke } = await import('./desktop-smoke/execute')
     return executeDesktopSmoke(
       options.rootDir,
       join(artifactRoot, 'cases', lane.id.replace(/[^a-zA-Z0-9._-]+/g, '-')),
@@ -314,6 +314,7 @@ async function runLane(lane: LaneDefinition, options: RunOptions): Promise<LaneR
     }
 
     const artifactRoot = options.runOutputDir ?? join(options.rootDir, 'artifacts', 'quality-runs', options.runId ?? 'current')
+    const { executeProviderSmoke } = await import('./provider-smoke/execute')
     return executeProviderSmoke(
       options.rootDir,
       join(artifactRoot, 'cases', lane.id.replace(/[^a-zA-Z0-9._-]+/g, '-')),
@@ -387,7 +388,9 @@ function readImpactPlan(path: string): ImpactPlan & ImpactSummary {
   }
 }
 
-function prCheckSkipReason(lane: LaneDefinition, selection: LaneSelection) {
+function laneSkipReason(lane: LaneDefinition, selection: LaneSelection, options: QualityGateOptions) {
+  if (options.dryRun) return 'dry run'
+  if (options.mode !== 'pr') return
   if (!selection.check && lane.impactRequiredCheck !== undefined) throw new Error(`No impact plan mapping for ${lane.id}`)
   if (selection.required === null) throw new Error(`Required impact plan unavailable before ${lane.id}`)
   if (!selection.required) return `${lane.id} not required by impact report`
@@ -650,8 +653,8 @@ export async function runQualityGateLanes(
     const started = Date.now()
     let result: LaneResult
     try {
-      const skipReason = isPr ? prCheckSkipReason(lane, selection) : undefined
-      result = skipReason ? skippedCommand(lane, runOptions, skipReason) : await executeLane(lane, runOptions)
+      const skipReason = laneSkipReason(lane, selection, options)
+      result = skipReason ? skippedLane(lane, runOptions, skipReason) : await executeLane(lane, runOptions)
       if (isPr && !skipReason) result = validatePrResult(lane, result, selection)
       if (lane.id === 'coverage' && result.status !== 'skipped') {
         try {

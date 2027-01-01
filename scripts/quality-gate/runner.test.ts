@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { localChecks } from '../pr/local-checks'
 import { createSandboxedTestEnvironment } from '../pr/test-environment'
 import { currentPackageSmokeArch, currentPackageSmokePlatform, currentReleaseArtifactsDir, lanesForMode } from './modes'
+import { getProviderIndexPath } from './providerTargets'
 import { renderJUnitReport, renderMarkdownReport } from './reporter'
 import { canReuseLocalReport, runQualityGate, runQualityGateLanes } from './runner'
 import type { LaneDefinition, QualityGateReport } from './types'
@@ -183,6 +184,53 @@ describe('quality gate modes', () => {
 })
 
 describe('runQualityGate', () => {
+  test.each(['pr', 'baseline', 'release'] as const)('dry run with live permission bypasses every %s executor', async mode => {
+    const f = fixture()
+    try {
+      const lanes = lanesForMode(mode)
+      const calls: string[] = []
+      const { report, outputDir } = await runQualityGateLanes({
+        ...f.options, mode, dryRun: true, allowLive: true,
+      }, lanes, async lane => {
+        calls.push(lane.id)
+        return { id: lane.id, title: lane.title, status: 'passed', durationMs: 1, exitCode: 0 }
+      })
+
+      expect(calls).toEqual([])
+      expect(report.status).toBe('passed')
+      expect(report.summary).toEqual({ passed: 0, failed: 0, skipped: lanes.length })
+      expect(report.results).toMatchObject(lanes.map(lane => ({
+        id: lane.id, live: Boolean(lane.live), status: 'skipped', skipReason: 'dry run', durationMs: 0,
+      })))
+      expect(report.reuse?.key).toBeNull()
+      expect(readFileSync(join(outputDir, 'junit.xml'), 'utf8')).toContain(`skipped="${lanes.length}"`)
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
+  test.each([
+    ['PR preview', ['--mode', 'pr', '--only', 'impact-report', '--dry-run'], 'passed=0 failed=0 skipped=1'],
+    ['offline PR', ['--mode', 'pr', '--only', 'impact-report'], 'passed=1 failed=0 skipped=0'],
+    ['runtime smoke preview', [
+      '--mode', 'baseline', '--only', 'provider-smoke:*', '--dry-run', '--provider-model', 'current:current,official:fixture',
+    ], 'passed=0 failed=0 skipped=2'],
+  ] as const)('CLI ignores an unrelated broken provider index for %s', (_, args, summary) => {
+    const f = fixture()
+    try {
+      const env = createSandboxedTestEnvironment(join(f.dir, 'home'))
+      const index = getProviderIndexPath(env.CLAUDE_CONFIG_DIR)
+      mkdirSync(dirname(index), { recursive: true })
+      writeFileSync(index, '{broken')
+      symlinkSync(join(import.meta.dir, '../pr/impact-report.ts'), join(f.root, 'impact.ts'))
+      writeFileSync(join(f.root, 'package.json'), JSON.stringify({ scripts: {
+        'check:impact': 'bun impact.ts --files docs/guide.md --no-dependency-graph',
+      } }))
+      const stdout = execFileSync(process.execPath, [
+        '--no-env-file', join(import.meta.dir, 'index.ts'), '--artifacts-dir', f.options.artifactsDir, ...args,
+      ], { cwd: f.root, env, encoding: 'utf8' })
+      expect(stdout).toContain(summary)
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
   test('writes dry-run reports without executing expensive commands', async () => {
     const artifactsDir = mkdtempSync(join(tmpdir(), 'quality-gate-test-'))
     try {
