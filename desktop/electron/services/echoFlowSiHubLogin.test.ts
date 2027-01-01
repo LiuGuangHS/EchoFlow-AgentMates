@@ -53,6 +53,16 @@ function open(authorizeUrl = authorize.href, startError?: string, redirect = red
 }
 
 describe('echoflowsihub external browser', () => {
+  it('reports a failed system browser launch immediately and releases the matching grant', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const login = open()
+    login.external.mockRejectedValueOnce(new Error('launcher: ' + authorize.href))
+    await expect(login.result).resolves.toBe('browser_unavailable')
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'cancel'])
+    expect(deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?code=fixture&state=' + state)).toBe(false)
+    expect(warning).toHaveBeenCalledWith('[SiHub OAuth] {"stage":"browser","result":"browser_unavailable"}')
+  })
+
   it('allows browser-start to wait for the previous rotation and account checks before opening once', async () => {
     vi.useFakeTimers()
     vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
@@ -176,6 +186,7 @@ describe('echoflowsihub external browser', () => {
 
   it('keeps an explicit denial terminal across a local callback timeout', async () => {
     vi.useFakeTimers()
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const login = open(authorize.href, undefined, redirectUri, state, Date.now() + 100)
     await login.loading
     login.request.mockImplementationOnce(() => new Promise(resolve => {
@@ -184,6 +195,7 @@ describe('echoflowsihub external browser', () => {
     deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?error=access_denied&state=' + state)
     vi.advanceTimersByTime(200)
     await expect(login.result).resolves.toBe('cancelled')
+    expect(warning.mock.calls).toEqual([['[SiHub OAuth] {"stage":"denied","result":"cancelled"}']])
     expect(login.onSyncFailed).not.toHaveBeenCalled()
     expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'callback', route + 'cancel'])
   })

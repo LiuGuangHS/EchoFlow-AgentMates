@@ -4,6 +4,7 @@ export const ELECTRON_IPC_CHANNELS = {
   echoFlowLoginSetBounds: 'desktop:echoflow:login-set-bounds',
   echoFlowLoginCancel: 'desktop:echoflow:login-cancel',
   echoFlowLoginCheck: 'desktop:echoflow:login-check',
+  echoFlowLoginReopen: 'desktop:echoflow:login-reopen',
   echoFlowSignOut: 'desktop:echoflow:sign-out',
   echoFlowWhenRestored: 'desktop:echoflow:when-restored',
   configImportTake: 'desktop:config-import:take',
@@ -135,6 +136,7 @@ export const ELECTRON_IPC_CHANNELS = {
 export const ELECTRON_EVENT_CHANNELS = {
   remoteHostChanged: 'desktop:remote-host:changed',
   echoflowsihubSyncFailed: 'desktop:echoflowsihub:sync-failed',
+  echoflowsihubBrowserOpened: 'desktop:echoflowsihub:browser-opened',
   deepLink: 'desktop:deep-link',
   powerIdleActionState: 'desktop:power:idle-action-state',
   appLocaleChanged: 'desktop:app:locale-changed',

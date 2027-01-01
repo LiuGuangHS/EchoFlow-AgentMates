@@ -13,6 +13,8 @@ vi.mock('@/api/echoflow')
 const hostMocks = vi.hoisted(() => ({
   openLogin: vi.fn(),
   checkLogin: vi.fn(),
+  reopenLoginBrowser: vi.fn(),
+  onEchoFlowSiHubBrowserOpened: vi.fn(),
   onEchoFlowSiHubSyncFailed: vi.fn(),
   cancelLogin: vi.fn(),
   signOut: vi.fn(),
@@ -71,6 +73,8 @@ describe('SiHubDedicatedLogin', () => {
     hostMocks.isDesktop = true
     hostMocks.echoFlowAccount = true
     hostMocks.checkLogin.mockResolvedValue(undefined)
+    hostMocks.reopenLoginBrowser.mockResolvedValue(true)
+    hostMocks.onEchoFlowSiHubBrowserOpened.mockResolvedValue(vi.fn())
     hostMocks.onEchoFlowSiHubSyncFailed.mockResolvedValue(vi.fn())
     hostMocks.cancelLogin.mockResolvedValue(undefined)
     hostMocks.signOut.mockResolvedValue(undefined)
@@ -113,6 +117,7 @@ describe('SiHubDedicatedLogin', () => {
   it.each([
     ['not_configured', 'echoflowsihub.notConfigured'],
     ['handoff_not_configured', 'echoflowsihub.handoffNotConfigured'],
+    ['browser_unavailable', 'echoflowsihub.browserUnavailable'],
     ['invalid_redirect_uri', 'echoflowsihub.invalidRedirect'],
     ['no_models', 'echoflowsihub.noModels'],
     ['timeout', 'echoflowsihub.timeout'],
@@ -393,6 +398,8 @@ describe('SiHubDedicatedLogin', () => {
     render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
     const mainButton = await screen.findByRole('button', { name: L('echoflowsihub.signInFree') })
     fireEvent.click(signIn())
+    expect(screen.getByText(L('echoflowsihub.openingBrowser'))).toBeVisible()
+    act(() => hostMocks.onEchoFlowSiHubBrowserOpened.mock.calls[0]![0](hostMocks.openLogin.mock.calls[0]![1]))
     await screen.findByText(L('echoflowsihub.waiting'))
     expect(mainButton).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: L('common.cancel') }))
@@ -668,6 +675,39 @@ describe('SiHubDedicatedLogin', () => {
     expect(signIn()).toBeEnabled()
   })
 
+  it('reopens the same authorization from the dedicated button only while waiting for its return', async () => {
+    hostMocks.openLogin.mockReturnValue(new Promise(() => {}))
+    render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
+    fireEvent.click(signIn())
+    const id = hostMocks.openLogin.mock.calls[0]![1]
+    const notify = hostMocks.onEchoFlowSiHubBrowserOpened.mock.calls[0]![0]
+    const reopen = () => screen.queryByRole('button', { name: L('echoflowsihub.reopenBrowser') })
+    act(() => notify('old'))
+    expect(reopen()).toBeNull()
+    act(() => notify(id))
+    fireEvent.click(reopen()!)
+    expect(hostMocks.reopenLoginBrowser).toHaveBeenCalledExactlyOnceWith(id)
+    expect(hostMocks.openLogin).toHaveBeenCalledOnce()
+    act(() => hostMocks.onEchoFlowSiHubSyncFailed.mock.calls[0]![0](id))
+    act(() => notify(id))
+    expect(reopen()).toBeNull()
+    expect(hostMocks.checkLogin).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first browser tab usable after reopening fails', async () => {
+    hostMocks.openLogin.mockReturnValue(new Promise(() => {}))
+    hostMocks.reopenLoginBrowser.mockResolvedValue(false)
+    render(<EchoFlowAPIOfficialLogin />)
+    fireEvent.click(signIn())
+    const id = hostMocks.openLogin.mock.calls[0]![1]
+    act(() => hostMocks.onEchoFlowSiHubBrowserOpened.mock.calls[0]![0](id))
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.reopenBrowser') }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(L('echoflowsihub.reopenFailed'))
+    expect(screen.getByRole('button', { name: L('echoflowsihub.reopenBrowser') })).toBeEnabled()
+    expect(hostMocks.cancelLogin).not.toHaveBeenCalled()
+    expect(hostMocks.openLogin).toHaveBeenCalledOnce()
+  })
+
   it('retries only the failed model sync for the current browser authorization attempt', async () => {
     hostMocks.openLogin.mockReturnValue(new Promise(() => {}))
     const unsubscribe = vi.fn()
@@ -676,6 +716,7 @@ describe('SiHubDedicatedLogin', () => {
     fireEvent.click(await screen.findByRole('button', { name: L('echoflowsihub.signIn') }))
     const id = hostMocks.openLogin.mock.calls[0]![1]
     const notify = hostMocks.onEchoFlowSiHubSyncFailed.mock.calls[0]![0]
+    act(() => hostMocks.onEchoFlowSiHubBrowserOpened.mock.calls[0]![0](id))
     act(() => notify('earlier'))
     expect(screen.getByText(L('echoflowsihub.waiting'))).toBeVisible()
     act(() => notify(id))

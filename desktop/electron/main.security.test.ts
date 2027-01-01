@@ -89,7 +89,7 @@ function loginIpc() {
     fetch: station, AbortSignal,
     getServerRuntime: () => ({ getServerUrl, getLocalAccessToken: () => 'fixture-local' }),
     appendHostDiagnostic: diagnostic, electronHostDiagnosticsFile: () => 'mock-log', process: { env: {} },
-    echoFlowSiteBridgeToken: 'fixture-bridge', openExternalUrl: async (url: string) => { external(normalizeExternalUrl(url)) },
+    echoFlowSiteBridgeToken: 'fixture-bridge', openBrowserUrl: async (url: string) => { await external(normalizeExternalUrl(url)) },
   }
   runInNewContext(transpile(source, { target: ScriptTarget.ES2022 }), context)
   let state = 'i'.repeat(43)
@@ -118,6 +118,7 @@ function loginIpc() {
   return {
     event, context, owner, remote, native, external, send, request, diagnostic, getServerUrl, acceptMain: () => acceptMain(),
     open: (endpoint: Parameters<typeof echoFlow.openLogin>[0], id: string) => echoFlow.openLogin(endpoint, id, null),
+    reopen: echoFlow.reopenLoginBrowser!, onBrowserOpened: echoFlow.onEchoFlowSiHubBrowserOpened!,
     check: echoFlow.checkLogin!, cancel: echoFlow.cancelLogin, restored: echoFlow.whenAccountRestored,
     onSyncFailed: echoFlow.onEchoFlowSiHubSyncFailed!,
     station, clear, clearCookies, clearStorage, signOut: echoFlow.signOut,
@@ -278,6 +279,53 @@ describe('Electron preview security boundary', () => {
     expect(mainSource).toContain('function broadcastLocaleChanged(locale: Locale) {\n  trayController?.update({ locale })')
     expect(mainSource).toContain('trayController?.update({ serviceStatus: trayServiceStatus })')
   })
+  it('reopens only the current browser authorization without requesting or consuming another grant', async () => {
+    const ipc = loginIpc()
+    try {
+      const opened = vi.fn()
+      await ipc.onBrowserOpened(opened)
+      const outcome = ipc.open('echoflowsihub', 'active')
+      await nextTurn()
+      expect(opened.mock.calls).toEqual([['active']])
+      await ipc.reopen('other')
+      await ipc.check('active')
+      expect(ipc.external).toHaveBeenCalledOnce()
+      await ipc.reopen('active')
+      expect(ipc.external).toHaveBeenCalledTimes(2)
+      expect(ipc.external.mock.calls[1]).toEqual(ipc.external.mock.calls[0])
+      expect(ipc.request).toHaveBeenCalledOnce()
+      ipc.request.mockResolvedValueOnce(Response.json({ pending: true, syncFailed: true }))
+      ipc.callback()
+      await nextTurn()
+      await ipc.reopen('active')
+      expect(ipc.request).toHaveBeenCalledTimes(2)
+      await ipc.check('active')
+      await expect(outcome).resolves.toBe('authenticated')
+      await ipc.reopen('active')
+      expect(ipc.external).toHaveBeenCalledTimes(2)
+      expect(ipc.request).toHaveBeenCalledTimes(3)
+    } finally {
+      await ipc.dispose()
+    }
+  })
+
+  it('keeps the first authorization valid if another browser launch fails', async () => {
+    const ipc = loginIpc()
+    try {
+      const outcome = ipc.open('echoflowsihub', 'active')
+      await nextTurn()
+      ipc.external.mockRejectedValueOnce(new Error('fixture-sensitive'))
+      await expect(ipc.reopen('active')).resolves.toBe(false)
+      expect(ipc.request).toHaveBeenCalledOnce()
+      expect(ipc.diagnostic.mock.calls).toEqual([['mock-log', '[SiHub OAuth] {"stage":"browser","result":"browser_unavailable"}']])
+      ipc.callback()
+      await expect(outcome).resolves.toBe('authenticated')
+      expect(ipc.request).toHaveBeenCalledTimes(2)
+    } finally {
+      await ipc.dispose()
+    }
+  })
+
   it('retries SiHub sync only for an explicit request from the current attempt', async () => {
     const ipc = loginIpc()
     try {
@@ -482,6 +530,8 @@ describe('Electron preview security boundary', () => {
       const result = ipc.open('echoflowsihub', 'current')
       await nextTurn()
       expect(ipc.external).toHaveBeenCalledOnce()
+      expect(ipc.send.mock.calls).toEqual([[ELECTRON_EVENT_CHANNELS.echoflowsihubBrowserOpened, 'current']])
+      ipc.send.mockClear()
       ipc.request.mockResolvedValueOnce(Response.json({ error: 'no_models', detail: 'fixture-sensitive' }, { status: 409 }))
       ipc.callback()
       await expect(result).resolves.toBe('no_models')

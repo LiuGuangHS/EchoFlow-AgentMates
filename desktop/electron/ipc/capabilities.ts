@@ -216,6 +216,9 @@ const boundsPayload: Validator = value =>
 const echoFlowAttemptId = (value: unknown) =>
   typeof value === 'string' && value.length > 0 && value.length <= 80 && /^[a-zA-Z0-9-]+$/.test(value)
 
+const echoFlowAttemptControl: Validator = value => isRecord(value)
+  && hasOnlyKeys(value, ['attemptId']) && echoFlowAttemptId(value.attemptId)
+
 const antigravityRequest: Validator = value => {
   if (!isRecord(value) || typeof value.action !== 'string') return false
   switch (value.action) {
@@ -529,10 +532,9 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.echoFlowLoginSetBounds]: value => isRecord(value)
     && hasOnlyKeys(value, ['attemptId', 'bounds'])
     && echoFlowAttemptId(value.attemptId) && echoFlowLoginBounds(value.bounds),
-  [ELECTRON_IPC_CHANNELS.echoFlowLoginCheck]: value => isRecord(value)
-    && hasOnlyKeys(value, ['attemptId']) && echoFlowAttemptId(value.attemptId),
-  [ELECTRON_IPC_CHANNELS.echoFlowLoginCancel]: value => isRecord(value)
-    && hasOnlyKeys(value, ['attemptId']) && echoFlowAttemptId(value.attemptId),
+  [ELECTRON_IPC_CHANNELS.echoFlowLoginCheck]: echoFlowAttemptControl,
+  [ELECTRON_IPC_CHANNELS.echoFlowLoginReopen]: echoFlowAttemptControl,
+  [ELECTRON_IPC_CHANNELS.echoFlowLoginCancel]: echoFlowAttemptControl,
   [ELECTRON_IPC_CHANNELS.echoFlowSignOut]: echoFlowSignOut,
   [ELECTRON_IPC_CHANNELS.echoFlowWhenRestored]: echoFlowLoginEndpoint,
   [ELECTRON_IPC_CHANNELS.runtimeGetClaudeCode]: noPayload,

@@ -102,6 +102,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       openLogin: (endpoint, attemptId, bounds) => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, { endpoint, attemptId, bounds }),
       setLoginBounds: (attemptId, bounds) => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginSetBounds, { attemptId, bounds }),
       checkLogin: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginCheck, { attemptId }),
+      reopenLoginBrowser: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginReopen, { attemptId }),
+      onEchoFlowSiHubBrowserOpened: handler => subscribe(ELECTRON_EVENT_CHANNELS.echoflowsihubBrowserOpened, handler),
       onEchoFlowSiHubSyncFailed: handler => subscribe(ELECTRON_EVENT_CHANNELS.echoflowsihubSyncFailed, handler),
       cancelLogin: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginCancel, { attemptId }),
       signOut: (endpoint = 'main', userId) =>

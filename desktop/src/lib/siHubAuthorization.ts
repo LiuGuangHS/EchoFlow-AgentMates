@@ -70,7 +70,7 @@ export type SiHubCallbackStage = 'return' | 'callback' | 'denied' | 'sync'
 // external authorization page and the data it returns are outside this boundary.
 export function createSiHubLoginDiagnostics(write: (line: string) => void = line => console.warn(line)) {
   function report<Result extends Extract<EchoFlowLoginResult, string> | 'sync_failed' | 'popup_blocked'>(
-    stage: 'start' | SiHubCallbackStage, result: Result, status?: number,
+    stage: 'start' | 'browser' | SiHubCallbackStage, result: Result, status?: number,
   ) {
     const http = status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined
     try {
@@ -87,7 +87,8 @@ export function createSiHubLoginDiagnostics(write: (line: string) => void = line
       return timeout(stage)
     }
     const error = record(body) ? body.error : undefined
-    if (error === 'access_denied' || error === 'cancelled') return 'cancelled'
+    if (error === 'access_denied') return report('denied', 'cancelled', status)
+    if (error === 'cancelled') return report(stage, 'cancelled', status)
     if (stage === 'callback' && status === 409 && error === 'no_models') return report(stage, error, status)
     if (error === 'timeout' || error === 'expired') return report(stage, 'timeout', status)
     if (error === 'not_configured' || error === 'invalid_redirect_uri' || error === 'handoff_not_configured') {
@@ -141,6 +142,8 @@ export function exchangeSiHubCallback(options: CallbackOptions) {
   async function exchange(stage: 'return' | 'sync') {
     if (!options.active()) return
     if (Date.now() >= options.expiresAt) return options.finish(diagnostics.timeout(stage))
+    // The issuer has already declined, even if the local acknowledgement times out.
+    if (options.denied) diagnostics.report('denied', 'cancelled')
     try {
       const { status, body } = await options.submit()
       if (!options.active()) return

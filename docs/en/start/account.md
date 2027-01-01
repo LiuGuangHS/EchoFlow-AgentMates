@@ -82,6 +82,7 @@ Upgrading moves a legacy single account to its recorded site, defaulting to Main
 
 - **Main lists the key but this device lacks the full value.** Find the entry under **Advanced settings**, choose **Link existing API key**, and enter the full key. The app verifies ownership before storing it locally. **Reset API key** immediately invalidates the previous key. Update other apps that use it.
 - **Key creation or reset is unconfirmed.** Refresh the account and check the key list in the Main console first. If the key exists, link it and retry setup to avoid creating a duplicate.
+- **The browser did not appear during Dedicated sign-in.** Click **Reopen browser** in the desktop app to continue the same authorization. If the app cannot open the system browser, set a default browser and sign in again.
 - **The Dedicated authorization page reports a failed application request.** Check whether the browser has returned you to the app. If the app is still waiting, review the browser prompt. After a timeout, sign in again and confirm on the new page.
 - **Authorization succeeded but model sync failed.** Click **Retry** to resume syncing. If sign-in or a default model change is unconfirmed, reload the account or settings first.
 - **The previous model is unavailable.** Refresh the list, choose an available model, and save it. If the account has no available models, refresh later or switch accounts.

@@ -64,7 +64,7 @@ import { areStorageWritesFrozen, setStorageWritesFrozen } from './services/stora
 import { resolveRelocatedAttachmentPath } from '../../src/utils/storageRelocations'
 import { appendHostDiagnostic, electronHostDiagnosticsFile, installRemoteImHost, installWorkspaceBrowserSidecar, killOrphanSidecars, sanitizeHostDiagnostic } from './services/sidecarManager'
 import { openDialog, saveDialog } from './services/dialogs'
-import { openExternalUrl, openSystemPath, openSystemSettingsUrl, showItemInFolder } from './services/shell'
+import { openBrowserUrl, openExternalUrl, openSystemPath, openSystemSettingsUrl, showItemInFolder } from './services/shell'
 import {
   notificationPermissionState,
   notificationSettingsUrl,
@@ -636,6 +636,7 @@ type LoginControl = {
   host: EchoFlowLoginViewHost
   oauthResult?: Promise<EchoFlowLoginResult>
   check?: () => void
+  reopen?: () => Promise<boolean>
 }
 const echoFlowLoginAttempts = new Map<string, LoginControl>()
 
@@ -1328,7 +1329,13 @@ function registerIpcHandlers() {
         return openEchoFlowSiHubLogin({
           ...connection, diagnostics,
           bridgeToken: echoFlowSiteBridgeToken, signal,
-          openExternal: openExternalUrl,
+          openExternal: openBrowserUrl,
+          onBrowserOpened(reopen) {
+            if (!signal.aborted && !event.sender.isDestroyed() && event.senderFrame === event.sender.mainFrame) {
+              attempt.reopen = reopen
+              event.sender.send(ELECTRON_EVENT_CHANNELS.echoflowsihubBrowserOpened, attemptId)
+            }
+          },
           onSyncFailed() {
             if (!signal.aborted && !event.sender.isDestroyed() && event.senderFrame === event.sender.mainFrame) {
               event.sender.send(ELECTRON_EVENT_CHANNELS.echoflowsihubSyncFailed, attemptId)
@@ -1352,6 +1359,10 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginCheck, (_event, payload) => {
     const { attemptId } = payload as { attemptId: string }
     echoFlowLoginAttempts.get(attemptId)?.check?.()
+  })
+  registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginReopen, (_event, payload) => {
+    const { attemptId } = payload as { attemptId: string }
+    return echoFlowLoginAttempts.get(attemptId)?.reopen?.() ?? false
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginCancel, async (_event, payload) => {
     const { attemptId } = payload as { attemptId: string }
@@ -1484,7 +1495,7 @@ function registerIpcHandlers() {
   })
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardWriteText, (_event, payload) => clipboard.writeText(String(payload)))
-  registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openExternalUrl(String(payload)))
+  registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openBrowserUrl(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpenPath, (_event, payload) => openSystemPath(resolveRelocatedAttachmentPath(String(payload))))
   registerHandler(ELECTRON_IPC_CHANNELS.shellShowItemInFolder, (_event, payload) => showItemInFolder(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.traceOpenWindow, (_event, payload) => openTraceWindow(String(payload)))
