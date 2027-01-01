@@ -6,7 +6,6 @@ import { isLocalSiHubHost, modelsApi } from '../api/models'
 import { providersApi } from '../api/providers'
 import { hasPhoneProviderKey, readPairedProviderAccess, type PairedProvider } from '../../../src/shared/pairedProviderCatalog'
 import { getServerBaseUrl, isDesktopRuntime, isLoopbackServerUrl } from './desktopRuntime'
-import { getDesktopHost } from './desktopHost'
 import { getPhoneWorkspace } from './phoneWorkspace'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 import { BUILT_IN_PROVIDER_IDS } from '../constants/openaiOfficialProvider'
@@ -20,10 +19,7 @@ export function usesPairedProviderApi(providers: PairedProvider[]) {
     isPublicAccessRuntime() || (!isDesktopRuntime() && !isLoopbackServerUrl(getServerBaseUrl()))
 }
 
-export function supportsSiHubSignIn() {
-  const host = getDesktopHost()
-  return isLocalSiHubHost() && (host.capabilities.echoFlowAccount || !host.isDesktop)
-}
+export { supportsSiHubSignIn } from '../api/models'
 
 /** Only a local SiHub record carries an expectation. Null pins a legacy grant. */
 export function localSiHubGrantId(providers: SavedProvider[], id: string | null | undefined) {

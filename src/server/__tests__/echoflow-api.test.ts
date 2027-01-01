@@ -169,7 +169,10 @@ describe('EchoFlow channel commits', () => {
     globalThis.fetch = offlineFetch(async _url => Response.json({ ...catalog, group_name: 'old' }))
     const source = await personal()
     globalThis.fetch = gateway
-    expect(await (await call('channel', { source })).json()).toEqual({ models: catalog.data })
+    expect(await (await call('channel', { source })).json()).toEqual({
+      models: catalog.data,
+      supportsProviderTarget: true,
+    })
     const entries = await new EchoFlowApiService().personalKeys()
     expect(entries).toHaveLength(1)
     expect(entries[0]?.group).toBeUndefined()

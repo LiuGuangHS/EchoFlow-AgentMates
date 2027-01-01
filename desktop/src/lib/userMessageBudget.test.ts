@@ -5,7 +5,10 @@ import { isPublicAccessRuntime } from './publicAccessRuntime'
 
 vi.mock('./publicAccessRuntime', () => ({ isPublicAccessRuntime: vi.fn() }))
 const phone = vi.hoisted(() => ({ current: null as null | { remote: boolean } }))
-vi.mock('./phoneWorkspace', () => ({ getPhoneWorkspace: () => phone.current }))
+vi.mock('./phoneWorkspace', () => ({
+  getPhoneWorkspace: () => phone.current,
+  isPhoneWorkspaceMode: () => phone.current !== null,
+}))
 
 beforeEach(() => { phone.current = null })
 

@@ -41,7 +41,7 @@ function saved(input: CreateProviderInput) {
   return { provider }
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks()
   take.mockReset()
   ack.mockReset().mockResolvedValue(undefined)
@@ -57,9 +57,13 @@ beforeEach(() => {
   }
   useSettingsStore.setState({ locale: 'en' })
   useUIStore.setState({ addToast: toast })
-  useProviderStore.setState({ providers: [], hasLoadedProviders: true })
   vi.spyOn(providersApi, 'create').mockImplementation(async input => saved(input))
-  vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+  const list = vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+  // Load the empty list through the store so its session reconciliation finishes before the dialog opens.
+  await useProviderStore.getState().fetchProviders()
+  expect(list).toHaveBeenCalledOnce()
+  expect(useProviderStore.getState()).toMatchObject({ hasLoadedProviders: true, isLoading: false, error: null })
+  list.mockClear() // Count only reads initiated by the test.
 })
 
 afterEach(() => {

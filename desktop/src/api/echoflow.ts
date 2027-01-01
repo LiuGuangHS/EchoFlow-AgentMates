@@ -1,5 +1,5 @@
 import { api, ApiError } from './client'
-import { supportsSiHubSignIn } from '../lib/providerModels'
+import { supportsSiHubSignIn } from './models'
 import type {
   ApiFormat,
   CreateProviderInput,

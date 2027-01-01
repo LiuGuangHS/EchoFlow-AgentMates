@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { startSiteNetworkBridge, type SiteNetworkBridge } from '../../../desktop/electron/services/siteNetworkBridge.js'
-import { getAuthToken, getBaseUrl, setAuthToken, setBaseUrl } from '../../../desktop/src/api/client.js'
+import { api, getAuthToken, getBaseUrl, setAuthToken, setBaseUrl } from '../../../desktop/src/api/client.js'
 import { echoflowApi } from '../../../desktop/src/api/echoflow.js'
 import { createOfflineTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
@@ -11,6 +11,22 @@ import { mainFreeAttestHeaders } from '../services/echoFlowMainFreeService.js'
 import { ECHOFLOW_BASE_URLS, echoFlowAccountService, deviceTokenName } from '../services/echoflowApiService.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { ProviderService } from '../services/providerService.js'
+
+test('the browser client refuses dedicated account writes without a renderer even on loopback', async () => {
+  const previousUrl = getBaseUrl()
+  const post = spyOn(api, 'post').mockRejectedValue(new Error('unexpected account request'))
+  try {
+    setBaseUrl('http://127.0.0.1:3456')
+    await expect(echoflowApi.echoflowsihubSync('fixture', 'channel')).rejects.toMatchObject({
+      status: 403,
+      body: { error: 'desktop_only' },
+    })
+    expect(post).not.toHaveBeenCalled()
+  } finally {
+    post.mockRestore()
+    setBaseUrl(previousUrl)
+  }
+})
 
 // Exercise the desktop client, HTTP routes, callback and Chromium bridge together.
 // Only the station is simulated. Its two login methods have separate cookie jars.

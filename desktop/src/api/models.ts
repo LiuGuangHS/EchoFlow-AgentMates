@@ -17,6 +17,11 @@ export function isLocalSiHubHost() {
   return getDesktopHost().isDesktop || (typeof window !== 'undefined' && !!resolveTrustedRendererOrigin(window.location.origin))
 }
 
+export function supportsSiHubSignIn() {
+  const host = getDesktopHost()
+  return isLocalSiHubHost() && (host.capabilities.echoFlowAccount || !host.isDesktop)
+}
+
 /** Check at dispatch as a queued write can outlive the window that initiated it. */
 export function siHubGrantExpectation(expectedGrantId: string | null | undefined) {
   if (expectedGrantId === undefined) return {}

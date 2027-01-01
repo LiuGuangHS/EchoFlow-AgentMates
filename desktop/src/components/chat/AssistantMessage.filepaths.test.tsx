@@ -87,13 +87,6 @@ vi.mock('../../i18n', () => ({
   t: (key: string, vars?: { name: string }) => vars ? `${key}:${vars.name}` : key,
 }))
 
-vi.mock('../../stores/settingsStore', () => ({
-  useSettingsStore: Object.assign((sel: (s: { locale: string }) => unknown) => sel({ locale: 'en' }), {
-    getState: () => ({ locale: 'en' }),
-    subscribe: () => () => {},
-  }),
-}))
-
 import { AssistantMessage } from './AssistantMessage'
 import { ToastContainer } from '@/components/layout/Toast'
 import { useTabStore } from '@/stores/tabStore'

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { providersApi } from '../api/providers'
 import { sessionsApi } from '../api/sessions'
 import { wsManager } from '../api/websocket'
 import * as desktopRuntime from '../lib/desktopRuntime'
@@ -6,6 +7,7 @@ import type { RuntimeSelection } from '../types/runtime'
 import type { SessionListItem } from '../types/session'
 import { createDefaultSessionState, useChatStore } from './chatStore'
 import { useCLITaskStore } from './cliTaskStore'
+import { useProviderStore } from './providerStore'
 import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
 import { useTabStore } from './tabStore'
@@ -13,6 +15,8 @@ import { useTabStore } from './tabStore'
 const sonnet = { providerId: null, modelId: 'claude-sonnet-4-6' }
 const opus = { providerId: null, modelId: 'claude-opus-4-8', effortLevel: 'high', claudeFastMode: true } as const
 const openAI = { providerId: 'openai-official', modelId: 'gpt-6-sol', openAIFastMode: true }
+const customA = { providerId: 'fixture-a', modelId: 'a' }
+const customB = { providerId: 'fixture-b', modelId: 'b' }
 
 function row(id: string, { providerId, modelId, ...options }: RuntimeSelection): SessionListItem {
   return {
@@ -84,15 +88,27 @@ describe('desktop sidebar runtime navigation', () => {
     useTabStore.setState(useTabStore.getInitialState())
     useSessionStore.setState(useSessionStore.getInitialState())
     useSessionRuntimeStore.setState(useSessionRuntimeStore.getInitialState())
+    useProviderStore.setState(useProviderStore.getInitialState())
     localStorage.clear()
     vi.restoreAllMocks()
   })
 
   it.each([
     ['same provider', sonnet, opus],
-    ['different provider', { providerId: 'fixture-a', modelId: 'a' }, { providerId: 'fixture-b', modelId: 'b' }],
+    ['different provider', customA, customB],
     ['Fast disabled', openAI, { ...openAI, openAIFastMode: false }],
   ] as const)('sends the confirmed selection after A → B → A (%s)', async (_, previous, next) => {
+    if (next.providerId === customB.providerId) {
+      vi.spyOn(providersApi, 'list').mockResolvedValueOnce({
+        activeId: customA.providerId,
+        providers: [customA, customB].map(({ providerId, modelId }) => ({
+          id: providerId, name: providerId, presetId: 'custom', apiFormat: 'openai_chat',
+          apiKey: 'fixture', baseUrl: `https://${providerId}.invalid`,
+          models: { main: modelId, haiku: '', sonnet: '', opus: '' },
+        })),
+      })
+      await useProviderStore.getState().fetchProviders()
+    }
     await select(previous, next)
     applied(next)
     expect(useChatStore.getState().sessions.A?.runtimeConfigVersion).toBe(2)
