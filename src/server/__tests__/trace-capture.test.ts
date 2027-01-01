@@ -392,6 +392,25 @@ describe('trace capture service', () => {
     expect(trace.calls[0].usage).toEqual({ inputTokens: 31, outputTokens: 7 })
   })
 
+  test('redacts device attestation headers and echoed credentials while retaining diagnostic context', async () => {
+    const call = await traceCaptureService.recordCall({
+      sessionId: 'device-attestation', source: 'proxy', model: 'fixture',
+      request: {
+        method: 'POST', url: 'https://relay.invalid/v1/chat/completions',
+        headers: { 'X-OpenLux-Desktop': 'opaque-device-proof', 'X-OpenLux-Desktop-Version': '1' },
+      },
+      response: {
+        status: 401,
+        headers: new Headers({ 'x-openlux-desktop': 'echoed-proof' }),
+        body: { error: { message: 'Rejected dsk-fixture_payload.signature' } },
+      },
+    })
+    expect(call?.request.headers['X-OpenLux-Desktop']).toBe('[redacted]')
+    expect(call?.request.headers['X-OpenLux-Desktop-Version']).toBe('1')
+    expect(call?.response?.headers['x-openlux-desktop']).toBe('[redacted]')
+    expect(call?.response?.body.preview).toContain('Rejected dsk-[redacted]')
+  })
+
   test('builds stable body snapshots without throwing on non-json input', () => {
     const snapshot = createTraceBodySnapshot('plain text response', { maxPreviewChars: 20 })
 

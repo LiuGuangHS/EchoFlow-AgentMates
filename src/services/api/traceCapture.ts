@@ -116,7 +116,7 @@ function traceResourceError(code: string, message: string): Error & { code: stri
 // x-session-affinity) that gateways take as routing keys: not credentials, but the
 // same value the local transcript and trace files are named after, and traces are
 // meant to be shareable when reporting a bug.
-const SENSITIVE_KEY_RE = /authorization|api[-_]?key|secret|token(?!s)|cookie|password|bearer|session/i
+const SENSITIVE_KEY_RE = /authorization|api[-_]?key|secret|token(?!s)|cookie|password|bearer|session|^x-openlux-desktop$/i
 
 export type TraceCaptureSettings = {
   enabled: boolean
@@ -1520,7 +1520,7 @@ function redactSecretsInText(value: string): string {
   if (value.length > TRACE_CAPTURE_CHAR_LIMIT) return '[trace capture omitted: string-budget]'
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(/\bsk-[A-Za-z0-9._-]{8,}\b/g, 'sk-[redacted]')
+    .replace(/\b(d?sk-)[A-Za-z0-9._-]{8,}\b/g, '$1[redacted]')
 }
 
 function sanitizeHeaders(headers: Headers | Record<string, string> | null | undefined): Record<string, string> {
