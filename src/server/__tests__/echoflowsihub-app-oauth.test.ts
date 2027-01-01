@@ -26,8 +26,8 @@ import { activeProviderNeedsProxy, readSavedProviderRuntime } from '../services/
 import { CURRENT_PROVIDER_INDEX_SCHEMA_VERSION, resetPersistentStorageMigrationsForTests } from '../services/persistentStorageMigrations.js'
 import { envNamesWithLegacy } from '../../shared/brandCompatibility.js'
 import { resetTerminalShellEnvironmentCacheForTests } from '../../utils/terminalShellEnvironment.js'
-// Snapshot of the dedicated app's public registration. Update from the admin
-// console independently of the desktop request and the mocked token response.
+// The registered redirect comes from the issuer's app launch metadata (2027-01-01).
+// Keep this snapshot independent of the client and the site's token exchange.
 import registration from './fixtures/echoflowsihub-oauth-app.json'
 
 const issuer = 'https://expapi.echoflowai.cc'
@@ -121,7 +121,7 @@ beforeEach(async () => {
   globalThis.fetch = (async (input, init) => {
     const url = String(input)
     const authorization = new Headers(init?.headers).get('authorization')
-    if (url.startsWith('https://code.echoflow.cn/oauth/')) {
+    if (url.startsWith(new URL('.', registration.redirect_uri).href)) {
       expect(authorization).toBeNull()
       expect(init?.redirect).toBe('error')
       expect(String(init?.body)).not.toContain(clientSecret)
@@ -831,6 +831,9 @@ describe('echoflowsihub app OAuth', () => {
   })
 
   test('the URL opened by Electron satisfies the dedicated app registration before token exchange', async () => {
+    const launch = await onRequest({ request: new Request(registration.launch_url), env: siteEnv, clientIp: root })
+    expect(launch.status).toBe(302)
+    expect(launch.headers.get('location')).toBe('echoflowcode://open')
     const serverUrl = 'http://127.0.0.1'
     const upstream = globalThis.fetch
     globalThis.fetch = (async (input, init) => {
@@ -848,7 +851,8 @@ describe('echoflowsihub app OAuth', () => {
         opened = new URL(url).searchParams
         const requested = opened.get('scope')?.split(/\s+/) ?? []
         const allowed = [...registration.required, ...registration.optional]
-        const valid = registration.required.every(s => requested.includes(s)) &&
+        const valid = opened.get('redirect_uri') === registration.redirect_uri &&
+          registration.required.every(s => requested.includes(s)) &&
           requested.every(s => allowed.includes(s))
         const response = valid ? 'code=fixture-code' : 'error=access_denied'
         deliverEchoFlowSiHubCallback('echoflowcode://oauth/callback?' + response + '&state=' + opened.get('state'))
@@ -866,6 +870,7 @@ describe('echoflowsihub app OAuth', () => {
     expect(opened!.has('grantId')).toBe(false)
     expect(opened!.toString()).not.toContain(grantId)
     expect(grants).toHaveLength(1)
+    expect(grants[0]!.form.get('redirect_uri')).toBe(registration.redirect_uri)
   })
 
   test('uses the bound channel for plain model listings and reacquires its key after restart', async () => {
@@ -2707,21 +2712,36 @@ describe('echoflowsihub app OAuth', () => {
     expect(grants).toHaveLength(0)
   })
 
+  test('reports an undeployed primary OAuth host before opening the issuer and never falls back to the old callback', async () => {
+    const attempts: string[] = []
+    globalThis.fetch = (async input => {
+      attempts.push(String(input))
+      return Response.json({ error: 'forbidden' }, { status: 403 })
+    }) as typeof fetch
+    const response = await api(route + '/browser-start')
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({ error: 'handoff_not_configured' })
+    expect(attempts).toEqual([new URL('start', registration.redirect_uri).href])
+  })
+
   test('v2.32.1 sends the desktop HTTPS redirect to both authorization and token endpoints', async () => {
     const session = await start()
-    expect(session.redirectUri).toBe('https://code.echoflow.cn/oauth/callback')
+    expect(session.redirectUri).toBe(registration.redirect_uri)
     const query = new URL(session.authorizeUrl).searchParams
     expect(query.get('redirect_uri')).toBe(session.redirectUri)
     expect(query.has('browser_origin')).toBe(false)
     const wrong = session.callback.replace(session.redirectUri, issuer + '/app-oauth/echoflowsihub/callback')
     expect((await complete(wrong)).status).toBe(400)
+    const stale = session.callback.replace(session.redirectUri, 'https://code.echoflow.cn/oauth/callback')
+    expect((await complete(stale)).status).toBe(400)
+    expect(grants).toHaveLength(0)
     expect((await complete(session.callback)).ok).toBe(true)
     expect(grants[0]!.form.get('redirect_uri')).toBe(session.redirectUri)
     expect(grants[0]!.form.has('browser_origin')).toBe(false)
   })
 
   test.each([
-    'http://127.0.0.1:14551/oauth/callback', 'echoflowcode://oauth/callback',
+    'https://code.echoflow.cn/oauth/callback', 'http://127.0.0.1:14551/oauth/callback', 'echoflowcode://oauth/callback',
     'https://*.example.test/oauth/callback', 'https://desktop.example.test/*',
     'https://desktop.example.test/oauth/callback?test=1', 'https://desktop.example.test/oauth/callback#fragment',
     'https://name@desktop.example.test/oauth/callback', 'https://desktop.example.test/oauth/call back',
@@ -2739,11 +2759,13 @@ describe('echoflowsihub app OAuth', () => {
     await expire()
     const previous = await readFile(credentials, 'utf8')
     const upstream = globalThis.fetch
-    globalThis.fetch = (async (input, init) => String(input).endsWith('/oauth/refresh')
-      ? Response.json({ error: 'invalid_grant' }, { status: 503 })
-      : upstream(input, init)) as typeof fetch
-    expect(await (await api(route, 'GET')).json()).toEqual({ error: 'unavailable' })
-    expect(await readFile(credentials, 'utf8')).toBe(previous)
+    for (const [status, error] of [[503, 'invalid_grant'], [403, 'forbidden']] as const) {
+      globalThis.fetch = (async (input, init) => String(input).endsWith('/oauth/refresh')
+        ? Response.json({ error }, { status })
+        : upstream(input, init)) as typeof fetch
+      expect(await (await api(route, 'GET')).json()).toEqual({ error: 'unavailable' })
+      expect(await readFile(credentials, 'utf8')).toBe(previous)
+    }
     globalThis.fetch = upstream
     expect(await (await api(route, 'GET')).json()).toMatchObject({ loggedIn: true })
     expect(grants[1]?.form.get('refresh_token')).toBe('art_fake-1')
@@ -2768,11 +2790,11 @@ describe('echoflowsihub app OAuth', () => {
     expect(url.origin + url.pathname).toBe(issuer + '/app-oauth/authorize')
     expect(Object.fromEntries(url.searchParams)).toMatchObject({
       response_type: 'code', client_id: clientId, scope, state: session.state,
-      redirect_uri: 'https://code.echoflow.cn/oauth/callback', code_challenge_method: 'S256',
+      redirect_uri: registration.redirect_uri, code_challenge_method: 'S256',
     })
     expect(session.authorizeUrl).not.toContain(clientSecret)
     expect(url.searchParams.has('code_verifier')).toBe(false)
-    for (const invalid of [session.callback.replace('https:', 'http:'), session.callback.replace('code.', 'evil.'),
+    for (const invalid of [session.callback.replace('https:', 'http:'), session.callback.replace(session.redirectUri, 'https://evil.example/oauth/callback'),
       session.callback.replace('/callback', '/other'), session.callback.replace(session.state, 'wrong'), session.callback + '&state=duplicate']) {
       expect((await complete(invalid)).ok).toBe(false)
     }

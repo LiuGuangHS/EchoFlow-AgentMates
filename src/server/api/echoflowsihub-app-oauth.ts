@@ -137,7 +137,7 @@ export async function handleEchoFlowSiHubOAuthApi(req: Request, segments: string
     if (error instanceof EchoFlowSiHubError && error.status === 429) return rateLimitResponse(error)
     const code = error instanceof EchoFlowSiHubError ? error.code : 'unavailable'
     if (code === 'model_unavailable' || code === 'no_models') return reply({ error: code }, 409)
-    const status = ['unavailable', 'not_configured', 'invalid_redirect_uri'].includes(code) ? 503 : 400
+    const status = ['unavailable', 'not_configured', 'handoff_not_configured', 'invalid_redirect_uri'].includes(code) ? 503 : 400
     return reply({ error: code }, status)
   }
 }

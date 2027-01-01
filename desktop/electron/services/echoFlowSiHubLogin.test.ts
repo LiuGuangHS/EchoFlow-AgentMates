@@ -2,12 +2,13 @@
 import { EventEmitter } from 'node:events'
 import type { BrowserWindow } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import registration from '../../../src/server/__tests__/fixtures/echoflowsihub-oauth-app.json'
 import { DeepLinkHandler } from './deepLinkHandler'
 import { EchoFlowLoginViewHost } from './echoFlowLoginView'
 import { deliverEchoFlowSiHubCallback, openEchoFlowSiHubLogin } from './echoFlowSiHubLogin'
 
 const state = 's'.repeat(43)
-const redirectUri = 'https://code.echoflow.cn/oauth/callback'
+const redirectUri = registration.redirect_uri
 const authorize = new URL('https://expapi.echoflowai.cc/app-oauth/authorize')
 authorize.search = new URLSearchParams({
   state, redirect_uri: redirectUri, client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code',
@@ -290,6 +291,21 @@ describe('echoflowsihub external browser', () => {
     const login = open(url.href, undefined, redirect)
     await expect(login.result).resolves.toBe('failed')
     expect(login.makeView).not.toHaveBeenCalled()
+  })
+
+  it('cancels before opening the browser when both sidecar fields use the previous redirect', async () => {
+    const url = new URL(authorize)
+    const previousRedirectUri = 'https://code.echoflow.cn/oauth/callback'
+    url.searchParams.set('redirect_uri', previousRedirectUri)
+    const login = open(url.href, undefined, previousRedirectUri)
+    login.external.mockRejectedValueOnce(new Error('unexpected browser launch'))
+    await expect(login.result).resolves.toBe('failed')
+    expect(login.external).not.toHaveBeenCalled()
+    expect(login.makeView).not.toHaveBeenCalled()
+    expect(login.request.mock.calls.map(([url]) => url)).toEqual([route + 'browser-start', route + 'cancel'])
+    expect(login.request).toHaveBeenLastCalledWith(route + 'cancel', expect.objectContaining({
+      body: JSON.stringify({ state }),
+    }))
   })
 
   it.each(['not_configured', 'invalid_redirect_uri', 'handoff_not_configured', 'timeout'])('reports %s before creating a login window', async code => {

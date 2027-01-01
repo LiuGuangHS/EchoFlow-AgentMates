@@ -9,8 +9,8 @@ const server = {
   revocation_endpoint: issuer + '/api/v1/app-oauth/revoke',
 }
 const client = { client_id: 'app_81d7e757b3248c5a7a2c' }
-const origin = 'https://code.echoflow.cn'
-const redirectUri = origin + '/oauth/callback'
+const primaryOrigin = 'https://agentmates.echoflow.cn'
+const legacyOrigin = 'https://code.echoflow.cn'
 const headers = {
   'Cache-Control': 'private, no-store',
   'Referrer-Policy': 'no-referrer',
@@ -60,10 +60,14 @@ function tokenResponse(secret, grant) {
   })
 }
 
-async function handleGrant(path, data, secret) {
+async function handleGrant(path, data, secret, origin) {
+  const redirectUri = origin + '/oauth/callback'
+  // Retain the proof format for in-flight legacy logins. Bind new tickets to
+  // the registered callback while keeping refresh grants portable across upgrades.
+  const ticketPurpose = origin === legacyOrigin ? 'start' : 'start:' + redirectUri
   if (path === '/oauth/start') {
     const expiry = String(Date.now() + 300_000)
-    const proof = signature(secret, 'start', expiry, data.state, data.codeChallenge)
+    const proof = signature(secret, ticketPurpose, expiry, data.state, data.codeChallenge)
     return reply({ ticket: expiry + '.' + proof })
   }
 
@@ -72,7 +76,7 @@ async function handleGrant(path, data, secret) {
   if (path === '/oauth/token') {
     const [expiry, proof] = data.ticket.split('.')
     const challenge = await oauth.calculatePKCECodeChallenge(data.verifier)
-    if (Number(expiry) <= Date.now() || !matches(proof, signature(secret, 'start', expiry, data.state, challenge))) {
+    if (Number(expiry) <= Date.now() || !matches(proof, signature(secret, ticketPurpose, expiry, data.state, challenge))) {
       return reply({ error: 'invalid_grant' }, 400)
     }
     const params = new URLSearchParams({ code: data.code, state: data.state })
@@ -134,7 +138,9 @@ export async function onRequest({ request, env, clientIp }) {
   // Makers proxies append their own protocol after the client's protocol.
   const protocol = request.headers.get('x-forwarded-proto')?.split(',', 1)[0].trim().toLowerCase() ?? 'https'
   const publicOrigin = publicHost === null ? url.origin : 'https://' + publicHost.toLowerCase()
-  if (protocol !== 'https' || publicOrigin !== origin) return reply({ error: 'forbidden' }, 403)
+  if (protocol !== 'https' || (publicOrigin !== primaryOrigin && publicOrigin !== legacyOrigin)) {
+    return reply({ error: 'forbidden' }, 403)
+  }
   if (request.method === 'GET' && url.pathname === '/oauth/launch' && !url.search) {
     return new Response(null, { status: 302, headers: { ...headers, Location: 'echoflowcode://open' } })
   }
@@ -150,7 +156,7 @@ export async function onRequest({ request, env, clientIp }) {
   const body = await readGrantRequest(request, schema).catch(() => reply({ error: 'invalid_request' }, 400))
   if (body instanceof Response) return body
   try {
-    return await handleGrant(url.pathname, body, secret)
+    return await handleGrant(url.pathname, body, secret, publicOrigin)
   } catch (error) {
     if (error instanceof oauth.ResponseBodyError && invalidGrants.has(error.error)) {
       return reply({ error: 'invalid_grant' }, 400)

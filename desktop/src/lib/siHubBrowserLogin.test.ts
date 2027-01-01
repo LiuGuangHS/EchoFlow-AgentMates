@@ -9,6 +9,7 @@ import { startSiHubBrowserLogin } from './siHubBrowserLogin'
 
 const state = 'b'.repeat(43)
 const redirectUri = registration.redirect_uri
+const redirectOrigin = new URL(redirectUri).origin
 const callback = redirectUri + '?code=fixture-code&state=' + state
 
 function startResponse(expiresAt = Date.now() + 300_000) {
@@ -25,9 +26,9 @@ function startLogin() {
   vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
   const retry = vi.fn<(_retry: () => void) => void>()
   const login = startSiHubBrowserLogin(retry)
-  function receive(value = callback) {
+  function receive(value = callback, origin = redirectOrigin) {
     window.dispatchEvent(new MessageEvent('message', {
-      source: popup as unknown as Window, origin: new URL(redirectUri).origin,
+      source: popup as unknown as Window, origin,
       data: { source: 'echoflow-sihub-oauth', callback: value },
     }))
   }
@@ -110,19 +111,22 @@ describe('SiHub local browser authorization', () => {
   it('binds both the ready handshake and the callback to the exact popup and registered origin', async () => {
     const login = startLogin()
     await vi.advanceTimersByTimeAsync(0)
-    const origin = new URL(redirectUri).origin
+    const source = login.popup as unknown as Window
+    const previousOrigin = 'https://code.echoflow.cn'
+    const previousCallback = previousOrigin + '/oauth/callback?code=fixture-code&state=' + state
     const ready = { source: 'echoflow-sihub-oauth-ready' }
     const response = { source: 'echoflow-sihub-oauth', callback }
     for (const data of [ready, response]) {
-      window.dispatchEvent(new MessageEvent('message', { data, source: window, origin }))
-      window.dispatchEvent(new MessageEvent('message', {
-        data, source: login.popup as unknown as Window, origin: 'https://other.invalid',
-      }))
+      window.dispatchEvent(new MessageEvent('message', { data, source: window, origin: redirectOrigin }))
+      window.dispatchEvent(new MessageEvent('message', { data, source, origin: 'https://other.invalid' }))
+      window.dispatchEvent(new MessageEvent('message', { data, source, origin: previousOrigin }))
     }
+    login.receive(previousCallback, previousOrigin)
+    login.receive(previousCallback)
     expect(login.popup.postMessage).not.toHaveBeenCalled()
     expect(echoflowApi.echoflowsihubBrowserCallback).not.toHaveBeenCalled()
-    window.dispatchEvent(new MessageEvent('message', { data: ready, source: login.popup as unknown as Window, origin }))
-    expect(login.popup.postMessage).toHaveBeenCalledExactlyOnceWith({ source: 'echoflow-sihub-oauth-request', state }, origin)
+    window.dispatchEvent(new MessageEvent('message', { data: ready, source, origin: redirectOrigin }))
+    expect(login.popup.postMessage).toHaveBeenCalledExactlyOnceWith({ source: 'echoflow-sihub-oauth-request', state }, redirectOrigin)
     login.receive()
     login.popup.closed = true
     await expect(login.result).resolves.toBe('authenticated')
@@ -293,7 +297,7 @@ describe('SiHub local browser authorization', () => {
     login.popup.postMessage.mockImplementation(blocked)
     login.popup.close.mockImplementation(blocked)
     window.dispatchEvent(new MessageEvent('message', {
-      source: login.popup as unknown as Window, origin: new URL(redirectUri).origin,
+      source: login.popup as unknown as Window, origin: redirectOrigin,
       data: { source: 'echoflow-sihub-oauth-ready' },
     }))
     await vi.advanceTimersByTimeAsync(300_000)

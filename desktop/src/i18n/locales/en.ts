@@ -436,7 +436,7 @@ export const en = {
   'echoflowsihub.selfTokenDefaultName': 'EchoFlow AgentMates',
   'echoflowsihub.signInFailed': 'Authorization didn’t finish. Check the browser for details or sign in again.',
   'echoflowsihub.localLogout': 'Signed out locally. Revoke the app authorization in EchoFlow SiHub.',
-  'echoflowsihub.handoffNotConfigured': `Browser sign-in is unavailable. Ask an administrator to check the OAuth callback storage on the ${PRODUCT_NAME} site.`,
+  'echoflowsihub.handoffNotConfigured': 'Dedicated sign-in is unavailable. Ask an administrator to check the authorization domain and service settings on the official site.',
   'echoflowsihub.notConfigured': `The EchoFlow SiHub app credentials are missing or invalid. Ask your administrator to check the ${PRODUCT_NAME} OAuth client secret.`,
   'echoflowsihub.invalidRedirect': `The ${PRODUCT_NAME} OAuth redirect URL is invalid. Use the HTTPS URL registered with EchoFlow SiHub.`,
   'echoflowApiOfficialLogin.signIn': 'Sign in to Main',
