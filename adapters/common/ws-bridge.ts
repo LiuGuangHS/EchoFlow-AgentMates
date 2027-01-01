@@ -453,7 +453,14 @@ export class WsBridge {
       if (msg.type === 'pong') return
       const skip = ignoredTerminal
       ignoredTerminal = undefined
-      if (skip === msg.type && (skip === 'message_complete' || msg.state === 'idle')) return
+      if (skip === msg.type && (skip === 'message_complete' || msg.state === 'idle')) {
+        // Even a failed transcript write can stop the old turn. Ask the host
+        // which turn and approvals still exist before retiring local state.
+        if (session.turnActive || session.pendingRequests.size || session.pendingComputerUseRequests.size) {
+          try { this.requestSyncState(chatId) } catch { /* Reconnect will refresh the snapshot. */ }
+        }
+        return
+      }
       const pending = (cleared || failed) && session.pendingClear
       if (cleared || failed) {
         ignoredTerminal = cleared ? 'message_complete' : 'status'

@@ -906,6 +906,46 @@ describe('WsBridge: handler serialization', () => {
     } finally { bridge.destroy() }
   })
 
+  it.each(['peer', 'failed', 'legacy'])('reconciles a busy chat after a filtered /clear terminal (%s)', async origin => {
+    const bridge = new WsBridge(serverUrl, 'test', '')
+    const received: string[] = []
+    const sent: Array<{ type: string; clearRequestId?: string }> = []
+    try {
+      bridge.connectSession('chat', 'session')
+      bridge.onServerMessage('chat', msg => { received.push(msg.type) })
+      expect(await bridge.waitForOpen('chat')).toBe(true)
+      const socket = await waitForServerConnection()
+      socket.on('message', raw => sent.push(JSON.parse(raw.toString())))
+      socket.send(JSON.stringify({
+        type: 'connected', sessionId: 'session', stopTurnId: 'old', clearReceipts: origin !== 'legacy',
+      }))
+      expect(await waitFor(() => bridge.getStopTurnId('chat') === 'old')).toBe(true)
+
+      const clear = origin === 'peer' ? undefined : bridge.sendClear('chat', {}, 1000)
+      if (clear) expect(await waitFor(() => sent.length === 1)).toBe(true)
+      if (origin === 'failed') {
+        socket.send(JSON.stringify({
+          type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'disk full', clearRequestId: sent[0]!.clearRequestId,
+        }))
+        socket.send(JSON.stringify({ type: 'status', state: 'idle' }))
+        expect(await clear).toBe('failed')
+      } else {
+        socket.send(JSON.stringify({ type: 'system_notification', subtype: 'session_cleared' }))
+        socket.send(JSON.stringify({ type: 'message_complete' }))
+        if (clear) expect(await clear).toBe('unconfirmed')
+      }
+
+      expect(await waitFor(() => sent.at(-1)?.type === 'sync_state')).toBe(true)
+      expect(sent.map(msg => msg.type)).toEqual(clear ? ['user_message', 'sync_state'] : ['sync_state'])
+      expect(received).toEqual(['connected'])
+      expect(bridge.getStopTurnId('chat')).toBe('old')
+      // Another input can already own the session by the time the host replies.
+      const next = origin === 'peer' ? 'next' : null
+      socket.send(JSON.stringify({ type: 'session_state', turnState: next ? 'running' : 'idle', stopTurnId: next }))
+      expect(await waitFor(() => bridge.getStopTurnId('chat') === next)).toBe(true)
+    } finally { bridge.destroy() }
+  })
+
   it('keeps bridge and helper pending projections aligned through partial snapshots and sends', async () => {
     let now = 0
     const bridge = new WsBridge(serverUrl, 'test', 'fixture-token', { now: () => now, idleReleaseMs: 10 })
