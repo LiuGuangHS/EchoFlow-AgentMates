@@ -38,6 +38,7 @@ export type SessionListItem = {
   workspaceState?: SessionWorkspaceState
   permissionMode?: string
   runtimeProviderId?: string | null
+  runtimePreserveProvider?: boolean
   runtimeModelId?: string
   effortLevel?: ReasoningEffortLevel
   openAIFastMode?: boolean

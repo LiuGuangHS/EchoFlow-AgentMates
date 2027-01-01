@@ -6,6 +6,7 @@ import { isPhoneWorkspaceRoute } from '../shared/phoneWorkspace.js'
 import type { ApiRequestContext } from './remoteBrowserPolicy.js'
 
 export const LOCAL_ACCESS_TOKEN_ENV = currentEnvName('LOCAL_ACCESS_TOKEN')
+export const AGENT_BINDINGS_PATH = '/proxy/agent-bindings'
 export const PET_ACCESS_TOKEN_ENV = currentEnvName('PET_ACCESS_TOKEN')
 /** Per-launch credential of the desktop's P2P endpoint link (set by Electron). */
 export const P2P_ENDPOINT_TOKEN_ENV = currentEnvName('P2P_ENDPOINT_TOKEN')
@@ -57,7 +58,37 @@ export function isLocalAccessAuthorized(
   return candidate ? tokensEqual(candidate, expected) : false
 }
 
+function hasForwardingHeaders(request: Request): boolean {
+  return ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'via']
+    .some(name => request.headers.has(name))
+}
+
+function hasProcessBearer(request: Request): boolean {
+  return /^Bearer [^\s,]+$/.test(request.headers.get('Authorization') ?? '') && isLocalAccessAuthorized(request)
+}
+
+/** The listener supplies the socket peer. A bearer and a loopback Host alone do not prove locality. */
+export function isLocalAgentProxyAuthorized(
+  request: Request,
+  url: URL,
+  port: number,
+  clientAddress: string | null,
+): boolean {
+  if (!clientAddress || !isLoopbackHost(clientAddress) || isMobileSidecar()) return false
+  const host = request.headers.get('host')
+  if (request.method !== 'POST' ||
+      url.origin !== `http://127.0.0.1:${port}` || url.username || url.password || url.hash ||
+      host !== url.host || request.headers.has('origin') ||
+      request.headers.has('referer') || request.headers.has('sec-fetch-site') || hasForwardingHeaders(request)) {
+    return false
+  }
+  // Inference can carry SDK options such as ?beta=true. Binding has no query parameters.
+  if (url.pathname === AGENT_BINDINGS_PATH && url.search) return false
+  return !url.searchParams.has('localToken') && !url.searchParams.has('token') && hasProcessBearer(request)
+}
+
 function isMobileRuntimeRoute(method: string, path: string): boolean {
+  // Phone-local API keys use the regular Messages routes. Paired Agents run on their computer.
   if (method === 'POST' && /^\/proxy\/(?:providers\/[\w~-]+\/)?v1\/messages$/.test(path)) return true
   if (method === 'GET' && (path === '/api/status' || /^\/(?:ws|sdk)\/[\w-]{1,64}$/.test(path))) return true
   return isPhoneWorkspaceRoute(method, path)
@@ -78,8 +109,7 @@ export function createMobileRuntimeAccess(host: string) {
       const origin = req.headers.get('Origin')
       if (
         address !== host || url.origin !== `http://${host}:${port}` || (origin && origin !== url.origin) ||
-        ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'via']
-          .some(name => req.headers.has(name))
+        hasForwardingHeaders(req)
       ) {
         return Response.json({ error: 'Forbidden' }, { status: 403 })
       }
@@ -91,8 +121,7 @@ export function createMobileRuntimeAccess(host: string) {
       const sdk = url.pathname.startsWith('/sdk/')
       if (
         process.env[LOCAL_ACCESS_TOKEN_ENV] !== credential ||
-        !/^Bearer [^\s,]+$/.test(req.headers.get('Authorization') ?? '') ||
-        !isLocalAccessAuthorized(req) ||
+        !hasProcessBearer(req) ||
         url.searchParams.has('localToken') ||
         (sdk ? url.searchParams.size !== 1 || !url.searchParams.has('token') : url.searchParams.has('token'))
       ) return Response.json({ error: 'Unauthorized' }, { status: 401 })

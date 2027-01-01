@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Users } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useExpertMarketStore, selectFilteredExperts } from '@/stores/expertMarketStore'
 import type { ExpertCatalogItem } from '@/api/expertMarket'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { isMainStationAuthRequired, MainStationAuthRequired } from '@/components/mainStationExt/MainStationAuthRequired'
 import { EXTENSION_CARD_GRID, EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
@@ -17,24 +19,73 @@ import { LoadingState } from '@/components/ui/LoadingState'
 import { ExpertAvatar } from './ExpertAvatar'
 import { ExpertDetailModal } from './ExpertDetailModal'
 
+function clearCatalog() {
+  useExpertMarketStore.setState({ items: [], categories: [], showcases: [], details: {} })
+}
+
 export function ExpertMarket() {
   const t = useTranslation()
   const locale = useSettingsStore(state => state.locale)
   const isZh = locale === 'zh' || locale === 'zh-TW'
   const store = useExpertMarketStore()
   const [detailSlug, setDetailSlug] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<{ slug: string; message: string; status?: number } | null>(null)
+  const [actionError, setActionError] = useState<{ slug: string; message: string } | null>(null)
   const [installConfirmSlug, setInstallConfirmSlug] = useState<string | null>(null)
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const [catalogOwner, setCatalogOwner] = useState<AbortSignal>()
+  const { fetchCatalog } = store
+  const mounted = useRef(false)
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   useEffect(() => {
-    if (store.items.length === 0) void store.fetchCatalog()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    if (catalogOwner === connection) return
+    const open = () => {
+      if (connection.aborted) return
+      clearCatalog()
+      setDetailSlug(null)
+      setActionError(null)
+      setInstallConfirmSlug(null)
+      setCatalogOwner(connection)
+      void fetchCatalog()
+    }
+    // The store coalesces concurrent reads. Wait out an older visit without
+    // rendering its result, then authorize this visit against the current host.
+    if (!useExpertMarketStore.getState().loading) return open()
+    const unsubscribe = useExpertMarketStore.subscribe(state => {
+      if (state.loading) return
+      unsubscribe()
+      open()
+    })
+    return unsubscribe
+  }, [catalogOwner, connection, fetchCatalog])
+
+  const requireMainAccess = useCallback(() => {
+    if (!mounted.current || connection.aborted) return
+    setDetailSlug(null)
+    setInstallConfirmSlug(null)
+    setActionError(null)
+    clearCatalog()
+    useExpertMarketStore.setState({ errorCode: 'EXPERT_MARKET_AUTH_REQUIRED', errorStatus: 401 })
+  }, [connection])
+
+  if (catalogOwner !== connection) return <LoadingState label={t('expertMarket.loadingCatalog')} variant="block" />
+  if (isMainStationAuthRequired({ status: store.errorStatus, code: store.errorCode })) {
+    return (
+      <div className={`${EXTENSION_PAGE_COLUMN} py-6`}>
+        <MainStationAuthRequired expert onRetry={() => void fetchCatalog(true)} />
+      </div>
+    )
+  }
 
   const filtered = selectFilteredExperts(store, isZh)
   const itemBySlug = new Map(store.items.map(item => [item.slug, item]))
 
   const handleUse = (expert: ExpertCatalogItem, prompt: string) => {
+    if (connection.aborted) return
     setDetailSlug(null)
     useUIStore.getState().requestExpertLaunch({
       agentType: expert.slug,
@@ -44,18 +95,21 @@ export function ExpertMarket() {
   }
 
   const handleInstall = async (item: ExpertCatalogItem, overwrite = false) => {
+    if (connection.aborted) return
     setActionError(null)
     try {
       await store.installExpert(item.slug, overwrite)
       setInstallConfirmSlug(null)
     } catch (err) {
+      if (connection.aborted) return
+      if (isMainStationAuthRequired(err)) return requireMainAccess()
       const candidate = err as { message?: string; status?: number; body?: { error?: string } }
       if (candidate?.status === 409 && candidate?.body?.error === 'EXPERT_ALREADY_INSTALLED') {
         setInstallConfirmSlug(item.slug)
         return
       }
       setInstallConfirmSlug(null)
-      setActionError({ slug: item.slug, message: candidate?.message || String(err), status: candidate?.status })
+      setActionError({ slug: item.slug, message: candidate?.message || String(err) })
     }
   }
 
@@ -110,7 +164,7 @@ export function ExpertMarket() {
 
       {store.error && (
         <ErrorState
-          title={store.errorStatus === 401 || store.errorCode === 'EXPERT_MARKET_AUTH_REQUIRED' ? t('expertMarket.authRequired') : t('expertMarket.loadFailed')}
+          title={t('expertMarket.loadFailed')}
           detail={store.error}
           onRetry={() => void store.fetchCatalog(true)}
           retryLabel={t('expertMarket.retry')}
@@ -194,7 +248,7 @@ export function ExpertMarket() {
                   </div>
                   {itemErr && (
                     <div role="alert" className="text-xs text-[var(--color-error)]">
-                      {itemErr.status === 401 ? t('expertMarket.authRequired') : itemErr.message}
+                      {itemErr.message}
                     </div>
                   )}
                   {installConfirmSlug === item.slug ? (
@@ -235,7 +289,7 @@ export function ExpertMarket() {
         )
       )}
 
-      <ExpertDetailModal slug={detailSlug} onClose={() => setDetailSlug(null)} onUse={handleUse} />
+      <ExpertDetailModal slug={detailSlug} onClose={() => setDetailSlug(null)} onUse={handleUse} onAuthRequired={requireMainAccess} />
     </div>
   )
 }

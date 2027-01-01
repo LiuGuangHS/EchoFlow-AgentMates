@@ -24,11 +24,14 @@ import {
   canSendQueuedUserMessage,
   commitFirstDraft,
   hasPendingAskUserQuestion,
+  isAccountRuntimeConfirmed,
   isEngineUnresolved,
   listPendingPermissions,
   reconcileFirstDraft,
+  requestPhoneAccountRuntime,
   useChatStore,
   usesNativeAgent,
+  waitForAccountRuntime,
   type ComposerDraftState,
   type PerSessionState,
   type ComposerReferenceInsertion,
@@ -40,6 +43,7 @@ import { trackComposerDraft } from '../../stores/hiddenSessionRelease'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { getProviderIntent } from '../../lib/runtimeSelection'
 import { isPlaceholderSessionTitle } from '../../lib/sessionTitle'
 import { useTeamStore } from '../../stores/teamStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -1540,6 +1544,35 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     }
 
     if (!ownsConnection() || (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+    // Checking out a branch can yield to another model choice. Only the
+    // receipt for the submitted choice may replace its pending selection.
+    const currentSelection = useSessionRuntimeStore.getState().selections[targetSessionId]
+    if (currentSelection !== runtimeSelection &&
+        ((runtimeSelection && typeof getProviderIntent(runtimeSelection) === 'object') ||
+          (currentSelection && typeof getProviderIntent(currentSelection) === 'object')) &&
+        !isAccountRuntimeConfirmed(targetSessionId, sessionState?.awaitingRuntime?.requestId)) return
+    const requestId = workspace && !guideId && !isActive && !isMemberSession && !boundEngine
+      ? requestPhoneAccountRuntime(targetSessionId)
+      : undefined
+    // Writing the configuration can synchronously invalidate the phone host.
+    if (requestId === false || !ownsConnection()) return
+    if (requestId && !isAccountRuntimeConfirmed(targetSessionId, requestId)) {
+      const controller = watchPhoneFirstSend()
+      phoneRetryRef.current = controller
+      setPreparingTurn(targetSessionId, true)
+      try {
+        await waitForAccountRuntime(targetSessionId, requestId, controller.signal)
+        const session = useChatStore.getState().sessions[targetSessionId]
+        if (controller.signal.aborted || !ownsConnection() || !session?.isPreparingTurn ||
+            session.chatState !== 'idle' || hasBoundEngine(session) || !isAccountRuntimeConfirmed(targetSessionId, requestId) ||
+            (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+      } finally {
+        if (phoneRetryRef.current === controller) phoneRetryRef.current = null
+        controller.abort()
+        if (ownsConnection()) setPreparingTurn(targetSessionId, false)
+      }
+    }
+    if (!ownsConnection()) return
     const targetDraft = workspace?.getSessionDraft(targetSessionId)
     if (targetSessionId === activeTabId && targetDraft !== submittedDraft) return
     // Mounting the new tab saves a fresh container. Check the editor fields
@@ -1626,7 +1659,11 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       const replaced = targetSessionId !== activeTabId
       if (replaced) setPreparingTurn(targetSessionId, true)
       try {
-        const send = () => sendMessage(targetSessionId, contentForModel, payload, draft)
+        const send = () => {
+          // Native draft persistence may have outlived this socket or choice.
+          if (!ownsConnection() || (requestId && !isAccountRuntimeConfirmed(targetSessionId, requestId))) return false
+          return sendMessage(targetSessionId, contentForModel, payload, draft)
+        }
         const sent = legacyFirstTurn && workspace && (phoneDraft || !targetDraft?.retryFirstSend)
           ? workspace.transferFirstDraft(
             targetSessionId,
@@ -2349,7 +2386,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                           size="sm"
                           disabled={composerDisabled || (canGuide && hasDraft && expertise.blocked) ||
                             !sessionState || !canSendQueuedUserMessage(sessionState, message, listedSession)}
-                          loading={canGuide && readingFiles}
+                          loading={sessionState?.awaitingRuntime?.message === message || (canGuide && readingFiles)}
                           onClick={() => {
                             if (!ownsEditor() || (canGuide && isReadingFiles())) return
                             if (hasDraft && canGuide) void handleSubmit(message.id)

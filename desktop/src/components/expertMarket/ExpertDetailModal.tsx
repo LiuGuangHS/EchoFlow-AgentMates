@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from '@/i18n'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useExpertMarketStore } from '@/stores/expertMarketStore'
-import type { ExpertCatalogItem } from '@/api/expertMarket'
+import { expertMarketApi, type ExpertCatalogItem, type ExpertDetailResponse } from '@/api/expertMarket'
+import { connectionSignal } from '@/api/connectionLifetime'
+import { isMainStationAuthRequired } from '@/components/mainStationExt/MainStationAuthRequired'
 import { Modal } from '@/components/ui/Modal'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
@@ -15,34 +17,45 @@ type Props = {
   slug: string | null
   onClose: () => void
   onUse: (expert: ExpertCatalogItem, prompt: string) => void
+  onAuthRequired: () => void
 }
 
-export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
+export function ExpertDetailModal({ slug, onClose, onUse, onAuthRequired }: Props) {
   const t = useTranslation()
   const locale = useSettingsStore(state => state.locale)
   const isZh = locale === 'zh' || locale === 'zh-TW'
   const items = useExpertMarketStore(state => state.items)
-  const details = useExpertMarketStore(state => state.details)
-  const detailLoading = useExpertMarketStore(state => state.detailLoading)
   const installing = useExpertMarketStore(state => state.installing)
-  const fetchDetail = useExpertMarketStore(state => state.fetchDetail)
   const installExpert = useExpertMarketStore(state => state.installExpert)
   const uninstallExpert = useExpertMarketStore(state => state.uninstallExpert)
 
-  const [error, setError] = useState<{ message: string; status?: number; agentNames?: string[]; code?: string | null } | null>(null)
+  const [detail, setDetail] = useState<ExpertDetailResponse['detail'] | null>()
+  const [error, setError] = useState<{ message: string; agentNames?: string[] } | null>(null)
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [selectedPrompt, setSelectedPrompt] = useState<string>('')
 
   useEffect(() => {
     setError(null)
     setSelectedPrompt('')
-    if (slug) void fetchDetail(slug)
-  }, [slug, fetchDetail])
+    setDetail(undefined)
+    if (!slug) return
+    const owner = connectionSignal()
+    let active = true
+    // This visit needs the actual authorization error, even when a previous
+    // visit successfully fetched details for the same slug.
+    void expertMarketApi.getDetail(slug).then(result => {
+      if (active && !owner.aborted) setDetail(result.detail)
+    }, err => {
+      if (!active || owner.aborted) return
+      if (isMainStationAuthRequired(err)) return onAuthRequired()
+      setDetail(null)
+    })
+    return () => { active = false }
+  }, [slug, onAuthRequired])
 
-  const item = slug ? items.find(entry => entry.slug === slug) ?? details[slug]?.expert : undefined
+  const item = slug ? items.find(entry => entry.slug === slug) : undefined
   if (!slug || !item) return null
 
-  const detail = details[slug]?.detail
   const busy = installing.has(slug)
   const prompts = detail?.prompts.length
     ? detail.prompts
@@ -58,12 +71,11 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
     try {
       await action()
     } catch (err) {
-      const candidate = err as { message?: string; status?: number; body?: { agentNames?: string[]; error?: string } }
+      if (isMainStationAuthRequired(err)) return onAuthRequired()
+      const candidate = err as { message?: string; body?: { agentNames?: string[] } }
       setError({
         message: candidate?.message || String(err),
-        status: candidate?.status,
         agentNames: candidate?.body?.agentNames,
-        code: candidate?.body?.error ?? null,
       })
     }
   }
@@ -153,12 +165,12 @@ export function ExpertDetailModal({ slug, onClose, onUse }: Props) {
           </div>
         )}
 
-        {detailLoading.has(slug) && !detail && <LoadingState variant="inline" size="sm" label={t('expertMarket.loadingDetail')} />}
+        {detail === undefined && <LoadingState variant="inline" size="sm" label={t('expertMarket.loadingDetail')} />}
 
         {error && (
           <div className="space-y-2">
             <ErrorState
-              title={error.status === 401 || error.code === 'EXPERT_MARKET_AUTH_REQUIRED' ? t('expertMarket.authRequired') : t('expertMarket.actionFailed')}
+              title={t('expertMarket.actionFailed')}
               detail={error.message}
             />
             {error.agentNames && error.agentNames.length > 0 && (

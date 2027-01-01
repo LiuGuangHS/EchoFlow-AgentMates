@@ -1,8 +1,11 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../src/shared/runtimeModes'
 import { baseProviderModelId, resolveProviderSlotModelId } from '../../../src/shared/providerModelSlots'
-import { catalogEfforts, hasProjectedCatalog, suppressesModelEffort } from '../../../src/shared/pairedProviderCatalog'
+import {
+  catalogEfforts, hasProjectedCatalog, isAccountCatalog, isProtectedProvider, providerAccountRoute, suppressesModelEffort,
+} from '../../../src/shared/pairedProviderCatalog'
 import { OFFICIAL_DEFAULT_MODEL_ID } from '../constants/modelCatalog'
 import {
+  BUILT_IN_PROVIDER_IDS,
   OPENAI_OFFICIAL_DEFAULT_MODEL_ID,
   OPENAI_OFFICIAL_MODELS,
   OPENAI_OFFICIAL_PROVIDER_ID,
@@ -74,7 +77,7 @@ export function getProviderModelReasoningEfforts(
 export function resolveProviderRuntimeModelId(provider: SavedProvider, modelId: string): string {
   // The host names account models exactly. A mapped slot can have its own
   // 1M flag even when the catalog also offers the unmarked model.
-  if (hasProjectedCatalog(provider) || resolveEchoFlowSiHubFormat(provider.credentialSource, modelId)) return modelId
+  if (isAccountCatalog(provider)) return modelId
   const candidates = PROVIDER_MODEL_SLOTS
     .filter((slot) => provider.models[slot]?.trim() &&
       baseProviderModelId(provider.models[slot]!) === baseProviderModelId(modelId))
@@ -86,18 +89,17 @@ export function resolveProviderRuntimeModelId(provider: SavedProvider, modelId: 
 
 export function resolveConfiguredProviderModelId(provider: SavedProvider, modelId?: string): string {
   const main = resolveProviderSlotModelId(provider, 'main')
-  if (hasProjectedCatalog(provider)) return modelId || main
-  const source = provider.credentialSource
-  if (source?.kind === 'echoflow-main-free') {
-    const catalog = source.freeModels
-    if (!catalog?.length) return modelId || main
-    if (modelId && catalog.includes(modelId)) return modelId
-    return catalog.includes(main) ? main : catalog[0]!
+  if (isAccountCatalog(provider)) {
+    // A recommendation is only valid on first use. Retain retired IDs so
+    // the picker and the send gate agree about the need for a new choice.
+    if (modelId) return modelId
+    const source = provider.credentialSource
+    if (source?.kind === 'echoflow-main-free' && source.freeModels?.length && !source.freeModels.includes(main)) {
+      return source.freeModels[0]!
+    }
+    return main
   }
   if (!modelId) return main
-  if (source?.kind === 'echoflowsihub-app-oauth') {
-    return resolveEchoFlowSiHubFormat(source, modelId) ? modelId : main
-  }
   const resolved = resolveProviderRuntimeModelId(provider, modelId)
   return PROVIDER_MODEL_SLOTS.some(slot => resolveProviderSlotModelId(provider, slot) === resolved) ? resolved : main
 }
@@ -118,7 +120,7 @@ export function resolveActiveProviderRuntimeSelection(
 
   // Activation can be acknowledged before the settings snapshot switches.
   // The new account cannot validate an off-slot ID from the previous one.
-  const staleCatalog = activeProvider && hasProjectedCatalog(activeProvider) &&
+  const staleCatalog = activeProvider && isAccountCatalog(activeProvider) &&
     activeProviderName != null && activeProvider.name !== activeProviderName
   const activeModelId = staleCatalog ? undefined : currentModelId
   const configuredModelId = activeProvider && resolveConfiguredProviderModelId(activeProvider, activeModelId)
@@ -159,6 +161,120 @@ type RuntimeCatalog = {
   availableModels?: readonly ModelInfo[]
 }
 
+// Only an opaque host revision and public route can survive draft recovery.
+// The local binding stays in memory and is populated after that version matches.
+type ProviderIntent = 'ordinary' | 'restored' | 'protected' | 'rejected' | {
+  binding: string | null
+  draftVersion?: string | null
+}
+let providerIntents = new WeakMap<RuntimeSelection, ProviderIntent>()
+
+export function readDraftProviderVersion(value: unknown): string | null {
+  return typeof value === 'string' &&
+    /^(?:main-free|main-key|dedicated-oauth|dedicated-key|dedicated-legacy|catalog):[a-f0-9]{64}$/.test(value) ? value : null
+}
+
+function draftProviderVersion(provider: SavedProvider): string | null {
+  const route = providerAccountRoute(provider) ?? (hasProjectedCatalog(provider) ? 'catalog' : undefined)
+  return readDraftProviderVersion(`${route}:${provider.editRevision}`)
+}
+
+export function providerIntent(provider: SavedProvider): ProviderIntent {
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflowsihub-app-oauth') {
+    return { binding: JSON.stringify([source.kind, source.subject, source.bindingId, source.grantId]) }
+  }
+  if (source?.kind === 'echoflow-token') {
+    // A replacement Key can retain its token ID. The host revision includes
+    // the credential without copying its value into the selection.
+    return { binding: JSON.stringify([
+      source.kind, source.endpoint, source.accountId, source.tokenId, source.personal, source.keyRevision, provider.editRevision,
+    ]) }
+  }
+  if (source?.kind === 'echoflow-main-free') {
+    return { binding: JSON.stringify([source.kind, source.accountId, source.tokenId, source.keyRevision]) }
+  }
+  // Paired Key routes have no model catalog or inline credential source.
+  return isProtectedProvider(provider)
+    ? { binding: JSON.stringify(['projected', provider.accountRoute, provider.editRevision]) }
+    : 'ordinary'
+}
+
+export function resetProviderIntents() {
+  providerIntents = new WeakMap()
+}
+
+export function getProviderIntent(selection: RuntimeSelection) {
+  return providerIntents.get(selection)
+}
+
+export function setProviderIntent(selection: RuntimeSelection, intent: ProviderIntent) {
+  providerIntents.set(selection, intent)
+}
+
+/** Pin a new draft before the account list can change or the session exists. */
+export function pinDraftProvider(selection: RuntimeSelection, provider: SavedProvider | undefined) {
+  const intent = getProviderIntent(selection)
+  if (typeof intent !== 'object' || intent.draftVersion !== undefined) return
+  const draftVersion = provider && matchesProviderIntent(selection, provider) ? draftProviderVersion(provider) : null
+  setProviderIntent(selection, { ...intent, draftVersion })
+}
+
+/** Caller has checked the choice against this provider. Retain its draft guard until the ACK. */
+export function bindProviderSelection(selection: RuntimeSelection, provider: SavedProvider) {
+  const previous = getProviderIntent(selection)
+  const live = providerIntent(provider)
+  if (typeof previous === 'object' && typeof live === 'object') live.draftVersion = previous.draftVersion
+  setProviderIntent(selection, live)
+  return live
+}
+
+export function inheritProviderIntent(original: RuntimeSelection, next: RuntimeSelection) {
+  const intent = getProviderIntent(original)
+  if (intent && next !== original && next.providerId === original.providerId) setProviderIntent(next, intent)
+  return next
+}
+
+/** Ordinary edits can change slots. A new sign-in requires an explicit choice. */
+export function matchesProviderIntent(selection: RuntimeSelection, provider: SavedProvider) {
+  const intent = getProviderIntent(selection)
+  if (intent === 'rejected') return false
+  const live = providerIntent(provider)
+  if (typeof intent === 'object') {
+    if (typeof live !== 'object') return false
+    if (intent.draftVersion && intent.draftVersion !== draftProviderVersion(provider)) return false
+    return intent.binding === null ? !!intent.draftVersion : live.binding === intent.binding
+  }
+  if (intent === 'protected') return typeof live === 'object'
+  return intent !== 'ordinary' || live === 'ordinary'
+}
+
+export function canUseProviderSelection(selection: RuntimeSelection, provider: SavedProvider) {
+  if (selection.providerId !== provider.id || !matchesProviderIntent(selection, provider)) return false
+  const modelId = selection.modelId || resolveProviderSlotModelId(provider, 'main')
+  if (!modelId.trim()) return false
+  const source = provider.credentialSource
+  if (source?.kind === 'echoflowsihub-app-oauth') return source.models.some(model => model.id === modelId)
+  if (source?.kind === 'echoflow-main-free') return source.freeModels.includes(modelId)
+  return true
+}
+
+/** Expected correction for an unmarked, missing legacy route. The host must
+ * verify the original session before the renderer may adopt this target. */
+export function legacyRuntimeTarget(
+  selection: RuntimeSelection, providers: SavedProvider[], activeId: string | null, currentModelId?: string,
+) {
+  if (getProviderIntent(selection) !== 'restored' || !selection.providerId || !selection.modelId ||
+      providers.some(provider => provider.id === selection.providerId)) return
+  const target = resolveDefaultRuntimeSelection(activeId, null, providers, currentModelId)
+  if (target.providerId === selection.providerId ||
+      baseProviderModelId(target.modelId) === baseProviderModelId(selection.modelId)) return
+  const active = providers.find(provider => provider.id === target.providerId)
+  if (!active && target.providerId && !BUILT_IN_PROVIDER_IDS.some(id => id === target.providerId)) return
+  if (active && isProtectedProvider(active)) return
+  return target
+}
+
 /** Resolve restored choices only after the saved-provider list is authoritative. */
 export function reconcileRuntimeSelection(
   selection: RuntimeSelection,
@@ -168,6 +284,7 @@ export function reconcileRuntimeSelection(
     activeId: string | null
     currentModelId?: string
     defaultEffortLevel?: RuntimeSelection['effortLevel']
+    preserveProvider?: boolean
   },
 ): RuntimeSelection {
   let provider = context.providers.find((entry) => entry.id === selection.providerId)
@@ -176,21 +293,19 @@ export function reconcileRuntimeSelection(
     selection.providerId === GROK_OFFICIAL_PROVIDER_ID ||
     selection.providerId === DEEPSEEK_ACCOUNT_PROVIDER_ID
   if (!provider && !isOfficial && context.hasLoadedProviders) {
-    // Deleted/recreated providers must not carry their old model or effort into
-    // the default provider. Use the same choice for rendering and transport.
+    // A known ordinary provider keeps the legacy default fallback. Without
+    // provenance, don't silently alias the same model on another account.
+    const intent = getProviderIntent(selection)
+    if (context.preserveProvider || (intent && intent !== 'ordinary')) return selection
     const fallback = resolveDefaultRuntimeSelection(
       context.activeId, null, context.providers, context.currentModelId,
     )
+    if (!intent && baseProviderModelId(fallback.modelId) === baseProviderModelId(selection.modelId)) return selection
     provider = context.providers.find((entry) => entry.id === fallback.providerId)
     selection = context.defaultEffortLevel ? { ...fallback, effortLevel: context.defaultEffortLevel } : fallback
   } else if (provider) {
-    let modelId = selection.modelId
-    if (provider.credentialSource?.kind === 'echoflow-main-free') {
-      if (context.hasLoadedProviders) modelId = resolveConfiguredProviderModelId(provider, modelId)
-    } else {
-      modelId = resolveProviderRuntimeModelId(provider, modelId)
-    }
-    if (modelId !== selection.modelId) selection = { ...selection, modelId }
+    const modelId = resolveProviderRuntimeModelId(provider, selection.modelId || resolveProviderSlotModelId(provider, 'main'))
+    if (modelId !== selection.modelId) selection = inheritProviderIntent(selection, { ...selection, modelId })
   }
   return normalizeRuntimeSelection(
     selection,
@@ -215,6 +330,15 @@ export function resolveCatalogEffort(
 }
 
 export function normalizeRuntimeSelection(
+  selection: RuntimeSelection,
+  apiFormat?: ModelReasoningApiFormat,
+  providerKind?: ModelReasoningProviderKind,
+  source?: RuntimeCatalog & { provider?: SavedProvider },
+): RuntimeSelection {
+  return inheritProviderIntent(selection, normalizeRuntimeFields(selection, apiFormat, providerKind, source))
+}
+
+function normalizeRuntimeFields(
   selection: RuntimeSelection,
   apiFormat?: ModelReasoningApiFormat,
   providerKind?: ModelReasoningProviderKind,

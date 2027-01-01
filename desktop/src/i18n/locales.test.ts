@@ -60,42 +60,79 @@ describe('voice vocabulary product copy', () => {
   })
 })
 
-describe('EchoFlow SiHub copy', () => {
-  it('discloses the dedicated channel API key before sign-in in every locale', () => {
-    for (const [name, locale] of Object.entries(LOCALES)) {
-      expect(locale['echoflowsihub.permissions'], name).toMatch(/API (Key|key|キー|키|金鑰|密钥)/)
-    }
-  })
+describe.each(Object.keys(LOCALES) as Locale[])('EchoFlow SiHub copy in %s', locale => {
+  const copy = LOCALES[locale]
 
-  it('names both SiHub channels and keeps their account actions concise in every locale', () => {
-    for (const [name, locale] of Object.entries(LOCALES)) {
-      expect(locale['echoflowApiOfficialLogin.endpointDedicated'], name).toContain('EchoFlow SiHub')
-      expect(locale['echoflowsihub.sihubName'], name).toBe('EchoFlow SiHub')
-      expect(locale['echoflowsihub.expressName'], name).toMatch(/^EchoFlow SiHub .+/)
-      expect(locale['echoflowsihub.main'], name).toMatch(/^EchoFlow SiHub .+/)
-      expect(locale['echoflowsihub.expressName'], name).not.toBe(locale['echoflowsihub.main'])
-      expect(locale['echoflowsihub.selfTokenDefaultName'], name).toMatch(/^EchoFlow SiHub .+/)
-      for (const action of ['echoflowsihub.signIn', 'echoflowsihub.logout', 'echoflowsihub.switchAccount'] as const) {
-        expect(locale[action].trim(), name).not.toBe('')
-        expect(locale[action], name).not.toMatch(/echoflow|sihub/i)
-      }
+  it('offers system browser authorization without official or region-specific claims', () => {
+    expect(copy['echoflowsihub.sihubName']).toBe('EchoFlow SiHub')
+    expect(copy['echoflowsihub.hint']).toMatch(/system browser|系统浏览器|系統瀏覽器|既定のブラウザ|기본 브라우저/i)
+    expect(copy['echoflowsihub.waiting']).toMatch(/browser|浏览器|瀏覽器|ブラウザ|브라우저/i)
+    const entry = [copy['echoflowsihub.sihubName'], copy['echoflowsihub.hint'], copy['echoflowsihub.signIn']]
+    expect(entry.join(' ')).not.toMatch(/官方|official|공식|公式|清雲|청운|国内|中国|china/i)
+    for (const action of ['echoflowsihub.signIn', 'echoflowsihub.logout', 'echoflowsihub.switchAccount'] as const) {
+      expect(copy[action].trim()).not.toBe('')
+      expect(copy[action]).not.toMatch(/echoflow|sihub/i)
     }
   })
 
   it('presents the API business as recommended access, never as official or region-locked', () => {
-    for (const [name, locale] of Object.entries(LOCALES)) {
-      const text = `${locale['settings.providers.echoflowAPIOfficialName']} ${locale['settings.providers.echoflowAPIOfficialDesc']}`
+    const name = copy['settings.providers.echoflowAPIOfficialName']
+    const description = copy['settings.providers.echoflowAPIOfficialDesc']
+    expect(name).toContain('EchoFlow SiHub')
+    expect([name, description].join(' ')).not.toMatch(/官方|official|공식|公式|清雲|청운|国内|中国|china/i)
+    expect(copy['echoflowsihub.selfTokenDefaultName']).toBe('EchoFlow AgentMates')
+  })
 
-      expect(text.replace(/EchoFlow SiHub/g, 'EchoFlowSiHub'), name).toContain('EchoFlowSiHub')
-      expect(text, name).not.toMatch(/官方|official|공식|公式|清雲|청운|国内|中国|china/i)
+  it('discloses sponsorship, long-lived API access, message charges and regional limits', () => {
+    expect(copy['settings.providers.sponsoredBadge']).toMatch(/^(Sponsored|赞助|贊助|スポンサー|후원)$/)
+    expect(copy['echoflowsihub.permissions']).toMatch(/(long-lived|长期|長期|장기) API (key|密钥|金鑰|キー|키)/i)
+    expect(copy['echoflowsihub.permissions']).toMatch(/charges|费用|費用|料金|요금/i)
+    expect(copy['echoflowsihub.billing']).toContain('SiHub')
+    expect(copy['settings.providers.echoflowAPIOfficialDisclaimer']).toMatch(/法律|law|법률|法令/)
+  })
+
+  it('distinguishes OAuth, free models and both legacy sources, even for the same username', () => {
+    const main = copy['echoflowsihub.main']
+    const dedicated = copy['echoflowApiOfficialLogin.endpointDedicated']
+    const free = copy['settings.echoflowAPIOfficialLogin.freeTier']
+    const oauth = copy['echoflowsihub.authGroup']
+    expect(oauth).toBe('OAuth')
+    expect(free).toMatch(/free|福利|無料|무료/i)
+    expect(copy['echoflowApiOfficialLogin.endpointMain']).toBe(main)
+    expect(copy['echoflowsihub.expressName']).toBe(dedicated)
+    expect(new Set([main, dedicated, free, oauth]).size).toBe(4)
+    for (const site of [main, dedicated]) {
+      expect(site).toMatch(/^EchoFlow SiHub .+/)
+      const action = translate(locale, 'echoflowsihub.disconnectAccount', { site, name: 'Ada' })
+      expect(action).toContain(site)
+      expect(action).toContain('Ada')
     }
   })
 
-  it('states the legal-region limit in every locale', () => {
-    for (const [name, locale] of Object.entries(LOCALES)) {
-      expect(locale['settings.providers.echoflowAPIOfficialDisclaimer'], name)
-        .toMatch(/法律|law|법률|法令/)
-    }
+  it('guides recovery after a blocked popup, account change or model selection problem', () => {
+    expect(copy['echoflowsihub.popupBlocked']).toMatch(/pop-ups|弹出窗口|彈出式視窗|ポップアップ|팝업/i)
+    expect(copy['echoflowsihub.accountChanged']).toMatch(/account|账号|帳號|アカウント|계정/i)
+    expect(copy['echoflowsihub.accountChanged']).toMatch(/model|模型|モデル|모델/i)
+    expect(copy['echoflowsihub.replacementModel']).toMatch(/model|模型|モデル|모델/i)
+    expect(copy['echoflowsihub.replacementModel']).not.toBe(copy['echoflowsihub.sessionModel'])
+    expect(copy['echoflowsihub.defaultUnconfirmed']).toMatch(/default model|默认模型|預設模型|既定のモデル|기본 모델/i)
+    expect(copy['echoflowsihub.defaultUnconfirmed']).toMatch(/settings|设置|設定|설정/i)
+    expect(copy['echoflowsihub.defaultUnconfirmed']).not.toBe(copy['echoflowsihub.defaultSaved'])
+  })
+
+  it('keeps shared model labels and named sidebar actions available', () => {
+    expect(copy['echoflowsihub.model'].trim()).not.toBe('')
+    expect(copy['echoflowsihub.unavailable'].trim()).not.toBe('')
+    expect(translate(locale, 'echoflowsihub.more', { name: 'Draft A' })).toContain('Draft A')
+  })
+
+  it('distinguishes site, account access, personal keys and model groups', () => {
+    const keys = ['echoflowsihub.main', 'echoflowsihub.expressName', 'echoflowsihub.group',
+      'echoflowsihub.routingPriority', 'echoflowsihub.personal', 'echoflowApiOfficialLogin.managementToken',
+      'echoflowsihub.freeSetupFailed', 'settings.echoflowAPIOfficialLogin.freeStatusFailed'] as const
+    expect(keys.every(key => copy[key]?.trim())).toBe(true)
+    expect(new Set(keys.map(key => copy[key])).size).toBe(keys.length)
+    expect(keys.map(key => copy[key]).join(' ')).not.toMatch(/echoflow-code|软件令牌|軟體權杖/i)
   })
 })
 

@@ -6,7 +6,7 @@ import { SettingsService } from './settingsService.js'
 import { ProviderService } from './providerService.js'
 import { hasSessionWorkerCapacity, observeSessionTurns } from './sessionTurnEvents.js'
 import { getCollaborationRuntime, getSessionTurnState, stopScheduledTaskTurn, submitScheduledTaskTurn, type ScheduledTaskDispatch } from '../ws/handler.js'
-import { resolveSessionRuntime, validateSessionRuntime } from './sessionModelCatalog.js'
+import { resolveSessionRuntime, sessionRuntimeMetadata, validateSessionRuntime } from './sessionModelCatalog.js'
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult } from './scheduledTaskExecution.js'
 import { formatScheduledTaskPrompt } from '../../utils/scheduledTaskMessage.js'
 import { registerScheduledTaskNotificationRun } from './scheduledTaskNotificationDecision.js'
@@ -67,10 +67,7 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
   const created = await sessionService.createSession(workDir, task.useWorktree ? { worktree: true } : undefined, permissionMode)
   await sessionService.appendSessionMetadata(created.sessionId, {
     workDir: created.workDir, customTitle: task.name || task.prompt.slice(0, 80), permissionMode,
-    ...(runtime ? {
-      runtimeProviderId: runtime.providerId, runtimeModelId: runtime.modelId,
-      effortLevel: runtime.effortLevel, openAIFastMode: runtime.openAIFastMode ?? false,
-    } : {}),
+    ...(runtime && sessionRuntimeMetadata(runtime)),
   })
   return created.sessionId
 }

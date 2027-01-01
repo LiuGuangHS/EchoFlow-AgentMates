@@ -7,6 +7,9 @@ import { ExpertMarket } from './ExpertMarket'
 import { useExpertMarketStore } from '@/stores/expertMarketStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
+import { endConnection } from '@/api/connectionLifetime'
+import * as providerModels from '@/lib/providerModels'
 import { expertMarketApi } from '@/api/expertMarket'
 import type { ExpertCatalogResponse } from '@/api/expertMarket'
 
@@ -57,11 +60,13 @@ const catalog: ExpertCatalogResponse = {
 describe('ExpertMarket', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockedApi.getCatalog.mockReset()
     useExpertMarketStore.setState({
       items: [], categories: [], showcases: [], loading: false, error: null, errorCode: null, errorStatus: null,
       search: '', categoryId: null, kind: 'all', installing: new Set(), details: {}, detailLoading: new Set(),
     })
-    useUIStore.setState({ pendingExpertLaunch: null })
+    useUIStore.setState({ pendingExpertLaunch: null, pendingSettingsTab: null })
+    useTabStore.setState({ activeTabId: null })
     useSettingsStore.setState({ locale: 'zh' })
     mockedApi.getCatalog.mockResolvedValue(catalog)
     mockedApi.getDetail.mockImplementation(async (slug: string) => {
@@ -72,6 +77,7 @@ describe('ExpertMarket', () => {
 
   afterEach(() => {
     cleanup()
+    vi.restoreAllMocks()
   })
 
   it('renders cards sorted-filtered by search, kind and category, and shows showcases', async () => {
@@ -193,10 +199,84 @@ describe('ExpertMarket', () => {
     expect(mockedApi.uninstall).toHaveBeenCalledExactlyOnceWith('beta-team')
   })
 
-  it('handles 401 auth error from catalog', async () => {
+  it('handles 401 auth error from catalog and opens the Main card in model configuration', async () => {
     mockedApi.getCatalog.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401, body: { error: 'EXPERT_MARKET_AUTH_REQUIRED' } }))
     render(<ExpertMarket />)
     await screen.findByText('expertMarket.authRequired')
+    expect(screen.queryByText('Unauthorized')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'echoflowsihub.openMainSettings' }))
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+    expect(useUIStore.getState().pendingSettingsTab).toBe('providers')
+    useUIStore.setState({ pendingSettingsTab: null, activeSettingsTab: 'providers' })
+    render(<>
+      <section data-setting-title="echoflowsihub.expressName"><button>Dedicated</button></section>
+      <section data-setting-title="echoflowsihub.main"><button>Main</button></section>
+    </>)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Main' })).toHaveFocus())
+  })
+
+  it('keeps retry but hides local account navigation when sign-in is unavailable', async () => {
+    vi.spyOn(providerModels, 'supportsSiHubSignIn').mockReturnValue(false)
+    mockedApi.getCatalog.mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 403, body: { error: 'EXPERT_MARKET_AUTH_REQUIRED' } }))
+    render(<ExpertMarket />)
+    await screen.findByText('expertMarket.authRequired')
+    expect(screen.queryByRole('button', { name: 'echoflowsihub.openMainSettings' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'expertMarket.retry' }))
+    await screen.findByText('场景一')
+    expect(mockedApi.getCatalog).toHaveBeenLastCalledWith(true)
+  })
+
+  it('revalidates previously cached experts before rendering another visit', async () => {
+    useExpertMarketStore.setState({ items: catalog.items, showcases: catalog.showcases })
+    mockedApi.getCatalog.mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 401 }))
+    render(<ExpertMarket />)
+    expect(screen.queryByText('场景一')).not.toBeInTheDocument()
+    await screen.findByText('expertMarket.authRequired')
+    expect(screen.queryByText('贝塔团队')).not.toBeInTheDocument()
+  })
+
+  it('discards a previous connection’s pending catalog after switching hosts', async () => {
+    const first = Promise.withResolvers<ExpertCatalogResponse>()
+    mockedApi.getCatalog.mockReturnValueOnce(first.promise).mockRejectedValueOnce(Object.assign(new Error('Denied'), { status: 401 }))
+    render(<ExpertMarket />)
+    await waitFor(() => expect(mockedApi.getCatalog).toHaveBeenCalled())
+    await act(async () => {
+      endConnection()
+      first.resolve(catalog)
+    })
+    await screen.findByText('expertMarket.authRequired')
+    expect(screen.queryByText('场景一')).not.toBeInTheDocument()
+  })
+
+  it('a denied action from a closed visit cannot empty the next catalog', async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof expertMarketApi.install>>>()
+    mockedApi.install.mockReturnValueOnce(pending.promise)
+    const view = render(<ExpertMarket />)
+    fireEvent.click(await screen.findByRole('button', { name: 'expertMarket.install' }))
+    view.unmount()
+    render(<ExpertMarket />)
+    await screen.findByText('场景一')
+    await act(async () => pending.reject(Object.assign(new Error('Denied'), { status: 401 })))
+    expect(screen.getByText('场景一')).toBeInTheDocument()
+    expect(screen.queryByText('expertMarket.authRequired')).not.toBeInTheDocument()
+  })
+
+  it.each(['detail', 'install', 'detail install'])('offers Main sign-in on denied %s and hides the previous content', async action => {
+    const error = Object.assign(new Error('Denied'), { status: 403, body: { error: 'EXPERT_MARKET_AUTH_REQUIRED' } })
+    render(<ExpertMarket />)
+    await screen.findByText('场景一')
+    if (action === 'detail') mockedApi.getDetail.mockRejectedValueOnce(error)
+    if (action !== 'install') fireEvent.click(screen.getAllByRole('button', { name: 'expertMarket.details' })[0]!)
+    if (action !== 'detail') {
+      if (action === 'detail install') await screen.findByText('提示词一')
+      mockedApi.install.mockRejectedValueOnce(error)
+      fireEvent.click(screen.getAllByRole('button', { name: 'expertMarket.install' }).pop()!)
+    }
+    await screen.findByText('expertMarket.authRequired')
+    expect(screen.getByRole('button', { name: 'echoflowsihub.openMainSettings' })).toBeEnabled()
+    expect(screen.queryByText('场景一')).not.toBeInTheDocument()
+    expect(screen.queryByText('提示词一')).not.toBeInTheDocument()
+    expect(screen.queryByText('Denied')).not.toBeInTheDocument()
   })
 
   it('installs from card and handles AGENT_NAME_CONFLICT 409 in detail modal', async () => {

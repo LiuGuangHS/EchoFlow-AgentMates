@@ -23,12 +23,14 @@ import {
   isDeepSeekAccountProviderId,
   resolveDeepSeekAccountRequestHeaders,
 } from './deepseekAccountProvider.js'
-import { ProviderService } from './providerService.js'
+import { ProviderService, type ProviderProcessBinding } from './providerService.js'
 import {
+  accountProxyRevision,
   getPresetAuthStrategy,
   getPresetDefaultEnv,
   savedProviderNeedsProxy,
   resolveProviderApiKey,
+  usesAccountProxy,
 } from './providerRuntimeEnv.js'
 
 const MODEL_TIMEOUT_MS = 15_000
@@ -177,7 +179,8 @@ async function askSmallModel({
   }
   // Check before the settings loader can quarantine malformed JSON and fall back to defaults.
   const redactionState = readLocalRedactionState()
-  const provider = await new ProviderService().getProvider(providerId)
+  const providers = new ProviderService()
+  const provider = await providers.getProvider(providerId)
   if (signal.aborted) return null
   const usesLocalProxy = !isOpenAIOfficialProviderId(provider.id)
     && !isGrokOfficialProviderId(provider.id)
@@ -185,7 +188,8 @@ async function askSmallModel({
   if (redactionState.enabled && !usesLocalProxy) return null
   const networkSettings = await loadNetworkSettings()
   if (signal.aborted) return null
-  const model = normalizeModelStringForAPI(provider.models.haiku || provider.models.main)
+  const selected = provider.models.haiku || provider.models.main
+  const model = provider.credentialSource?.kind === 'echoflowsihub-app-oauth' ? selected : normalizeModelStringForAPI(selected)
   if (!model) return null
 
   const body: AnthropicRequest = {
@@ -204,6 +208,22 @@ async function askSmallModel({
   }
   if (!provider.baseUrl) return null
 
+  if (usesAccountProxy(provider)) {
+    // Pin the account and endpoint for the entire decision, including a
+    // possible retry without thinking. A replacement Key needs a new decision.
+    const capture: { binding?: ProviderProcessBinding } = {}
+    try {
+      const resolved = await providers.resolveProcessProvider(provider.id, capture)
+      const controller = capture.binding?.controller
+      const base = resolved.env.ANTHROPIC_BASE_URL
+      if (!controller || controller.signal.aborted || requestSignal.aborted || !base ||
+          accountProxyRevision(provider) !== accountProxyRevision(resolved.provider)) return null
+      requestSignal.addEventListener('abort', () => controller.abort(), { once: true, signal: controller.signal })
+      return await askThroughProxy(provider.id, sessionId, body, controller.signal, base)
+    } finally {
+      capture.binding?.controller.abort()
+    }
+  }
   if (usesLocalProxy) {
     return askThroughProxy(provider.id, sessionId, body, requestSignal)
   }
@@ -276,22 +296,26 @@ async function askThroughProxy(
   sessionId: string | undefined,
   body: AnthropicRequest,
   signal: AbortSignal,
+  accountBaseUrl?: string,
 ): Promise<string | null> {
-  const url = `http://127.0.0.1/proxy/providers/${encodeURIComponent(providerId)}/v1/messages`
+  const baseUrl = accountBaseUrl ?? `http://127.0.0.1/proxy/providers/${encodeURIComponent(providerId)}`
+  const url = new URL(baseUrl + '/v1/messages')
   const send = (withThinking: boolean) => handleProxyRequest(
     new Request(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(accountBaseUrl ? { 'anthropic-version': '2023-06-01' } : {}),
         ...(sessionId ? { 'x-claude-code-session-id': sessionId } : {}),
       },
       body: JSON.stringify(withThinking ? { ...body, thinking: { type: 'disabled' } } : body),
       signal,
     }),
-    new URL(url),
+    url,
   )
   let response = await send(true)
   if (!signal.aborted && (response.status === 400 || response.status === 422)) {
+    if (accountBaseUrl && response.headers.get('x-should-retry') === 'false') return null
     response = await send(false)
   }
   if (!response.ok || signal.aborted) return null

@@ -130,7 +130,7 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         id: 'models',
         tab: '多模型',
         title: '每条会话，自己选模型。',
-        body: '登录 EchoFlow SiHub，或用已有的 Claude、ChatGPT、Grok 等账号。也可以接入厂商 API、本机 Magpie、Ollama 或 LM Studio。需要 Agent 动手时，选支持工具调用的模型。',
+        body: '在 EchoFlow SiHub 主站选「登录并使用福利」，或在专线选「登录并使用」。通过系统浏览器确认后即可打开草稿。也可用 Claude、ChatGPT、Grok 等账号、厂商 API、本机 Magpie、Ollama 或 LM Studio。需要 Agent 动手时，选支持工具调用的模型。',
         route: '/start/models',
         alt: '输入框的模型菜单：无凭据的 EchoFlow AgentMates 演示目录，展示 3 个模型'
       },
@@ -146,14 +146,14 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         id: 'skills',
         tab: '专家与技能',
         title: '从现成案例开始。',
-        body: '绑定主站调用密钥后，可以挑选专家或专家团，从「场景与案例」把提示词带入新会话。技能页还能浏览 ClawHub 与 SkillHub，安装前先看来源、扫描状态和文件内容。',
+        body: '用主站 API Key 访问内容市场，挑选专家或专家团，从「场景与案例」把提示词带入新会话。技能页还能浏览 ClawHub 与 SkillHub，安装前先看来源、扫描状态和文件内容。',
         route: '/desktop/skills',
         alt: '技能市场：内置目录的 398 个技能及其扫描状态徽标；徽标非独立安全审计结论'
       }
     ],
     workflowSteps: [
       { title: '安装桌面端', body: '选择适合你电脑的 macOS、Windows 或 Linux 版本，下载并安装。', route: '/start/install' },
-      { title: '连接模型', body: '登录账号、配置 API 或连接本地模型，测试后设为默认。', route: '/start/models' },
+      { title: '连接模型', body: '登录账号、配置 API 或连接本地模型。选择本次会话的模型，按需设置新会话默认模型。', route: '/start/models' },
       { title: '选择运行时', body: '安装包已带内置引擎。要用 Antigravity CLI，可在运行时管理中检测安装、登录并检查更新，随后在新会话里选择它。', route: '/desktop/settings' },
       {
         title: '发起任务',
@@ -238,7 +238,7 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         id: 'models',
         tab: 'Models',
         title: 'Choose a model per session.',
-        body: 'Sign in with EchoFlow SiHub, Claude, ChatGPT, or Grok. Connect a provider API, Magpie, Ollama, or LM Studio. Pick a model with tool calling for tasks that involve editing files or running commands.',
+        body: 'On EchoFlow SiHub Main, choose “Sign in for free models.” On Dedicated, choose “Sign in and start.” Confirm in your system browser to open a draft. Or use Claude, ChatGPT, Grok, provider APIs, Magpie, Ollama, or LM Studio. File edits and commands require tool calling.',
         route: '/en/start/models',
         alt: 'Composer model menu (Chinese interface): EchoFlow AgentMates demo catalog with 3 models, configured without credentials'
       },
@@ -254,14 +254,14 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
         id: 'skills',
         tab: 'Experts & skills',
         title: 'Start with a working example.',
-        body: 'Connect a main site API key to choose an expert or a team, or turn a sample prompt into a draft. Browse ClawHub and SkillHub skills and inspect the source, scan status, and files before installing.',
+        body: 'Use a Main API key to browse experts and teams or turn an example prompt into a draft. Browse ClawHub and SkillHub skills and inspect the source, scan status, and files before installing.',
         route: '/en/desktop/skills',
         alt: 'Skills Market (Chinese interface): 398 skills in the bundled catalog with scan-status badges, not an independent security audit'
       }
     ],
     workflowSteps: [
       { title: 'Install the desktop app', body: 'Download and install the build for macOS, Windows, or Linux.', route: '/en/start/install' },
-      { title: 'Connect a model', body: 'Choose an account, an API, or a local model. Test the connection and set a default.', route: '/en/start/models' },
+      { title: 'Connect a model', body: 'Use an account, an API, or a local model. Choose a model for this chat and optionally set a default for new chats.', route: '/en/start/models' },
       { title: 'Pick a runtime', body: 'Use the bundled engine or open Runtime management to find, sign in to, and update Antigravity CLI. Select it when starting a new session.', route: '/en/desktop/settings' },
       {
         title: 'Start a task',

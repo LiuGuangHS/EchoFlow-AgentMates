@@ -27,7 +27,8 @@
 
 import { z } from 'zod'
 import { baseProviderModelId } from '../../shared/providerModelSlots.js'
-import { ProviderService, providerEditRevision } from '../services/providerService.js'
+import { assertProviderRevision, parseExpectedRevision, ProviderService, providerEditRevision } from '../services/providerService.js'
+import { expectedSiHubGrantId } from '../services/echoFlowSiHubOAuthService.js'
 import { openMagpieApp } from '../services/magpieGateway.js'
 import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import {
@@ -37,11 +38,13 @@ import {
   ProviderAuthStrategySchema,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
   ModelMappingSchema,
+  ProviderEditRevisionSchema,
   ProviderProxyConfigSchema,
   ProviderSettingsChangeSchema,
   UpdateProviderSchema,
   TestProviderSchema,
   ReorderProvidersSchema,
+  type EchoFlowSiHubSource,
   type SavedProvider,
 } from '../types/provider.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
@@ -61,13 +64,18 @@ import { getProviderQuota } from '../services/providerQuota.js'
 const providerService = new ProviderService()
 
 const CreateRequestSchema = CreateProviderSchema.extend({
+  credentialSource: z.never().optional(),
   activateOnSave: z.boolean().optional(),
 })
 
 const UpdateRequestSchema = UpdateProviderSchema.extend({
   activateOnSave: z.boolean().optional(),
-  expectedRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-})
+  expectedRevision: ProviderEditRevisionSchema.optional(),
+}).transform(({ credentialSource, ...input }) => ({
+  ...input,
+  // An old editor can echo a binding. Only the account API can supply one.
+  ...(credentialSource !== undefined && { expectedCredentialSource: credentialSource }),
+}))
 
 const ProviderEditorSchema = z.object({
   id: z.string().min(1).optional(),
@@ -105,14 +113,17 @@ const OfficialProviderModelsUpdateSchema = z.object({
 })
 
 // Legacy modelId is session-only. Only selectModelId changes the global picker.
-async function readActivationSelection(req: Request) {
-  if (!req.body) return
-  const { selectModelId } = await parseJsonBody(req)
-  if (selectModelId === undefined) return
-  if (typeof selectModelId !== 'string' || !baseProviderModelId(selectModelId)) {
+async function readActivationSelection(req: Request, source?: EchoFlowSiHubSource) {
+  const body: Record<string, unknown> = req.body ? await parseJsonBody(req) : {}
+  const { selectModelId, expectedGrantId } = body
+  if (selectModelId !== undefined && (typeof selectModelId !== 'string' || !baseProviderModelId(selectModelId))) {
     throw ApiError.badRequest('Invalid selected model')
   }
-  return selectModelId
+  return {
+    selectModelId,
+    expectedRevision: parseExpectedRevision(body.expectedRevision),
+    grantId: expectedSiHubGrantId(expectedGrantId, source),
+  }
 }
 
 export async function handleProvidersApi(
@@ -193,7 +204,8 @@ export async function handleProvidersApi(
 
     // POST /api/providers/official
     if (id === 'official' && req.method === 'POST') {
-      const selected = await readActivationSelection(req)
+      const { selectModelId: selected, expectedRevision } = await readActivationSelection(req)
+      assertProviderRevision(undefined, expectedRevision)
       const committedModelId = selected === undefined
         ? await writer.activateOfficial(req.signal)
         : await writer.activateOfficial(req.signal, selected)
@@ -217,7 +229,7 @@ export async function handleProvidersApi(
         return Response.json({
           providers: providers.map(editorRecord), activeId, providerOrder, deepSeekAccountModels,
           selectModelOnActivation: true,
-        })
+        }, { headers: { 'Cache-Control': 'no-store' } })
       }
       if (req.method === 'POST') {
         return await handleCreate(req, writer)
@@ -228,10 +240,13 @@ export async function handleProvidersApi(
     // /api/providers/:id/activate
     if (action === 'activate') {
       if (req.method !== 'POST') throw methodNotAllowed(req.method)
-      const selected = await readActivationSelection(req)
-      const committedModelId = selected === undefined
-        ? await writer.activateProvider(id, req.signal)
-        : await writer.activateProvider(id, req.signal, selected)
+      const target = await writer.readSelectionTarget(id)
+      const { selectModelId, grantId, expectedRevision = target.editRevision } = await readActivationSelection(req, target.source)
+      const committedModelId = grantId !== undefined || expectedRevision !== undefined
+        ? await writer.activateProvider(id, req.signal, selectModelId, grantId, expectedRevision)
+        : selectModelId === undefined
+          ? await writer.activateProvider(id, req.signal)
+          : await writer.activateProvider(id, req.signal, selectModelId)
       return Response.json({ ok: true, modelSelectionCommitted: true, committedModelId })
     }
 
@@ -307,6 +322,10 @@ export async function handleProvidersApi(
     // /api/providers/:id
     if (req.method === 'GET') {
       const provider = await providerService.getProvider(id)
+      if (provider.credentialSource?.kind === 'echoflowsihub-app-oauth') {
+        const { grantId: _grantId, ...credentialSource } = provider.credentialSource
+        return Response.json({ provider: { ...provider, credentialSource } })
+      }
       return Response.json({ provider })
     }
     if (req.method === 'PUT') {

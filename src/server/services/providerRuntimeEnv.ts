@@ -1,4 +1,5 @@
 import * as fs from 'fs'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import * as path from 'path'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { isMagpieProvider, MAGPIE_CLIENT_KEY } from './magpieGateway.js'
@@ -13,6 +14,7 @@ import {
   type ModelApiFormatRule,
 } from '../../shared/modelApiFormats.js'
 import { resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
+import { isLocalProtocolProxy } from '../../services/api/outputBudget.js'
 import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import {
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
@@ -240,6 +242,12 @@ export function normalizeImageGeneration(
     ...(baseUrl ? { baseUrl } : {}),
     ...(apiKey ? { apiKey } : {}),
   }
+}
+
+export function managedModelId(settings: Record<string, unknown>) {
+  const { model, modelContext } = settings
+  if (typeof model !== 'string' || !model) return
+  return typeof modelContext === 'string' && modelContext ? `${model}:${modelContext}` : model
 }
 
 // Activation writes both the main pick and its runtime mapping. A model alone
@@ -634,10 +642,29 @@ export function providerNeedsProxy(
   return apiFormat !== 'anthropic' || supportsNestedToolResultMedia === false
 }
 
-export function savedProviderNeedsProxy(provider: SavedProvider): boolean {
+export function usesAccountProxy(provider: SavedProvider): boolean {
   return provider.credentialSource?.kind === 'echoflowsihub-app-oauth'
     || provider.credentialSource?.kind === 'echoflow-main-free'
-    || providerNeedsProxy(resolveProviderApiFormat(provider), provider.supportsNestedToolResultMedia)
+    || provider.credentialSource?.kind === 'echoflow-token'
+}
+
+const processRevisionKey = randomBytes(32)
+
+export function accountProxyRevision(provider: SavedProvider, authorization?: string | null): string {
+  const route = JSON.stringify([
+    provider.id, provider.presetId, provider.baseUrl, provider.apiFormat, provider.credentialSource,
+  ])
+  // A legacy writer can replace a saved Key without a keyRevision. Scope the
+  // comparison to this process, or to the authenticated CLI/host handoff.
+  // OAuth and welfare credentials rotate independently of their saved source.
+  if (provider.credentialSource?.kind === 'echoflow-token') {
+    return createHmac('sha256', authorization ?? processRevisionKey).update(route).update(provider.apiKey).digest('hex')
+  }
+  return createHash('sha256').update(route).digest('hex')
+}
+
+export function savedProviderNeedsProxy(provider: SavedProvider): boolean {
+  return usesAccountProxy(provider) || providerNeedsProxy(resolveProviderApiFormat(provider), provider.supportsNestedToolResultMedia)
 }
 
 function clientIdentityPolicy(provider: SavedProvider, format: ApiFormat): string | undefined {
@@ -746,10 +773,17 @@ function readProvidersIndexSync(configDir: string): ProvidersIndex | null {
   return normalizeProvidersIndex(parseStoredJson(raw))
 }
 
+type ActiveProviderOptions = {
+  selectedModelId?: string
+  serverPort?: number
+  standaloneProxy?: (provider: SavedProvider | null) => { serverPort: number; proxyPath: string }
+}
+
 export function readActiveProviderManagedEnv(
   configDir: string,
-  options?: { serverPort?: number },
+  options?: ActiveProviderOptions,
 ): Record<string, string> | null {
+  let provider: SavedProvider | undefined
   try {
     const index = readProvidersIndexSync(configDir)
     if (!index?.activeId) return null
@@ -768,15 +802,23 @@ export function readActiveProviderManagedEnv(
       )
     }
 
-    const provider = index.providers.find((entry) => entry.id === index.activeId)
+    provider = index.providers.find((entry) => entry.id === index.activeId)
     if (!provider) return null
-
-    return buildProviderManagedEnv(provider, {
-      serverPort: options?.serverPort,
-    })
+    if (!options?.standaloneProxy || !savedProviderNeedsProxy(provider)) {
+      return buildProviderManagedEnv(provider, { serverPort: options?.serverPort })
+    }
   } catch {
     return null
   }
+  // Bind from the same snapshot as the runtime environment. A listener
+  // failure must propagate instead of falling back to another account.
+  const proxy = options.standaloneProxy(provider)
+  // Account providers allow picks outside the mapped slots. Preserve the
+  // pick through both CLI settings passes so the proxy can check its eligibility.
+  if (options.selectedModelId && usesAccountProxy(provider)) {
+    provider = { ...provider, models: { ...provider.models, main: options.selectedModelId } }
+  }
+  return buildProviderManagedEnv(provider, proxy)
 }
 
 export type SavedProviderRuntime = {
@@ -838,10 +880,17 @@ export function activeProviderNeedsProxy(configDir: string): boolean {
 export function mergeActiveProviderManagedEnv(
   settingsEnv: Record<string, string>,
   configDir: string,
-  options?: { serverPort?: number },
+  options?: ActiveProviderOptions,
 ): Record<string, string> {
   const activeProviderEnv = readActiveProviderManagedEnv(configDir, options)
   if (!activeProviderEnv) {
+    // A lost index can leave the desktop's generic /proxy in managed settings.
+    // A standalone CLI must never follow that listener's current default.
+    if (options?.standaloneProxy && settingsEnv.ANTHROPIC_API_KEY === 'proxy-managed' &&
+        isLocalProtocolProxy(settingsEnv.ANTHROPIC_BASE_URL)) {
+      const { serverPort, proxyPath } = options.standaloneProxy(null)
+      return { ...settingsEnv, ANTHROPIC_BASE_URL: `http://127.0.0.1:${serverPort}${proxyPath}` }
+    }
     return settingsEnv
   }
 

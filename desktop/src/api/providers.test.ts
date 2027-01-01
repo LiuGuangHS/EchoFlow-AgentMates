@@ -6,14 +6,50 @@ const { apiGetMock, apiPutMock, apiPostMock } = vi.hoisted(() => ({
   apiPostMock: vi.fn(),
 }))
 
-vi.mock('./client', () => ({
+vi.mock('./client', async importOriginal => ({
+  ...await importOriginal<typeof import('./client')>(),
   api: { get: apiGetMock, put: apiPutMock, post: apiPostMock },
 }))
 
 import { providersApi } from './providers'
+import * as client from './client'
 
 describe('providersApi selection receipts', () => {
   afterEach(() => vi.clearAllMocks())
+
+  it('sends the displayed revision on plain and model-bound activation without retrying a conflict', async () => {
+    const expectedRevision = '0123456789abcdef'.repeat(4)
+    const conflict = new client.ApiError(409, { error: 'CONFLICT' })
+    await providersApi.activate('saved', undefined, undefined, expectedRevision)
+    apiPostMock.mockRejectedValueOnce(conflict)
+    await expect(providersApi.activate('saved', 'extra', 'grant', expectedRevision)).rejects.toBe(conflict)
+    expect(apiPostMock.mock.calls).toStrictEqual([
+      ['/api/providers/saved/activate', { expectedRevision }],
+      ['/api/providers/saved/activate', { selectModelId: 'extra', expectedGrantId: 'grant', expectedRevision }],
+    ])
+  })
+
+  it('binds activation with or without a model, including an explicit legacy grant', async () => {
+    const grant = '6cfa3956-0806-464e-b8c6-1bf4d41ec8cb'
+    await providersApi.activate('saved', undefined, grant)
+    await providersApi.activate('saved', 'model', grant)
+    await providersApi.activate('saved', undefined, null)
+    expect(apiPostMock.mock.calls).toStrictEqual([
+      ['/api/providers/saved/activate', { expectedGrantId: grant }],
+      ['/api/providers/saved/activate', { selectModelId: 'model', expectedGrantId: grant }],
+      ['/api/providers/saved/activate', { expectedGrantId: null }],
+    ])
+  })
+
+  it('blocks a stale local activation on a remote connection', async () => {
+    const remote = vi.spyOn(client, 'getBaseUrl').mockReturnValue('https://remote.invalid')
+    try {
+      await expect(providersApi.activate('saved', 'model', 'old')).rejects.toMatchObject({ status: 403 })
+      expect(apiPostMock).not.toHaveBeenCalled()
+    } finally {
+      remote.mockRestore()
+    }
+  })
 
   it.each(['create', 'update'])('keeps an older host’s 405 without splitting the combined %s', async action => {
     const input = {

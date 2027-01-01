@@ -351,6 +351,36 @@ describe('session projector', () => {
     }
   })
 
+  it('rebuilds outdated account selections and keeps the marker in all indexed reads and subsequent appends', async () => {
+    const root = await createTempDir('projector-account-selection')
+    const database = openLocalIndexDatabase({ path: join(root, 'index.sqlite') })
+    const index = createSessionIndex(database)
+    const selection = { runtimeProviderId: 'account', runtimeModelId: 'first', runtimePreserveProvider: true }
+    const initial = line({ type: 'session-meta', ...selection, extension: { keep: true } })
+      + line(user('Account chat', '2026-01-01T00:00:00Z'))
+    const candidate = await createCandidate({ root, projectPath: '-repo', sessionId: 'account', content: initial })
+    try {
+      await createSessionProjector({ database, index, scope: root, parserVersion: 19 }).projectSource(candidate)
+      database.write(operation => operation.run('UPDATE sessions SET runtime_preserve_provider = NULL'))
+      const projector = createSessionProjector({ database, index, scope: root })
+      expect(await projector.projectSource(candidate)).toMatchObject({ kind: 'indexed', action: 'rebuild' })
+      const patch = line({ type: 'session-meta', permissionMode: 'plan' })
+      await appendFile(candidate.path, patch)
+      await projector.projectSource(candidate)
+      for (const row of [
+        index.getSession(candidate.sessionId), index.listSessions().sessions[0],
+        index.getSessionSuggestionMetadata?.([candidate.sessionId])?.[0],
+        index.searchSessionMetadata?.('account')?.sessions[0], index.getProjectionSeed(candidate.path)?.summary,
+      ]) expect(row).toMatchObject({ ...selection, permissionMode: 'plan' })
+      const replace = line({ type: 'session-meta', runtimeProviderId: 'new', runtimeModelId: 'other', runtimePreserveProvider: false })
+      await appendFile(candidate.path, replace)
+      await projector.projectSource(candidate)
+      expect(index.getProjectionSeed(candidate.path)?.summary.runtimePreserveProvider).toBe(false)
+      expect(index.listSessions().sessions[0]?.runtimePreserveProvider).toBe(false)
+      expect(await readFile(candidate.path, 'utf8')).toBe(initial + patch + replace)
+    } finally { database.close() }
+  })
+
   it('preserves Claude modes in index seeds, appends, and rebuilds without editing the transcript', async () => {
     const root = await createTempDir('projector-claude-modes')
     const database = openLocalIndexDatabase({ path: join(root, 'index.sqlite') })
@@ -513,7 +543,7 @@ describe('session projector', () => {
 
   const skeletonPadding = 'p'.repeat(12_000)
   const skeletonTranscript: Array<Record<string, unknown> | string> = [
-    { type: 'session-meta', workDir: '/work', permissionMode: 'plan', runtimeProviderId: 'provider', runtimeModelId: 'model-x', effortLevel: 'high', timestamp: '2026-01-01T00:00:00Z', padding: skeletonPadding },
+    { type: 'session-meta', workDir: '/work', permissionMode: 'plan', runtimeProviderId: 'provider', runtimeModelId: 'model-x', runtimePreserveProvider: true, effortLevel: 'high', timestamp: '2026-01-01T00:00:00Z', padding: skeletonPadding },
     { type: 'worktree-state', worktreeSession: { worktreePath: '/work/.claude/worktrees/a', worktreeName: 'a', originalCwd: '/work' }, timestamp: '2026-01-01T00:00:01Z' },
     { type: 'user', cwd: '/work/cwd', version: '2.1.0', sessionId: 'parity', repository: { repoRoot: '/work' }, message: { role: 'user', content: [{ type: 'text', text: `Fix the bug ${'t'.repeat(6_000)}` }] }, uuid: 'u1', timestamp: '2026-01-01T00:00:03Z' },
     {

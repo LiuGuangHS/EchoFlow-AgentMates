@@ -385,6 +385,38 @@ it('withdraws provider search results while the desktop sign-in pane blocks the 
   expect(screen.getByRole('button', { name: '添加模型' })).toHaveFocus()
 })
 
+it('locates the SiHub OAuth action and keeps settings usable while the system browser is open', async () => {
+  let cancel!: () => void
+  const login = new Promise<'cancelled'>(resolve => { cancel = () => resolve('cancelled') })
+  const cancelLogin = vi.fn(async () => cancel())
+  window.desktopHost = {
+    ...browserHost, isDesktop: true, kind: 'electron',
+    capabilities: { ...browserHost.capabilities, echoFlowAccount: true },
+    echoFlow: { ...browserHost.echoFlow, openLogin: () => login, cancelLogin },
+  }
+  useUIStore.setState({ activeSettingsTab: 'providers' })
+  useProviderStore.setState({ fetchProviders: async () => {}, hasLoadedProviders: true, activeId: null })
+  useSettingsStore.setState({ availableModels: [{ id: 'offline', name: 'Offline', description: '', context: '' }] })
+  await act(async () => { render(<Settings />) })
+  expect(screen.getByRole('button', { name: '默认模型' })).toBeVisible()
+  await search('SiHub')
+  const authorize = screen.getByRole('button', { name: '登录并使用' })
+  expect(authorize).toHaveFocus()
+  fireEvent.click(authorize)
+  expect(screen.getByText('请在浏览器中完成授权。')).toBeVisible()
+  for (const name of ['默认模型', '添加模型']) {
+    await search(name)
+    expect(screen.getByRole('button', { name })).toHaveFocus()
+  }
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '取消' })) })
+  expect(cancelLogin).toHaveBeenCalledOnce()
+  expect(screen.getByRole('button', { name: '登录并使用' })).toHaveFocus()
+  await search('默认模型')
+  expect(screen.getByRole('button', { name: '默认模型' })).toHaveFocus()
+  await search('添加模型')
+  expect(screen.getByRole('button', { name: '添加模型' })).toHaveFocus()
+})
+
 const phoneSections = [
   ['系统通知', 'notifications'],
   ['系统权限', 'permissions'],

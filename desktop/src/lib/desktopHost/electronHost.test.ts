@@ -81,6 +81,17 @@ describe('electron desktop host', () => {
     ])
   })
 
+  it('scopes sign-out to the displayed account over IPC and accepts the previous payload', async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined)
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+    await host.echoFlow.signOut('main', '123')
+    await host.echoFlow.signOut('dedicated')
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.echoFlowSignOut, { endpoint: 'main', userId: '123' }],
+      [ELECTRON_IPC_CHANNELS.echoFlowSignOut, { endpoint: 'dedicated' }],
+    ])
+  })
+
   it('checks only the active OAuth attempt id and subscribes to model sync failures', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined)
     const unlisten = vi.fn()

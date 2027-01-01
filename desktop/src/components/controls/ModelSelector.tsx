@@ -1,4 +1,5 @@
 import { supportsClaudeFast, supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
+import { resolveEchoFlowSiHubFormat } from '../../../../src/shared/modelApiFormats'
 import { mappedProviderModels, type ModelSlot } from '../../../../src/shared/providerModelSlots'
 import {
   applyAccountCatalog,
@@ -38,6 +39,7 @@ import { providersApi } from '@/api/providers'
 import {
   canUsePhoneDraftProvider,
   hasPhoneProviderKey,
+  localSiHubGrantId,
   needsSiHubLogin,
   pairedProviderAccess,
   usesPairedProviderApi,
@@ -52,8 +54,11 @@ import { usePickerPopover } from './usePickerPopover'
 import { useMobileViewport } from '../../hooks/useMobileViewport'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import {
+  bindProviderSelection,
   getProviderModelApiFormat,
   getProviderModelCapabilityOverride,
+  inheritProviderIntent,
+  matchesProviderIntent,
   normalizeRuntimeSelection,
   reconcileRuntimeSelection,
   resolveDefaultRuntimeSelection,
@@ -243,7 +248,7 @@ function buildMagpieProviderModels(
   return [...rows, ...buildProviderModels(provider, labels).filter((row) => !listed.has(row.id))]
 }
 
-function buildProviderModelRow(
+export function buildProviderModelRow(
   provider: SavedProvider,
   id: string,
   name: string,
@@ -441,6 +446,7 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
     tabId: string | null
     runtimeKey?: string
     lockedProviderId?: string | null
+    effortTarget?: RuntimeSelection
   }>()
   const currentPanel = panel && !disabled && panel.tabId === tabId &&
     panel.runtimeKey === runtimeKey && panel.lockedProviderId === lockedProviderId
@@ -635,6 +641,8 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
   const explicitSelection = controlledRuntimeSelection ?? runtimeSelection
   const selectedId = explicitSelection ? explicitSelection.providerId : activeId
   const selectedSaved = selectableProviders.find(provider => provider.id === selectedId)
+  const expectedGrantId = localSiHubGrantId(savedProviders, activeId)
+  const expectedRevision = selectedSaved?.id === activeId ? selectedSaved?.editRevision : undefined
   useLayoutEffect(() => {
     defaultRequest.current = undefined
     setDefaultStatus(undefined)
@@ -686,20 +694,49 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
     model.reasoningEfforts.length > 0 ? t('settings.providers.magpie.reasoningTag') : null,
   ].filter(Boolean).join(' · '), [t])
 
+  const siHubTarget = isRuntimeScoped ? lockedProviderId : activeId
   const siHubProviders = useMemo(() => {
-    if (!canReadDesktopAccounts || !open || !isRuntimeScoped || runtimeChoices !== undefined) return []
-    return providers.filter(provider => provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
-      (lockedProviderId === undefined || provider.id === lockedProviderId))
-  }, [canReadDesktopAccounts, open, isRuntimeScoped, runtimeChoices, providers, lockedProviderId])
-  const [siHubCheck, setSiHubCheck] = useState<{ providers: SavedProvider[]; account: EchoFlowSiHubStatus | null }>()
+    if (!canReadDesktopAccounts || isControlled || runtimeChoices !== undefined) return []
+    return selectableProviders.filter(provider => provider.credentialSource?.kind === 'echoflowsihub-app-oauth' &&
+      (siHubTarget === undefined || provider.id === siHubTarget))
+  }, [canReadDesktopAccounts, isControlled, runtimeChoices, selectableProviders, siHubTarget])
+  const [siHubCheck, setSiHubCheck] = useState<{
+    providers: SavedProvider[]
+    panel: typeof panel
+    account: EchoFlowSiHubStatus | null
+  }>()
   useEffect(() => {
-    if (!siHubProviders.length) return
+    if (!open || !siHubProviders.length) return
     let active = true
     void echoflowApi.echoflowsihubStatus().catch(() => null).then(account => {
-      if (active) setSiHubCheck({ providers: siHubProviders, account })
+      if (active) setSiHubCheck({ providers: siHubProviders, panel, account })
     })
     return () => { active = false }
-  }, [siHubProviders])
+  }, [open, panel, siHubProviders])
+
+  // Retain the last confirmed restriction on the closed trigger. Each new
+  // opening must verify the exact saved account again before enabling a row.
+  const withSiHubAvailability = useMemo(() => {
+    const account = siHubCheck?.providers === siHubProviders && (!open || siHubCheck.panel === panel)
+      ? siHubCheck.account : undefined
+    const verified = account?.loggedIn && account.availableModels ? new Set(account.availableModels) : undefined
+    return (model: SelectorModel, providerId: string | null) => {
+      const provider = siHubProviders.find(entry => entry.id === providerId)
+      if (provider?.credentialSource?.kind !== 'echoflowsihub-app-oauth') return model
+      const source = provider.credentialSource
+      let reason: TranslationKey | undefined
+      if (open && account === undefined) reason = 'common.loading'
+      else if (account === null) reason = 'echoflowApiOfficialLogin.loadFailed'
+      else if (account && needsSiHubLogin(source, account)) reason = 'echoflowsihub.loginRequired'
+      else if (verified?.size === 0) reason = 'echoflowsihub.noModels'
+      else if ((verified && !verified.has(model.id)) ||
+          (account?.loggedIn && account.requiresModelSelection && !verified) ||
+          (isRuntimeScoped && !resolveEchoFlowSiHubFormat(source, model.id))) {
+        reason = 'echoflowsihub.modelUnavailable'
+      }
+      return reason ? { ...model, unavailableReason: t(reason) } : model
+    }
+  }, [siHubProviders, siHubCheck, open, panel, isRuntimeScoped, t])
 
   const officialAccess = useMemo(() => {
     if (savedProvidersOnly) return new Map<string, boolean>()
@@ -836,7 +873,20 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
   const effortSuppressed = (providerId: string | null | undefined, modelId: string) =>
     !!providerId && suppressesModelEffort(providersById.get(providerId), modelId)
   const selectedOfficialId = activeRuntimeSelection?.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID
-  const unavailableSelection = selectedProviderChoice?.availability ||
+  const shownModel = isRuntimeScoped ? selectedRuntimeModel : selectedModel
+  const shownProviderId = activeRuntimeSelection ? activeRuntimeSelection.providerId : activeId
+  const runtimeProvider = runtimeChoices === undefined && !isLeadingSelection && activeRuntimeSelection?.providerId
+    ? providersById.get(activeRuntimeSelection.providerId) : undefined
+  const effortTarget = panel?.effortTarget
+  const effortTargetChanged = effortTarget && (!runtimeProvider || effortTarget.providerId !== runtimeProvider.id ||
+    !matchesProviderIntent(effortTarget, runtimeProvider))
+  const checkedModel = shownModel && withSiHubAvailability(shownModel, shownProviderId)
+  // Only the previous selection is stale. The same model row remains available for an explicit choice.
+  const current = checkedModel && !checkedModel.unavailableReason && runtimeProvider && activeRuntimeSelection &&
+    !matchesProviderIntent(activeRuntimeSelection, runtimeProvider)
+    ? { ...checkedModel, unavailableReason: t('echoflowsihub.accountChanged') }
+    : checkedModel
+  const unavailableSelection = current?.unavailableReason || selectedProviderChoice?.availability ||
     (isPairedPhone && runtimeChoices === undefined && officialAccess.get(selectedOfficialId) === false) ||
     (selectedAccount && !selectedProviderChoice?.models.some(model => model.id === selectedRuntimeModel?.id))
   const runtimeEffortSuppressedByProvider = unavailableSelection ||
@@ -932,7 +982,8 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
 
   useEffect(() => {
     if (!panel) return
-    if (owner.aborted || !currentPanel || panel.tabId !== useTabStore.getState().activeTabId) {
+    if (owner.aborted || !currentPanel || panel.tabId !== useTabStore.getState().activeTabId ||
+        (currentPanel === 'effort' && (!showEffortPill || effortTargetChanged))) {
       setPanel(undefined)
       return
     }
@@ -947,7 +998,7 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
     } else if (officialCheckReady) {
       navigateToProviderSettings()
     }
-  }, [panel, currentPanel, owner, isRuntimeScoped, runtimeChoices, hasLoadedProviders,
+  }, [panel, currentPanel, owner, showEffortPill, effortTargetChanged, isRuntimeScoped, runtimeChoices, hasLoadedProviders,
     providersLoading, providerChoices.length, providers.length, officialCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
@@ -979,17 +1030,32 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
     if (open) closePicker()
   }
 
+  const openEffortPanel = () => {
+    // An implicit default has no stored selection yet. Pin it only for this interaction.
+    let target: RuntimeSelection | undefined
+    if (runtimeProvider && activeRuntimeSelection) {
+      target = inheritProviderIntent(activeRuntimeSelection, { ...activeRuntimeSelection })
+      bindProviderSelection(target, runtimeProvider)
+    }
+    setPanel({ kind: 'effort', tabId, runtimeKey, lockedProviderId, effortTarget: target })
+  }
+
   const handleRuntimeEffortSelect = (level: ReasoningEffortLevel) => {
     if (!canCommit('effort') || !activeRuntimeSelection || lockedProviderId !== undefined) return
+    // A provider refresh can land between rendering the slider and committing its next step.
+    if (effortTarget) {
+      const latest = useProviderStore.getState().providers.find(provider => provider.id === effortTarget.providerId)
+      if (!latest || !matchesProviderIntent(effortTarget, latest)) return
+    }
     if (onEffortChange) {
       onEffortChange(level)
       return
     }
-    handleRuntimeSelect({
+    handleRuntimeSelect(inheritProviderIntent(effortTarget ?? activeRuntimeSelection, {
       ...activeRuntimeSelection,
       effortLevel: level,
       ...(ultracode ? { ultracode: false } : {}),
-    })
+    }))
   }
 
   const handleFastModeChange = (enabled: boolean) => {
@@ -1007,7 +1073,6 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
     model.unavailableReason && t('model.unavailable', { reason: model.unavailableReason }),
   ].filter(Boolean).join(' · ')
 
-  const current = isRuntimeScoped ? selectedRuntimeModel : selectedModel
   const sourceLabel = buttonProviderLabel ?? (!isRuntimeScoped && !models ? activeProviderName : null)
   const summary = [
     sourceLabel, buttonModelLabel, current?.description,
@@ -1017,26 +1082,16 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
   const groups = useMemo(() => {
     if (!open) return []
     const choices = isRuntimeScoped ? filteredProviderChoices : [null]
-    const account = siHubCheck?.providers === siHubProviders ? siHubCheck.account : undefined
-    return choices.map((choice, groupIndex) => {
-      const provider = siHubProviders.find(entry => entry.id === choice?.providerId)
-      let unavailableReason: string | undefined
-      if (needsSiHubLogin(provider?.credentialSource, account)) {
-        if (account === undefined) unavailableReason = t('common.loading')
-        else if (account === null) unavailableReason = t('echoflowApiOfficialLogin.loadFailed')
-        else unavailableReason = t('echoflowsihub.loginRequired')
-      }
-      return {
+    return choices.map((choice, groupIndex) => ({
+      choice,
+      rows: (choice?.models ?? filteredAvailableModels).map((model, index) => ({
+        model: withSiHubAvailability(model, choice ? choice.providerId : activeId),
         choice,
-        rows: (choice?.models ?? filteredAvailableModels).map((model, index) => ({
-          model: unavailableReason ? { ...model, unavailableReason } : model,
-          choice,
-          key: JSON.stringify([choice?.providerId, model.id]),
-          id: `${listboxId}-${groupIndex}-${index}`,
-        })),
-      }
-    })
-  }, [open, filteredProviderChoices, filteredAvailableModels, isRuntimeScoped, listboxId, siHubCheck, siHubProviders, t])
+        key: JSON.stringify([choice?.providerId, model.id]),
+        id: `${listboxId}-${groupIndex}-${index}`,
+      })),
+    }))
+  }, [open, filteredProviderChoices, filteredAvailableModels, isRuntimeScoped, listboxId, withSiHubAvailability, activeId])
   const enabledRows = groups.flatMap(group => group.rows.filter(row => !row.model.unavailableReason))
   const activeIndex = enabledRows.findIndex(row => row.key === activeKey)
   const activeOptionId = enabledRows[activeIndex]?.id
@@ -1092,7 +1147,9 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
       }
 
       dispatched = true
-      if (lockedProviderId === undefined) await setModel(modelId)
+      if (expectedRevision !== undefined) await setModel(modelId, activeId, expectedGrantId, expectedRevision)
+      else if (expectedGrantId !== undefined) await setModel(modelId, activeId, expectedGrantId)
+      else if (lockedProviderId === undefined) await setModel(modelId)
       else await setModel(modelId, lockedProviderId)
       if (lockedProviderId !== undefined && useSettingsStore.getState().currentModel?.id !== modelId) {
         failure = 'model.configurationUnconfirmed'
@@ -1392,7 +1449,7 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
           <ReasoningEffortPopover
             open={effortOpen}
             onOpenChange={(nextOpen) => {
-              if (nextOpen) setPanel({ kind: 'effort', tabId, runtimeKey, lockedProviderId })
+              if (nextOpen) openEffortPanel()
               else if (effortOpen) closePanel()
             }}
             options={runtimeEffortOptions}

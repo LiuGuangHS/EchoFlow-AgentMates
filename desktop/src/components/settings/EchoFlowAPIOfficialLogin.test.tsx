@@ -18,11 +18,22 @@ const endpointTab = (endpoint: 'main' | 'dedicated') =>
 const bindLabel = (endpoint: 'main' | 'dedicated') =>
   translate('en', 'echoflowApiOfficialLogin.bindAccount', { endpoint: endpointTab(endpoint) })
 
+function authorizationUrl(state: string) {
+  const url = new URL('https://expapi.echoflowai.cc/app-oauth/authorize')
+  url.search = new URLSearchParams({
+    client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code',
+    redirect_uri: 'https://code.echoflow.cn/oauth/callback', state,
+    scope: 'profile email channel:read usage:read balance:read offline_access',
+    code_challenge_method: 'S256', code_challenge: 'x'.repeat(43),
+  }).toString()
+  return url.href
+}
+
 function line(endpoint: 'main' | 'dedicated') {
-  return within(screen.getByRole('region', { name: L(endpoint === 'main' ? 'echoflowsihub.sihubName' : 'echoflowsihub.expressName') }))
+  return within(screen.getByRole('region', { name: L(endpoint === 'main' ? 'echoflowsihub.main' : 'echoflowsihub.expressName') }))
 }
 function more(endpoint: 'main' | 'dedicated') {
-  const name = L(endpoint === 'main' ? 'echoflowsihub.sihubName' : 'echoflowsihub.expressName')
+  const name = L(endpoint === 'main' ? 'echoflowsihub.main' : 'echoflowsihub.expressName')
   const button = line(endpoint).getByRole('button', { name: translate('en', 'echoflowsihub.more', { name }) })
   if (button.getAttribute('aria-expanded') !== 'true') fireEvent.click(button)
 }
@@ -40,6 +51,11 @@ function mainAction(key: 'signIn' | 'unbind' | 'updateToken' | 'manualBind') {
   if (!line('main').queryByRole('button', { name })) more('main')
   return line('main').getByRole('button', { name })
 }
+function browserLogin() {
+  more('main')
+  return line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
+}
+
 function manage() {
   const button = line('main').getByRole('button', { name: L('echoflowsihub.tokens') })
   if (button.getAttribute('aria-expanded') !== 'true') fireEvent.click(button)
@@ -98,6 +114,17 @@ function mockAccounts(main: EchoFlowAccount | null = mainAccount, dedicated: Ech
   })
 }
 
+const account = { loggedIn: true, subject: 'u_7', bindingId: 'owner', name: 'OAuth user', expiresAt: 99999 } as const
+const channel = {
+  id: 'saved', name: 'EchoFlow SiHub', presetId: 'echoflowsihub', apiKey: '',
+  baseUrl: 'https://fixture.invalid', apiFormat: 'openai_responses' as const,
+  models: { main: 'gpt-5.5', sonnet: '', haiku: '', opus: '' },
+  credentialSource: {
+    kind: 'echoflowsihub-app-oauth' as const, subject: account.subject, bindingId: account.bindingId,
+    models: [{ id: 'gpt-5.5', protocol: 'openai_responses' as const }],
+  },
+}
+
 describe('EchoFlowAPIOfficialLogin', () => {
   beforeAll(async () => {
     ;({ EchoFlowAPIOfficialLogin } = await import('./EchoFlowAPIOfficialLogin'))
@@ -116,13 +143,16 @@ describe('EchoFlowAPIOfficialLogin', () => {
     echoflowApi.echoflowsihubBrowserCancel = vi.fn()
   })
   beforeEach(() => {
+    vi.clearAllMocks()
+    vi.spyOn(window, 'open').mockReturnValue(null)
     useSettingsStore.setState({ locale: 'en' })
-    useProviderStore.setState({ providers: [], activeId: null })
+    useProviderStore.setState({ providers: [channel], hasLoadedProviders: true, activeId: null })
     vi.mocked(echoflowApi.personalKeys).mockResolvedValue({ keys: [] })
     vi.mocked(echoflowApi.freeTier).mockReset().mockResolvedValue({ status: {
       signedIn: false, ready: false, enabled: false, freeModels: [], chatFreeModels: [],
     } })
     vi.mocked(echoflowApi.createFreeProvider).mockReset()
+    vi.mocked(echoflowApi.tokenUsage).mockResolvedValue({ usage: {}, tokenUsage: {} })
     vi.mocked(echoflowApi.getAccounts).mockReset()
     vi.mocked(echoflowApi.echoflowsihubStatus).mockReset().mockResolvedValue({ loggedIn: false })
     vi.mocked(echoflowApi.echoflowsihubLogout).mockReset().mockResolvedValue({ revoked: true })
@@ -179,7 +209,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it('authorizes echoflowsihub in the system browser and reloads the generated provider without managing site keys', async () => {
     const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
     hostMocks.openLogin.mockImplementation(async () => {
-      vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue({ loggedIn: true, subject: 'u_7', name: 'OAuth user', expiresAt: 99999 })
+      vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue({ loggedIn: true, subject: 'u_7', bindingId: 'owner', name: 'OAuth user', expiresAt: 99999 })
       return 'authenticated'
     })
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
@@ -219,7 +249,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
 
   it('persists the current OAuth catalog and guides reselection if the saved model disappears', async () => {
     vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue({
-      loggedIn: true, subject: 'user', name: 'OAuth user', bindingId: 'group', expiresAt: 99999,
+      loggedIn: true, supportsGrantId: true, subject: 'user', name: 'OAuth user', bindingId: 'group', expiresAt: 99999,
     })
     const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
@@ -227,8 +257,9 @@ describe('EchoFlowAPIOfficialLogin', () => {
     const refresh = line('dedicated').getByRole('button', { name: L('echoflowApiOfficialLogin.refresh') })
     fireEvent.click(refresh)
     await waitFor(() => expect(reload).toHaveBeenCalledOnce())
-    expect(echoflowApi.echoflowsihubSync).toHaveBeenCalledExactlyOnceWith('user', 'group')
+    expect(echoflowApi.echoflowsihubSync).toHaveBeenCalledExactlyOnceWith('user', 'group', null)
     await waitFor(() => expect(refresh).toBeEnabled())
+    vi.mocked(echoflowApi.channel).mockResolvedValue({ models: channel.credentialSource.models })
     vi.mocked(echoflowApi.echoflowsihubSync).mockRejectedValueOnce(new ApiError(409, { error: 'model_unavailable' }))
     fireEvent.click(refresh)
     expect(await screen.findByRole('alert')).toHaveTextContent(L('echoflowsihub.modelUnavailable'))
@@ -250,7 +281,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     fireEvent.click(button)
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: L('echoflowsihub.legacyDisconnect') }))
     await waitFor(() => expect(button).not.toBeInTheDocument())
-    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('dedicated')
+    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('dedicated', dedicatedAccount.userId)
     expect(echoflowApi.echoflowsihubLogout).not.toHaveBeenCalled()
     expect(line('main').getByText(userIdSummary('main-user'))).toBeVisible()
   })
@@ -271,7 +302,8 @@ describe('EchoFlowAPIOfficialLogin', () => {
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
 
     expect(await screen.findByText(userIdSummary('main-user'))).toBeInTheDocument()
-    expect(screen.getByText(/Main key.*sk-main…1234/)).toBeInTheDocument()
+    await act(async () => { manage() })
+    expect(screen.getByRole('group', { name: /Main key.*sk-main…1234/ })).toBeVisible()
     expect(screen.queryByText('专线 · Code')).not.toBeInTheDocument()
     expect(screen.queryByText('sk-mc****Dbj8')).not.toBeInTheDocument()
     expect(useProviderStore.getState().providers).toContainEqual(activeProvider)
@@ -307,7 +339,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await act(async () => { resolveAccounts({ account: accounts.main, accounts }) })
     expect(screen.getByText(userIdSummary(signedIn.userId))).toBeVisible()
     expect(mainAction('signIn')).toHaveFocus()
-    expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith(endpoint)
+    expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith(endpoint, signedIn.userId)
     expect(hostMocks.cancelLogin).not.toHaveBeenCalled()
 
     await act(async () => { rejectRefresh(new Error('offline')) })
@@ -338,7 +370,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
     await screen.findByText(userIdSummary(mainAccount.userId))
     fireEvent.click(mainAction('signIn'))
-    await waitFor(() => expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith('main'))
+    await waitFor(() => expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith('main', mainAccount.userId))
     fireEvent.click(mainAction('unbind'))
     await waitFor(() => expect(screen.queryByText(userIdSummary(mainAccount.userId))).not.toBeInTheDocument())
     await act(async () => { resolveRefresh({ account: mainAccount }) })
@@ -604,7 +636,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     let resolveStart!: (attempt: Awaited<ReturnType<typeof echoflowApi.startDesktopAuth>>) => void
     vi.mocked(echoflowApi.startDesktopAuth).mockReturnValueOnce(new Promise(resolve => { resolveStart = resolve }))
     const view = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
-    fireEvent.click(line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') }))
+    fireEvent.click(browserLogin())
     view.unmount()
 
     await act(async () => {
@@ -620,7 +652,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     mockAccounts(null, null)
     vi.mocked(echoflowApi.startDesktopAuth).mockRejectedValueOnce(new TypeError('Failed to fetch'))
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
-    const signIn = line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
+    const signIn = browserLogin()
     fireEvent.click(signIn)
 
     expect(await line('main').findByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.browserAuthFailed'))
@@ -641,7 +673,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
         .mockResolvedValueOnce({ status: 'authorized', account: signedIn })
       vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: { ...signedIn, username: 'Refreshed user' } })
       const authorize = async () => {
-        fireEvent.click(line('main').getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') }))
+        fireEvent.click(browserLogin())
         await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
       }
 
@@ -681,10 +713,11 @@ describe('EchoFlowAPIOfficialLogin', () => {
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
     expect(await screen.findByText(L('echoflowApiOfficialLogin.needsRelogin'))).toBeInTheDocument()
 
-    resolveRestore(true)
+    await act(async () => { resolveRestore(true) })
 
     await waitFor(() => expect(screen.queryByText(L('echoflowApiOfficialLogin.needsRelogin'))).not.toBeInTheDocument())
-    expect(screen.getByText(/Main key.*sk-main…1234/)).toBeInTheDocument()
+    await act(async () => { manage() })
+    expect(screen.getByRole('group', { name: /Main key.*sk-main…1234/ })).toBeVisible()
   })
 
   it('ignores an earlier accounts read that lands after the restore refetch', async () => {
@@ -698,14 +731,17 @@ describe('EchoFlowAPIOfficialLogin', () => {
     hostMocks.whenAccountRestored.mockResolvedValue(true)
 
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
-    expect(await screen.findByText(/Main key.*sk-main…1234/)).toBeInTheDocument()
+    await screen.findByText(userIdSummary('main-user'))
+    manage()
+    expect(screen.getByRole('group', { name: /Main key.*sk-main…1234/ })).toBeVisible()
 
     await act(async () => {
       resolveFirst({ account: stored, accounts: { main: stored, dedicated: null } })
     })
 
     expect(screen.queryByText(L('echoflowApiOfficialLogin.needsRelogin'))).not.toBeInTheDocument()
-    expect(screen.getByText(/Main key.*sk-main…1234/)).toBeInTheDocument()
+    manage()
+    expect(screen.getByRole('group', { name: /Main key.*sk-main…1234/ })).toBeVisible()
   })
 
   it('offers sign-in again when a refresh discovers the credential was rejected', async () => {
@@ -760,6 +796,9 @@ describe('EchoFlowAPIOfficialLogin', () => {
     fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.keys') }))
     expect(line('dedicated').queryByDisplayValue('main-management-secret')).not.toBeInTheDocument()
     expect(managementToken).toHaveValue('main-management-secret')
+    expect(await line('dedicated').findByText(L('echoflowsihub.empty'))).toBeVisible()
+    expect(line('dedicated').queryByDisplayValue('main-management-secret')).not.toBeInTheDocument()
+    expect(managementToken).toHaveValue('main-management-secret')
   })
 
   it('keeps an already added token readable while disabling duplicate adds', async () => {
@@ -770,7 +809,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     }] })
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
     await screen.findByText(userIdSummary('main-user'))
-    manage()
+    await act(async () => { manage() })
     expect(screen.getByText(/Added/)).toBeInTheDocument()
     const token = screen.getByRole('button', { name: L('echoflowsihub.advanced') })
     expect(token).toBeDisabled()
@@ -793,7 +832,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     render(<EchoFlowAPIOfficialLogin onAddFromToken={onAddFromToken} />)
 
     await screen.findByText(userIdSummary('main-user'))
-    manage()
+    await act(async () => { manage() })
     const tokenButton = screen.getByRole('button', { name: L('echoflowsihub.advanced') })
     fireEvent.click(tokenButton)
 
@@ -835,7 +874,8 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(line('dedicated').queryByPlaceholderText(L('echoflowApiOfficialLogin.managementToken'))).not.toBeInTheDocument()
     expect(echoflowApi.bindAccount).toHaveBeenCalledTimes(1)
     expect(screen.getByText(userIdSummary('main-user'))).toBeInTheDocument()
-    expect(screen.getByText(/main key.*sk-main…1234/)).toBeInTheDocument()
+    await act(async () => { manage() })
+    expect(screen.getByRole('group', { name: /main key.*sk-main…1234/ })).toBeVisible()
   })
 
   it('reconciles a pending sign-out when settings remount', async () => {
@@ -849,7 +889,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     const first = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
     await screen.findByText(userIdSummary(mainAccount.userId))
     fireEvent.click(mainAction('unbind'))
-    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('main')
+    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('main', mainAccount.userId)
     first.unmount()
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
     await screen.findByText(userIdSummary(mainAccount.userId))
@@ -874,7 +914,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     more('main')
     expect(screen.getByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.disconnectFailed'))
     expect(mainAction('unbind')).toBeEnabled()
-    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('main')
+    expect(hostMocks.signOut).toHaveBeenCalledExactlyOnceWith('main', mainAccount.userId)
   })
 
   it('disconnects only the selected endpoint account', async () => {
@@ -884,12 +924,14 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await screen.findByText(userIdSummary('main-user'))
     fireEvent.click(mainAction('unbind'))
 
-    await waitFor(() => expect(hostMocks.signOut).toHaveBeenCalledWith('main'))
+    await waitFor(() => expect(hostMocks.signOut).toHaveBeenCalledWith('main', mainAccount.userId))
     expect(screen.queryByText(userIdSummary('main-user'))).not.toBeInTheDocument()
 
     more('dedicated')
     expect(screen.getByText(userIdSummary('dedicated-user'))).toBeInTheDocument()
-    expect(line('dedicated').getByText(/Dedicated key.*sk-dedicated…5678/)).toBeInTheDocument()
+    fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.keys') }))
+    await waitFor(() => expect(line('dedicated').getByRole('button', { name: L('echoflowsihub.addKey') })).toBeEnabled())
+    expect(line('dedicated').getByRole('group', { name: /Dedicated key.*sk-dedicated…5678/ })).toBeVisible()
   })
 
   it('still disconnects in a browser host that cannot clear the sign-in cookies', async () => {
@@ -900,7 +942,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await screen.findByText(userIdSummary('main-user'))
     fireEvent.click(mainAction('unbind'))
 
-    await waitFor(() => expect(vi.mocked(echoflowApi.disconnectAccount)).toHaveBeenCalledWith('main'))
+    await waitFor(() => expect(vi.mocked(echoflowApi.disconnectAccount)).toHaveBeenCalledWith('main', mainAccount.userId))
     expect(hostMocks.signOut).not.toHaveBeenCalled()
     expect(screen.queryByText(userIdSummary('main-user'))).not.toBeInTheDocument()
   })
@@ -919,7 +961,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     more('dedicated')
     fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.legacyRefresh') }))
 
-    await waitFor(() => expect(vi.mocked(echoflowApi.refreshAccount)).toHaveBeenCalledWith('dedicated'))
+    await waitFor(() => expect(vi.mocked(echoflowApi.refreshAccount)).toHaveBeenCalledWith('dedicated', dedicatedAccount.userId))
     expect(screen.getByText(/Dedicated refreshed/)).toBeInTheDocument()
     more('main')
     expect(screen.getByText(/Main User/)).toBeInTheDocument()
@@ -969,7 +1011,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     vi.mocked(echoflowApi.createToken).mockResolvedValue({
       account: {
         ...mainAccount,
-        tokens: [...mainAccount.tokens, { id: 'new-token-id', name: 'EchoFlow SiHub software token', keyPreview: 'sk-new…dcba' }],
+        tokens: [...mainAccount.tokens, { id: 'new-token-id', name: L('echoflowsihub.selfTokenDefaultName'), keyPreview: 'sk-new…dcba' }],
       },
     })
     render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
@@ -977,7 +1019,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(await screen.findByText(userIdSummary('main-user'))).toBeInTheDocument()
     create()
 
-    await waitFor(() => expect(vi.mocked(echoflowApi.createToken)).toHaveBeenCalledWith('main', L('echoflowsihub.selfTokenDefaultName')))
+    await waitFor(() => expect(vi.mocked(echoflowApi.createToken)).toHaveBeenCalledWith('main', L('echoflowsihub.selfTokenDefaultName'), mainAccount.userId))
     // The invariant: the new key is in the same list the add-to-providers click
     // reads from, so creating it is the whole job — no page reload, no console.
     expect(await screen.findByText(new RegExp(L('echoflowsihub.selfTokenDefaultName')))).toBeInTheDocument()
@@ -991,7 +1033,8 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(await screen.findByText(userIdSummary('main-user'))).toBeInTheDocument()
     create()
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.createTokenFailed'))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(screen.getByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.createTokenFailed'))
     expect(screen.getByText(userIdSummary('main-user'))).toBeInTheDocument()
   })
 
@@ -1036,7 +1079,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: mainAccount })
       const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
-      const button = screen.getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
+      const button = browserLogin()
       await act(async () => { fireEvent.click(button); await vi.advanceTimersByTimeAsync(20) })
       expect(echoflowApi.startDesktopAuth).toHaveBeenCalled()
       expect(hostMocks.open).toHaveBeenCalledWith('https://api.echoflowai.cc/desktop-login?request=req-1')
@@ -1056,7 +1099,6 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it.each([false, true])('shows and completes dedicated browser authorization on the local browser host (retry: %s)', async retry => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
-    mockAccounts(null, null)
     const state = 's'.repeat(43)
     const popup = {
       location: { href: '' },
@@ -1064,33 +1106,41 @@ describe('EchoFlowAPIOfficialLogin', () => {
       close: vi.fn(),
       closed: false,
     } as unknown as Window
-    vi.spyOn(window, 'open').mockReturnValue(popup)
+    vi.mocked(window.open).mockReturnValueOnce(popup)
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
       state,
-      authorizeUrl: 'https://expapi.echoflowai.cc/app-oauth/authorize?state=' + state,
+      authorizeUrl: authorizationUrl(state),
       redirectUri: 'https://code.echoflow.cn/oauth/callback',
       expiresAt: Date.now() + 300_000,
     })
     vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockResolvedValue({ ok: true })
     if (retry) vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockResolvedValueOnce({ pending: true, syncFailed: true })
     const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
-    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
 
     const button = screen.getByRole('button', { name: L('echoflowsihub.signIn') })
     fireEvent.click(button)
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce())
+    expect(window.open).toHaveBeenCalledExactlyOnceWith('', '_blank')
     expect(popup.location.href).toContain('https://expapi.echoflowai.cc/app-oauth/authorize')
     expect(hostMocks.openLogin).not.toHaveBeenCalled()
     const ready = (origin: string) => new MessageEvent('message', {
       source: popup, origin, data: { source: 'echoflow-sihub-oauth-ready' },
     })
     window.dispatchEvent(ready('https://other.example'))
+    for (const params of ['code=x&code=y', 'code=x&error=access_denied', 'error=server_error', 'code=%00', 'code=x&extra=y', 'code=x#']) {
+      fireEvent(window, new MessageEvent('message', {
+        source: popup, origin: 'https://code.echoflow.cn',
+        data: { source: 'echoflow-sihub-oauth', callback: 'https://code.echoflow.cn/oauth/callback?state=' + state + '&' + params },
+      }))
+    }
     expect(popup.postMessage).not.toHaveBeenCalled()
     window.dispatchEvent(ready('https://code.echoflow.cn'))
     expect(popup.postMessage).toHaveBeenCalledExactlyOnceWith({
       source: 'echoflow-sihub-oauth-request', state,
     }, 'https://code.echoflow.cn')
     expect(echoflowApi.echoflowsihubBrowserCallback).not.toHaveBeenCalled()
+    vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue(account)
 
     await act(async () => {
       window.dispatchEvent(new MessageEvent('message', {
@@ -1108,7 +1158,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     if (retry) {
       expect(reload).not.toHaveBeenCalled()
       expect(popup.close).not.toHaveBeenCalled()
-      fireEvent.click(line('dedicated').getByRole('button', { name: L('common.retry') }))
+      fireEvent.click(screen.getByRole('button', { name: L('common.retry') }))
       await waitFor(() => expect(popup.close).toHaveBeenCalledOnce())
       expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce()
       expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenNthCalledWith(2,
@@ -1122,24 +1172,23 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it('does not exchange two browser callbacks from the same dedicated authorization attempt', async () => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
-    mockAccounts(null, null)
     const state = 's'.repeat(43)
     const popup = {
       location: { href: '' },
       close: vi.fn(),
       closed: false,
     } as unknown as Window
-    vi.spyOn(window, 'open').mockReturnValue(popup)
+    vi.mocked(window.open).mockReturnValueOnce(popup)
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
       state,
-      authorizeUrl: 'https://expapi.echoflowai.cc/app-oauth/authorize?state=' + state,
+      authorizeUrl: authorizationUrl(state),
       redirectUri: 'https://code.echoflow.cn/oauth/callback',
       expiresAt: Date.now() + 300_000,
     })
     const exchange = Promise.withResolvers<{ ok: true }>()
     vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockReturnValue(exchange.promise)
     vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
-    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
 
     fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.signIn') }))
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce())
@@ -1162,18 +1211,17 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it('closes the local SiHub popup and cancels a late start after leaving settings', async () => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
-    mockAccounts(null, null)
     const popup = { location: { href: '' }, close: vi.fn() } as unknown as Window
-    vi.spyOn(window, 'open').mockReturnValue(popup)
+    vi.mocked(window.open).mockReturnValueOnce(popup)
     const start = Promise.withResolvers<Awaited<ReturnType<typeof echoflowApi.echoflowsihubBrowserStart>>>()
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockReturnValueOnce(start.promise)
-    const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
-    fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.signIn') }))
+    const { unmount } = render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.signIn') }))
     unmount()
     expect(popup.close).toHaveBeenCalledOnce()
     const state = 'a'.repeat(43)
     await act(async () => start.resolve({
-      state, authorizeUrl: 'https://fixture.invalid/authorize', redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      state, authorizeUrl: authorizationUrl(state), redirectUri: 'https://code.echoflow.cn/oauth/callback',
       expiresAt: Date.now() + 300_000,
     }))
     expect(popup.location.href).toBe('')
@@ -1183,17 +1231,16 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it.each(['callback failure', 'callback success', 'provider reload'] as const)('keeps the new SiHub login when a cancelled attempt finishes during %s', async phase => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
-    mockAccounts(null, null)
     const redirectUri = 'https://code.echoflow.cn/oauth/callback'
     const attempt = (state: string) => ({
-      state, redirectUri, authorizeUrl: 'https://fixture.invalid/authorize', expiresAt: Date.now() + 300_000,
+      state, redirectUri, authorizeUrl: authorizationUrl(state), expiresAt: Date.now() + 300_000,
     })
     const first = attempt('a'.repeat(43))
     const second = attempt('b'.repeat(43))
     const popup = () => ({ location: { href: '' }, close: vi.fn() }) as unknown as Window
     const previous = popup()
     const current = popup()
-    vi.spyOn(window, 'open').mockReturnValueOnce(previous).mockReturnValueOnce(current)
+    vi.mocked(window.open).mockReturnValueOnce(previous).mockReturnValueOnce(current)
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValueOnce(first).mockResolvedValueOnce(second)
     const firstCallback = Promise.withResolvers<{ ok: true }>()
     const secondCallback = Promise.withResolvers<{ ok: true }>()
@@ -1204,14 +1251,14 @@ describe('EchoFlowAPIOfficialLogin', () => {
     const reload = vi.spyOn(useProviderStore.getState(), 'fetchProviders').mockResolvedValue(undefined)
     if (phase === 'provider reload') reload.mockReturnValueOnce(firstReload.promise)
     const saved = vi.fn()
-    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} onChannelSaved={saved} />)
+    render(<EchoFlowAPIOfficialLogin onStart={saved} />)
     const callback = (source: Window, state: string, code: string) => new MessageEvent('message', {
       source, origin: new URL(redirectUri).origin,
       data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?code=' + code + '&state=' + state },
     })
     const start = async (source: Window, state: string) => {
-      fireEvent.click(line('dedicated').getByRole('button', { name: L('echoflowsihub.signIn') }))
-      await line('dedicated').findByText(L('echoflowsihub.waiting'))
+      fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.signIn') }))
+      await screen.findByText(L('echoflowsihub.waiting'))
       fireEvent(window, callback(source, state, 'fixture'))
     }
     await start(previous, first.state)
@@ -1219,8 +1266,9 @@ describe('EchoFlowAPIOfficialLogin', () => {
       await act(async () => firstCallback.resolve({ ok: true }))
       expect(reload).toHaveBeenCalledOnce()
     }
-    fireEvent.click(line('dedicated').getByRole('button', { name: L('common.cancel') }))
+    fireEvent.click(screen.getByRole('button', { name: L('common.cancel') }))
     await start(current, second.state)
+    expect(window.open).toHaveBeenCalledTimes(2)
     await act(async () => {
       if (phase === 'provider reload') firstReload.resolve()
       else if (phase === 'callback success') firstCallback.resolve({ ok: true })
@@ -1229,12 +1277,13 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(previous.close).toHaveBeenCalledOnce()
     expect(current.close).not.toHaveBeenCalled()
     expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledExactlyOnceWith(first.state)
-    expect(line('dedicated').queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(saved).not.toHaveBeenCalled()
     fireEvent(window, callback(current, second.state, 'duplicate'))
     expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledTimes(2)
+    vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue(account)
     await act(async () => secondCallback.resolve({ ok: true }))
-    expect(saved).toHaveBeenCalledExactlyOnceWith('oauth')
+    expect(saved).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: channel.id, modelId: 'gpt-5.5' }))
     expect(current.close).toHaveBeenCalledOnce()
     expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledOnce()
   })
@@ -1244,10 +1293,11 @@ describe('EchoFlowAPIOfficialLogin', () => {
     hostMocks.echoFlowAccount = false
     setBaseUrl('https://remote.example.test')
     mockAccounts(null, null)
-    render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />) })
 
     expect(screen.queryByRole('button', { name: L('echoflowsihub.signIn') })).not.toBeInTheDocument()
     expect(echoflowApi.echoflowsihubStatus).not.toHaveBeenCalled()
+    expect(window.open).not.toHaveBeenCalled()
   })
 
   it('stops browser authorization after repeated status failures and reports the error', async () => {
@@ -1262,7 +1312,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       vi.mocked(echoflowApi.desktopAuthStatus).mockRejectedValue(new TypeError('Failed to fetch'))
       const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
-      fireEvent.click(screen.getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') }))
+      fireEvent.click(browserLogin())
       await act(async () => { await vi.advanceTimersByTimeAsync(20) })
       await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
 
@@ -1285,7 +1335,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
       vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'pending' })
       const { unmount } = render(<EchoFlowAPIOfficialLogin onAddFromToken={vi.fn()} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(50) })
-      const button = screen.getByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthSignIn') })
+      const button = browserLogin()
       await act(async () => { fireEvent.click(button); await vi.advanceTimersByTimeAsync(20) })
       const cancel = screen.getByRole('button', { name: L('common.cancel') })
       fireEvent.click(cancel)

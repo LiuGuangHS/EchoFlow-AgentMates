@@ -13,6 +13,7 @@ import { wsManager } from '@/api/websocket'
 import { connectionSignal } from '@/api/connectionLifetime'
 import type { CreateSessionRepositoryOptions } from '@/api/sessions'
 import { canUsePhoneDraftProvider } from '@/lib/providerModels'
+import { isProtectedProvider } from '../../../src/shared/pairedProviderCatalog'
 import { projectTitle } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { Button } from '@/components/ui/Button'
@@ -23,7 +24,7 @@ import { getBundledPresetReasoningProviderKind } from '../config/providerPresets
 import { skillsApi } from '../api/skills'
 import { useTranslation } from '../i18n'
 import { useSessionStore } from '../stores/sessionStore'
-import { commitFirstDraft, useChatStore } from '../stores/chatStore'
+import { commitFirstDraft, isAccountRuntimeConfirmed, useChatStore, waitForAccountRuntime } from '../stores/chatStore'
 import { usePluginStore } from '../stores/pluginStore'
 import { useProviderStore } from '../stores/providerStore'
 import { draftRuntimeKey, useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
@@ -57,7 +58,12 @@ import { CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../con
 import { isDesktopRuntime } from '../lib/desktopRuntime'
 import { getSessionBrowsablePath } from '../lib/sessionWorkspace'
 import {
+  bindProviderSelection,
+  canUseProviderSelection,
+  getProviderIntent,
+  matchesProviderIntent,
   normalizeRuntimeSelection,
+  pinDraftProvider,
   resolveActiveProviderRuntimeSelection,
   resolveDefaultRuntimeSelection,
 } from '../lib/runtimeSelection'
@@ -99,6 +105,7 @@ import { checkUserMessageBudget, userMessageFrame } from '@/lib/userMessageBudge
 import { recordRecentSkills } from '@/lib/recentSkills'
 import type { UIAttachment } from '../types/chat'
 import type { SavedProvider } from '../types/provider'
+import type { RuntimeSelection } from '../types/runtime'
 import type { PermissionMode } from '../types/settings'
 import type { SlashCommandOption } from '../components/chat/composerUtils'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
@@ -110,6 +117,8 @@ import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 
 type Attachment = ComposerAttachment
+type DraftAccount = { providerId: string, modelId: string, binding: string }
+type DraftSession = { sessionId: string, ownedDraft: boolean, account?: DraftAccount }
 type PhoneFirstSend = {
   controller: AbortController
   draft: PhoneWorkspace['newDraft']
@@ -119,6 +128,7 @@ type PhoneFirstSend = {
   tabId: string | null
   background?: boolean
   sessionId?: string
+  runtimeRequestId?: string
   releaseDraft?: () => void
   repository?: CreateSessionRepositoryOptions
   keepDraft?: boolean
@@ -126,6 +136,33 @@ type PhoneFirstSend = {
 }
 
 type Translate = ReturnType<typeof useTranslation>
+
+function isModelLoading({ isLoading, isActivating }: ReturnType<typeof useProviderStore.getState>) {
+  return isLoading || isActivating
+}
+
+// A default or restored choice may not have an owner yet. Pin it before
+// auth and creation can refresh the provider list or reuse a provider ID.
+function bindDraftAccount(selection: RuntimeSelection | null, providers: SavedProvider[]): DraftAccount | undefined {
+  if (!selection?.providerId) return
+  let intent = getProviderIntent(selection)
+  if (!intent || intent === 'restored' || intent === 'protected' || (typeof intent === 'object' && !intent.binding)) {
+    const provider = providers.find(item => item.id === selection.providerId)
+    if (!provider || !matchesProviderIntent(selection, provider)) return
+    intent = bindProviderSelection(selection, provider)
+    pinDraftProvider(selection, provider)
+  }
+  if (typeof intent === 'object' && intent.binding) {
+    return { providerId: selection.providerId, modelId: selection.modelId, binding: intent.binding }
+  }
+}
+
+function matchesDraftAccount(sessionId: string, account: DraftAccount) {
+  const current = useSessionRuntimeStore.getState().selections[sessionId]
+  const intent = current && getProviderIntent(current)
+  return current?.providerId === account.providerId && current.modelId === account.modelId &&
+    typeof intent === 'object' && intent.binding === account.binding
+}
 
 function toUIAttachment(attachment: Attachment): UIAttachment {
   return {
@@ -330,7 +367,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   }, [pendingSceneDraft, replaceComposerInput])
   const materializingRef = useRef<{
     revision: number | undefined
-    promise: Promise<{ sessionId: string, ownedDraft: boolean } | null>
+    promise: Promise<DraftSession | null>
   } | null>(null)
   const workspaceRequestInFlightRef = useRef(new Set<number>())
   const runSubmittingRef = useRef(false)
@@ -379,6 +416,8 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const providers = useProviderStore((state) => state.providers)
   const activeProviderId = useProviderStore((state) => state.activeId)
   const hasLoadedProviders = useProviderStore((state) => state.hasLoadedProviders)
+  const loadingModel = useProviderStore(isModelLoading)
+  const providerReadFailed = useProviderStore(state => !!state.error)
   // The draft follows the default from Settings until a mode is picked in this
   // draft. It stays mounted while Settings is open, so a copy taken at mount
   // would launch the next session in a mode the user had already turned off.
@@ -414,7 +453,27 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   ), [draftRuntimeSelection, activeProviderId, activeProviderName, providers, currentModel?.id])
   const needsModelChoice = !!workspace && (!hasLoadedProviders ||
     !canUsePhoneDraftProvider(requestedSelection.providerId, providers, !!projectRoot))
-  const draftModelLabel = needsModelChoice
+  const requestedProvider = providers.find(item => item.id === requestedSelection.providerId)
+  const intent = getProviderIntent(requestedSelection)
+  const unavailable = requestedProvider
+    ? !canUseProviderSelection(requestedSelection, requestedProvider)
+    : typeof intent === 'object' || intent === 'protected' || intent === 'rejected'
+  // A failed default read leaves the main slot visible even when the saved
+  // model is different. A deliberate picker choice can still use the account.
+  const unconfirmedDefault = !draftRuntimeSelection && providerReadFailed && requestedProvider && isProtectedProvider(requestedProvider)
+  // Opening a disabled picker immediately dismisses its panel. Validate the
+  // route before either Run or a workspace command starts session creation.
+  const openModelPickerIfNeeded = useCallback(() => {
+    if (isModelLoading(useProviderStore.getState())) return true
+    if (!needsModelChoice && !unavailable && !unconfirmedDefault) return false
+    if (unavailable || unconfirmedDefault) {
+      const retired = unavailable && requestedProvider && matchesProviderIntent(requestedSelection, requestedProvider)
+      addToast({ type: 'warning', message: t(retired ? 'echoflowsihub.modelUnavailable' : 'delegation.unavailable') })
+    }
+    modelSelectorRef.current?.open()
+    return true
+  }, [addToast, needsModelChoice, unavailable, unconfirmedDefault, requestedProvider, requestedSelection, t])
+  const draftModelLabel = loadingModel ? t('common.loading') : needsModelChoice
     ? t('model.selectModel')
     : draftRuntimeSelection?.modelId ?? currentModel?.name ?? currentModel?.id
   const isMobileComposer = (useMobileViewport() && !isDesktopRuntime()) || !!workspace
@@ -453,7 +512,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     editor: composerRef, text: input, mentions,
     sessionId: null, project: workDir, page: draftRevision,
     selection: requestedSelection,
-    blocked: !visible || isSubmitting || dictationLive,
+    blocked: !visible || isSubmitting || dictationLive || loadingModel || unavailable || !!unconfirmedDefault,
     menuOpen: fileSearchOpen || slashMenuOpen || plusMenuOpen,
     update: replaceComposerInput,
   })
@@ -631,11 +690,12 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     if (!normalized) return null
     return filteredCommands.find((command) => command.name.toLowerCase() === normalized) ?? null
   }, [filteredCommands, slashFilter])
+  const waitingForModel = loadingModel && (!pendingSlashUiAction || pendingSlashUiAction.type === 'model')
   const canSubmit = (
     input.trim().length > 0 ||
     attachments.length > 0 ||
     !!workDir
-  ) && !isSubmitting && repositoryLaunchReady && !expertise.blocked
+  ) && !isSubmitting && !waitingForModel && repositoryLaunchReady && !expertise.blocked
 
   useEffect(() => {
     setSlashSelectedIndex(0)
@@ -657,7 +717,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
    * only when this call still owns it, so a late response cannot discard a
    * newer draft.
    */
-  const createDraftSession = useCallback(async (chooseRuntime: boolean): Promise<{ sessionId: string, ownedDraft: boolean } | null> => {
+  const createDraftSession = useCallback(async (chooseRuntime: boolean): Promise<DraftSession | null> => {
     const owner = connectionSignal()
     const isCurrent = () => !owner.aborted && getPhoneWorkspace() === workspace
     if (!isCurrent()) return null
@@ -672,36 +732,6 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     const ownsDraft = () => mounted.current && useUIStore.getState().newSessionDraft?.revision === revision
 
     try {
-      if (!chooseRuntime && needsModelChoice) {
-        modelSelectorRef.current?.open()
-        return null
-      }
-      // A model picked in this draft runs on its own provider, whatever the
-      // global default is, so that provider's credentials are the ones to check.
-      const authSelection = explicitDraftSelection ?? (workspace ? requestedSelection : undefined)
-      const authStatus = chooseRuntime ? null : authSelection
-        ? await providersApi.authStatus(authSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
-        : await providersApi.authStatus()
-      if (!isCurrent()) return null
-      if (authStatus && !authStatus.hasAuth) {
-        const providerName = resolveProviderName(
-          explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
-          providers,
-          t,
-        )
-        const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
-        const message = modelName
-          ? t('empty.noCredentials', { model: modelName, provider: providerName })
-          : t('empty.noCredentialsProvider', { provider: providerName })
-        addToast({
-          type: 'warning',
-          message: projectRoot ? t('settings.providers.apiKeyEmpty.description') : message,
-        })
-        useUIStore.getState().setPendingSettingsTab('providers')
-        useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
-        return null
-      }
-
       const defaultActiveProviderSelection = explicitDraftSelection
         ? null
         : resolveActiveProviderRuntimeSelection(
@@ -739,6 +769,33 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
           // the global value, so resolve it against the model's catalog here.
           ? normalizeRuntimeSelection({ ...defaultActiveProviderSelection, effortLevel })
           : defaultActiveProviderSelection
+      const submittedSelection = explicitDraftSelection ?? defaultRuntimeSelection
+      const account = bindDraftAccount(submittedSelection, providers)
+
+      // Check the provider this turn will use even if the default changes.
+      const authSelection = explicitDraftSelection ?? (workspace ? requestedSelection : account)
+      const authStatus = chooseRuntime ? null : authSelection
+        ? await providersApi.authStatus(authSelection.providerId ?? CLAUDE_OFFICIAL_PROVIDER_ID)
+        : await providersApi.authStatus()
+      if (!isCurrent()) return null
+      if (authStatus && !authStatus.hasAuth) {
+        const providerName = resolveProviderName(
+          explicitDraftSelection ? explicitDraftSelection.providerId : activeProviderId,
+          providers,
+          t,
+        )
+        const modelName = explicitDraftSelection?.modelId ?? currentModel?.name ?? currentModel?.id
+        const message = modelName
+          ? t('empty.noCredentials', { model: modelName, provider: providerName })
+          : t('empty.noCredentialsProvider', { provider: providerName })
+        addToast({
+          type: 'warning',
+          message: projectRoot ? t('settings.providers.apiKeyEmpty.description') : message,
+        })
+        useUIStore.getState().setPendingSettingsTab('providers')
+        useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+        return null
+      }
       const claudeOAuthRuntimeSelection = !explicitDraftSelection &&
         authStatus?.source === 'claude-oauth' &&
         activeProviderId === null &&
@@ -749,16 +806,14 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
             effortLevel,
           }
         : undefined
-      const runtimeSelection = explicitDraftSelection
-        ?? defaultRuntimeSelection
-        ?? claudeOAuthRuntimeSelection
+      const runtimeSelection = submittedSelection ?? claudeOAuthRuntimeSelection
       // The draft may have waited for hours. A branch chosen for the user is
       // decided again now, against the checkout as it is: the server switches
       // to any launch branch that is not the current one.
       const launchBranch = selectedBranch && repositoryLaunchRef.current
         ? await repositoryLaunchRef.current.resolveLaunchBranch()
         : selectedBranch
-      if (!isCurrent() || firstSend?.keepDraft) return null
+      if (!isCurrent() || firstSend?.keepDraft || (!chooseRuntime && isModelLoading(useProviderStore.getState()))) return null
       const repository = !chooseRuntime && launchBranch ? { branch: launchBranch, worktree: useWorktree } : undefined
       const sessionId = await createSession(
         workDir || undefined,
@@ -822,9 +877,18 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
           try {
             connectToSession(sessionId)
             if (!isCurrent()) return null
+            // Pin the request before yielding. A second choice can have the
+            // same provider and model and settle while the socket is opening.
+            const session = useChatStore.getState().sessions[sessionId]
+            const requestId = session?.awaitingRuntime?.requestId ?? session?.confirmedRuntimeRequestId
+            firstSend.runtimeRequestId = requestId
             // Keep hidden-session cleanup from releasing the pending socket.
             useChatStore.getState().setPreparingTurn(sessionId, true)
-            if (await wsManager.waitForInitialOpen(sessionId, firstSend.controller.signal)) {
+            const { signal } = firstSend.controller
+            const opened = await wsManager.waitForInitialOpen(sessionId, signal)
+            if (opened && account && requestId) await waitForAccountRuntime(sessionId, requestId, signal)
+            if (opened && !signal.aborted && isCurrent() &&
+                (!account || (matchesDraftAccount(sessionId, account) && isAccountRuntimeConfirmed(sessionId, requestId)))) {
               firstSend.result = firstSend.durable
                 ? await commitFirstDraft(workspace, sessionId, firstSend.controller)
                 : 'ready'
@@ -867,11 +931,11 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         }
       }
       const ownedDraft = !detached && ownsDraft()
-      if (
-        explicitDraftSelection && ownedDraft &&
-        useSessionRuntimeStore.getState().selections[runtimeKey] === explicitDraftSelection
-      ) {
-        runtimeStore.moveSelection(runtimeKey, sessionId)
+      const selections = useSessionRuntimeStore.getState().selections
+      if (explicitDraftSelection && ownedDraft && selections[runtimeKey] === explicitDraftSelection) {
+        // Never move a pending draft back over a settled or replaced selection.
+        if (firstSend?.sessionId && selections[sessionId] !== explicitDraftSelection) runtimeStore.clearSelection(runtimeKey)
+        else runtimeStore.moveSelection(runtimeKey, sessionId)
       } else if (runtimeSelection && !firstSend?.sessionId) {
         runtimeStore.setSelection(sessionId, runtimeSelection)
       }
@@ -891,7 +955,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       if (ownedDraft && !useUIStore.getState().draftWorkspaceRequest) {
         useUIStore.setState({ newSessionDraft: null })
       }
-      return { sessionId, ownedDraft }
+      return { sessionId, ownedDraft, account }
     } catch (error) {
       if (!isCurrent()) return null
       addToast({
@@ -914,7 +978,6 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     draftRevision,
     effortLevel,
     isLean,
-    needsModelChoice,
     origin,
     projectRoot,
     providers,
@@ -996,6 +1059,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       return
     }
 
+    if (!chooseRuntime && openModelPickerIfNeeded()) return
     const submittedTabId = useTabStore.getState().activeTabId
     // Inline @-mentions go out as the `@"absolute path"` text the CLI parses,
     // serialized from the live document; the bubble keeps the pill text.
@@ -1007,6 +1071,8 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     const sendAsTeam = capabilityMenu.agentTeamArmed
     const launchAgentType = launchAgentTypeRef.current
     const expertPrefix = launchAgentType ? `/agent ${launchAgentType} ` : ''
+    const prefix = expertPrefix || (sendAsTeam ? withAgentTeamRequest('') + '\n\n' : '')
+    const composer = { text: input, mentions, prefix }
     const outboundContent = expertPrefix
       ? expertPrefix + serializedText
       : sendAsTeam ? withAgentTeamRequest(serializedText) : serializedText
@@ -1036,7 +1102,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     try {
       const materialized = await materializeDraftSession(chooseRuntime)
       if (!materialized || !isCurrent()) return
-      const { sessionId, ownedDraft } = materialized
+      const { sessionId, ownedDraft, account } = materialized
       const stillOnDraft = ownedDraft && useTabStore.getState().activeTabId === submittedTabId
       if (ownedDraft) {
         if (stillOnDraft) {
@@ -1067,12 +1133,19 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         if (firstSend?.durable && (!firstSend.pending || workspace?.getPendingFirstDraft(sessionId) !== firstSend.pending)) return
         const cancelled = firstSend && (firstSend.result !== 'ready' || (!stillOnDraft && !firstSend.background) ||
           firstSend.controller.signal.aborted || !wsManager.isSynchronized(sessionId))
-        const send = () => sendMessage(sessionId, outboundContent, attachmentPayload, {
-          displayContent: text,
-          sessionReferences,
-          ...(selectedCommand && { selectedCommand }),
-          ...(turnExpertise && { expertise: turnExpertise }),
-        })
+        const send = () => {
+          // A native handoff can replace the selection after opening the tab.
+          if (!isCurrent() || firstSend?.controller.signal.aborted || isModelLoading(useProviderStore.getState())) return false
+          if (account && (!matchesDraftAccount(sessionId, account) ||
+              (firstSend && !isAccountRuntimeConfirmed(sessionId, firstSend.runtimeRequestId)))) return false
+          return sendMessage(sessionId, outboundContent, attachmentPayload, {
+            displayContent: text,
+            composer,
+            sessionReferences,
+            ...(selectedCommand && { selectedCommand }),
+            ...(turnExpertise && { expertise: turnExpertise }),
+          })
+        }
         const firstTurn = { team: sendAsTeam, repository: firstSend?.repository }
         const snapshot = cancelled && ownedDraft ? savedDraft.current : firstSend?.draft
         const sent = snapshot && workspace && !firstSend?.durable
@@ -1094,10 +1167,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
             if (cancelled) addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
           } else if (edited || expertPrefix || sendAsTeam) {
             // Keep the newer editor and hold the original structured send for manual retry.
-            const prefix = expertPrefix || (sendAsTeam ? withAgentTeamRequest('') + '\n\n' : '')
             chat.queueUserMessage(sessionId, {
               paused: true, content: outboundContent, displayContent: text, attachments: attachmentPayload,
-              composer: { text: input, mentions, prefix }, sessionReferences,
+              composer, sessionReferences,
               ...(selectedCommand && { selectedCommand }),
               ...(turnExpertise && { expertise: turnExpertise }),
             })
@@ -1140,10 +1212,11 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   // being driven by Run. Keep it queued until one shared creation has completed.
   useEffect(() => {
     const request = draftWorkspaceRequest
-    if (!request || !visible || readingFiles || expertise.blocked || draftRevision === undefined || request.revision !== draftRevision) return
+    if (!request || !visible || readingFiles || loadingModel || expertise.blocked || draftRevision === undefined || request.revision !== draftRevision) return
     if (workspaceRequestInFlightRef.current.has(request.nonce)) return
     if (workspaceRequestAttemptRef.current.get(request.nonce) === materializationAttempt) return
     workspaceRequestAttemptRef.current.set(request.nonce, materializationAttempt)
+    if (!runSubmittingRef.current && openModelPickerIfNeeded()) return
     workspaceRequestInFlightRef.current.add(request.nonce)
 
     const draftWorkDir = workDir
@@ -1224,7 +1297,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     input,
     materializationAttempt,
     materializeDraftSession,
+    openModelPickerIfNeeded,
     mentions,
+    loadingModel,
     readingFiles,
     t,
     visible,
@@ -1432,7 +1507,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         icon: <Cpu size={16} strokeWidth={1.75} aria-hidden="true" />,
         label: t('chat.mobileSheet.model'),
         value: draftModelLabel,
-        disabled: isSubmitting,
+        disabled: isSubmitting || loadingModel,
         onSelect: () => openFromComposerSheet(() => modelSelectorRef.current?.open()),
       },
       // The mode has no chip on a phone's toolbar: it covered the "+".
@@ -1532,7 +1607,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const heroProject = workDir && workDir !== projectRoot
     ? (resolveProjectDisplayName(workDir) ?? projectTitle(workDir))
     : null
-  const showDraftAction = !!input.trim() && !isSubmitting && !needsModelChoice
+  const showDraftAction = !!input.trim() && !isSubmitting && !loadingModel && !needsModelChoice && !unavailable && !unconfirmedDefault
   // A draft already typed is kept: the suggestion goes on a new line.
   const insertSuggestion = (text: string) => {
     const next = input.trim() ? `${input}\n${text}` : text
@@ -1836,7 +1911,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                   <ModelSelector
                     ref={modelSelectorRef}
                     runtimeKey={runtimeKey}
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || loadingModel}
                     compact={isMobileComposer}
                     fluid={isMobileComposer && showDraftAction}
                   />
@@ -1853,7 +1928,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                     shape="circle"
                     onClick={() => void handleSubmit()}
                     disabled={!canSubmit}
-                    loading={readingFiles}
+                    loading={readingFiles || waitingForModel}
                     aria-label={t('common.run')}
                     title={t('common.run')}
                     className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}

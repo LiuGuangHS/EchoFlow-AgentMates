@@ -1,6 +1,26 @@
-import { handleProxyRequest } from './handler.js'
+import { usesAccountProxy } from '../services/providerRuntimeEnv.js'
+import type { SavedProvider } from '../types/provider.js'
+import { AccountProxyRoutes, handleProxyRequest } from './handler.js'
 
 let standaloneProviderProxy: ReturnType<typeof Bun.serve> | null = null
+
+const accounts = new AccountProxyRoutes()
+const cliSession = Symbol('cli-session')
+
+export function standaloneAccountProxyForAgent(provider: SavedProvider) {
+  const serverPort = ensureStandaloneProviderProxy()
+  const proxyPath = accounts.bind(provider)
+  return proxyPath ? { serverPort, proxyPath } : undefined
+}
+
+export function standaloneProxyForProvider(provider: SavedProvider | null) {
+  const serverPort = ensureStandaloneProviderProxy()
+  if (provider && !usesAccountProxy(provider)) return { serverPort, proxyPath: '/proxy' }
+  if (!provider) accounts.retire(cliSession)
+  const path = provider && accounts.bind(provider, cliSession)
+  // Allow the CLI to start for reauthorization without ever using the default.
+  return { serverPort, proxyPath: path || '/proxy/providers/~process-unavailable' }
+}
 
 export function ensureStandaloneProviderProxy(): number {
   standaloneProviderProxy ??= Bun.serve({
@@ -12,7 +32,7 @@ export function ensureStandaloneProviderProxy(): number {
         return Response.json({ status: 'ok' })
       }
       if (url.pathname.startsWith('/proxy/')) {
-        return handleProxyRequest(req, url)
+        return handleProxyRequest(req, url, undefined, { routes: accounts })
       }
       return Response.json({ error: 'Not Found' }, { status: 404 })
     },
@@ -33,6 +53,7 @@ export function ensureStandaloneProviderProxy(): number {
 function stopStandaloneProviderProxy(): void {
   const proxy = standaloneProviderProxy
   standaloneProviderProxy = null
+  accounts.clear()
   void proxy?.stop(true)
 }
 

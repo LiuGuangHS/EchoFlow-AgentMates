@@ -113,6 +113,7 @@ import {
   extractTranscriptUserTitle,
   resolveSessionEffortLevel,
   resolveSessionModes,
+  resolveSessionProvider,
   reduceLegacyArchive,
 } from './localIndex/transcriptReducer.js'
 import type {
@@ -190,6 +191,7 @@ export type SessionListItem = RuntimeModes & {
   agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
+  runtimePreserveProvider?: boolean
   runtimeModelId?: string
   effortLevel?: string
   archived?: boolean
@@ -323,8 +325,28 @@ export type SessionLaunchInfo = RuntimeModes & {
   agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
+  runtimePreserveProvider?: boolean
+  /** Host-only account binding. Never project into a session list or a network reply. */
+  runtimeAccountRevision?: string
   runtimeModelId?: string
   effortLevel?: string
+}
+
+type LaunchProvider = Pick<SessionLaunchInfo, 'runtimeProviderId' | 'runtimePreserveProvider' | 'runtimeAccountRevision'>
+
+function resolveLaunchProvider(record: Record<string, unknown>, previous: LaunchProvider) {
+  const provider = resolveSessionProvider(record, previous)
+  let runtimeAccountRevision: string | undefined
+  if (provider.runtimePreserveProvider && provider.runtimeProviderId) {
+    const revision = record.runtimeAccountRevision
+    if (revision !== undefined) {
+      // A damaged revision must require reselection, even after a transcript clear.
+      runtimeAccountRevision = typeof revision === 'string' && /^[0-9a-f]{64}$/.test(revision) ? revision : 'invalid'
+    } else if (provider.runtimeProviderId === previous.runtimeProviderId) {
+      runtimeAccountRevision = previous.runtimeAccountRevision
+    }
+  }
+  return { ...provider, runtimeAccountRevision }
 }
 
 type ProviderContextWindowHint = Pick<SessionLaunchInfo, 'runtimeProviderId' | 'runtimeModelId'>
@@ -1440,6 +1462,8 @@ export class SessionService {
       additionalDirectories?: string[]
       permissionMode?: string
       runtimeProviderId?: string | null
+      runtimePreserveProvider?: boolean
+      runtimeAccountRevision?: string
       runtimeModelId?: string
       effortLevel?: string
     },
@@ -1463,10 +1487,10 @@ export class SessionService {
     ) {
       return false
     }
-    if (
-      metadata.runtimeProviderId !== undefined &&
-      launchInfo.runtimeProviderId !== metadata.runtimeProviderId
-    ) {
+    const provider = resolveLaunchProvider(metadata, launchInfo)
+    if (launchInfo.runtimeProviderId !== provider.runtimeProviderId ||
+        launchInfo.runtimePreserveProvider !== provider.runtimePreserveProvider ||
+        launchInfo.runtimeAccountRevision !== provider.runtimeAccountRevision) {
       return false
     }
     if (metadata.runtimeModelId && launchInfo.runtimeModelId !== metadata.runtimeModelId) {
@@ -1830,6 +1854,8 @@ export class SessionService {
         agentProfile: 'standard' as 'standard' | 'lean',
         permissionMode: undefined as string | undefined,
         runtimeProviderId: undefined as string | null | undefined,
+        runtimePreserveProvider: undefined as boolean | undefined,
+        runtimeAccountRevision: undefined as string | undefined,
         runtimeModelId: undefined as string | undefined, effortLevel: undefined as string | undefined,
         modes: {} as RuntimeModes,
         customTitle: null as string | null, nonemptyCustomTitle: null as string | null,
@@ -1862,7 +1888,7 @@ export class SessionService {
           if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
           if (typeof record.workDir === 'string') state.workDir = normalizeDriveRootPathForPlatform(record.workDir)
           state.permissionMode = this.resolvePermissionModeFromEntries([entry]) ?? state.permissionMode
-          if (record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string') state.runtimeProviderId = record.runtimeProviderId as string | null
+          Object.assign(state, resolveLaunchProvider(record, state))
           if (typeof record.runtimeModelId === 'string') state.runtimeModelId = record.runtimeModelId
           state.effortLevel = resolveSessionEffortLevel(record, state.effortLevel)
           state.modes = resolveSessionModes(record, state.modes)
@@ -1916,6 +1942,7 @@ export class SessionService {
         agentProfile: state.agentProfile,
         ...(state.permissionMode ? { permissionMode: state.permissionMode } : {}),
         ...(state.runtimeProviderId !== undefined ? { runtimeProviderId: state.runtimeProviderId } : {}),
+        ...(state.runtimePreserveProvider !== undefined && { runtimePreserveProvider: state.runtimePreserveProvider }),
         ...(state.runtimeModelId ? { runtimeModelId: state.runtimeModelId } : {}),
         ...(state.effortLevel ? { effortLevel: state.effortLevel } : {}),
         ...readRuntimeModes(state.modes),
@@ -1950,6 +1977,7 @@ export class SessionService {
           ...(runtimeTail && usesRuntimeTranscript(driverId) ? { runtimeTail } : {}),
           ...(launch.cliRuntimeId ? { cliRuntimeId: launch.cliRuntimeId } : {}),
           ...shared(launch),
+          ...(launch.runtimeAccountRevision && { runtimeAccountRevision: launch.runtimeAccountRevision }),
         },
         scan,
         hasConversation,
@@ -3929,7 +3957,7 @@ export class SessionService {
     let additionalDirectories: string[] = []
     let agentProfile: 'standard' | 'lean' = 'standard'
     let permissionMode: string | undefined
-    let runtimeProviderId: string | null | undefined
+    let provider: LaunchProvider = {}
     let runtimeModelId: string | undefined
     let effortLevel: string | undefined
     let modes: RuntimeModes = {}
@@ -3998,7 +4026,7 @@ export class SessionService {
         if (modelRuntimeHints.size >= 64 || model.length > 512) throw new ApiError(413, 'Usage inspection exceeds its model budget', 'HISTORY_INSPECTION_LIMIT')
         // An advisor's context window is independent of the primary model.
         modelRuntimeHints.set(model, {
-          runtimeProviderId,
+          runtimeProviderId: provider.runtimeProviderId,
           runtimeModelId: report.suffix ? undefined : runtimeModelId,
         })
       }
@@ -4048,9 +4076,7 @@ export class SessionService {
         ) {
           permissionMode = entry.permissionMode
         }
-        if (record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string') {
-          runtimeProviderId = record.runtimeProviderId as string | null
-        }
+        provider = resolveLaunchProvider(record, provider)
         if (typeof record.runtimeModelId === 'string') {
           runtimeModelId = record.runtimeModelId
         }
@@ -4102,6 +4128,7 @@ export class SessionService {
     const workDir = latestWorkDir || latestCwd || this.desanitizePath(found.projectDir) || process.cwd()
     const launchInfo: SessionLaunchInfo = {
       ...await this.resolveExecutionBinding(sessionId, matches, workDir, execution.cliRuntimeId, execution.rawExecutionBinding),
+      ...await this.placeholderProvider(matches, provider),
       additionalDirectories,
       filePath: found.filePath,
       projectDir: found.projectDir,
@@ -4112,7 +4139,9 @@ export class SessionService {
       customTitle,
       agentProfile,
       permissionMode,
-      ...(runtimeProviderId !== undefined ? { runtimeProviderId } : {}),
+      ...(provider.runtimeProviderId !== undefined && { runtimeProviderId: provider.runtimeProviderId }),
+      ...(provider.runtimePreserveProvider !== undefined && { runtimePreserveProvider: provider.runtimePreserveProvider }),
+      ...(provider.runtimeAccountRevision && { runtimeAccountRevision: provider.runtimeAccountRevision }),
       ...(runtimeModelId ? { runtimeModelId } : {}),
       ...(effortLevel ? { effortLevel } : {}),
       ...readRuntimeModes(modes),
@@ -4731,6 +4760,7 @@ export class SessionService {
       ...(row.runtimeProviderId !== undefined
         ? { runtimeProviderId: row.runtimeProviderId }
         : {}),
+      ...(row.runtimePreserveProvider !== undefined && { runtimePreserveProvider: row.runtimePreserveProvider }),
       ...(row.runtimeModelId ? { runtimeModelId: row.runtimeModelId } : {}),
       ...(row.effortLevel ? { effortLevel: row.effortLevel } : {}),
       ...readRuntimeModes(row),
@@ -4756,6 +4786,7 @@ export class SessionService {
       'agentProfile',
       'permissionMode',
       'runtimeProviderId',
+      'runtimePreserveProvider',
       'runtimeModelId',
       'effortLevel',
       'openAIFastMode',
@@ -4939,6 +4970,7 @@ export class SessionService {
           ...(summary.runtimeProviderId !== undefined
             ? { runtimeProviderId: summary.runtimeProviderId }
             : {}),
+          ...(summary.runtimePreserveProvider !== undefined && { runtimePreserveProvider: summary.runtimePreserveProvider }),
           ...(summary.runtimeModelId ? { runtimeModelId: summary.runtimeModelId } : {}),
           ...(summary.effortLevel ? { effortLevel: summary.effortLevel } : {}),
           ...readRuntimeModes(summary),
@@ -6195,7 +6227,7 @@ export class SessionService {
     if (!found) return null
     const { launchInfo, transcriptMetadata, rawExecutionBinding } = await this.getMetadataProjection(found.filePath, found.projectDir)
     const selection = await this.resolveExecutionBinding(sessionId, matches, launchInfo.workDir, launchInfo.cliRuntimeId, rawExecutionBinding)
-    return { launchInfo: { ...launchInfo, ...selection }, transcriptMetadata }
+    return { launchInfo: { ...await this.placeholderProvider(matches, launchInfo), ...launchInfo, ...selection }, transcriptMetadata }
   }
 
   private async resolveExecutionBinding(
@@ -6226,6 +6258,22 @@ export class SessionService {
    */
   async getSessionLaunchInfo(sessionId: string): Promise<SessionLaunchInfo | null> {
     return (await this.readSessionLaunch(sessionId))?.launchInfo ?? null
+  }
+
+  // The CLI can write its first worktree turn before system/init moves the
+  // session metadata. Only inherit a protected route until the new file owns it.
+  private async placeholderProvider(
+    matches: SessionFileMatch[],
+    current: LaunchProvider,
+  ) {
+    if (current.runtimePreserveProvider !== undefined || current.runtimeProviderId === null) return
+    for (const match of matches.slice(1)) {
+      const candidate = await this.getMetadataProjection(match.filePath, match.projectDir)
+      const { runtimeProviderId, runtimeModelId, runtimePreserveProvider, runtimeAccountRevision } = candidate.launchInfo
+      if (candidate.hasConversation || !runtimePreserveProvider) continue
+      if (current.runtimeProviderId !== undefined && current.runtimeProviderId !== runtimeProviderId) continue
+      return { runtimeProviderId, runtimeModelId, runtimePreserveProvider, runtimeAccountRevision }
+    }
   }
 
   private async placeholderExpertise(matches: SessionFileMatch[], target: string): Promise<unknown> {
@@ -6267,6 +6315,7 @@ export class SessionService {
       : parseExpertiseSelection(projection.rawExpertise)
     const projected = projection.launchInfo
     const launchInfo = {
+      ...await this.placeholderProvider(matches, projected),
       ...projected,
       ...memory,
       expertise: expertise && memory?.expertise ? structuredClone(memory.expertise) : expertise,
@@ -6404,11 +6453,11 @@ export class SessionService {
           agentProfile: 'standard' as 'standard' | 'lean',
           extra: Object.create(null) as Record<string, unknown>,
           permissionMode: undefined as string | undefined,
-          runtime: {} as { cliRuntimeId?: ClaudeCodeRuntimeId, runtimeProviderId?: string | null, runtimeModelId?: string, effortLevel?: string } & RuntimeModes }
+          runtime: {} as LaunchProvider & Pick<SessionLaunchInfo, 'cliRuntimeId' | 'runtimeModelId' | 'effortLevel'> & RuntimeModes }
         const rawFields = new Map<string, MetadataFieldRange>()
         let indexBytes = 0
         const runtimeFields = new Set([
-          'cliRuntimeId', 'executionBinding', 'runtimeProviderId', 'runtimeModelId', 'effortLevel',
+          'cliRuntimeId', 'executionBinding', 'runtimeProviderId', 'runtimePreserveProvider', 'runtimeAccountRevision', 'runtimeModelId', 'effortLevel',
           'openAIFastMode', 'claudeFastMode', 'ultracode',
         ])
         const preserve = (entry: Record<string, unknown>, fields?: Map<string, MetadataFieldRange>) => {
@@ -6431,10 +6480,9 @@ export class SessionService {
                 preserved.extra[key] = entry[key]
               }
             }
-            const { cliRuntimeId, runtimeProviderId, runtimeModelId } = entry
+            const { cliRuntimeId, runtimeModelId } = entry
             if (cliRuntimeId === 'bundled' || cliRuntimeId === 'installed') preserved.runtime.cliRuntimeId = cliRuntimeId
-            if (runtimeProviderId === null) preserved.runtime.runtimeProviderId = null
-            else if (typeof runtimeProviderId === 'string') preserved.runtime.runtimeProviderId = runtimeProviderId
+            Object.assign(preserved.runtime, resolveLaunchProvider(entry, preserved.runtime))
             if (typeof runtimeModelId === 'string') preserved.runtime.runtimeModelId = runtimeModelId
             preserved.runtime.effortLevel = resolveSessionEffortLevel(entry, preserved.runtime.effortLevel)
             Object.assign(preserved.runtime, resolveSessionModes(entry, preserved.runtime))
@@ -6505,6 +6553,8 @@ export class SessionService {
           ...(runtime.cliRuntimeId ? { cliRuntimeId: runtime.cliRuntimeId } : {}),
           ...(executionBinding ? { executionBinding: { ...executionBinding, cwd: workDir } } : {}),
           ...(runtime.runtimeProviderId !== undefined ? { runtimeProviderId: runtime.runtimeProviderId } : {}),
+          ...(runtime.runtimePreserveProvider !== undefined && { runtimePreserveProvider: runtime.runtimePreserveProvider }),
+          ...(runtime.runtimeAccountRevision && { runtimeAccountRevision: runtime.runtimeAccountRevision }),
           ...(runtime.runtimeModelId ? { runtimeModelId: runtime.runtimeModelId } : {}),
           ...(runtime.effortLevel ? { effortLevel: runtime.effortLevel } : {}),
           ...readRuntimeModes(runtime),
@@ -6785,6 +6835,8 @@ export class SessionService {
       repository?: PreparedSessionWorkspace['repository']
       permissionMode?: string
       runtimeProviderId?: string | null
+      runtimePreserveProvider?: boolean
+      runtimeAccountRevision?: string
       runtimeModelId?: string
       effortLevel?: string
     },
@@ -6813,6 +6865,7 @@ export class SessionService {
         if (side && !side.closed) {
           const selection = updateExecutionBinding(side.cliSessionId, metadata.workDir, side.launchInfo, metadata)
           Object.assign(side.launchInfo, metadata, {
+            ...resolveLaunchProvider(metadata, side.launchInfo),
             cliRuntimeId: selection.cliRuntimeId,
             executionBinding: selection.executionBinding,
             effortLevel: resolveSessionEffortLevel(metadata, side.launchInfo.effortLevel),
@@ -6926,7 +6979,7 @@ export class SessionService {
           ...(metadata.customTitle ? { customTitle: metadata.customTitle } : {}),
           ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
             ? { permissionMode: metadata.permissionMode } : {}),
-          ...(metadata.runtimeProviderId !== undefined ? { runtimeProviderId: metadata.runtimeProviderId } : {}),
+          ...resolveLaunchProvider(metadata, previousInfo),
           ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
           effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
           ...resolveSessionModes(metadata, previousInfo),
@@ -6977,6 +7030,19 @@ export class SessionService {
       const target = matches.find((match) => match.filePath === targetFilePath)
       const projection = target ? await this.getMetadataProjection(target.filePath, target.projectDir) : undefined
       const targetLaunchInfo = projection?.launchInfo
+      const providerNeedsTransfer = storedInfo?.runtimePreserveProvider === true &&
+        targetLaunchInfo?.runtimePreserveProvider === undefined &&
+        (targetLaunchInfo?.runtimeProviderId === undefined || targetLaunchInfo.runtimeProviderId === storedInfo.runtimeProviderId) &&
+        (metadata.runtimeProviderId === undefined || metadata.runtimeProviderId === storedInfo.runtimeProviderId)
+      if (providerNeedsTransfer) {
+        metadata = {
+          ...metadata,
+          runtimeProviderId: storedInfo.runtimeProviderId,
+          runtimeModelId: metadata.runtimeModelId ?? storedInfo.runtimeModelId,
+          runtimePreserveProvider: metadata.runtimePreserveProvider ?? true,
+          runtimeAccountRevision: metadata.runtimeAccountRevision ?? storedInfo.runtimeAccountRevision,
+        }
+      }
       const { cliRuntimeId } = selection
       const targetSelection = targetLaunchInfo && readExecutionBinding(
         sessionId, targetLaunchInfo.workDir, targetLaunchInfo.cliRuntimeId, projection?.rawExecutionBinding,
@@ -7023,7 +7089,7 @@ export class SessionService {
         }
       }
 
-      if (!scopeNeedsTransfer && !runtimeNeedsTransfer && expertise === undefined && !customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
+      if (!scopeNeedsTransfer && !runtimeNeedsTransfer && !providerNeedsTransfer && expertise === undefined && !customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
         if (this.metadataMatchesLaunchInfo(previousInfo, {
           ...metadata,
           cliRuntimeId,
@@ -7054,6 +7120,10 @@ export class SessionService {
         ...(metadata.runtimeProviderId !== undefined
           ? { runtimeProviderId: metadata.runtimeProviderId }
           : {}),
+        ...(typeof metadata.runtimePreserveProvider === 'boolean' && { runtimePreserveProvider: metadata.runtimePreserveProvider }),
+        ...(metadata.runtimePreserveProvider !== false && metadata.runtimeAccountRevision && {
+          runtimeAccountRevision: metadata.runtimeAccountRevision,
+        }),
         ...(metadata.runtimeModelId ? { runtimeModelId: metadata.runtimeModelId } : {}),
         ...(metadata.effortLevel && VALID_SESSION_EFFORT_LEVELS.has(metadata.effortLevel)
           ? { effortLevel: metadata.effortLevel }

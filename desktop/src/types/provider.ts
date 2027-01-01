@@ -1,6 +1,7 @@
 // desktop/src/types/provider.ts
 
 import type { ProviderSettingsChange } from '../../../src/server/types/provider'
+import type { AccountRoute } from '../../../src/shared/pairedProviderCatalog'
 
 export type { ProviderQuota, ProviderWallet, QuotaProviderId } from '../../../src/server/types/providerQuota'
 
@@ -69,6 +70,7 @@ export type RequestCompatibility = {
 
 export type CredentialSource = {
   kind: 'echoflow-token'
+  keyRevision?: string
   endpoint: 'main' | 'dedicated'
   tokenId: string
   tokenName?: string
@@ -78,9 +80,12 @@ export type CredentialSource = {
   kind: 'echoflowsihub-app-oauth'
   subject: string
   bindingId: string
+  /** Local account authorization version. Absent on credentials saved before versioning. */
+  grantId?: string
   models: { id: string; protocol: 'anthropic_messages' | 'openai_responses' }[]
 } | {
   kind: 'echoflow-main-free'
+  keyRevision?: string
   tokenId: string
   tokenName: string
   accountId?: string
@@ -93,6 +98,8 @@ export type SavedProvider = {
   /** Present in editor lists on hosts supporting stale edit detection. */
   editRevision?: string
   credentialSource?: CredentialSource
+  /** Display route for paired accounts whose credential source stays on the host. */
+  accountRoute?: AccountRoute
   id: string
   presetId: string
   name: string

@@ -123,6 +123,16 @@ test('Chinese tutorial aliases rank the intended guide first', () => {
   const queries = [
     ['账号', '/start/account'],
     ['帐号', '/start/account'],
+    ['注册', '/start/account'],
+    ['主站', '/start/account'],
+    ['登录并使用福利', '/start/account'],
+    ['手动绑定', '/start/account'],
+    ['主站计费模型', '/start/account'],
+    ['专线', '/start/account'],
+    ['SiHub 令牌', '/start/account'],
+    ['SiHub OAuth', '/start/account'],
+    ['登录并使用', '/start/account'],
+    ['切换账号', '/start/account'],
     ['登录失败', '/start/troubleshooting'],
     ['授权失败', '/start/troubleshooting'],
     ['401', '/start/troubleshooting'],
@@ -153,6 +163,16 @@ test('Chinese tutorial aliases rank the intended guide first', () => {
 test('English tutorial aliases mirror the Chinese ranking', () => {
   const queries = [
     ['account', '/en/start/account'],
+    ['register', '/en/start/account'],
+    ['SiHub Main', '/en/start/account'],
+    ['Sign in for free models', '/en/start/account'],
+    ['Manual binding', '/en/start/account'],
+    ['Paid main models', '/en/start/account'],
+    ['SiHub Dedicated', '/en/start/account'],
+    ['SiHub tokens', '/en/start/account'],
+    ['SiHub OAuth', '/en/start/account'],
+    ['Sign in and start', '/en/start/account'],
+    ['Switch account', '/en/start/account'],
     ['login failed', '/en/start/troubleshooting'],
     ['authorization failed', '/en/start/troubleshooting'],
     ['401', '/en/start/troubleshooting'],
@@ -189,6 +209,21 @@ test('authentication failure queries surface both account and troubleshooting gu
     const paths = searchEntries(searchIndex, 'en', queryTerms(query)).results.map((result) => result.path)
     assert.ok(paths.includes('/en/start/account'), query)
     assert.ok(paths.includes('/en/start/troubleshooting'), query)
+  }
+})
+
+test('SiHub keeps registration and token aliases alongside both sign-in methods', () => {
+  for (const [locale, path, aliases] of [
+    ['zh', '/start/account', ['注册', '令牌', 'token', 'api key invalid', '主站', '专线', '福利模型']],
+    ['en', '/en/start/account', ['register', 'token', 'tokens', 'main site', 'dedicated', 'free models']]
+  ]) {
+    const entry = [{ l: locale, p: path, t: 'EchoFlow SiHub' }]
+    for (const query of [...aliases, 'desktop-auth', 'oauth', 'pkce']) {
+      assert.equal(searchEntries(entry, locale, queryTerms(query)).results[0]?.path, path, query)
+    }
+    for (const query of ['browser', '浏览器']) {
+      assert.equal(searchEntries(entry, locale, [query]).total, 0)
+    }
   }
 })
 
@@ -240,7 +275,11 @@ test('trimmed aliases stop injecting unrelated tutorial pages', () => {
     assert.ok(!paths.includes('/en/desktop/skills'), query)
     assert.ok(!paths.includes('/en/internals/memory'), query)
   }
-  const browserPaths = searchEntries(searchIndex, 'en', queryTerms('browser'), 20).results.map((result) => result.path)
-  assert.ok(browserPaths.includes('/en/desktop/remote'))
-  assert.ok(!browserPaths.includes('/en/start/account'))
+})
+
+test('browser searches prioritize remote access and show the literal SiHub sign-in context', () => {
+  const results = searchEntries(searchIndex, 'en', queryTerms('browser'), 20).results
+  assert.equal(results[0].path, '/en/desktop/remote')
+  const account = results.find(result => result.path === '/en/start/account')
+  assert.match(account.excerpt, /system browser/i)
 })

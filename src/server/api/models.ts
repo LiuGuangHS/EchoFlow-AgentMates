@@ -12,18 +12,15 @@
 import { join } from 'node:path'
 import { SettingsService } from '../services/settingsService.js'
 import { ManagedSettingsService } from '../services/managedSettingsService.js'
-import { ProviderService } from '../services/providerService.js'
-import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
-import { ensureSettingsFileUpgraded } from '../services/persistentStorageMigrations.js'
-import { assertProviderSettingsReady } from '../services/providerSettingsCommit.js'
+import { parseExpectedRevision, ProviderService, selectionTarget, siHubSource } from '../services/providerService.js'
 import {
-  assertJsonFileUnchanged, normalizeJsonObject, readOptionalBytes, replaceSnapshot, withJsonFileLease,
-  type JsonFileSnapshot,
-} from '../services/recoverableJsonFile.js'
+  echoFlowSiHubOAuthService, expectedSiHubGrantId, sameSiHubGrant, siHubGrantChanged,
+} from '../services/echoFlowSiHubOAuthService.js'
+import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
+import { normalizeJsonObject, replaceSnapshot, type JsonFileSnapshot } from '../services/recoverableJsonFile.js'
 import type { SavedProvider } from '../types/provider.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasSavedModelCatalog, type ApiRequestContext } from '../remoteBrowserPolicy.js'
-import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { baseProviderModelId, resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
 import { hasOpenAIAuthLogin } from '../../utils/auth.js'
 import { getOpenAICodexModelCatalog } from '../../services/openaiAuth/modelCatalog.js'
@@ -127,8 +124,14 @@ function buildProviderModelList(
 ): ApiModelInfo[] {
   const modelList: ApiModelInfo[] = []
 
-  const buildModel = (id: string, description: string): ApiModelInfo => {
-    const format = resolveEchoFlowSiHubFormat(source, id) ?? apiFormat
+  const buildModel = (id: string, description: string): ApiModelInfo | null => {
+    // A failed sync retains the saved pick for display, but the newer verified
+    // catalog already limits which IDs and protocols can be selected.
+    let format = apiFormat
+    if (source?.kind === 'echoflowsihub-app-oauth') {
+      format = echoFlowSiHubOAuthService.modelFormat(source, id)
+      if (!format) return null
+    }
     const reasoningProfile = format
       ? resolveModelReasoningProfile(
           id,
@@ -142,7 +145,7 @@ function buildProviderModelList(
       name: id,
       description,
       context: '',
-      ...(apiFormat
+      ...(format
         ? {
             supportedReasoningEfforts: [...(reasoningProfile?.supportedReasoningEfforts ?? [])],
           }
@@ -379,6 +382,12 @@ async function buildActiveProviderModelList(provider: SavedProvider): Promise<Ap
 
 async function savedModelCatalog(provider: SavedProvider) {
   const status = await providerService.checkAuthStatus(provider.id).catch(() => null)
+  const source = siHubSource(provider)
+  if (source) {
+    const { providers } = await providerService.listProviders()
+    const current = providers.find(entry => entry.id === provider.id)
+    if (!sameSiHubGrant(source, siHubSource(current))) throw siHubGrantChanged()
+  }
   return {
     hasAuth: status?.hasAuth ?? null,
     models: status?.hasAuth ? await buildActiveProviderModelList(provider) : [],
@@ -548,11 +557,7 @@ async function handleCurrentModel(req: Request, context: ApiRequestContext): Pro
         context: contextTier || 'unknown',
       }
 
-    // An A → B → A switch can leave the same active ID but a model read from B.
-    if (getEchoFlowConfigDir() !== root || (await providerService.listProviders()).activeId !== activeId) {
-      throw ApiError.conflict('The active provider changed. Reload the model list.')
-    }
-    if (activeId) await assertJsonFileUnchanged(managedPath, snapshot.raw)
+    await providerService.assertActiveModelCurrent(selectionTarget(activeId, activeProvider), root, snapshot)
     return Response.json({
       providerId: activeId,
       ...(explicitModel && !claudeOfficialModel && lookupId !== modelEntry.id && { selectedModelId: lookupId }),
@@ -565,6 +570,7 @@ async function handleCurrentModel(req: Request, context: ApiRequestContext): Pro
   }
 
   if (req.method === 'PUT') {
+    const target = await providerService.readSelectionTarget()
     const body = await parseJsonBody(req)
     const modelId = body.modelId
     if (typeof modelId !== 'string' || !baseProviderModelId(modelId)) {
@@ -573,7 +579,13 @@ async function handleCurrentModel(req: Request, context: ApiRequestContext): Pro
 
     const assertCurrent = () => assertSelectionCurrent(req, context)
     assertCurrent()
-    await providerService.setCurrentModel(modelId, expectedProviderId(body), assertCurrent)
+    const expectedRevision = parseExpectedRevision(body.expectedRevision) ?? target.editRevision
+    const expectedId = expectedProviderId(body)
+    if (expectedId !== undefined && expectedId !== target.id) {
+      throw ApiError.conflict('The active provider changed. Select the model again.')
+    }
+    const grantId = expectedSiHubGrantId(body.expectedGrantId, target.source)
+    await providerService.setCurrentModel(modelId, target.id, assertCurrent, grantId, expectedRevision)
     return Response.json({ ok: true, model: modelId })
   }
 
@@ -588,6 +600,9 @@ async function handleEffort(req: Request, context: ApiRequestContext): Promise<R
   }
 
   if (req.method === 'PUT') {
+    // Pin a bound caller before parsing. Older, unbound effort requests can
+    // still edit user preferences when the provider index cannot be read.
+    const target = await providerService.readSelectionTarget().catch((error: unknown) => ({ error }))
     const body = await parseJsonBody(req)
     const level = body.level
     if (typeof level !== 'string') {
@@ -598,14 +613,20 @@ async function handleEffort(req: Request, context: ApiRequestContext): Promise<R
         `Invalid effort level: "${level}". Valid levels: ${EFFORT_LEVELS.join(', ')}`,
       )
     }
-    const target = expectedProviderId(body)
+    const expectedId = expectedProviderId(body)
+    const expectedRevision = parseExpectedRevision(body.expectedRevision)
     const assertCurrent = () => assertSelectionCurrent(req, context)
     assertCurrent()
-    if (target === undefined) {
+    if (expectedId === undefined && expectedRevision === undefined && body.expectedGrantId === undefined) {
       await settingsService.updateUserSettings({ effort: level }, update =>
         replaceSnapshot({ ...update, beforePublish: assertCurrent }))
     } else {
-      await saveBoundEffort(level, target, assertCurrent)
+      if ('error' in target) throw target.error
+      if (expectedId !== undefined && expectedId !== target.id) {
+        throw ApiError.conflict('The active provider changed. Select the model again.')
+      }
+      const grantId = expectedSiHubGrantId(body.expectedGrantId, target.source)
+      await providerService.saveBoundEffort(level, target.id, assertCurrent, grantId, expectedRevision ?? target.editRevision)
     }
     return Response.json({ ok: true, level })
   }
@@ -614,33 +635,6 @@ async function handleEffort(req: Request, context: ApiRequestContext): Promise<R
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-// Effort stays in user settings. Serialize with activation, and recheck the
-// index at publication since older writers may ignore the activation lease.
-async function saveBoundEffort(level: string, target: string | null, assertCurrent: () => void) {
-  const root = getEchoFlowConfigDir()
-  const index = join(getEchoFlowInternalDir(root), 'providers.json')
-  await ensureSettingsFileUpgraded('providers.json')
-  let committed = false
-  try {
-    await withJsonFileLease(index + '.active', async () => {
-      const previous = await readOptionalBytes(index)
-      const { activeId } = await providerService.listProviders()
-      if (activeId !== target) throw ApiError.conflict('The active provider changed. Select the model again.')
-      await settingsService.updateUserSettings({ effort: level }, async update => {
-        await replaceSnapshot({ ...update, beforePublish: assertCurrent }, undefined, async () => {
-          if (getEchoFlowConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
-          await assertProviderSettingsReady(root)
-          await assertJsonFileUnchanged(index, previous)
-        })
-        committed = true
-      })
-    })
-  } catch (error) {
-    if (!committed) throw error
-    console.warn('[provider] The effort selection committed, but releasing a storage lease failed.')
-  }
-}
 
 // Omitted by older clients. An explicit null binds the Claude / standalone target.
 function expectedProviderId(body: Record<string, unknown>): string | null | undefined {

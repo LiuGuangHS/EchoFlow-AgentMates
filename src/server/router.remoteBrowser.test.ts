@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { handleApiRequest } from './router.js'
 import { ProviderService } from './services/providerService.js'
+import { echoFlowSiHubOAuthService } from './services/echoFlowSiHubOAuthService.js'
 import { SettingsService } from './services/settingsService.js'
 import { conversationService } from './services/conversationService.js'
 import { SavedProviderSchema, type SavedProvider, UpdateProviderSchema } from './types/provider.js'
@@ -49,12 +50,44 @@ beforeEach(() => {
 afterEach(() => mock.restore())
 
 describe('remote browser API routing', () => {
+  test('remote provider list distinguishes account keys from custom keys and rotates the edit revision', async () => {
+    const bound: SavedProvider = {
+      ...provider, id: 'linked', credentialSource: {
+        kind: 'echoflow-token', endpoint: 'main', accountId: 'private-user', tokenId: 'private-id', tokenName: 'private-alias',
+      },
+    }
+    const personal: SavedProvider = {
+      ...provider, id: 'personal', credentialSource: {
+        kind: 'echoflow-token', endpoint: 'dedicated', personal: true, tokenId: 'private-personal', tokenName: 'private-name',
+      },
+    }
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      activeId: provider.id, providers: [provider, bound, personal], providerOrder: [provider.id, bound.id, personal.id],
+    })
+    const list = async () => {
+      const reply = await request('/api/providers')
+      expect(reply.status).toBe(200)
+      const rows = (await reply.json()).providers
+      expect(JSON.stringify(rows)).not.toMatch(/private-|fake-|credentialSource|tokenId|accountId|tokenName/)
+      expect(rows[0]).not.toHaveProperty('accountRoute')
+      expect(rows[1]).toMatchObject({ accountRoute: 'main-key', hasModelCatalog: false })
+      expect(rows[2]).toMatchObject({ accountRoute: 'dedicated-key', hasModelCatalog: false })
+      expect(rows[2].editRevision).toBeString()
+      return rows[2].editRevision
+    }
+    const before = await list()
+    expect(await list()).toBe(before)
+    personal.apiKey = 'private-replacement'
+    expect(await list()).not.toBe(before)
+  })
+
   test('paired model choices follow the account catalog, logout and reauthorization without activation', async () => {
+    const grantId = crypto.randomUUID()
     const account: SavedProvider = {
       ...provider, id: 'account', presetId: 'echoflowsihub', apiKey: '',
       proxy: { mode: 'manual', url: 'http://private-proxy.invalid' },
       credentialSource: {
-        kind: 'echoflowsihub-app-oauth', subject: 'private-subject', bindingId: 'private-binding',
+        kind: 'echoflowsihub-app-oauth', subject: 'private-subject', bindingId: 'private-binding', grantId,
         models: [
           { id: 'fixture-model', protocol: 'anthropic_messages' },
           { id: 'gpt-5', protocol: 'openai_responses' },
@@ -74,6 +107,10 @@ describe('remote browser API routing', () => {
     })
     spyOn(ProviderService.prototype, 'getOfficialProviderModels').mockResolvedValue(provider.models)
     let signedIn = true
+    let retired: string | undefined
+    // Use the same fixture grant for the live catalog and the authorization check.
+    spyOn(echoFlowSiHubOAuthService, 'selectionModels').mockImplementation(source =>
+      signedIn && source.grantId === grantId ? source.models.filter(model => model.id !== retired) : [])
     const auth = spyOn(ProviderService.prototype, 'checkAuthStatus').mockImplementation(async id => ({
       hasAuth: id === provider.id || (signedIn && (id === account.id || id === free.id)), source: 'none',
     }))
@@ -97,6 +134,9 @@ describe('remote browser API routing', () => {
     const inactive = await loadRuntimeModels(client, initial, account.id, signal)
     expect(inactive.map(model => model.id)).toEqual(['fixture-model', 'gpt-5'])
     expect(inactive[1]?.supportedReasoningEfforts).toContain('high')
+    retired = 'fixture-model'
+    const updated = await loadRuntimeModels(client, await load(), account.id, signal)
+    expect(updated.map(model => model.id)).toEqual(['gpt-5'])
     signedIn = false
     const loggedOut = await load()
     for (const saved of [account, free]) {
@@ -116,7 +156,8 @@ describe('remote browser API routing', () => {
     const unavailable = await request('/api/models/catalog?provider=account')
     expect(await unavailable.json()).toEqual({ hasAuth: null, models: [] })
     expect(new Set(reads)).toEqual(new Set(['GET']))
-    expect(responses.join('')).not.toMatch(/private-|fake-|credentialSource|bindingId|accountId|tokenName|protocol":"(?:anthropic_messages|openai_responses)/)
+    expect(responses.join('')).not.toMatch(/private-|fake-|credentialSource|bindingId|grantId|accountId|tokenName|protocol":"(?:anthropic_messages|openai_responses)/)
+    expect(responses.join('').includes(grantId)).toBe(false)
     expect(ProviderService.prototype.activateProvider).not.toHaveBeenCalled()
   })
 

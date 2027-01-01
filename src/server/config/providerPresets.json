@@ -28,7 +28,6 @@
     "needsApiKey": true,
     "websiteUrl": "https://api.echoflowai.cc/",
     "apiKeyUrl": "https://api.echoflowai.cc/register",
-    "promoText": "支持 Claude / OpenAI 协议的 EchoFlow API 集成。",
     "authStrategy": "auth_token",
     "modelContextWindows": {
       "claude-sonnet-5-5": 1000000,

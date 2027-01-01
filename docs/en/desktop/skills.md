@@ -21,7 +21,9 @@ You can add or remove individual areas. Keep Research selected to [check citatio
 
 ## Choose an expert, connect a tool, or reuse an example
 
-Open **Skills · Connectors** in the sidebar. To browse experts, connectors, and examples from the main site, first bind a main site API key in [account settings](../start/account.md).
+Open **Skills · Connectors** in the sidebar. The app uses an existing Main API key on this device for experts, connectors, and examples from the main site. Dedicated OAuth covers only Dedicated services.
+
+If asked for access, go to **Settings → Model Settings**, sign in to [EchoFlow SiHub Main](../start/account.md), and open **Advanced settings**. If a key is listed but the full value is missing, choose **Link existing API key**. If you need a new key, click **Create API key**, then return to the market and refresh. Browsing or refreshing the market does not create a key. You can also browse community skills from ClawHub and SkillHub on the **Skills** tab.
 
 | Goal | Tab | What happens next |
 | --- | --- | --- |

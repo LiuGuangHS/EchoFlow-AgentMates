@@ -221,7 +221,7 @@ When connected to a computer, that computer runs its tasks and manages its crede
 
 ### Choose a computer’s model and recover a draft in the native panel
 
-Open **模型配置** (Model configuration) to see the computer's providers. Compatible computers list authorized SiHub and free models even when the provider is not the default. Viewing the list does not change the computer's defaults. If access expires, sign in again on the computer, then tap **重新读取** (Reload). Older computers may only show configured models.
+Open **模型配置** (Model configuration) to see the computer's providers. Computers with full catalog support list configured SiHub Main free models, paid Main models, and Dedicated models, even when the provider is not the default. Viewing the list does not change the computer's defaults. If authorization expires, [sign in to the relevant account](../start/account.md) on the computer, then tap **重新读取** (Reload) on the phone. Older computers may only show configured models.
 
 If the selected provider's catalog fails to load, **Reload** retries that provider without switching back to the computer's default. If the connection drops during draft optimization, tap **优化草稿** (Optimize draft) again to request a new suggestion.
 

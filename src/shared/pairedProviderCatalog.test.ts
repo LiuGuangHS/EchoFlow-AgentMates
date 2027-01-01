@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { projectRemoteProvider } from '../server/remoteBrowserPolicy.js'
 import { SavedProviderSchema } from '../server/types/provider.js'
-import { isAccountCatalog, readPairedProviderAccess } from './pairedProviderCatalog.js'
+import { isAccountCatalog, isProtectedProvider, readPairedProviderAccess } from './pairedProviderCatalog.js'
 
 const provider = {
   id: 'fixture', name: 'Fixture', presetId: 'custom', baseUrl: 'https://fixture.invalid', apiKey: '',
@@ -42,4 +42,30 @@ test('unconfirmed catalog rows never become selectable even if a saved key is re
     )
     expect(result).toEqual({ auth: hasAuth === false ? 'missing' : 'error' })
   }
+})
+
+test('paired providers expose billing origin independently from catalog support', () => {
+  const secret = { tokenId: 'private-id', tokenName: 'private-name', accountId: 'private-user' }
+  const cases = [
+    ['main-key', { kind: 'echoflow-token', endpoint: 'main', ...secret }],
+    ['dedicated-key', { kind: 'echoflow-token', endpoint: 'dedicated', ...secret, personal: true, accountId: undefined }],
+    ['dedicated-legacy', { kind: 'echoflow-token', endpoint: 'dedicated', ...secret }],
+    ['main-free', { kind: 'echoflow-main-free', ...secret, freeModels: ['main'] }],
+    ['dedicated-oauth', { kind: 'echoflowsihub-app-oauth', subject: 'private-user', bindingId: 'private-binding',
+      models: [{ id: 'main', protocol: 'anthropic_messages' }] }],
+  ] as const
+  for (const [route, credentialSource] of cases) {
+    const original = SavedProviderSchema.parse({ ...provider, credentialSource })
+    const projected = projectRemoteProvider(original)
+    expect(projected.accountRoute).toBe(route)
+    expect(isProtectedProvider(projected)).toBe(true)
+    expect(isProtectedProvider(original)).toBe(true)
+    expect(JSON.stringify(projected)).not.toContain('private-')
+    expect(projected).not.toHaveProperty('credentialSource')
+    expect(isAccountCatalog(projected)).toBe(route === 'main-free' || route === 'dedicated-oauth')
+  }
+  const custom = projectRemoteProvider(SavedProviderSchema.parse({ ...provider, presetId: 'echoflowai', apiKey: 'private-key' }))
+  expect(custom).not.toHaveProperty('accountRoute')
+  expect(isProtectedProvider(custom)).toBe(false)
+  expect(isProtectedProvider({ hasModelCatalog: true })).toBe(true)
 })

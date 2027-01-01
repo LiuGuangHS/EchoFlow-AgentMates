@@ -17,10 +17,16 @@ import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.j
 import { usageCostCurrency, USAGE_COST_CURRENCY_HEADER } from '../../services/api/emptyUsage.js'
 import { buildProviderMediaFetch } from '../../services/api/providerMedia/fetch.js'
 import { createGunzip, createInflate } from 'node:zlib'
+import { isDeepStrictEqual } from 'node:util'
 
-import { isProcessProxyReference, ProviderService, type ProxyProvider } from '../services/providerService.js'
-import { echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
+import { AGENT_BINDINGS_PATH, isLocalAgentProxyAuthorized } from '../localAccessAuth.js'
+import { ApiError } from '../middleware/errorHandler.js'
+import { getEchoFlowConfigDir } from '../services/echoFlowConfigRoot.js'
+import { accountProxyRevision, readSavedProviderRuntime, usesAccountProxy } from '../services/providerRuntimeEnv.js'
+import { isProcessProxyReference, ProviderService, type ProviderProcessBinding, type ProxyProvider } from '../services/providerService.js'
+import { EchoFlowSiHubError, echoFlowSiHubOAuthService } from '../services/echoFlowSiHubOAuthService.js'
 import { EchoFlowMainFreeError, echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
+import { EchoFlowApiError, echoFlowAccountService, echoFlowRetryHeader } from '../services/echoflowApiService.js'
 import {
   ECHOFLOW_MAIN_FREE_STREAM_IDLE_TIMEOUT_MS,
   classifyEchoFlowMainFreeFailure,
@@ -32,7 +38,7 @@ import {
 } from './echoFlowMainFreeRetry.js'
 import { peekEchoFlowMainFreeStream } from './echoFlowMainFreeStream.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
-import type { ProviderAuthStrategy } from '../types/provider.js'
+import { ProviderCredentialSourceSchema, type ProviderAuthStrategy, type SavedProvider } from '../types/provider.js'
 import { resolvePromptCacheKey } from './promptCacheKey.js'
 import {
   getOpenAIChatImageContentMode,
@@ -53,6 +59,7 @@ import { OUTPUT_BUDGET_SOURCE_HEADER } from '../../services/api/outputBudget.js'
 import { hoistToolResultMediaForCompatibility, shouldHoistNestedToolResultMedia } from './transform/anthropicMediaHoist.js'
 import { openaiChatToAnthropic } from './transform/openaiChatToAnthropic.js'
 import { openaiResponsesToAnthropic } from './transform/openaiResponsesToAnthropic.js'
+import { isUpstreamRequestFailure, responsesRecord, responsesTerminalStop } from './transform/openaiResponsesTerminal.js'
 import { openaiChatStreamToAnthropic } from './streaming/openaiChatStreamToAnthropic.js'
 import { openaiResponsesStreamToAnthropic } from './streaming/openaiResponsesStreamToAnthropic.js'
 import { GeminiUpstreamError, geminiErrorMessage, geminiStreamToAnthropic } from './streaming/geminiStreamToAnthropic.js'
@@ -83,6 +90,108 @@ import { readLocalRedactionState, type LocalRedactionState } from '../../service
 import { LEGACY_INTERNAL_HEADERS } from '../../shared/brandCompatibility.js'
 
 const providerService = new ProviderService()
+type AccountProxyBinding = {
+  owner: AccountProxyRoutes | 'desktop'
+  signal: AbortSignal
+  validate: () => void
+}
+const accountBindings = new WeakMap<AbortSignal, AccountProxyBinding>()
+
+// Process references are meaningful only to the proxy that issued them.
+// An Agent can be resolved twice (model selection and execution) and several
+// Agents can run alongside a CLI session without replacing its binding.
+export class AccountProxyRoutes {
+  private readonly routes = new Map<string | symbol, {
+    configDir: string
+    revision: string
+    proxyPath: string
+    controller: AbortController
+  }>()
+  bind(provider: SavedProvider, slot: string | symbol = provider.id): string | undefined {
+    if (!usesAccountProxy(provider)) return
+    const configDir = getEchoFlowConfigDir()
+    const revision = accountProxyRevision(provider)
+    const current = this.routes.get(slot)
+    if (current?.configDir === configDir && current.revision === revision) return current.proxyPath
+    current?.controller.abort()
+
+    const capture: { binding?: ProviderProcessBinding } = {}
+    let env: Record<string, string>
+    try {
+      env = providerService.buildProviderRuntimeEnv(provider, capture)
+    } catch (error) {
+      if (error instanceof ApiError && error.statusCode === 400) return
+      if (error instanceof EchoFlowApiError && error.code === 'token_invalid') return
+      throw error
+    }
+    if (!capture.binding) return
+    const { controller } = capture.binding
+    const proxyPath = new URL(env.ANTHROPIC_BASE_URL!).pathname
+    this.routes.set(slot, { configDir, revision, proxyPath, controller })
+    controller.signal.addEventListener('abort', () => this.routes.delete(slot), { once: true })
+    // A peer can replace the source during credential lookup or backoff.
+    const validate = () => {
+      const saved = configDir === getEchoFlowConfigDir() && readSavedProviderRuntime(configDir, provider.id)
+      if (!saved || accountProxyRevision(saved.provider) !== revision) controller.abort()
+    }
+    accountBindings.set(controller.signal, { owner: this, signal: controller.signal, validate })
+    return proxyPath
+  }
+
+  retire(slot: string | symbol) {
+    this.routes.get(slot)?.controller.abort()
+  }
+
+  clear() {
+    for (const route of this.routes.values()) route.controller.abort()
+  }
+}
+
+const hostAgents = new AccountProxyRoutes()
+
+function processAccountBinding(config: ProxyProvider & ProxyBinding): AccountProxyBinding | undefined {
+  const { bindingSignal } = config
+  if (!bindingSignal) return
+  const binding = accountBindings.get(bindingSignal)
+  const source = config.echoflowMainFree ?? config.echoflowsihub
+  if (binding || !source || config.validateBinding) return binding
+
+  // Desktop processes are registered by ProviderService. A peer deleting
+  // their source cannot abort the host's in-memory signal. Remember the
+  // revocation for the lifetime of this reference, including after repair.
+  const root = getEchoFlowConfigDir()
+  const preset = config.echoflowMainFree ? 'echoflowai' : 'echoflowsihub'
+  const revoked = new AbortController()
+  const desktop: AccountProxyBinding = {
+    owner: 'desktop',
+    signal: AbortSignal.any([bindingSignal, revoked.signal]),
+    validate() {
+      const saved = root === getEchoFlowConfigDir() ? readSavedProviderRuntime(root, config.id)?.provider : undefined
+      if (!saved || saved.presetId !== preset || saved.baseUrl !== config.baseUrl || saved.apiFormat !== config.apiFormat) {
+        revoked.abort()
+        return
+      }
+      const current = ProviderCredentialSourceSchema.safeParse(saved.credentialSource)
+      if (!current.success || !isDeepStrictEqual(current.data, source)) revoked.abort()
+    },
+  }
+  accountBindings.set(bindingSignal, desktop)
+  return desktop
+}
+
+function bindHostAgent(req: Request, url: URL, clientAddress: string | null) {
+  if (!isLocalAgentProxyAuthorized(req, url, ProviderService.getServerPort(), clientAddress)) {
+    return new Response(null, { status: 403 })
+  }
+  const id = req.headers.get('x-agentmates-provider-id')
+  const saved = id && readSavedProviderRuntime(getEchoFlowConfigDir(), id)
+  if (!saved || !usesAccountProxy(saved.provider) ||
+      req.headers.get('if-match') !== '"' + accountProxyRevision(saved.provider, req.headers.get('authorization')) + '"') {
+    return expiredProviderResponse()
+  }
+  const path = hostAgents.bind(saved.provider)
+  return path ? new Response(path, { headers: { 'cache-control': 'no-store' } }) : expiredProviderResponse()
+}
 
 // Every restore target is JSON text (a JSON body or an SSE `data:` payload), so
 // a restored value has to be escaped as a JSON string or it breaks the payload.
@@ -138,7 +247,14 @@ export type NativeModelBinding = {
   network: NetworkSettings
   validate: () => Promise<void>
 }
-type ProxyNetworkSettings = NetworkSettings & { bindingSignal?: AbortSignal; native?: NativeModelBinding }
+type ProxyBinding = { bindingSignal?: AbortSignal; validateBinding?: () => void | Promise<void> }
+type ProxyNetworkSettings = NetworkSettings & ProxyBinding & { native?: NativeModelBinding }
+type ProxyAccountSnapshot = {
+  main: ReturnType<typeof echoFlowAccountService.accountVersion>
+  siHub: AbortSignal
+  routes: AccountProxyRoutes
+  clientAddress: string | null
+}
 // `decompress` is a Bun fetch option absent from the DOM RequestInit type.
 type UpstreamRequestInit = RequestInit & ProxyFetchOptions & { decompress?: boolean }
 type ProxyTraceContext = {
@@ -214,6 +330,8 @@ async function fetchUpstreamWithTimeout(
     }
     if (!bindingSignal) return fetch(input, requestInit)
     // Media uploads, compatibility retries and continuation requests share the process lifetime.
+    const validation = settings.validateBinding?.()
+    if (validation) await validation
     bindingSignal.throwIfAborted()
     const signal = requestInit?.signal ? AbortSignal.any([bindingSignal, requestInit.signal]) : bindingSignal
     return fetch(input, { ...requestInit, signal })
@@ -298,8 +416,20 @@ export async function handleProxyRequest(
   url: URL,
   // Internal auxiliary callers supply the local owner separately from the outbound identity.
   traceSessionId: string | null = req.headers.get('x-claude-code-session-id'),
+  context: { routes?: AccountProxyRoutes; clientAddress?: string | null } = {},
 ): Promise<Response> {
-  return withProxyRedaction(req, (enabled, body) => handleProxyRequestInner(req, url, enabled, traceSessionId, body))
+  const { routes = hostAgents, clientAddress = null } = context
+  if (url.pathname === AGENT_BINDINGS_PATH) {
+    if (routes !== hostAgents) return new Response(null, { status: 404 })
+    return bindHostAgent(req, url, clientAddress)
+  }
+  const accounts = {
+    main: echoFlowAccountService.accountVersion('main'),
+    siHub: echoFlowSiHubOAuthService.accountSignal,
+    routes,
+    clientAddress,
+  }
+  return withProxyRedaction(req, (enabled, body) => handleProxyRequestInner(req, url, enabled, traceSessionId, accounts, body))
 }
 
 export function handleNativeModelRequest(req: Request, body: AnthropicRequest, native: NativeModelBinding) {
@@ -365,11 +495,53 @@ function expiredProviderResponse(): Response {
   )
 }
 
+function siHubRouteError(code: EchoFlowSiHubError['code']) {
+  const headers = { 'x-should-retry': 'false' }
+  if (code === 'model_unavailable') {
+    return Response.json({
+      type: 'error', error: { type: 'invalid_request_error', code, message: 'EchoFlow SiHub model unavailable. Select a model again.' },
+    }, { status: 409, headers })
+  }
+  if (code === 'invalid_grant') {
+    return Response.json({
+      type: 'error', error: { type: 'authentication_error', message: 'Sign in to EchoFlow SiHub' },
+    }, { status: 401, headers })
+  }
+  if (code === 'cancelled') return expiredProviderResponse()
+  return Response.json({
+    type: 'error', error: { type: 'api_error', message: 'Could not verify the EchoFlow SiHub model catalog' },
+  }, { status: 503, headers })
+}
+
+function accountRateLimit(error: { retryAfter?: string; retryAfterMs?: string }, code = 'rate_limited') {
+  const headers = new Headers({ 'x-should-retry': 'false' })
+  setRetryAfter(headers, error.retryAfter, error.retryAfterMs)
+  return Response.json({
+    type: 'error', error: { type: 'rate_limit_error', code, message: code },
+  }, { status: 429, headers })
+}
+
+function mainFreeRouteError(error: EchoFlowMainFreeError) {
+  const { code, status: upstreamStatus } = error
+  if (code === 'rate_limited' || code === 'quota_exhausted' || upstreamStatus === 429) return accountRateLimit(error, code)
+  const headers = { 'x-should-retry': 'false' }
+  const reject = (status: number, type: string, message: string = code) => Response.json({
+    type: 'error', error: { type, code, message },
+  }, { status, headers })
+  if (code === 'model_not_free') return reject(400, 'invalid_request_error', error.detail)
+  if (code === 'free_not_enabled' || upstreamStatus === 403) return reject(403, 'permission_error')
+  if (code === 'session_required' || code === 'token_unavailable' || upstreamStatus === 401) {
+    return reject(401, 'authentication_error', error.detail)
+  }
+  throw error
+}
+
 async function handleProxyRequestInner(
   req: Request,
   url: URL,
   redactionEnabled: boolean,
   traceSessionId: string | null,
+  accounts: ProxyAccountSnapshot,
   bodyOverride?: AnthropicRequest,
 ): Promise<Response> {
   const providerMatch = url.pathname.match(/^\/proxy\/providers\/([^/]+)\/v1\/messages$/)
@@ -405,10 +577,36 @@ async function handleProxyRequestInner(
     )
   }
 
+  // Pin direct requests as well as CLI requests across body reads and retries.
+  // A login change on the other station must not interrupt this request.
+  const binding = processAccountBinding(config)
+  const owner = binding?.owner === 'desktop' ? hostAgents : binding?.owner
+  if (owner && owner !== accounts.routes) return expiredProviderResponse()
+  if (binding?.owner === hostAgents && !isLocalAgentProxyAuthorized(req, url, ProviderService.getServerPort(), accounts.clientAddress)) {
+    return new Response(null, { status: 403 })
+  }
+  const processSignal = binding?.signal ?? config.bindingSignal
+  if (!processSignal?.aborted) binding?.validate()
+  if (processSignal?.aborted) return expiredProviderResponse()
+  if (config.echoflowMainFree && accounts.main.pending) return expiredProviderResponse()
+  const account = config.echoflowMainFree ? accounts.main.signal : config.echoflowsihub ? accounts.siHub : undefined
+  if (account?.aborted) return expiredProviderResponse()
+  const bindingSignal = account && processSignal
+    ? AbortSignal.any([processSignal, account])
+    : account ?? processSignal
+  const bound: ProxyProvider & ProxyBinding = { ...config, bindingSignal }
+  if (binding) bound.validateBinding = binding.validate
+  if (!bound.validateBinding && !account && isProcessProxyReference(providerId)) {
+    // The desktop owns this reference. Looking it up revalidates its saved
+    // Key and aborts this same signal if another process changed the file.
+    bound.validateBinding = async () => {
+      await providerService.getProviderForProxy(providerId)
+    }
+  }
   // Protocol handlers can turn an aborted fetch or body read into a retryable
   // response. A retired process must get the same terminal error on every path.
-  const response = await forwardProxyRequest(req, providerId, config, redactionEnabled, traceSessionId, bodyOverride)
-  if (!config.bindingSignal?.aborted) return response
+  const response = await forwardProxyRequest(req, providerId, bound, redactionEnabled, traceSessionId, bodyOverride)
+  if (!processSignal?.aborted) return response
   void response.body?.cancel().catch(() => {})
   return expiredProviderResponse()
 }
@@ -416,7 +614,7 @@ async function handleProxyRequestInner(
 async function forwardProxyRequest(
   req: Request,
   providerId: string | undefined,
-  config: NonNullable<Awaited<ReturnType<ProviderService['getProviderForProxy']>>>,
+  config: ProxyProvider & ProxyBinding,
   redactionEnabled: boolean,
   traceSessionId: string | null,
   bodyOverride?: AnthropicRequest,
@@ -438,9 +636,14 @@ async function forwardProxyRequest(
     }
   }
 
-  body = {
-    ...body,
-    model: normalizeModelStringForAPI(body.model),
+  if (config.echoflowsihub) {
+    // SiHub identifies models by exact ID. Stripping a context marker could
+    // turn a retired or unknown ID into a different billable model.
+    if (typeof body?.model !== 'string' || !resolveEchoFlowSiHubFormat(config.echoflowsihub, body.model)) {
+      return Response.json({ type: 'error', error: { type: 'invalid_request_error', message: 'Unknown EchoFlow SiHub model' } }, { status: 400 })
+    }
+  } else {
+    body = { ...body, model: normalizeModelStringForAPI(body.model) }
   }
 
   const isStream = body.stream === true
@@ -448,6 +651,7 @@ async function forwardProxyRequest(
   const networkSettings: ProxyNetworkSettings = {
     ...(native?.network ?? resolveProviderNetworkSettings(await loadNetworkSettings(), config.proxy)),
     bindingSignal: config.bindingSignal,
+    validateBinding: config.validateBinding,
     native,
   }
   const traceContext = buildProxyTraceContext(traceSessionId, config, body)
@@ -482,41 +686,45 @@ async function forwardProxyRequest(
 
   try {
     if (config.echoflowsihub) {
-      const format = resolveEchoFlowSiHubFormat(config.echoflowsihub, body.model)
-      if (!format) {
-        return Response.json({ type: 'error', error: { type: 'invalid_request_error', message: 'Unknown EchoFlow SiHub model' } }, { status: 400 })
+      if (config.bindingSignal?.aborted) return expiredProviderResponse()
+      let route: Awaited<ReturnType<typeof echoFlowSiHubOAuthService.resolveInference>>
+      try {
+        route = await echoFlowSiHubOAuthService.resolveInference(config.echoflowsihub, body.model)
+      } catch (error) {
+        if (error instanceof EchoFlowSiHubError) {
+          return error.status === 429 ? accountRateLimit(error) : siHubRouteError(error.code)
+        }
+        throw error
       }
-      const token = await echoFlowSiHubOAuthService.accessToken(config.echoflowsihub)
-      if (!token) {
-        return Response.json({ type: 'error', error: { type: 'authentication_error', message: 'Sign in to EchoFlow SiHub' } }, { status: 401 })
-      }
+      if (!route) return siHubRouteError('invalid_grant')
+      const { token, format, signal } = route
+      networkSettings.bindingSignal = AbortSignal.any(config.bindingSignal
+        ? [req.signal, config.bindingSignal, signal] : [req.signal, signal])
+      if (networkSettings.bindingSignal.aborted) return expiredProviderResponse()
       if (traceContext) traceContext.provider.format = format
       const response = format === 'anthropic'
-        ? await handleAnthropicCompatible(body, baseUrl, token, 'auth_token', req.headers, isStream, networkSettings, traceContext, {}, false, 'error')
-        : await handleOpenaiResponses(body, baseUrl, token, isStream, networkSettings, traceContext, promptCacheKey, requestOptions, {}, 'error')
-      // A model restriction can also return 403. Only an invalid account or
-      // binding invalidates the grant. Never replay an inference request.
-      if ([401, 403, 409].includes(response.status)) await echoFlowSiHubOAuthService.status().catch(() => {})
+        ? await handleAnthropicCompatible(body, baseUrl, token, 'auth_token', req.headers, isStream, networkSettings, traceContext, {}, false, 'echoflowsihub')
+        : await handleOpenaiResponses(body, baseUrl, token, isStream, networkSettings, traceContext, promptCacheKey, requestOptions, {}, 'echoflowsihub')
+      // A cancellation can race the gateway returning an error.
+      if (response.status === 502 && networkSettings.bindingSignal.aborted) return expiredProviderResponse()
+      // Only 401 retires this channel and its model listing. A model restriction
+      // can also return 403. Revalidate the exact route without replaying inference.
+      if ([401, 403, 409].includes(response.status)) {
+        response.headers.set('x-should-retry', 'false')
+        if (!networkSettings.bindingSignal.aborted) {
+          await echoFlowSiHubOAuthService.status(signal, response.status).catch(() => {})
+        }
+      }
       return response
     }
     if (config.echoflowMainFree) {
+      if (config.bindingSignal?.aborted) return expiredProviderResponse()
       if (traceContext) traceContext.provider.format = 'openai_chat'
       let resolved: Awaited<ReturnType<typeof echoFlowMainFreeService.resolveInference>>
       try {
         resolved = await echoFlowMainFreeService.resolveInference(config.echoflowMainFree, body.model)
       } catch (error) {
-        if (error instanceof EchoFlowMainFreeError && error.code === 'model_not_free') {
-          return Response.json(
-            { type: 'error', error: { type: 'invalid_request_error', message: error.detail ?? error.code } },
-            { status: 400 },
-          )
-        }
-        if (error instanceof EchoFlowMainFreeError && (error.code === 'session_required' || error.code === 'token_unavailable')) {
-          return Response.json(
-            { type: 'error', error: { type: 'authentication_error', message: error.detail ?? error.code } },
-            { status: 401 },
-          )
-        }
+        if (error instanceof EchoFlowMainFreeError) return mainFreeRouteError(error)
         throw error
       }
       // The free tier answers on OpenAI Chat Completions only and is never
@@ -535,19 +743,10 @@ async function forwardProxyRequest(
       })
     }
     if (apiFormat === 'anthropic') {
-      // Anthropic-format providers normally connect directly to the upstream
-      // endpoint (see providerRuntimeEnv). Only providers that explicitly opt out
-      // of nested tool-result media (supportsNestedToolResultMedia=false) route
-      // through the proxy so images/documents can be lifted out of tool_result
-      // before the request reaches an endpoint that would drop them.
-      //
-      // That reasoning is about the provider's *own* format, so the guard only
-      // applies without a per-model override: an OpenAI-format provider whose
-      // model routes to anthropic still reaches the proxy, and its upstream is a
-      // native Messages endpoint that accepts nested media unchanged.
-      // A native anthropic endpoint normally bypasses the proxy. Local redaction
-      // needs the request to stay here so its body can be redacted and restored.
-      if (!native && !redactionEnabled && modelApiFormat === undefined && config.supportsNestedToolResultMedia) {
+      // A process-bound Key stays on loopback even for native Messages. Ordinary
+      // providers need the proxy only for redaction, model overrides or media conversion.
+      const processBound = isProcessProxyReference(providerId) && config.bindingSignal !== undefined
+      if (!native && !processBound && !redactionEnabled && modelApiFormat === undefined && config.supportsNestedToolResultMedia) {
         return Response.json(
           {
             type: 'error',
@@ -587,9 +786,12 @@ async function forwardProxyRequest(
     if (apiFormat !== 'openai_responses') throw new RequestCompatibilityError('Unknown provider protocol')
     return await handleOpenaiResponses(body, upstreamBaseUrl, config.apiKey, isStream, networkSettings, traceContext, promptCacheKey, requestOptions, upstreamHeaders)
   } catch (err) {
-    const failure = (nativeCloud || azure) && !config.echoflowsihub
-      ? cloudFailure(err, cloudErrorRedactor(config.apiKey, {}))
-      : undefined
+    if ((config.echoflowMainFree && config.bindingSignal?.aborted) || (config.echoflowsihub && networkSettings.bindingSignal?.aborted)) {
+      return expiredProviderResponse()
+    }
+    const failure = config.echoflowsihub
+      ? cloudFailure(err, () => siHubTransportMessage)
+      : (nativeCloud || azure) && cloudFailure(err, cloudErrorRedactor(config.apiKey, {}))
     if (traceContext && !wasTraceErrorRecorded(err) && !recordedTraceErrorContexts.has(traceContext)) {
       void recordProxyTrace({
         context: traceContext,
@@ -761,12 +963,117 @@ function stripHopByHopHeaders(headers: Headers): Headers {
   return stripped
 }
 
+// A channel credential belongs only to the gateway. Rebuild its errors before
+// either the local SDK or the trace recorder sees gateway-supplied data.
+const siHubTransportMessage = 'EchoFlow SiHub upstream request failed'
+const siHubErrorTypes = new Set([
+  'authentication_error', 'permission_error', 'invalid_request_error', 'not_found_error',
+  'request_too_large', 'rate_limit_error', 'overloaded_error', 'api_error', 'billing_error',
+  'invalid_token', 'server_error', 'insufficient_quota', 'conflict_error',
+])
+
+function siHubErrorBody(value: unknown, status: number) {
+  const policy = getOpenAIPolicyError(value)
+  if (policy) {
+    return {
+      type: 'error',
+      error: { type: 'permission_error', code: policy.code, message: 'Request rejected by the upstream safety policy.' },
+    }
+  }
+  const payload = responsesRecord(value)
+  const error = responsesRecord(payload?.error) ?? payload
+  const type = typeof error?.type === 'string' && siHubErrorTypes.has(error.type) ? error.type : cloudErrorType(status)
+  const code = error?.code
+  const keepCode = isUpstreamRequestFailure(code) || code === 'model_unavailable' || code === 'rate_limit_exceeded'
+  const message = status >= 400 ? `EchoFlow SiHub returned HTTP ${status}` : siHubTransportMessage
+  return { type: 'error', error: { type, ...(keepCode && { code }), message } }
+}
+
+function siHubResponseHeaders(upstream: Response, stream = false) {
+  const headers = new Headers({ 'content-type': stream ? 'text/event-stream' : 'application/json' })
+  for (const [name, value] of upstream.headers) {
+    const limit = /^x-ratelimit-(limit|remaining|reset)(-requests|-tokens)?$/.test(name)
+      || /^anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens|unified)-(limit|remaining|reset)$/.test(name)
+    if (!limit || value.length > 64) continue
+    const duration = /^(?:\d+(?:\.\d+)?(?:ms|s|m|h))+$/i.test(value)
+    const timestamp = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)
+    if (duration || timestamp || echoFlowRetryHeader(value)) headers.set(name, value)
+  }
+  if (upstream.headers.get('x-should-retry') === 'false') headers.set('x-should-retry', 'false')
+  setRetryAfter(headers, upstream.headers.get('retry-after'), upstream.headers.get('retry-after-ms'))
+  if (upstream.status === 429) preventEarlyRetry(headers)
+  return headers
+}
+
+function siHubHttpError(upstream: Response, data: unknown, trace: RecordProxyTraceInput | null) {
+  const body = siHubErrorBody(data, upstream.status)
+  let status = upstream.ok ? 502 : upstream.status
+  if (getOpenAIPolicyError(body) && ![401, 409, 429].includes(status)) status = 403
+  const response = Response.json(body, { status, headers: siHubResponseHeaders(upstream) })
+  if (trace) {
+    recordProxyTraceInBackground({
+      ...trace, responseStatus: upstream.status, upstreamResponseBody: body, responseHeaders: response.headers,
+    })
+  }
+  return response
+}
+
+const siHubTerminalEvents = new Set([
+  'error', 'response.error', 'response.failed', 'response.cancelled', 'response.incomplete', 'response.completed',
+])
+
+// Keep ordinary model output intact, even when it discusses credentials.
+// Rebuild complete error frames so a split secret or nested field cannot escape.
+function siHubEventStream(stream: ReadableStream<Uint8Array>) {
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let pending = ''
+  function sanitize(frame: string) {
+    const event = /^event:[ \t]*(\S+)[ \t]*\r?$/m.exec(frame)?.[1]
+    if (event && !siHubTerminalEvents.has(event) && !frame.includes('"error"')) return frame
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n')
+    if (!event && (!data || data.trim() === '[DONE]')) return frame
+    let type = event
+    let payload: Record<string, unknown> | null = null
+    try {
+      const envelope = responsesRecord(JSON.parse(data))
+      if (!type && typeof envelope?.type === 'string') type = envelope.type
+      payload = responsesRecord(envelope?.response) ?? envelope
+      if (!payload?.error && (!type || !siHubTerminalEvents.has(type))) return frame
+      if (type === 'response.incomplete' || type === 'response.completed') {
+        // Only a valid completion or output limit can keep its payload. Other
+        // terminal reasons are untrusted text in the converted error message.
+        responsesTerminalStop(payload, type)
+        return frame
+      }
+    } catch {
+      // Return the structured failure below, including for malformed frames.
+    }
+    const failure = siHubErrorBody(payload, 200)
+    if (type === 'response.failed' || type === 'response.cancelled') {
+      const response = { status: type.slice('response.'.length), error: failure.error }
+      return 'event: ' + type + '\ndata: ' + JSON.stringify({ type, response })
+    }
+    return 'event: error\ndata: ' + JSON.stringify(failure)
+  }
+  return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      const frames = (pending + decoder.decode(chunk, { stream: true })).split(/\r?\n\r?\n/)
+      pending = frames.pop()!
+      for (const frame of frames) controller.enqueue(encoder.encode(sanitize(frame) + '\n\n'))
+    },
+    flush(controller) {
+      pending += decoder.decode()
+      if (pending) controller.enqueue(encoder.encode(sanitize(pending)))
+    },
+  }))
+}
+
 /**
  * Forward an Anthropic Messages request to an anthropic-format upstream after
  * lifting media out of nested tool results (provider opted out of nested media).
- * The wire format stays Anthropic; only the media placement changes. Protocol
- * headers and error responses are passed through so SDK classification and
- * retry behavior are preserved.
+ * Ordinary providers pass through entity bytes and protocol headers. SiHub
+ * exposes only public error fields and validated rate-limit metadata.
  */
 async function handleAnthropicCompatible(
   body: AnthropicRequest,
@@ -779,8 +1086,9 @@ async function handleAnthropicCompatible(
   traceContext: ProxyTraceContext | null,
   upstreamHeaders: Record<string, string> = {},
   hoistNestedMedia = true,
-  redirect?: RequestRedirect,
+  source?: 'echoflowsihub',
 ): Promise<Response> {
+  const siHub = source === 'echoflowsihub'
   // The media hoist is a compatibility rewrite for endpoints that drop media
   // nested in tool_result. A native Messages endpoint accepts it unchanged, so it
   // only runs when the provider actually asked for it.
@@ -850,7 +1158,7 @@ async function handleAnthropicCompatible(
       requestHeaders: traceHeaders,
       startedAt,
       startedAtMs,
-      error: err,
+      error: siHub ? new Error(siHubTransportMessage) : err,
     })
     markTraceErrorRecorded(err)
     recordedTraceErrorContexts.add(traceContext)
@@ -866,8 +1174,8 @@ async function handleAnthropicCompatible(
       body: serialized,
       // Native routes filter decoded text and build fresh headers. A regular
       // proxy must keep raw bytes consistent with Content-Encoding/Length.
-      decompress: Boolean(networkSettings.native),
-      redirect,
+      decompress: Boolean(networkSettings.native || siHub),
+      redirect: siHub ? 'error' : undefined,
       ...proxyOptions,
     }, networkSettings, isStream, (sentBody, sentHeaders) => {
       // Recovery can restore inline media after a file reference fails.
@@ -878,6 +1186,7 @@ async function handleAnthropicCompatible(
     })
   } catch (err) {
     recordTraceError(err)
+    if (siHub) throw err
     if (!networkSettings.native && !networkSettings.bindingSignal?.aborted) console.error('[Proxy] Upstream anthropic request failed:', err)
     return Response.json(
       {
@@ -892,10 +1201,18 @@ async function handleAnthropicCompatible(
   }
 
   try {
+    if (siHub && !upstream.ok) {
+      return siHubHttpError(upstream, await upstream.json().catch(() => null), traceContext && {
+        callId: traceCallId, context: traceContext, model: body.model, upstreamUrl: url,
+        upstreamRequest: transformed, requestHeaders: traceHeaders, startedAt, startedAtMs,
+      })
+    }
     // The local client sees a loopback URL. Only this proxy can assert the
     // original endpoint's unit, including when upstream redirects the request.
-    const responseHeaders = stripHopByHopHeaders(upstream.headers)
+    const responseHeaders = siHub ? siHubResponseHeaders(upstream, isStream) : stripHopByHopHeaders(upstream.headers)
+    const traceResponseHeaders = siHub ? responseHeaders : upstream.headers
     responseHeaders.delete(USAGE_COST_CURRENCY_HEADER)
+    if (upstream.status === 429) preventEarlyRetry(responseHeaders)
     if (!upstream.ok) {
       // Pass the upstream error body and headers through unchanged so the SDK
       // keeps error classification (authentication_error, rate_limit_error, …),
@@ -951,7 +1268,8 @@ async function handleAnthropicCompatible(
       responseHeaders.set('Content-Type', 'text/event-stream')
       responseHeaders.set('Cache-Control', 'no-cache')
       responseHeaders.set('Connection', 'keep-alive')
-      const anthropicStream = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
+      const stream = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
+      const anthropicStream = siHub ? siHubEventStream(stream) : stream
       const tracedStream = traceContext
         ? captureTraceStream(anthropicStream, async (bodySnapshot, error, protocolTraceEnd) => {
             await recordProxyTrace({
@@ -966,10 +1284,10 @@ async function handleAnthropicCompatible(
               responseStatus: 200,
               responseBodySnapshot: bodySnapshot,
               protocolTraceEnd,
-              responseHeaders: upstream.headers,
-              ...(error ? { error } : {}),
+              responseHeaders: traceResponseHeaders,
+              ...(error ? { error: siHub ? new Error(siHubTransportMessage) : error } : {}),
             })
-          }, upstream.headers.get('content-encoding') ?? undefined)
+          }, traceResponseHeaders.get('content-encoding') ?? undefined)
         : anthropicStream
       return new Response(tracedStream, {
         status: 200,
@@ -979,7 +1297,13 @@ async function handleAnthropicCompatible(
 
     // Byte-for-byte passthrough: re-serializing the body would invalidate
     // Content-Length/ETag entity headers from the upstream.
-    const responseBody = await upstream.arrayBuffer()
+    let responseBody = await upstream.arrayBuffer()
+    if (siHub) {
+      const payload = JSON.parse(new TextDecoder().decode(responseBody))
+      if (payload?.type === 'error' || payload?.error) {
+        responseBody = new TextEncoder().encode(JSON.stringify(siHubErrorBody(payload, upstream.status))).buffer
+      }
+    }
     if (traceContext) {
       recordProxyTraceInBackground({
         callId: traceCallId,
@@ -991,8 +1315,8 @@ async function handleAnthropicCompatible(
         startedAt,
         startedAtMs,
         responseStatus: upstream.status,
-        upstreamResponseBody: decodeTraceResponseBody(responseBody, upstream.headers),
-        responseHeaders: upstream.headers,
+        upstreamResponseBody: decodeTraceResponseBody(responseBody, traceResponseHeaders),
+        responseHeaders: traceResponseHeaders,
       })
     }
     return new Response(responseBody, {
@@ -1018,6 +1342,43 @@ function parseOpenAIPolicyError(text: string) {
   }
 }
 
+type FreeTierAttempt = { failure?: EchoFlowMainFreeFailure }
+
+function setRetryAfter(headers: Headers, retryAfter?: string | null, retryAfterMs?: string | null) {
+  const wait = echoFlowRetryHeader(retryAfter, true)
+  const millis = echoFlowRetryHeader(retryAfterMs)
+  if (wait) headers.set('retry-after', wait)
+  if (millis) headers.set('retry-after-ms', millis)
+}
+
+function preventEarlyRetry(headers: Headers) {
+  // The CLI reads only integer seconds. Keep the original date/ms for the
+  // caller, but stop automatic replay if the CLI would wait too little.
+  const wait = headers.get('retry-after')
+  const millis = headers.get('retry-after-ms')
+  if (!wait && !millis) return
+  const seconds = Number(wait)
+  if (!wait || !Number.isInteger(seconds) || seconds * 1000 < Number(millis) || seconds * 1000 > 2_147_483_647) {
+    headers.set('x-should-retry', 'false')
+  }
+}
+
+function copyRetryAfter(upstream: Response, response: Response, forCli = true) {
+  setRetryAfter(response.headers, upstream.headers.get('retry-after'), upstream.headers.get('retry-after-ms'))
+  if (response.status !== 429) return
+  if (upstream.headers.get('x-should-retry') === 'false') response.headers.set('x-should-retry', 'false')
+  if (forCli) preventEarlyRetry(response.headers)
+}
+
+function freeRelayWaitMs(headers: Headers) {
+  const wait = headers.get('retry-after')
+  const millis = headers.get('retry-after-ms')
+  if (!wait || !millis) return echoFlowMainFreeRetryAfterMs(headers)
+  // When the relay supplies both hints, neither may shorten the other.
+  const delay = echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': wait }))
+  return Math.max(delay ?? 0, Number(millis))
+}
+
 async function handleOpenaiChat(
   body: AnthropicRequest,
   baseUrl: string,
@@ -1025,7 +1386,7 @@ async function handleOpenaiChat(
   isStream: boolean,
   networkSettings: ProxyNetworkSettings,
   traceContext: ProxyTraceContext | null,
-  requestOptions: RequestCompatibilityOptions & { forceAzure?: boolean } = {},
+  requestOptions: RequestCompatibilityOptions & { forceAzure?: boolean; freeTier?: FreeTierAttempt } = {},
   upstreamHeaders: Record<string, string> = {},
   imageContentModeOverride?: OpenAIChatImageContentMode,
   rejectedReasoningFields: ReadonlySet<OpenAIChatReasoningField> = new Set(),
@@ -1077,7 +1438,7 @@ async function handleOpenaiChat(
       method: 'POST',
       headers: upstreamRequestHeaders,
       body: serialized,
-      ...(azure && { redirect: 'error' as const }),
+      ...((azure || requestOptions.freeTier) && { redirect: 'error' as const }),
       ...proxyOptions,
     }, networkSettings, isStream, sentBody => {
       transformed = sentBody === serialized ? initialRequest : JSON.parse(sentBody)
@@ -1197,10 +1558,14 @@ async function handleOpenaiChat(
         responseHeaders: upstream.headers,
       })
     }
-    return Response.json(
-      errorBody,
-      { status: policyError ? 403 : upstream.status },
-    )
+    const response = Response.json(errorBody, { status: policyError ? 403 : upstream.status })
+    if (requestOptions.freeTier) {
+      // The public message is capped at 500 characters. The relay can place
+      // its terminal quota code after that prefix.
+      requestOptions.freeTier.failure = classifyEchoFlowMainFreeHttpFailure(response.status, errText)
+    }
+    if (requestOptions.freeTier || response.status === 429) copyRetryAfter(upstream, response, !requestOptions.freeTier)
+    return response
   }
 
   const costCurrency = usageCostCurrency(upstream.url || url)
@@ -1325,11 +1690,12 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
         })
       },
       attempt: async (): Promise<EchoFlowMainFreeAttemptResult<Response>> => {
+        const freeTier: FreeTierAttempt = {}
         let response: Response
         try {
           response = await handleOpenaiChat(
             input.body, input.baseUrl, input.apiKey, input.isStream, settings,
-            input.traceContext, input.requestOptions, input.upstreamHeaders,
+            input.traceContext, { ...input.requestOptions, freeTier }, input.upstreamHeaders,
           )
         } catch (error) {
           // A throw here happened before any body reached the caller: the
@@ -1345,10 +1711,14 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
           }
         }
         if (!response.ok) {
+          // A relay veto is already a final HTTP response. The free retry
+          // loop understands milliseconds and dates independently of the CLI.
+          if (response.headers.get('x-should-retry') === 'false') return { outcome: 'success', value: response }
           lastHttpFailure = response
-          const detail = await response.clone().text().catch(() => '')
-          const failure = classifyEchoFlowMainFreeHttpFailure(response.status, detail)
-          const retryAfterMs = echoFlowMainFreeRetryAfterMs(response.headers)
+          const failure = freeTier.failure ?? classifyEchoFlowMainFreeHttpFailure(
+            response.status, await response.clone().text().catch(() => ''),
+          )
+          const retryAfterMs = freeRelayWaitMs(response.headers)
           return {
             outcome: 'failure',
             failure: retryAfterMs === undefined ? failure : { ...failure, retryAfterMs },
@@ -1407,13 +1777,17 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
       )
     }
     const failure = (error as { failure?: EchoFlowMainFreeFailure } | null)?.failure
+    // This route owns the entire retry budget. A terminal failure (including
+    // a long Retry-After) must not start a second round of retries in the CLI.
+    const headers = { 'x-should-retry': 'false' }
     if (lastHttpFailure && failure?.status && lastHttpFailure.status === failure.status) {
+      lastHttpFailure.headers.set('x-should-retry', 'false')
       return lastHttpFailure
     }
     if (failure?.status && failure.status >= 400 && failure.status < 600) {
       return Response.json(
         { type: 'error', error: { type: 'api_error', message: `Upstream returned HTTP ${failure.status}: ${failure.message ?? ''}` } },
-        { status: failure.status },
+        { status: failure.status, headers },
       )
     }
     return Response.json(
@@ -1424,7 +1798,7 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
           message: error instanceof Error ? error.message : String(error),
         },
       },
-      { status: 502 },
+      { status: 502, headers },
     )
   }
 }
@@ -1446,7 +1820,7 @@ async function handleOpenaiResponses(
   promptCacheKey?: string,
   requestOptions: RequestCompatibilityOptions = {},
   upstreamHeaders: Record<string, string> = {},
-  redirect?: RequestRedirect,
+  source?: 'echoflowsihub',
 ): Promise<Response> {
   let transformed = anthropicToOpenaiResponses(body, { ...requestOptions, cacheKey: promptCacheKey })
   if (traceContext) {
@@ -1460,6 +1834,8 @@ async function handleOpenaiResponses(
   applyUpstreamHeaders(upstreamRequestHeaders, upstreamHeaders)
   upstreamRequestHeaders['Content-Type'] = 'application/json'
   Object.assign(upstreamRequestHeaders, auth)
+  const siHub = source === 'echoflowsihub'
+  const traceHeaders = siHub ? { 'Content-Type': 'application/json' } : upstreamRequestHeaders
   const proxyOptions = getNetworkProxyFetchOptions(networkSettings, url)
   const startedAtMs = Date.now()
   const startedAt = new Date(startedAtMs).toISOString()
@@ -1469,7 +1845,7 @@ async function handleOpenaiResponses(
         model: body.model,
         upstreamUrl: url,
         upstreamRequest: transformed,
-        requestHeaders: upstreamRequestHeaders,
+        requestHeaders: traceHeaders,
         startedAt,
       })
     : undefined
@@ -1482,7 +1858,7 @@ async function handleOpenaiResponses(
       method: 'POST',
       headers: upstreamRequestHeaders,
       body: serialized,
-      redirect: azure ? 'error' : redirect,
+      redirect: azure || siHub ? 'error' : undefined,
       ...proxyOptions,
     }, networkSettings, isStream, sentBody => {
       transformed = sentBody === serialized ? initialRequest : JSON.parse(sentBody)
@@ -1495,17 +1871,22 @@ async function handleOpenaiResponses(
         model: body.model,
         upstreamUrl: url,
         upstreamRequest: transformed,
-        requestHeaders: upstreamRequestHeaders,
+        requestHeaders: traceHeaders,
         startedAt,
         startedAtMs,
-        error: err,
+        error: siHub ? new Error(siHubTransportMessage) : err,
       })
       markTraceErrorRecorded(err)
     }
     throw err
   }
 
+  const siHubTrace = siHub && traceContext ? {
+    callId: traceCallId, context: traceContext, model: body.model, upstreamUrl: url,
+    upstreamRequest: transformed, requestHeaders: traceHeaders, startedAt, startedAtMs,
+  } : null
   if (!upstream.ok) {
+    if (siHub) return siHubHttpError(upstream, await upstream.json().catch(() => null), siHubTrace)
     const detail = await upstream.text().catch(() => '')
     const errText = azure ? cloudErrorRedactor(apiKey, auth)(detail) : detail
     const policyError = parseOpenAIPolicyError(errText)
@@ -1523,7 +1904,7 @@ async function handleOpenaiResponses(
         model: body.model,
         upstreamUrl: url,
         upstreamRequest: transformed,
-        requestHeaders: upstreamRequestHeaders,
+        requestHeaders: traceHeaders,
         startedAt,
         startedAtMs,
         responseStatus: upstream.status,
@@ -1532,10 +1913,9 @@ async function handleOpenaiResponses(
         responseHeaders: upstream.headers,
       })
     }
-    return Response.json(
-      errorBody,
-      { status: policyError ? 403 : upstream.status },
-    )
+    const response = Response.json(errorBody, { status: policyError ? 403 : upstream.status })
+    if (response.status === 429) copyRetryAfter(upstream, response)
+    return response
   }
 
   const costCurrency = usageCostCurrency(upstream.url || url)
@@ -1548,7 +1928,7 @@ async function handleOpenaiResponses(
           model: body.model,
           upstreamUrl: url,
           upstreamRequest: transformed,
-          requestHeaders: upstreamRequestHeaders,
+          requestHeaders: traceHeaders,
           startedAt,
           startedAtMs,
           error: new Error('Upstream returned no body for stream'),
@@ -1559,7 +1939,10 @@ async function handleOpenaiResponses(
         { status: 502 },
       )
     }
-    const upstreamBody = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
+    const stream = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
+    // The protocol observer also retains upstream error codes. Filter before
+    // both the observer and the Responses-to-Messages conversion.
+    const upstreamBody = siHub ? siHubEventStream(stream) : stream
     const observedBody = traceContext?.protocolTrace
       ? observeProtocolStream(upstreamBody, traceContext.protocolTrace) : upstreamBody
     const converted = openaiResponsesStreamToAnthropic(observedBody, body.model, { costCurrency })
@@ -1572,14 +1955,14 @@ async function handleOpenaiResponses(
             model: body.model,
             upstreamUrl: url,
             upstreamRequest: transformed,
-            requestHeaders: upstreamRequestHeaders,
+            requestHeaders: traceHeaders,
             startedAt,
             startedAtMs,
             responseStatus: 200,
             responseBodySnapshot: bodySnapshot,
             protocolTraceEnd,
-            responseHeaders: upstream.headers,
-            ...(error ? { error } : {}),
+            responseHeaders: siHub ? siHubResponseHeaders(upstream, true) : upstream.headers,
+            ...(error ? { error: siHub ? new Error(siHubTransportMessage) : error } : {}),
           })
         })
       : anthropicStream
@@ -1596,6 +1979,9 @@ async function handleOpenaiResponses(
   // Non-streaming
   const responseBody = await upstream.json()
   const policyError = getOpenAIPolicyError(responseBody)
+  if (siHub && (policyError || responseBody?.error || responseBody?.status === 'failed')) {
+    return siHubHttpError(upstream, responseBody, siHubTrace)
+  }
   const anthropicResponse = policyError
     ? { type: 'error', error: { type: 'permission_error', ...policyError } }
     : openaiResponsesToAnthropic(responseBody, body.model, { costCurrency })
@@ -1606,13 +1992,13 @@ async function handleOpenaiResponses(
       model: body.model,
       upstreamUrl: url,
       upstreamRequest: transformed,
-      requestHeaders: upstreamRequestHeaders,
+      requestHeaders: traceHeaders,
       startedAt,
       startedAtMs,
       responseStatus: 200,
       upstreamResponseBody: responseBody,
       anthropicResponseBody: anthropicResponse,
-      responseHeaders: upstream.headers,
+      responseHeaders: siHub ? siHubResponseHeaders(upstream) : upstream.headers,
     })
   }
   return Response.json(anthropicResponse, { status: policyError ? 403 : 200 })

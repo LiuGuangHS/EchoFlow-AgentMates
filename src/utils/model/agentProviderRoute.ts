@@ -1,4 +1,5 @@
-import { ensureStandaloneProviderProxy } from '../../server/proxy/standaloneProviderProxy.js'
+import { AGENT_BINDINGS_PATH } from '../../server/localAccessAuth.js'
+import { ensureStandaloneProviderProxy, standaloneAccountProxyForAgent } from '../../server/proxy/standaloneProviderProxy.js'
 import { attributionHeaderEnvForModel } from '../../server/services/attributionHeaderPolicy.js'
 import {
   getNetworkProxyUrl,
@@ -6,11 +7,13 @@ import {
   resolveProviderNetworkSettings,
 } from '../../server/services/networkSettings.js'
 import {
+  accountProxyRevision,
   buildProviderManagedEnv,
   readSavedProviderRuntime,
   resolveProviderApiFormat,
+  usesAccountProxy,
 } from '../../server/services/providerRuntimeEnv.js'
-import type { ProviderProxyConfig } from '../../server/types/provider.js'
+import type { ProviderProxyConfig, SavedProvider } from '../../server/types/provider.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../envUtils.js'
 import type { ProviderRoute } from './providerEnvScope.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
@@ -23,9 +26,10 @@ const ALIAS_SLOT_ENV: Record<string, string> = {
 }
 
 export class AgentProviderUnavailableError extends Error {
-  constructor(agentType: string, providerId: string) {
-    super(
-      `Agent "${agentType}" is configured to use provider "${providerId}", which is not a saved API provider. ` +
+  constructor(agentType: string, providerId: string, reason: 'missing' | 'binding' = 'missing') {
+    super(reason === 'binding'
+      ? `Agent "${agentType}" could not bind provider "${providerId}" to its current account. Check the sign-in and reopen the session.`
+      : `Agent "${agentType}" is configured to use provider "${providerId}", which is not a saved API provider. ` +
         'Choose an available provider for this Agent in Settings → Agents, or remove its provider.',
     )
     this.name = 'AgentProviderUnavailableError'
@@ -42,10 +46,47 @@ function getHostProxyPort(): number | undefined {
   const serverUrl = readLegacyProductEnv('DESKTOP_SERVER_URL')
   if (!serverUrl) return undefined
   try {
-    const port = Number(new URL(serverUrl).port)
+    const url = new URL(serverUrl)
+    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname) ||
+        url.username || url.password || url.pathname !== '/' || url.search || url.hash) return undefined
+    const port = Number(url.port)
     return Number.isInteger(port) && port > 0 ? port : undefined
   } catch {
     return undefined
+  }
+}
+
+// A process reference issued by the child cannot be used by the host. Ask
+// the owner of the local proxy to pin this exact account before the first turn.
+async function resolveAccountProxy(provider: SavedProvider) {
+  if (!isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)) {
+    return standaloneAccountProxyForAgent(provider)
+  }
+  const serverPort = getHostProxyPort()
+  const token = readLegacyProductEnv('LOCAL_ACCESS_TOKEN')?.trim()
+  if (!serverPort || !token) return
+  const authorization = 'Bearer ' + token
+  try {
+    const response = await fetch(`http://127.0.0.1:${serverPort}${AGENT_BINDINGS_PATH}`, {
+      method: 'POST',
+      headers: {
+        authorization,
+        'x-agentmates-provider-id': provider.id,
+        'if-match': '"' + accountProxyRevision(provider, authorization) + '"',
+      },
+      redirect: 'error',
+      proxy: false,
+      signal: AbortSignal.timeout(5_000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      return
+    }
+    const proxyPath = await response.text()
+    if (/^\/proxy\/providers\/~process-[a-f0-9-]{36}$/.test(proxyPath)) return { serverPort, proxyPath }
+  } catch {
+    // A missing or incompatible host cannot safely fall back to a mutable ID.
+    return
   }
 }
 
@@ -83,13 +124,19 @@ export async function resolveAgentProviderRoute({
   const saved = readSavedProviderRuntime(getClaudeConfigHomeDir(), providerId)
   if (!saved) throw new AgentProviderUnavailableError(agentType, providerId)
   const { provider } = saved
-  const env = buildProviderManagedEnv(provider, {
+  const account = usesAccountProxy(provider)
+  const proxy = account ? await resolveAccountProxy(provider) : {
     proxyPath: `/proxy/providers/${provider.id}`,
     ...(saved.needsProxy ? { serverPort: getHostProxyPort() ?? ensureStandaloneProviderProxy() } : {}),
-  })
+  }
+  if (!proxy) throw new AgentProviderUnavailableError(agentType, providerId, 'binding')
+  const env = buildProviderManagedEnv(provider, proxy)
   const routeModel = resolveRouteModel(env, model)
   if (!routeModel) throw new AgentProviderUnavailableError(agentType, providerId)
-  const proxyUrl = saved.needsProxy ? undefined : await resolveDirectProxyUrl(provider.proxy)
+  // Keep the local credential on loopback even if the session uses HTTP_PROXY.
+  let proxyUrl: string | null | undefined
+  if (account) proxyUrl = null
+  else if (!saved.needsProxy) proxyUrl = await resolveDirectProxyUrl(provider.proxy)
   return {
     providerId: provider.id,
     providerName: provider.name,

@@ -6,12 +6,21 @@ import { createOfflineTestEnvironment } from '../../../scripts/pr/test-environme
 import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
 import { handleEchoFlowApi } from '../api/echoflow.js'
 import { echoFlowDesktopAuthService } from '../services/echoFlowDesktopAuthService.js'
-import { ECHOFLOW_BASE_URLS, echoFlowAccountService } from '../services/echoflowApiService.js'
+import { handleProxyRequest } from '../proxy/handler.js'
+import { mainFreeAttestHeaders } from '../services/echoFlowMainFreeService.js'
+import { ECHOFLOW_BASE_URLS, echoFlowAccountService, deviceTokenName } from '../services/echoflowApiService.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
+import { ProviderService } from '../services/providerService.js'
 
 // Exercise the desktop client, HTTP routes, callback and Chromium bridge together.
 // Only the station is simulated. Its two login methods have separate cookie jars.
-test('browser sign-in recovers an expired desktop session through free model setup', async () => {
+test('browser sign-in recovers an expired desktop session through free model setup', () =>
+  browserLogin('existing'), 15000)
+
+test.each(['empty', 'masked'] as const)('browser login (%s key list) provisions one app key on use and delivers the first turn',
+  browserLogin, 15000)
+
+async function browserLogin(scenario: 'existing' | 'empty' | 'masked') {
   const sandbox = createQualityGateSandbox({
     label: 'sihub-browser',
     source: createOfflineTestEnvironment({}),
@@ -46,6 +55,7 @@ test('browser sign-in recovers an expired desktop session through free model set
       fetch(req) {
         const url = new URL(req.url)
         const segments = url.pathname.split('/').filter(Boolean)
+        if (segments[0] === 'proxy') return handleProxyRequest(req, url)
         if (segments[0] !== 'api' || segments[1] !== 'echoflow') return new Response(null, { status: 404 })
         return handleEchoFlowApi(req, url, segments)
       },
@@ -58,6 +68,15 @@ test('browser sign-in recovers an expired desktop session through free model set
     const cookie = 'session=browser-fixture'
     const key = 'sk-fixture-call-token'
     const model = 'fixture-free-model'
+    let freeModels = [model]
+    let created = 0
+    const sent: string[] = []
+    const tokenList: { id: number; name: string; key: string }[] = []
+    if (scenario === 'existing') tokenList.push({ id: 9, name: deviceTokenName(), key })
+    if (scenario === 'masked') tokenList.push(
+      { id: 6, name: 'echoflow-code', key: 'sk-****1234' },
+      { id: 7, name: 'work', key: 'sk-separate-work-key' },
+    )
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input)
       if (loopback.has(url.origin)) return nativeFetch(input, init)
@@ -73,13 +92,33 @@ test('browser sign-in recovers an expired desktop session through free model set
           exchanges++
           return Response.json({ success: true, data: { id: 42 } }, { headers: { 'set-cookie': cookie + '; HttpOnly' } })
         case '/api/desktop-config/model-delivery':
-          return headers.get('authorization') === 'Bearer ' + key ? ok({ free_models: [model] }) : rejected()
+          return headers.get('authorization') === 'Bearer ' + key ? ok({ free_models: freeModels }) : rejected()
         case '/desktop/v1/free-tier/status':
-          return headers.get('authorization') === 'Bearer dsk-fixture' ? ok({ enabled: true, remaining_today: 7 }) : rejected()
+          return headers.get('authorization') === 'Bearer dsk-fixture'
+            ? ok({ enabled: true, remaining_today: 7, free_models: freeModels }) : rejected()
+        case '/desktop/v1/chat/completions': {
+          if (headers.get('authorization') !== 'Bearer ' + key ||
+              headers.get(Object.keys(mainFreeAttestHeaders('fixture'))[0]!) !== 'dsk-fixture') return rejected()
+          const body = JSON.parse(String(init?.body))
+          sent.push(body.model)
+          return Response.json({
+            id: 'chatcmpl-offline', model: body.model, object: 'chat.completion', created: 1,
+            choices: [{ index: 0, message: { role: 'assistant', content: 'offline reply' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          })
+        }
       }
       if (headers.get('cookie') !== cookie || headers.get('new-api-user') !== '42') return rejected()
       if (url.pathname === '/api/user/self') return ok({ id: 42, username: 'browser', quota: 1000000 })
-      if (url.pathname === '/api/token/') return ok({ items: [{ id: 9, name: 'fixture', key }] })
+      if (url.pathname === '/api/token/') {
+        if (init?.method === 'POST') {
+          created++
+          const { name } = JSON.parse(String(init.body))
+          tokenList.push({ id: 10, name, key: 'sk-****' + key.slice(-4) })
+          return ok({ id: 10, name, key })
+        }
+        return ok({ items: tokenList })
+      }
       if (url.pathname === '/api/desktop/attest') return ok({ key: 'dsk-fixture', expires_at: Date.now() / 1000 + 172800 })
       throw new Error('Unexpected station request: ' + url.pathname)
     }) as typeof fetch
@@ -111,10 +150,40 @@ test('browser sign-in recovers an expired desktop session through free model set
     expect(status).toMatchObject({ status: 'authorized', account: { live: true, userId: '42', username: 'browser' } })
     expect(JSON.stringify(status)).not.toContain(cookie)
     expect((await echoflowApi.refreshAccount('main')).account).toMatchObject({ live: true, balance: 2 })
-    expect((await echoflowApi.freeTier()).status).toMatchObject({ ready: true, freeModels: [model], remainingToday: 7 })
-    const { provider } = await echoflowApi.createFreeProvider()
+    expect((await echoflowApi.freeTier()).status).toMatchObject({
+      ready: scenario === 'existing', canPrepare: true, freeModels: [model], remainingToday: 7,
+    })
+    expect(created).toBe(0)
+    expect(sent).toEqual([])
+    freeModels = [model, 'chosen']
+    const { provider } = await echoflowApi.createFreeProvider({ userId: '42' })
     expect(provider).toMatchObject({ models: { main: model }, credentialSource: { kind: 'echoflow-main-free', accountId: '42' } })
     expect(JSON.stringify(provider)).not.toContain(key)
+    expect(JSON.stringify(await echoflowApi.getAccounts())).not.toContain(key)
+    const providers = new ProviderService()
+    expect((await providers.listProviders()).activeId).toBeNull()
+    expect((await echoflowApi.freeTier(true)).status).toMatchObject({ ready: true, remainingToday: 7 })
+    expect(created).toBe(scenario === 'existing' ? 0 : 1)
+    await providers.activateProvider(provider.id, undefined, 'chosen')
+    const reply = await nativeFetch(server.url.origin + '/proxy/providers/' + provider.id + '/v1/messages', {
+      method: 'POST', headers: { Authorization: 'Bearer proxy-managed', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'chosen', max_tokens: 32, messages: [{ role: 'user', content: 'fixture' }] }),
+    })
+    expect(reply.status).toBe(200)
+    expect(await reply.json()).toMatchObject({ role: 'assistant', content: [{ type: 'text', text: 'offline reply' }] })
+    expect(sent).toEqual(['chosen'])
+    freeModels = ['replacement', 'chosen']
+    const unselected = { status: 409, body: { error: 'model_unavailable' } }
+    await expect(echoflowApi.createFreeProvider()).rejects.toMatchObject(unselected)
+    expect(await providers.getManagedSettings()).toMatchObject({ model: 'chosen', env: { ANTHROPIC_MODEL: model } })
+    freeModels = ['replacement']
+    await expect(echoflowApi.createFreeProvider()).rejects.toMatchObject(unselected)
+    expect((await providers.getManagedSettings()).model).toBe('chosen')
+    const replacement = await echoflowApi.createFreeProvider({ model: 'replacement', userId: '42' })
+    expect(replacement.provider).toMatchObject({ id: provider.id, models: { main: 'replacement' } })
+    expect((await providers.getManagedSettings()).model).toBe('replacement')
+    expect(created).toBe(scenario === 'existing' ? 0 : 1)
+    expect(sent).toEqual(['chosen'])
     await echoflowApi.disconnectAccount('main')
     expect((await echoflowApi.getAccounts()).account).toBeNull()
     expect(exchanges).toBe(1)
@@ -136,4 +205,4 @@ test('browser sign-in recovers an expired desktop session through free model set
       sandbox.cleanup()
     }
   }
-}, 15000)
+}

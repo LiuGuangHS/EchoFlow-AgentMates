@@ -1,7 +1,12 @@
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import type { ApiRequestContext } from '../remoteBrowserPolicy.js'
-import { MainStationContentClient, MainStationContentError } from '../services/mainStationContent/contentClient.js'
+import {
+  MAIN_STATION_CONTENT_AUTH_MESSAGE,
+  MAIN_STATION_CONTENT_HEADERS,
+  MainStationContentClient,
+  MainStationContentError,
+} from '../services/mainStationContent/contentClient.js'
 import { ECHOFLOW_BASE_URLS } from '../services/echoflowApiService.js'
 import {
   ExpertMarketError,
@@ -58,19 +63,12 @@ type RawShowcase = {
   experts?: Array<{ slug?: string }>
 }
 
-export type ExpertMarketClient = ExpertArchiveSource & Partial<Pick<MainStationContentClient, 'assetUrl' | 'getBearerKey'>>
+export type ExpertMarketClient = ExpertArchiveSource & Partial<Pick<MainStationContentClient, 'assetUrl' | 'getBearerKey' | 'checkRequestAccess'>>
 
-let sharedClient: MainStationContentClient | null = null
 let overrideClient: ExpertMarketClient | null = null
 
 export function setExpertMarketClientForTests(client: ExpertMarketClient | null): void {
   overrideClient = client
-}
-
-function getClient(): ExpertMarketClient {
-  if (overrideClient) return overrideClient
-  if (!sharedClient) sharedClient = new MainStationContentClient()
-  return sharedClient
 }
 
 function toStringList(value: unknown): string[] {
@@ -180,7 +178,8 @@ async function fetchCatalogData(client: ExpertMarketClient, refresh = false) {
       expertSlugs: (showcase.experts ?? []).map(expert => expert.slug).filter((slug): slug is string => Boolean(slug)),
       sortOrder: showcase.sort_order ?? 0,
     })).sort((left, right) => left.sortOrder - right.sortOrder)
-  } catch {
+  } catch (error) {
+    if (error instanceof MainStationContentError && error.code === 'auth_required') throw mapUpstreamError(error)
     showcases = []
   }
 
@@ -222,11 +221,15 @@ async function proxyAsset(rawUrl: string | null, client: ExpertMarketClient): Pr
   })
 
   let response: Response
+  let authenticated = false
   try {
     response = await doFetch(null)
     if (response.status === 401) {
       const sk = typeof client.getBearerKey === 'function' ? await client.getBearerKey() : null
-      if (sk) response = await doFetch(sk)
+      if (sk) {
+        authenticated = true
+        response = await doFetch(sk)
+      }
     }
   } catch {
     return Response.json({ error: 'EXPERT_UPSTREAM_UNAVAILABLE', message: 'Asset download failed' }, { status: 502 })
@@ -258,11 +261,12 @@ async function proxyAsset(rawUrl: string | null, client: ExpertMarketClient): Pr
   } finally {
     reader.releaseLock()
   }
+  if (authenticated) await client.checkRequestAccess?.()
   return new Response(new Uint8Array(Buffer.concat(chunks)), {
     status: 200,
     headers: {
       'Content-Type': contentType,
-      'Cache-Control': 'public, max-age=86400',
+      'Cache-Control': authenticated ? 'private, no-store' : 'public, max-age=86400',
     },
   })
 }
@@ -270,7 +274,7 @@ async function proxyAsset(rawUrl: string | null, client: ExpertMarketClient): Pr
 function mapUpstreamError(error: unknown): unknown {
   if (error instanceof MainStationContentError) {
     if (error.code === 'auth_required') {
-      return new ExpertMarketError('EXPERT_MARKET_AUTH_REQUIRED', 'Bind a main-station key to browse the expert market')
+      return new ExpertMarketError('EXPERT_MARKET_AUTH_REQUIRED', MAIN_STATION_CONTENT_AUTH_MESSAGE)
     }
     if (error.code === 'not_found') return new ExpertMarketError('EXPERT_NOT_FOUND', 'Expert not found')
   }
@@ -323,13 +327,13 @@ export async function handleExpertMarketApi(
   }
 
   try {
-    const client = getClient()
+    const client = overrideClient ?? MainStationContentClient.forRequest()
     const sub = segments[2]
     const method = req.method
 
     if (method === 'GET' && sub === 'catalog' && !segments[3]) {
       const result = await fetchCatalogData(client, url.searchParams.get('refresh') === '1')
-      return Response.json(result)
+      return Response.json(result, { headers: MAIN_STATION_CONTENT_HEADERS })
     }
 
     if (method === 'GET' && sub === 'asset' && !segments[3]) {
@@ -373,12 +377,13 @@ export async function handleExpertMarketApi(
             }
           } catch { /* absent */ }
         }
+        await client.checkRequestAccess?.()
         return Response.json({
           expert,
           detail: { prompts: detail.prompts, bundledSkills: detail.bundledSkills },
           installedInfo,
           conflicts: { agentNames, skillSlugs },
-        })
+        }, { headers: MAIN_STATION_CONTENT_HEADERS })
       }
     }
 

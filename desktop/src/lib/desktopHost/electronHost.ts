@@ -104,7 +104,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       checkLogin: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginCheck, { attemptId }),
       onEchoFlowSiHubSyncFailed: handler => subscribe(ELECTRON_EVENT_CHANNELS.echoflowsihubSyncFailed, handler),
       cancelLogin: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginCancel, { attemptId }),
-      signOut: (endpoint = 'main') => invoke(ELECTRON_IPC_CHANNELS.echoFlowSignOut, { endpoint }),
+      signOut: (endpoint = 'main', userId) =>
+        invoke(ELECTRON_IPC_CHANNELS.echoFlowSignOut, { endpoint, ...(userId && { userId }) }),
       whenAccountRestored: endpoint => invoke(ELECTRON_IPC_CHANNELS.echoFlowWhenRestored, endpoint === undefined ? undefined : { endpoint }),
     },
     runtimeDiscovery: {

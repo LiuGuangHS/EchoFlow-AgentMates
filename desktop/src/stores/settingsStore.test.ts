@@ -364,6 +364,335 @@ describe('settingsStore model refresh', () => {
     return delayed
   }
 
+  async function localAccount(grantId: string, editRevision?: string) {
+    const { useProviderStore } = await import('./providerStore')
+    const provider = {
+      id: 'a', name: 'Account', presetId: 'echoflowsihub', apiKey: '', baseUrl: 'https://fixture.invalid', editRevision,
+      apiFormat: 'anthropic' as const, models: { main: 'a', haiku: '', sonnet: '', opus: '' },
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth' as const, subject: 'same', bindingId: 'same', grantId,
+        models: [{ id: 'a', protocol: 'anthropic_messages' as const }],
+      },
+    }
+    useProviderStore.setState({ providers: [provider], activeId: provider.id, hasLoadedProviders: true })
+    return useProviderStore
+  }
+
+  it('keeps model selection pending through the PUT and readback and blocks effort for the old model', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    const put = createDeferred<void>()
+    const reading = createDeferred<void>()
+    const read = createDeferred<{ model: ReturnType<typeof model> }>()
+    setCurrent.mockReturnValueOnce(put.promise)
+    getCurrent.mockImplementationOnce(() => {
+      reading.resolve()
+      return read.promise
+    })
+    const saving = store.getState().setModel('next')
+    const duringWrite = store.getState().modelSelectionPending
+    put.resolve()
+    await reading.promise
+    const duringRead = store.getState().modelSelectionPending
+    const effort = store.getState().setEffort('high')
+    read.resolve({ model: model('next') })
+    await Promise.all([saving, effort])
+    expect([duringWrite, duringRead, store.getState().modelSelectionPending]).toEqual([true, true, false])
+    expect(store.getState().currentModel?.id).toBe('next')
+    expect(setEffort).not.toHaveBeenCalled()
+  })
+
+  it.each(['failed', 'different'])('retires a stale versioned model after a %s readback and retries reads only', async outcome => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    if (outcome === 'failed') getCurrent.mockRejectedValueOnce(new Error('read failed'))
+    else getCurrent.mockResolvedValueOnce({ providerId: 'a', model: model('a') })
+    await expect(store.getState().setModel('next')).rejects.toThrow()
+    expect(store.getState()).toMatchObject({ modelSelectionPending: false, currentModel: null })
+    await store.getState().setEffort('high')
+    expect(setEffort).not.toHaveBeenCalled()
+    getCurrent.mockResolvedValueOnce({ providerId: 'a', model: model('next') })
+    await store.getState().fetchAll()
+    expect(store.getState().currentModel?.id).toBe('next')
+    expect(setCurrent).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a newer selection pending when a superseded read fails and releases it on disconnect', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const reading = createDeferred<void>()
+    const earlier = createDeferred<void>()
+    const later = createDeferred<void>()
+    getCurrent.mockImplementationOnce(() => {
+      reading.resolve()
+      return earlier.promise
+    })
+    const first = store.getState().setModel('first')
+    await reading.promise
+    setCurrent.mockReturnValueOnce(later.promise)
+    const second = store.getState().setModel('second')
+    earlier.reject(new Error('late'))
+    await expect(first).rejects.toThrow('late')
+    const stillPending = store.getState().modelSelectionPending
+    endConnection()
+    const afterDisconnect = store.getState().modelSelectionPending
+    later.resolve()
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' })
+    expect([stillPending, afterDisconnect]).toEqual([true, false])
+  })
+
+  it.each([undefined, 'a'.repeat(64)])('separates a dragged effort from the last confirmed level on revision %s', async revision => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', revision)
+    await store.getState().fetchAll()
+    const low = createDeferred<void>()
+    const high = createDeferred<void>()
+    const secondStarted = createDeferred<void>()
+    setEffort.mockReturnValueOnce(low.promise).mockImplementationOnce(() => {
+      secondStarted.resolve()
+      return high.promise
+    })
+    getEffort.mockRejectedValueOnce(new Error('read failed'))
+    const first = store.getState().setEffort('low')
+    const dragging = store.getState()
+    const second = store.getState().setEffort('high')
+    const earlyWrites = setEffort.mock.calls.length
+    low.resolve()
+    await first
+    await secondStarted.promise
+    const afterFirst = store.getState()
+    high.reject(new Error('write failed'))
+    await second
+    expect(earlyWrites).toBe(1)
+    expect(dragging).toMatchObject({ pendingEffortLevel: 'low', effortLevel: 'medium' })
+    expect(afterFirst).toMatchObject({ pendingEffortLevel: 'high', effortLevel: 'low' })
+    expect(store.getState()).toMatchObject({ pendingEffortLevel: undefined, effortLevel: 'low' })
+    expect(getEffort).toHaveBeenCalledTimes(2)
+    expect(setEffort).toHaveBeenCalledTimes(2)
+  })
+
+  it('reconciles a lost effort acknowledgement by readback without resending the write', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    setEffort.mockRejectedValueOnce(new Error('response lost'))
+    getEffort.mockResolvedValueOnce({ level: 'high' })
+    await store.getState().setEffort('high')
+    expect(store.getState()).toMatchObject({ pendingEffortLevel: undefined, effortLevel: 'high' })
+    expect(getEffort).toHaveBeenCalledTimes(2)
+    expect(setEffort).toHaveBeenCalledOnce()
+  })
+
+  it.each(['choice', 'connection', 'revision'])('ignores a failed effort write’s delayed readback after a new %s', async change => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    const reading = createDeferred<void>()
+    const delayed = createDeferred<{ level: string }>()
+    getEffort.mockImplementationOnce(() => {
+      reading.resolve()
+      return delayed.promise
+    })
+    setEffort.mockRejectedValueOnce(new Error('response lost'))
+    const first = store.getState().setEffort('low')
+    await reading.promise
+    if (change === 'choice') await store.getState().setEffort('high')
+    if (change === 'connection') endConnection()
+    if (change === 'revision') await localAccount('grant', 'b'.repeat(64))
+    delayed.resolve({ level: 'low' })
+    await first
+    expect(store.getState()).toMatchObject({ pendingEffortLevel: undefined, effortLevel: change === 'choice' ? 'high' : 'medium' })
+  })
+
+  it('pins the displayed revision for both model and effort writes, even without explicit arguments', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const revision = 'a'.repeat(64)
+    await localAccount('grant', revision)
+    await store.getState().fetchAll()
+    expect(store.getState().modelCatalogRevision).toBe(revision)
+    await store.getState().setModel('a')
+    expect(setCurrent).toHaveBeenCalledOnce()
+    expect(setCurrent.mock.calls[0]?.slice(0, 4)).toStrictEqual(['a', 'a', 'grant', revision])
+    await store.getState().setEffort('high')
+    expect(setEffort).toHaveBeenCalledExactlyOnceWith('high', 'a', revision)
+    expect(store.getState().effortLevel).toBe('high')
+  })
+
+  it.each(['catalog', 'component'])('rejects a stale %s revision before either write', async source => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const old = 'a'.repeat(64)
+    const current = 'b'.repeat(64)
+    await localAccount('grant', source === 'catalog' ? old : current)
+    await store.getState().fetchAll()
+    await localAccount('grant', current)
+    const displayed = source === 'component' ? old : undefined
+    await expect(store.getState().setModel('a', 'a', 'grant', displayed)).rejects.toMatchObject({
+      status: 409, body: { error: 'CONFLICT' },
+    })
+    await store.getState().setEffort('high', 'a', displayed)
+    expect(setCurrent).not.toHaveBeenCalled()
+    expect(setEffort).not.toHaveBeenCalled()
+    expect(store.getState().effortLevel).toBe('medium')
+  })
+
+  it('rejects a catalog read across a revision change with an unchanged account and grant', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    const delayed = holdEffort()
+    const loading = store.getState().fetchAll()
+    await localAccount('grant', 'b'.repeat(64))
+    delayed.resolve({ level: 'high' })
+    await expect(loading).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    expect(store.getState()).toMatchObject({ currentModel: null, availableModels: [], effortLevel: 'low', isLoading: false })
+  })
+
+  it.each(['put', 'readback'])('discards a late model %s after a same-grant revision change', async stage => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const revision = 'a'.repeat(64)
+    await localAccount('grant', revision)
+    await store.getState().fetchAll()
+    getCurrent.mockClear()
+    const entered = createDeferred<void>()
+    const pending = createDeferred<{ model: ReturnType<typeof model> }>()
+    const delay = () => {
+      entered.resolve()
+      return pending.promise
+    }
+    if (stage === 'put') setCurrent.mockImplementationOnce(delay)
+    else getCurrent.mockImplementationOnce(delay)
+    const saving = store.getState().setModel('previous', 'a', 'grant', revision)
+    await entered.promise
+    await localAccount('grant', 'b'.repeat(64))
+    store.setState({ currentModel: model('replacement'), modelCatalogRevision: 'b'.repeat(64) })
+    pending.resolve({ model: model('previous') })
+    await expect(saving).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    expect(getCurrent).toHaveBeenCalledTimes(stage === 'put' ? 0 : 1)
+    expect(store.getState().currentModel?.id).toBe('replacement')
+  })
+
+  it('does not publish a late effort success to a replacement revision', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const revision = 'a'.repeat(64)
+    await localAccount('grant', revision)
+    await store.getState().fetchAll()
+    const pending = createDeferred<void>()
+    setEffort.mockReturnValueOnce(pending.promise)
+    const saving = store.getState().setEffort('high', 'a', revision)
+    await localAccount('grant', 'b'.repeat(64))
+    pending.resolve()
+    await saving
+    expect(setEffort).toHaveBeenCalledExactlyOnceWith('high', 'a', revision)
+    expect(store.getState().effortLevel).toBe('medium')
+  })
+
+  it('keeps a newer catalog revision even while the provider list is behind', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    const put = createDeferred<void>()
+    setCurrent.mockReturnValueOnce(put.promise)
+    const saving = store.getState().setModel('chosen')
+    store.setState({ modelCatalogRevision: 'b'.repeat(64), currentModel: model('newer') })
+    put.resolve()
+    await expect(saving).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    expect(store.getState().currentModel?.id).toBe('newer')
+  })
+
+  it('loads global effort when the initial provider catalog is populated in parallel', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const delayed = holdEffort()
+    const loading = store.getState().fetchAll()
+    const revision = 'a'.repeat(64)
+    await localAccount('grant', revision)
+    store.setState({
+      modelCatalogProviderId: 'a', modelCatalogGrantId: 'grant', modelCatalogRevision: revision,
+      availableModels: [model('current')], currentModel: model('current'),
+    })
+    delayed.resolve({ level: 'medium' })
+    await loading
+    expect(store.getState()).toMatchObject({ currentModel: { id: 'current' }, effortLevel: 'medium' })
+  })
+
+  it('keeps a confirmed effort over a slower settings read from the same revision', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('grant', 'a'.repeat(64))
+    await store.getState().fetchAll()
+    const delayed = holdEffort()
+    const loading = store.getState().fetchAll()
+    await store.getState().setEffort('high')
+    delayed.resolve({ level: 'low' })
+    await loading
+    expect(store.getState().effortLevel).toBe('high')
+  })
+
+  it('reloads once after a revision-bound effort conflict without retrying the PUT', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { ApiError } = await import('../api/client')
+    const revision = 'a'.repeat(64)
+    await localAccount('grant', revision)
+    await store.getState().fetchAll()
+    const reloadProviderDefaults = vi.fn().mockResolvedValue(true)
+    vi.doMock('./providerStore', () => ({ reloadProviderDefaults }))
+    setEffort.mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    await store.getState().setEffort('high', 'a', revision)
+    expect(setEffort).toHaveBeenCalledExactlyOnceWith('high', 'a', revision)
+    expect(reloadProviderDefaults).toHaveBeenCalledOnce()
+    expect(store.getState().effortLevel).toBe('medium')
+  })
+
+  it('pins the displayed local catalog to its grant through fetchAll and a direct picker write', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('shown')
+    await store.getState().fetchAll()
+    expect(store.getState().modelCatalogGrantId).toBe('shown')
+    await store.getState().setModel('a')
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('a', 'a', 'shown')
+  })
+
+  it('rejects a stale displayed grant before dispatch instead of using the replacement', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('shown')
+    await store.getState().fetchAll()
+    await localAccount('replacement')
+    await expect(store.getState().setModel('a')).rejects.toMatchObject({
+      status: 409, body: { error: 'grant_changed' },
+    })
+    expect(setCurrent).not.toHaveBeenCalled()
+  })
+
+  it('checks the actual provider on a protected readback before initial catalog hydration', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('shown')
+    getCurrent.mockResolvedValueOnce({ providerId: 'other', model: model('other') })
+    await expect(store.getState().setModel('a')).rejects.toMatchObject({ status: 409 })
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('a', 'a', 'shown')
+    expect(store.getState().currentModel).toBeNull()
+  })
+
+  it('rejects an explicit stale picker grant even if the catalog has already been replaced', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('replacement')
+    await store.getState().fetchAll()
+    await expect(store.getState().setModel('a', 'a', 'stale')).rejects.toMatchObject({
+      status: 409, body: { error: 'grant_changed' },
+    })
+    expect(setCurrent).not.toHaveBeenCalled()
+  })
+
+  it('discards a model read that raced a peer login with the same provider id', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await localAccount('first')
+    const delayed = holdEffort()
+    const pending = store.getState().fetchAll()
+    await localAccount('replacement')
+    delayed.resolve({ level: 'low' })
+    await expect(pending).rejects.toMatchObject({ status: 409, body: { error: 'grant_changed' } })
+    expect(store.getState()).toMatchObject({ currentModel: null, availableModels: [], isLoading: false })
+  })
+
   it('keeps a newer catalog after A → B → A while applying unrelated settings', async () => {
     const { useSettingsStore: store } = await import('./settingsStore')
     await store.getState().fetchAll()

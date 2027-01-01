@@ -7,11 +7,50 @@ vi.mock('./client', async importOriginal => ({
   api: { get: apiGetMock, put: apiPutMock },
 }))
 
-import { ApiError } from './client'
-import { ModelWriteConflictError, modelsApi, queueModelWrite } from './models'
+import * as client from './client'
+import { applyProviderModel, ModelWriteConflictError, modelsApi, queueModelWrite } from './models'
+
+const { ApiError } = client
 
 describe('modelsApi.setCurrent', () => {
   afterEach(() => vi.clearAllMocks())
+
+  it('binds the picker, activation repair and effort to the original provider revision', async () => {
+    const expectedRevision = '0123456789abcdef'.repeat(4)
+    await modelsApi.setCurrent('picker', 'saved', 'grant', expectedRevision)
+    await applyProviderModel('repair', () => true, 'saved', null, expectedRevision)
+    const conflict = new ApiError(409, { error: 'CONFLICT' })
+    apiPutMock.mockRejectedValueOnce(conflict)
+    await expect(modelsApi.setEffort('high', 'saved', expectedRevision)).rejects.toBe(conflict)
+    expect(apiPutMock.mock.calls).toStrictEqual([
+      ['/api/models/current', { modelId: 'picker', expectedProviderId: 'saved', expectedGrantId: 'grant', expectedRevision }],
+      ['/api/models/current', { modelId: 'repair', expectedProviderId: 'saved', expectedGrantId: null, expectedRevision }],
+      ['/api/effort', { level: 'high', expectedProviderId: 'saved', expectedRevision }],
+    ])
+  })
+
+  it('binds both picker writes and activation repairs to the original local grant', async () => {
+    const grant = '6cfa3956-0806-464e-b8c6-1bf4d41ec8cb'
+    await modelsApi.setCurrent('picker', 'saved', grant)
+    await applyProviderModel('repair', () => true, 'saved', grant)
+    await modelsApi.setCurrent('legacy', 'saved', null)
+    expect(apiPutMock.mock.calls).toStrictEqual([
+      ['/api/models/current', { modelId: 'picker', expectedProviderId: 'saved', expectedGrantId: grant }],
+      ['/api/models/current', { modelId: 'repair', expectedProviderId: 'saved', expectedGrantId: grant }],
+      ['/api/models/current', { modelId: 'legacy', expectedProviderId: 'saved', expectedGrantId: null }],
+    ])
+  })
+
+  it('never sends a grant to a remote picker or retries without the expectation', async () => {
+    const remote = vi.spyOn(client, 'getBaseUrl').mockReturnValue('https://remote.invalid')
+    try {
+      await expect(modelsApi.setCurrent('picker', 'saved', 'old')).rejects.toMatchObject({ status: 403 })
+      await expect(applyProviderModel('repair', () => true, 'saved', 'old')).rejects.toMatchObject({ status: 403 })
+      expect(apiPutMock).not.toHaveBeenCalled()
+    } finally {
+      remote.mockRestore()
+    }
+  })
 
   it('preserves the exact picker ID without inferring a tier from catalog metadata', async () => {
     const model = { id: 'local:7b', name: 'Local', context: '1m', description: '' }

@@ -58,7 +58,8 @@ export const LEGACY_ARCHIVE_PARSER_VERSION = 14
 // 17: infer missing roles before computing titles, timestamps, counts and locators.
 // 18: recover provider cache-write totals masked by incomplete duration buckets.
 // 19: recover explicit provider receipts from the source through normal activity backfill.
-export const SESSION_SUMMARY_PARSER_VERSION = 19
+// 20: keep provider provenance across new and legacy session metadata patches.
+export const SESSION_SUMMARY_PARSER_VERSION = 20
 
 export type SessionSourceCandidate = {
   path: string
@@ -178,7 +179,7 @@ const UNPARSEABLE_RECORD_TEXT = '{'
 // are skipped while the parser still validates them.
 const SKELETON_ROOT_SCALARS = new Set([
   'type', 'subtype', 'content', 'isMeta', 'isSynthetic', 'isSidechain', 'entrypoint', 'timestamp',
-  'cwd', 'workDir', 'permissionMode', 'agentProfile', 'runtimeProviderId', 'runtimeModelId',
+  'cwd', 'workDir', 'permissionMode', 'agentProfile', 'runtimeProviderId', 'runtimePreserveProvider', 'runtimeModelId',
   'effortLevel', 'openAIFastMode', 'claudeFastMode', 'ultracode', 'customTitle', 'aiTitle', 'uuid', 'parentUuid', 'messageId',
   'parent_tool_use_id', 'requestId', 'version', 'sessionId', 'timeSavedMs', 'archived',
 ])
@@ -449,7 +450,7 @@ async function streamProjection(options: {
           skipNonObjectRecords: true,
           validateRetainedMetadata(entry) {
             const fields = ['type', 'uuid', 'messageId', 'timestamp', 'parent_tool_use_id',
-              'cwd', 'workDir', 'runtimeProviderId', 'runtimeModelId', 'openAIFastMode', 'claudeFastMode', 'ultracode', 'customTitle', 'aiTitle',
+              'cwd', 'workDir', 'runtimeProviderId', 'runtimePreserveProvider', 'runtimeModelId', 'openAIFastMode', 'claudeFastMode', 'ultracode', 'customTitle', 'aiTitle',
               'repository', 'worktreeSession', 'requestId', 'version', 'sessionId']
             const message = entry.message as Record<string, unknown> | undefined
             const values: unknown[] = fields.map(field => entry[field])
@@ -907,9 +908,9 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
           transcript_path, session_id, project_path, title, created_at,
           modified_at, modified_at_ms, message_count, work_dir, repository_json,
           worktree_session_json, permission_mode, runtime_provider_id,
-          runtime_provider_present, runtime_model_id, effort_level, is_team_worker, openai_fast_mode,
+          runtime_provider_present, runtime_preserve_provider, runtime_model_id, effort_level, is_team_worker, openai_fast_mode,
           claude_fast_mode, ultracode, agent_profile, legacy_archived
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(transcript_path) DO UPDATE SET
           session_id = excluded.session_id,
           project_path = excluded.project_path,
@@ -924,6 +925,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
           permission_mode = excluded.permission_mode,
           runtime_provider_id = excluded.runtime_provider_id,
           runtime_provider_present = excluded.runtime_provider_present,
+          runtime_preserve_provider = excluded.runtime_preserve_provider,
           runtime_model_id = excluded.runtime_model_id,
           effort_level = excluded.effort_level,
           is_team_worker = excluded.is_team_worker,
@@ -949,6 +951,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
       summary.permissionMode ?? null,
       summary.runtimeProviderId ?? null,
       runtimeProviderPresent,
+      summary.runtimePreserveProvider === undefined ? null : Number(summary.runtimePreserveProvider),
       summary.runtimeModelId ?? null,
       summary.effortLevel ?? null,
       summary.isTeamWorker ? 1 : 0,

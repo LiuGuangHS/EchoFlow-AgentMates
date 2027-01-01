@@ -7,6 +7,7 @@ import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { supportsSiHubSignIn, usesPairedProviderApi } from '@/lib/providerModels'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -22,7 +23,8 @@ type SearchResult = { heading: string; label: string } & (
 
 type Capabilities = {
   workspace: PhoneWorkspace | null
-  addProvider: boolean
+  loginActive?: boolean
+  siHub: boolean
   defaultModel: boolean
   voice: boolean
   voiceLanguage: boolean
@@ -32,8 +34,14 @@ function searchControls(entry: SettingsNavEntry, capabilities: Capabilities) {
   const { workspace, voice, voiceLanguage } = capabilities
   const keys = [...(entry.controls ?? []), ...(!workspace ? entry.desktopControls ?? [] : [])]
   if (entry.tab === 'providers') {
-    if (capabilities.addProvider) keys.push('settings.providers.addProvider')
-    if (capabilities.defaultModel) keys.push('echoflowsihub.model')
+    if (capabilities.loginActive) return keys
+    keys.push('settings.providers.addProvider')
+    if (capabilities.siHub) keys.push(
+      'echoflowsihub.sihubName', 'echoflowsihub.main', 'echoflowsihub.expressName',
+      { label: 'settings.echoflowAPIOfficialLogin.freeTier', target: 'echoflowsihub.main' },
+      { label: 'echoflowsihub.authGroup', target: 'echoflowsihub.expressName' },
+    )
+    if (capabilities.defaultModel) keys.push('settings.providers.defaultModel')
   }
   if (entry.tab === 'voice') {
     if (!voice) return []
@@ -118,7 +126,7 @@ function searchResults(
 ) {
   const normalized = query.trim().toLocaleLowerCase().replace(/\s+/g, ' ')
   // Otherwise the Models group and Default Session Permissions can appear to offer a missing model picker.
-  const terms = normalized === t('echoflowsihub.model').toLocaleLowerCase() ? [normalized] : normalized.split(' ')
+  const terms = normalized === t('settings.providers.defaultModel').toLocaleLowerCase() ? [normalized] : normalized.split(' ')
   const results: SearchResult[] = []
   const controls = new Map<TranslationKey, SearchResult>()
   for (const group of groups) {
@@ -143,7 +151,9 @@ function searchResults(
         const hint = options.find(item => detail.every(term => groupName.includes(term) || item.text.includes(term)))
         if (hint) results.push({ tab, heading, label: hint.label })
       }
+      const matchesSiHub = matches.some(item => item.target === 'echoflowsihub.sihubName')
       for (const { target, label } of matches) {
+        if (matchesSiHub && (target === 'echoflowsihub.main' || target === 'echoflowsihub.expressName')) continue
         const previous = controls.get(target)
         // Shared rows prefer the current pane, then General.
         if (previous && (previous.tab === tab || previous.tab === activeTab || (tab !== activeTab && tab !== 'general'))) continue
@@ -181,6 +191,7 @@ export function SettingsSearch({ activeTab, phoneAutomation, browserVisible, pro
   const hasModels = useSettingsStore(state => state.availableModels.length > 0)
   const catalogName = useSettingsStore(state => state.activeProviderName)
   const catalogId = useSettingsStore(state => state.modelCatalogProviderId)
+  const siHub = useProviderStore(state => !workspace && !usesPairedProviderApi(state.providers) && supportsSiHubSignIn())
   const defaultModel = useProviderStore(state => defaultModelVisible ?? canChooseDefaultModel(state, {
     hasModels, catalogName, catalogId, workspace,
   }))
@@ -189,8 +200,9 @@ export function SettingsSearch({ activeTab, phoneAutomation, browserVisible, pro
   const voiceLanguage = useVoiceInputStore(state => voice && !!workspace && !!selectActiveVoiceProvider(state))
   const matches = open ? searchResults(query, t, settingsNavigation(workspace, phoneAutomation, browserVisible), {
     workspace,
-    addProvider: !providerLoginActive,
-    defaultModel: !providerLoginActive && defaultModel,
+    siHub,
+    loginActive: providerLoginActive,
+    defaultModel,
     voice,
     voiceLanguage,
   }, activeTab) : []

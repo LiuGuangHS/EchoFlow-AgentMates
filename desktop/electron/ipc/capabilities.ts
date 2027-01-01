@@ -48,6 +48,13 @@ const echoFlowLoginEndpoint: Validator = value =>
   || (isRecord(value)
     && hasOnlyKeys(value, ['endpoint'])
     && (value.endpoint === 'main' || value.endpoint === 'dedicated'))
+const echoFlowSignOut: Validator = value => echoFlowLoginEndpoint(value)
+  || (isRecord(value)
+    && hasOnlyKeys(value, ['endpoint', 'userId'])
+    && (value.endpoint === 'main' || value.endpoint === 'dedicated')
+    && typeof value.userId === 'string'
+    && /^[\x20-\x7e]{1,128}$/.test(value.userId)
+    && value.userId.trim() === value.userId)
 const claudeCodeRuntimeId: Validator = value => value === 'bundled' || value === 'installed'
 const runtimeDiscoveryOptions: Validator = value => {
   if (value === undefined) return true
@@ -526,7 +533,7 @@ export const ELECTRON_IPC_VALIDATORS = {
     && hasOnlyKeys(value, ['attemptId']) && echoFlowAttemptId(value.attemptId),
   [ELECTRON_IPC_CHANNELS.echoFlowLoginCancel]: value => isRecord(value)
     && hasOnlyKeys(value, ['attemptId']) && echoFlowAttemptId(value.attemptId),
-  [ELECTRON_IPC_CHANNELS.echoFlowSignOut]: echoFlowLoginEndpoint,
+  [ELECTRON_IPC_CHANNELS.echoFlowSignOut]: echoFlowSignOut,
   [ELECTRON_IPC_CHANNELS.echoFlowWhenRestored]: echoFlowLoginEndpoint,
   [ELECTRON_IPC_CHANNELS.runtimeGetClaudeCode]: noPayload,
   [ELECTRON_IPC_CHANNELS.runtimeChooseClaudeCode]: noPayload,

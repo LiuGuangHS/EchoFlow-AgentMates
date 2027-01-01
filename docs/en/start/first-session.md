@@ -7,13 +7,13 @@ order: 3
 
 # Run your first session
 
-This page assumes a model is already connected under **Settings → Model Settings**: tested and set as the default. If not, start with [Connect a model](./models.md) — pick one of the five access methods (SiHub, official sign-in, API key, local model, or Magpie); the full SiHub sign-in flow is in [Sign in to EchoFlow SiHub](./account.md). Until a model is connected, the app opens but can't send a single message.
+First, [connect a model](./models.md) under **Settings → Model Settings**. With [EchoFlow SiHub](./account.md), choose **Sign in for free models** on Main or **Sign in and start** on Dedicated. Once the app confirms the model, you can use the draft that opens and keep your existing default.
 
 With the model connected, let it actually do something. Find a project you don't mind touching — ideally one under Git, so anything it breaks is one command away from being undone.
 
 ## 1. New session, pick the project folder
 
-Click "New session" in the sidebar, or press `Cmd/Ctrl + N`.
+If a draft is already open, go straight to choosing a project folder. To start a new session, click "New session" in the sidebar or press `Cmd/Ctrl + N`.
 
 ![Empty session, with permission mode, launch location, and model controls in the composer](../../images/app/en/session-new.webp)
 
@@ -23,7 +23,7 @@ Start with the **launch location** pill in the middle and pick a project folder.
 
 If the folder is a Git repository, the same pill also lets you choose a branch and whether to use an isolated worktree. Skip the worktree for now — working directly in the folder makes the changes easiest to follow.
 
-Then check the **model and effort** pill on the right: the model selector lists what the active configuration actually offers, and the default you just set up appears here. Leave the reasoning effort at its default if you're unsure. Testing and switching between configurations is covered in [Connect a model](./models.md#after-saving).
+Check the **model and effort** control on the right to confirm the provider and model for this chat. For SiHub, check whether you selected a free Main model, a paid Main model, or Dedicated. If the model supports reasoning effort, leave it at its default when in doubt. Testing and switching between configurations is covered in [Connect a model](./models.md#after-saving).
 
 ## 2. Permissions: start with "Ask permissions"
 

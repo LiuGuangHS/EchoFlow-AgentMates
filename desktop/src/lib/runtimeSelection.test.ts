@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeRuntimeSelection, reconcileRuntimeSelection, resolveDefaultRuntimeSelection, resolveProviderRuntimeModelId, resolveProviderSlotModelId } from './runtimeSelection'
+import {
+  legacyRuntimeTarget, matchesProviderIntent, normalizeRuntimeSelection, providerIntent, reconcileRuntimeSelection,
+  resolveDefaultRuntimeSelection, resolveProviderRuntimeModelId, resolveProviderSlotModelId, setProviderIntent,
+} from './runtimeSelection'
 import type { SavedProvider } from '../types/provider'
 
 describe('normalizeRuntimeSelection', () => {
@@ -153,6 +156,34 @@ describe('provider 1M runtime selection', () => {
     model1mSupport: { main: true, fable: false, haiku: false, sonnet: true, opus: false },
   }
 
+  it.each(['main-key', 'dedicated-key', 'dedicated-legacy'] as const)(
+    'pins a projected %s independently from a custom key or a model catalog', accountRoute => {
+      const custom = { ...provider, presetId: 'echoflowai', hasApiKey: true, hasModelCatalog: false, apiKey: '' }
+      const paired = { ...custom, accountRoute, editRevision: 'a'.repeat(64) }
+      const choice = { providerId: paired.id, modelId: 'main-model' }
+      const intent = providerIntent(paired)
+      expect(providerIntent(custom)).toBe('ordinary')
+      expect(typeof intent).toBe('object')
+      setProviderIntent(choice, intent)
+      expect(matchesProviderIntent(choice, { ...paired })).toBe(true)
+      expect(matchesProviderIntent(choice, custom)).toBe(false)
+      expect(matchesProviderIntent(choice, { ...paired, editRevision: 'b'.repeat(64) })).toBe(false)
+      expect(matchesProviderIntent(choice, { ...paired, accountRoute: 'main-free' })).toBe(false)
+    },
+  )
+
+  it.each(['main', 'dedicated'] as const)('keeps the local %s Key version even without an editor revision', endpoint => {
+    const source = {
+      kind: 'echoflow-token' as const, endpoint, tokenId: 'fixture', tokenName: 'fixture', keyRevision: 'before',
+      ...(endpoint === 'dedicated' && { personal: true as const }),
+    }
+    const choice = { providerId: provider.id, modelId: 'main-model' }
+    setProviderIntent(choice, providerIntent({ ...provider, credentialSource: source }))
+    expect(matchesProviderIntent(choice, { ...provider, credentialSource: { ...source } })).toBe(true)
+    expect(matchesProviderIntent(choice, { ...provider, credentialSource: { ...source, keyRevision: 'after' } })).toBe(false)
+    expect(JSON.stringify(choice)).not.toContain('before')
+  })
+
   it.each([true, false, undefined])('resolves Fable 1M support %s for selection and restoration', (enabled) => {
     const relay: SavedProvider = {
       ...provider,
@@ -220,6 +251,14 @@ describe('provider 1M runtime selection', () => {
       .toEqual({ providerId: account.id, modelId: 'main-model[1m]' })
     expect(resolveDefaultRuntimeSelection(account.id, account.name, [account], 'extra'))
       .toEqual({ providerId: account.id, modelId: 'extra' })
+  })
+
+  it('requires a known ordinary or built-in default before requesting legacy recovery', () => {
+    const choice = { providerId: 'removed', modelId: 'old-model' }
+    setProviderIntent(choice, 'restored')
+    expect(legacyRuntimeTarget(choice, [], 'not-loaded', 'stale')).toBeUndefined()
+    expect(legacyRuntimeTarget(choice, [], null, 'claude-sonnet-4-6')).toEqual({ providerId: null, modelId: 'claude-sonnet-4-6' })
+    expect(legacyRuntimeTarget(choice, [], 'openai-official', 'gpt-5.5')).toEqual({ providerId: 'openai-official', modelId: 'gpt-5.5' })
   })
 
   it('waits for provider hydration before recovering a removed provider and preserves valid session choices', () => {
@@ -304,6 +343,42 @@ describe('free provider runtime selection', () => {
   }
   const selection = { providerId: provider.id, modelId: 'free-b', effortLevel: 'high' as const }
 
+  it('pins the free key revision across catalog refreshes and same-token replacement', () => {
+    const current = { ...source, accountId: 'owner', keyRevision: 'key-v1' }
+    const choice = { ...selection }
+    setProviderIntent(choice, providerIntent({ ...provider, credentialSource: current }))
+    const refreshed = { ...current, freeModels: [...current.freeModels, 'free-c'] }
+    expect(matchesProviderIntent(choice, { ...provider, credentialSource: refreshed })).toBe(true)
+    expect(matchesProviderIntent(choice, {
+      ...provider, credentialSource: { ...current, keyRevision: 'key-v2' },
+    })).toBe(false)
+    expect(matchesProviderIntent(choice, { ...provider, credentialSource: { ...source, accountId: 'owner' } })).toBe(false)
+    expect(JSON.stringify(choice)).not.toContain('key-v1')
+  })
+
+  it('keeps a deleted free route pinned even when the paid default serves the same model', () => {
+    const paid: SavedProvider = {
+      id: 'paid', name: 'Paid', presetId: 'custom', apiKey: 'fixture',
+      baseUrl: 'https://fixture.invalid', apiFormat: 'openai_chat',
+      models: { main: selection.modelId, haiku: '', sonnet: '', opus: '' },
+    }
+    const restored = reconcileRuntimeSelection(selection, {
+      providers: [paid], activeId: paid.id, currentModelId: selection.modelId, hasLoadedProviders: true,
+    })
+    expect(restored.providerId).not.toBe(paid.id)
+    expect(restored).toBe(selection)
+  })
+
+  it('keeps a restored session binding when the default model differs', () => {
+    const saved = { ...selection, providerId: crypto.randomUUID() }
+    const paid = { ...provider, credentialSource: undefined, id: crypto.randomUUID(), apiKey: 'fixture' }
+    for (const activeId of [paid.id, null]) {
+      expect(reconcileRuntimeSelection(saved, {
+        providers: [paid], activeId, currentModelId: paid.models.main, hasLoadedProviders: true, preserveProvider: true,
+      })).toBe(saved)
+    }
+  })
+
   it.each([
     { chatFreeModels: undefined },
     { chatFreeModels: ['free-a'] },
@@ -315,7 +390,7 @@ describe('free provider runtime selection', () => {
       .toEqual(selection)
   })
 
-  it('waits for a nonempty catalog before replacing a removed model on reconnect', () => {
+  it('keeps an explicit free model while the catalog loads and after removal', () => {
     const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-a'] } }
     const context = { providers: [changed], activeId: null, hasLoadedProviders: false }
     expect(reconcileRuntimeSelection(selection, context)).toEqual(selection)
@@ -323,14 +398,20 @@ describe('free provider runtime selection', () => {
     expect(reconcileRuntimeSelection(selection, { ...context, providers: [empty], hasLoadedProviders: true })).toEqual(selection)
     expect(resolveDefaultRuntimeSelection(provider.id, null, [empty], selection.modelId))
       .toEqual({ providerId: provider.id, modelId: selection.modelId })
-    expect(reconcileRuntimeSelection(selection, { ...context, hasLoadedProviders: true }))
-      .toEqual({ ...selection, modelId: 'free-a' })
+    expect(reconcileRuntimeSelection(selection, { ...context, hasLoadedProviders: true })).toEqual(selection)
+    expect(resolveDefaultRuntimeSelection(changed.id, null, [changed], selection.modelId))
+      .toEqual({ providerId: provider.id, modelId: selection.modelId })
+    expect(resolveDefaultRuntimeSelection(changed.id, null, [changed], undefined))
+      .toEqual({ providerId: provider.id, modelId: 'free-a' })
   })
 
-  it('uses a delivered fallback when the saved main slot is stale too', () => {
+  it('uses a delivered fallback only on first use when the saved main slot is stale too', () => {
     const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-c'] } }
-    expect(reconcileRuntimeSelection(selection, { providers: [changed], activeId: null, hasLoadedProviders: true }))
-      .toEqual({ ...selection, modelId: 'free-c' })
+    expect(reconcileRuntimeSelection(selection, { providers: [changed], activeId: null, hasLoadedProviders: true })).toEqual(selection)
+    expect(resolveDefaultRuntimeSelection(changed.id, null, [changed], undefined))
+      .toEqual({ providerId: provider.id, modelId: 'free-c' })
+    expect(resolveDefaultRuntimeSelection(changed.id, 'Previous account', [changed], 'other-model'))
+      .toEqual({ providerId: provider.id, modelId: 'free-c' })
   })
 })
 

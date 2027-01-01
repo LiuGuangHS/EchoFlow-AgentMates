@@ -49,6 +49,7 @@ export type SessionListSummary = {
   agentProfile?: 'standard' | 'lean'
   permissionMode?: string
   runtimeProviderId?: string | null
+  runtimePreserveProvider?: boolean
   runtimeModelId?: string
   effortLevel?: string
   openAIFastMode?: boolean

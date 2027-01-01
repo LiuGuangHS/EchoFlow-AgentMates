@@ -13,7 +13,7 @@ import { SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from '
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { cx } from '@/lib/cx'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
-import { resolveCatalogEffort, resolveConfiguredProviderModelId } from '@/lib/runtimeSelection'
+import { canUseProviderSelection, resolveCatalogEffort } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { PHONE_OUTPUT_STYLE_OPTIONS, useSettingsStore } from '@/stores/settingsStore'
@@ -307,7 +307,10 @@ function useEffortModel(current: ModelInfo | null, activeProviderName: string | 
     activeId ? item.id === activeId : item.name === activeProviderName,
   ))
   const hasLoadedProviders = useProviderStore(state => state.hasLoadedProviders)
-  if (!current || suppressesModelEffort(provider, current.id)) return null
+  const pending = useSettingsStore(state => state.modelSelectionPending)
+  const revision = useSettingsStore(state => state.modelCatalogRevision)
+  if (pending || !current || suppressesModelEffort(provider, current.id)) return null
+  if (provider && provider.editRevision !== revision) return null
   if (catalogId !== undefined && catalogId !== activeId) return null
   if (provider && activeProviderName && provider.name !== activeProviderName) return null
   if (getPhoneWorkspace()?.projectRoot && hasLoadedProviders) {
@@ -320,7 +323,7 @@ function useEffortModel(current: ModelInfo | null, activeProviderName: string | 
   if (provider && isAccountCatalog(provider)) {
     const available = hasProjectedCatalog(provider)
       ? !!listed
-      : resolveConfiguredProviderModelId(provider, current.id) === current.id
+      : canUseProviderSelection({ providerId: provider.id, modelId: current.id }, provider)
     if (!available) return null
   }
   return current.supportedReasoningEfforts === undefined ? listed ?? current : current
@@ -329,7 +332,10 @@ function useEffortModel(current: ModelInfo | null, activeProviderName: string | 
 function EffortRow() {
   const t = useTranslation()
   const owner = connectionSignal()
-  const { activeProviderName, currentModel, availableModels, modelCatalogProviderId, effortLevel, setEffort } = useSettingsStore()
+  const {
+    activeProviderName, currentModel, availableModels, modelCatalogProviderId, modelCatalogRevision,
+    pendingEffortLevel, effortLevel, setEffort,
+  } = useSettingsStore()
   const model = useEffortModel(currentModel, activeProviderName, availableModels, modelCatalogProviderId)
   const latest = useRef<Promise<void>>()
   const effortLabels: Record<ReasoningEffortLevel, string> = {
@@ -340,11 +346,13 @@ function EffortRow() {
     max: t('settings.general.effort.max'),
   }
   const effortOptions = model ? catalogEfforts(model.supportedReasoningEfforts) : []
-  const selectedEffort = resolveCatalogEffort(effortOptions, model?.defaultReasoningEffort, effortLevel)
+  const selectedEffort = resolveCatalogEffort(effortOptions, model?.defaultReasoningEffort, pendingEffortLevel ?? effortLevel)
 
   async function saveEffort(level: ReasoningEffortLevel) {
     if (owner.aborted) return
-    const save = setEffort(level)
+    const save = modelCatalogProviderId === undefined && modelCatalogRevision === undefined
+      ? setEffort(level)
+      : setEffort(level, modelCatalogProviderId, modelCatalogRevision)
     latest.current = save
     await save
     if (!owner.aborted && latest.current === save && useSettingsStore.getState().effortLevel !== level) {

@@ -107,6 +107,29 @@ describe('reduceTranscript', () => {
     },
   )
 
+  it.each([
+    [{ permissionMode: 'plan' }, true],
+    [{ runtimeModelId: 'different' }, true],
+    [{ runtimeProviderId: 'account', runtimeModelId: 'different' }, true],
+    [{ runtimePreserveProvider: 'false' }, true],
+    [{ runtimePreserveProvider: false }, false],
+    [{ runtimeProviderId: 'ordinary' }, undefined],
+    [{ runtimeProviderId: null, runtimeModelId: 'official' }, undefined],
+  ] as const)('merges provider provenance independently of runtime modes for %j', (patch, expected) => {
+    const old = { type: 'session-meta', runtimeProviderId: 'account', runtimeModelId: 'same',
+      openAIFastMode: false, claudeFastMode: false, ultracode: false }
+    const legacy = reduceTranscript(completeChunks([old]), initialProjection())
+    expect(legacy.summary).not.toHaveProperty('runtimePreserveProvider')
+    const mark = { type: 'session-meta', runtimePreserveProvider: true }
+    const prefix = reduceTranscript(completeChunks([mark], legacy.indexedBytes), legacy)
+    expect(prefix.summary.runtimePreserveProvider).toBe(true)
+    const update = { type: 'session-meta', ...patch }
+    const incremental = reduceTranscript(completeChunks([update], prefix.indexedBytes), prefix)
+    const full = reduceTranscript(completeChunks([old, mark, update]), initialProjection())
+    expect(incremental.summary.runtimePreserveProvider).toBe(expected)
+    expect(full.summary).toEqual(incremental.summary)
+  })
+
   it('preserves Fast mode across old partial metadata and applies explicit false incrementally', () => {
     const old = { type: 'session-meta', runtimeProviderId: 'openai-official', runtimeModelId: 'future-model' }
     const enabled = { type: 'session-meta', openAIFastMode: true }

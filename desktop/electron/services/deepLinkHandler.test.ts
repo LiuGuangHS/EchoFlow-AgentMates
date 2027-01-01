@@ -59,6 +59,20 @@ describe('deep link handler', () => {
     warning.mockRestore()
   })
 
+  it('keeps oversized and malformed handoffs out of both authorization and config delivery', () => {
+    const notify = vi.fn()
+    const login = vi.fn()
+    const handler = new DeepLinkHandler(notify, login)
+    handler.handle('echoflowcode://config/import?v=1&data=' + encodeConfigPayload(config))
+    const pending = handler.takeWithReceipt()
+    for (const code of ['x'.repeat(2049), 'fixture\ncode', 'x%00y', 'x#']) {
+      handler.handle('echoflowcode://oauth/callback?state=' + 's'.repeat(43) + '&code=' + code)
+    }
+    expect(login).not.toHaveBeenCalled()
+    expect(handler.takeWithReceipt()).toEqual(pending)
+    expect(notify).toHaveBeenCalledOnce()
+  })
+
   it('accepts only a payload-free app launch and preserves a pending import', () => {
     const notify = vi.fn()
     const handler = new DeepLinkHandler(notify)

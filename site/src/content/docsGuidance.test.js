@@ -146,6 +146,65 @@ for (const locale of ['zh', 'en']) {
     assert.ok(models.includes('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'), 'threshold precedence')
   })
 
+  test(`${locale} SiHub offers independent Main and Dedicated sign-ins and an optional default`, async () => {
+    const en = locale === 'en'
+    const account = (await guide(locale, 'start/account')).replace(/<[^>]+>/g, '')
+    const models = (await guide(locale, 'start/models')).replace(/<[^>]+>/g, '')
+    for (const page of [account, models]) {
+      assert.match(page, en ? /EchoFlow SiHub Main.*Sign in for free models/i : /EchoFlow SiHub 主站.*登录并使用福利/)
+      assert.match(page, en ? /EchoFlow SiHub Dedicated.*Sign in and start/i : /EchoFlow SiHub 专线.*登录并使用(?!福利)/)
+      assert.match(page, en ? /system browser/i : /系统浏览器/)
+      assert.match(page, /OAuth.*PKCE/)
+      assert.match(page, en ? /free allowance.*stops|stops.*allowance/i : /福利额度.*用完.*停止/)
+      assert.match(page, en ? /paid main models.*balance/i : /主站计费模型.*主站余额/)
+      assert.match(page, en ? /automatically opens.*draft.*without changing.*default/i : /自动打开.*草稿.*不覆盖.*默认/)
+      assert.match(page, en ? /Set as default model for new chats/ : /设为新会话默认模型/)
+    }
+    assert.match(account, en ? /Adjust.*reasoning effort.*support.*Start chat/is : /调整.*模型支持.*推理强度.*开始会话/s)
+    assert.match(account, en ? /More actions.*Switch account.*Sign out/is : /更多操作.*切换账号.*退出登录/s)
+    assert.match(account, en ? /messages.*Dedicated account.*quota or balance/i : /发送消息.*专线账号.*额度或余额/)
+    assert.match(account, en ? /Disconnect legacy account/ : /断开旧绑定/)
+    assert.match(models, en ? /API key.*Custom API/is : /API Key.*自定义模型 API/s)
+  })
+
+  test(`${locale} SiHub explains when a key is created and how to manage existing keys`, async () => {
+    const en = locale === 'en'
+    const account = (await guide(locale, 'start/account')).replace(/<[^>]+>/g, '')
+    assert.match(account, en ? /system browser.*desktop-auth/i : /系统浏览器.*desktop-auth/)
+    assert.match(account, en ? /Sign in with browser only.*Manual binding.*system access token/is : /仅通过浏览器登录.*手动绑定.*系统访问令牌/s)
+    assert.match(account, en ? /Sign in to Main.*embedded/i : /登录主站.*内嵌/)
+    assert.match(account, en ? /first time.*existing app key.*before creating.*key/i : /首次使用.*复用.*核对.*创建 API Key/)
+    assert.match(account, en ? /signing in.*browsing.*refreshing.*do not create.*key/i : /仅登录.*浏览.*刷新.*不会创建.*Key/)
+    assert.match(account, en ? /no expiry.*per-key quota.*model restrictions/i : /长期有效.*无单独额度.*模型限制/)
+    assert.match(account, en ? /automatically.*channel key/i : /自动领取.*渠道 Key/)
+    assert.match(account, en ? /Link existing API key/i : /绑定已有 API Key/)
+    assert.match(account, en ? /Add personal API key/i : /添加个人 API Key/)
+    assert.match(account, en ? /model group.*routing priority/i : /模型分组.*路由优先级/)
+    assert.match(account, en ? /model mapping.*Test/i : /模型映射.*测试/)
+  })
+
+  test(`${locale} SiHub main-site content uses an existing Main key independently of Dedicated OAuth`, async () => {
+    const en = locale === 'en'
+    const skills = (await guide(locale, 'desktop/skills')).replace(/<[^>]+>/g, '')
+    assert.match(skills, en ? /existing Main API key/i : /已有的主站 API Key/)
+    assert.match(skills, en ? /SiHub Main.*Advanced settings.*Link existing API key/i : /SiHub 主站.*高级设置.*绑定已有 API Key/)
+    assert.match(skills, en ? /browsing.*does not create.*key/i : /浏览.*不会创建.*Key/)
+    assert.match(skills, en ? /Dedicated OAuth.*only.*Dedicated/i : /专线 OAuth.*仅.*专线/)
+  })
+
+  test(`${locale} SiHub quick starts and paired models point to the right account`, async () => {
+    const en = locale === 'en'
+    for (const path of ['start/index', 'start/first-session']) {
+      const page = await guide(locale, path)
+      assert.ok(page.includes('data-doc-route="' + (en ? '/en' : '') + '/start/account"'), path)
+      const text = page.replace(/<[^>]+>/g, '')
+      assert.match(text, en ? /Sign in for free models.*Main.*Sign in and start.*Dedicated.*draft/i : /主站.*登录并使用福利.*专线.*登录并使用(?!福利).*草稿/)
+    }
+    const mobile = (await guide(locale, 'mobile/index')).replace(/<[^>]+>/g, '')
+    assert.match(mobile, en ? /Main free models.*paid Main models.*Dedicated models/i : /主站福利模型.*主站计费模型.*专线模型/)
+    assert.doesNotMatch(mobile, /旧版已保存且仍可用的福利模型|free models saved in earlier versions/i)
+  })
+
   test(`${locale} WeChat help covers media commands, dependencies and delivery recovery`, async () => {
     const wechat = await guide(locale, 'im/wechat')
     const reconnect = locale === 'en' ? 'Reconnect WeChat only' : '仅重连 微信'

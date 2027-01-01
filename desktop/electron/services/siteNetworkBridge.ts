@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { timingSafeEqual } from 'node:crypto'
+import { MAIN_LOGIN_PROFILE } from './echoFlowLogin'
 
 /**
  * The site binds a browser session to the client that created it: a call made
@@ -20,6 +21,8 @@ export type SiteNetworkBridge = {
 export type SiteNetworkFetch = (url: string, init: RequestInit) => Promise<Response>
 
 const MAX_REQUEST_BYTES = 256 * 1024
+const MAIN_BATCH_URL = MAIN_LOGIN_PROFILE.origin + '/api/token/batch'
+const MAIN_BATCH_HEADERS = new Set(['new-api-user', 'cache-control', 'x-forwarded-host', 'origin', 'content-type'])
 export const SITE_NETWORK_FORWARD_TIMEOUT_MS = 20_000
 
 type BridgePayload = {
@@ -79,7 +82,7 @@ export async function startSiteNetworkBridge(options: {
       return reply(400, { error: 'invalid_request' })
     }
 
-    if (typeof payload.url !== 'string') return reply(400, { error: 'invalid_request' })
+    if (!payload || typeof payload.url !== 'string') return reply(400, { error: 'invalid_request' })
     let target: URL
     try {
       target = new URL(payload.url)
@@ -91,7 +94,13 @@ export async function startSiteNetworkBridge(options: {
     if (!allowedOrigins.has(target.origin)) return reply(403, { error: 'forbidden_origin' })
 
     const method = payload.method ?? 'GET'
-    if (method !== 'GET' && method !== 'POST') return reply(400, { error: 'invalid_request' })
+    // Match the original URL exactly, before any path or query normalization.
+    const batchUpdate = method === 'PUT' && payload.url === MAIN_BATCH_URL
+    if (method !== 'GET' && method !== 'POST' && !batchUpdate) return reply(400, { error: 'invalid_request' })
+    if (batchUpdate && request.headers.origin !== undefined && request.headers.origin !== target.origin) {
+      return reply(403, { error: 'forbidden_origin' })
+    }
+    if (batchUpdate && typeof payload.body !== 'string') return reply(400, { error: 'invalid_request' })
     if (payload.body !== undefined && typeof payload.body !== 'string') return reply(400, { error: 'invalid_request' })
     if (payload.headers !== undefined && (typeof payload.headers !== 'object' || payload.headers === null)) {
       return reply(400, { error: 'invalid_request' })
@@ -101,10 +110,18 @@ export async function startSiteNetworkBridge(options: {
     for (const [name, value] of Object.entries(payload.headers as Record<string, unknown> | undefined ?? {})) {
       // The partition's cookie jar is the credential; forwarding a stale
       // Cookie header would override it.
-      if (name.toLowerCase() === 'cookie') continue
+      const key = name.toLowerCase()
+      if (key === 'cookie') continue
       if (typeof value !== 'string' || /[\r\n\0]/.test(value)) return reply(400, { error: 'invalid_request' })
+      if (batchUpdate) {
+        if (!MAIN_BATCH_HEADERS.has(key) || headers.has(key)) return reply(400, { error: 'invalid_request' })
+        if ((key === 'origin' && value !== target.origin) || (key === 'x-forwarded-host' && value !== target.host)) {
+          return reply(403, { error: 'forbidden_origin' })
+        }
+      }
       headers.set(name, value)
     }
+    if (batchUpdate) headers.set('content-type', 'application/json')
 
     try {
       const forwarded = await options.forward(target.toString(), {
@@ -115,7 +132,11 @@ export async function startSiteNetworkBridge(options: {
         ...(typeof payload.body === 'string' ? { body: payload.body } : {}),
         signal: AbortSignal.timeout(SITE_NETWORK_FORWARD_TIMEOUT_MS),
       })
-      reply(200, { status: forwarded.status, body: await forwarded.text() })
+      const delay = forwarded.status === 429 ? {
+        retryAfter: forwarded.headers.get('retry-after') ?? undefined,
+        retryAfterMs: forwarded.headers.get('retry-after-ms') ?? undefined,
+      } : undefined
+      reply(200, { status: forwarded.status, body: await forwarded.text(), ...delay })
     } catch {
       reply(502, { error: 'upstream_unavailable' })
     }

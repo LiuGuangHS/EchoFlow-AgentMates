@@ -1,10 +1,11 @@
 import { PRODUCT_NAME } from '../lib/productIdentity.generated'
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
+import { checkProviderRevision, checkSiHubGrant, localSiHubGrantId, providerRevision } from '../lib/providerModels'
 import { create } from 'zustand'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { settingsApi } from '../api/settings'
-import { ModelWriteConflictError, modelsApi } from '../api/models'
+import { modelChoiceProviderId, ModelWriteConflictError, modelsApi, queueModelWrite } from '../api/models'
 import { h5AccessApi } from '../api/h5Access'
 import { tracesApi } from '../api/traces'
 import { DEFAULT_TERMINAL_FONT_SIZE, normalizeTerminalFontSize } from '../lib/terminalTheme'
@@ -45,6 +46,7 @@ import {
   readStoredAppZoomLevel,
 } from '../lib/appZoom'
 import { useUIStore } from './uiStore'
+import { useProviderStore } from './providerStore'
 import { MAX_AI_REQUEST_TIMEOUT_MS, normalizeNetworkSettings } from '../../../src/shared/networkSettings'
 import { normalizeLocalRedactionSettings, type LocalRedactionSettings } from '../../../src/shared/localRedactionSettings'
 import {
@@ -72,7 +74,11 @@ export const MAX_CLEANUP_PERIOD_DAYS = 3650
 type SettingsStore = {
   permissionMode: PermissionMode
   currentModel: ModelInfo | null
+  /** The latest picker or activation is still queued, writing or confirming its selection. */
+  modelSelectionPending: boolean
+  /** Drafts use the confirmed level. The slider also follows pending pointer changes. */
   effortLevel: EffortLevel
+  pendingEffortLevel: EffortLevel | undefined
   thinkingEnabled: boolean
   workflowKeywordTriggerEnabled: boolean
   nextPromptSuggestionsEnabled: boolean
@@ -87,6 +93,10 @@ type SettingsStore = {
   autoModeOptInAccepted: boolean
   availableModels: ModelInfo[]
   modelCatalogProviderId: string | null | undefined
+  /** Local-only grant that supplied the displayed catalog, including a legacy null version. */
+  modelCatalogGrantId: string | null | undefined
+  /** Provider record that supplied the displayed models and effort options. */
+  modelCatalogRevision: string | undefined
   activeProviderName: string | null
   locale: Locale
   // No `theme` here on purpose: uiStore owns it. A copy in this store went
@@ -128,8 +138,8 @@ type SettingsStore = {
   fetchAll: () => Promise<void>
   fetchH5Access: () => Promise<void>
   setPermissionMode: (mode: PermissionMode) => Promise<void>
-  setModel: (modelId: string, expectedProviderId?: string | null) => Promise<void>
-  setEffort: (level: EffortLevel, expectedProviderId?: string | null) => Promise<void>
+  setModel: (modelId: string, expectedProviderId?: string | null, expectedGrantId?: string | null, expectedRevision?: string) => Promise<void>
+  setEffort: (level: EffortLevel, expectedProviderId?: string | null, expectedRevision?: string) => Promise<void>
   setThinkingEnabled: (enabled: boolean) => Promise<void>
   setWorkflowKeywordTriggerEnabled: (enabled: boolean) => Promise<void>
   setNextPromptSuggestionsEnabled: (enabled: boolean) => Promise<void>
@@ -221,11 +231,56 @@ applyDocumentLocale(initialLocale)
 let settingsReadVersion = 0
 let modelSaveVersion = 0
 let pendingModelSave: AbortSignal | undefined
+let pendingSelection: symbol | undefined
+let effortSaveVersion = 0
+
+export function beginModelSelection() {
+  const request = Symbol()
+  pendingSelection = request
+  useSettingsStore.setState({ modelSelectionPending: true })
+  return () => {
+    if (pendingSelection !== request) return
+    pendingSelection = undefined
+    useSettingsStore.setState({ modelSelectionPending: false })
+  }
+}
 
 function checkModelOwner(expected: string | null | undefined, actual: string | null | undefined) {
   if (expected !== undefined && actual !== undefined && expected !== actual) {
     throw new ApiError(409, { message: 'The active provider changed. Reload the model list.' })
   }
+}
+
+function modelWriteTarget(
+  expectedProviderId: string | null | undefined,
+  expectedGrantId: string | null | undefined,
+  expectedRevision: string | undefined,
+) {
+  const { providers, activeId } = useProviderStore.getState()
+  const target = expectedProviderId === undefined ? modelChoiceProviderId(activeId) : expectedProviderId
+  const grantId = localSiHubGrantId(providers, target)
+  const revision = providerRevision(providers, target)
+  const boundId = grantId === undefined && revision === undefined ? expectedProviderId : target
+  if (expectedGrantId !== undefined) checkSiHubGrant(expectedGrantId, grantId)
+  if (expectedRevision !== undefined) checkProviderRevision(expectedRevision, revision)
+  const checkCatalog = () => {
+    const catalog = useSettingsStore.getState()
+    if (catalog.modelCatalogProviderId !== target) return
+    if (catalog.modelCatalogGrantId !== undefined) checkSiHubGrant(catalog.modelCatalogGrantId, grantId)
+    if (catalog.modelCatalogRevision !== undefined) checkProviderRevision(catalog.modelCatalogRevision, revision)
+  }
+  checkCatalog()
+
+  // An activation may still be queued at click time. Check its actual target
+  // immediately before dispatch and again before publishing the response.
+  const checkSelection = () => {
+    const current = useProviderStore.getState()
+    checkSiHubGrant(grantId, localSiHubGrantId(current.providers, target))
+    checkProviderRevision(revision, providerRevision(current.providers, target))
+    if (revision !== undefined) checkModelOwner(target, current.activeId)
+    checkCatalog()
+  }
+  return { boundId, grantId, revision, checkSelection }
 }
 
 async function reconcileSelectionConflict(owner: AbortSignal, version: number) {
@@ -376,7 +431,9 @@ async function saveRuntimePreference<K extends 'maxConcurrentSubagents' | 'agent
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   permissionMode: 'default',
   currentModel: null,
+  modelSelectionPending: false,
   effortLevel: 'low',
+  pendingEffortLevel: undefined,
   thinkingEnabled: true,
   workflowKeywordTriggerEnabled: true,
   nextPromptSuggestionsEnabled: false,
@@ -391,6 +448,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   autoModeOptInAccepted: false,
   availableModels: [],
   modelCatalogProviderId: undefined,
+  modelCatalogGrantId: undefined,
+  modelCatalogRevision: undefined,
   activeProviderName: null,
   locale: initialLocale,
   chatSendBehavior: 'enter',
@@ -438,7 +497,9 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const owner = connectionSignal()
     const readVersion = ++settingsReadVersion
     const modelVersion = pendingModelSave === owner ? undefined : modelSaveVersion
-    const { availableModels, activeProviderName, currentModel } = get()
+    const effortVersion = get().pendingEffortLevel === undefined ? effortSaveVersion : undefined
+    const { availableModels, activeProviderName, currentModel, effortLevel } = get()
+    const providersAtRead = useProviderStore.getState().providers
     const readTerminal = preferences.desktopTerminal.beginRead()
     const readRedaction = preferences.localRedaction.beginRead()
     const readAutoUpdate = preferences.autoUpdateEnabled.beginRead()
@@ -485,7 +546,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       const hydrateCatalog = current.availableModels === availableModels && current.activeProviderName === activeProviderName
       const hydrateModel = hydrateCatalog && modelVersion === modelSaveVersion && current.currentModel === currentModel
       const modelCatalogProviderId = modelsRes.provider === null ? null : modelsRes.provider?.id
-      if (hydrateCatalog) checkModelOwner(modelCatalogProviderId, providerId)
+      const modelCatalogGrantId = localSiHubGrantId(providersAtRead, modelCatalogProviderId)
+      const modelCatalogRevision = providerRevision(providersAtRead, modelCatalogProviderId)
+      if (hydrateCatalog) {
+        const { providers } = useProviderStore.getState()
+        checkModelOwner(modelCatalogProviderId, providerId)
+        checkSiHubGrant(modelCatalogGrantId, localSiHubGrantId(providers, modelCatalogProviderId))
+        checkProviderRevision(modelCatalogRevision, providerRevision(providers, modelCatalogProviderId))
+      }
       const loadedTerminal = normalizeDesktopTerminalSettings(userSettings.desktopTerminal)
       const desktopTerminal = readTerminal(loadedTerminal)
       if (desktopTerminal === loadedTerminal) terminalLoaded = true
@@ -501,10 +569,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         ...(hydrateCatalog && {
           availableModels: modelsRes.models ?? [],
           modelCatalogProviderId,
+          modelCatalogGrantId,
+          modelCatalogRevision,
           activeProviderName: modelsRes.provider?.name ?? null,
         }),
         ...(hydrateModel && { currentModel: model }),
-        effortLevel: level,
+        // Effort is global. The initial provider list can arrive during this read.
+        ...(effortVersion === effortSaveVersion && current.effortLevel === effortLevel && { effortLevel: level }),
         thinkingEnabled: readThinking(userSettings.alwaysThinkingEnabled !== false),
         workflowKeywordTriggerEnabled: userSettings.workflowKeywordTriggerEnabled !== false,
         // Opt-in: every suggestion is an extra model request.
@@ -574,22 +645,41 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setModel: async (modelId, expectedProviderId = get().modelCatalogProviderId) => {
+  setModel: async (modelId, expectedProviderId = get().modelCatalogProviderId, expectedGrantId, expectedRevision) => {
     const owner = connectionSignal()
+    const { boundId, grantId, revision, checkSelection } = modelWriteTarget(expectedProviderId, expectedGrantId, expectedRevision)
+    const previousModel = get().currentModel
     const version = ++modelSaveVersion
     pendingModelSave = owner
+    const finishSelection = beginModelSelection()
     try {
-      if (expectedProviderId === undefined) await modelsApi.setCurrent(modelId)
-      else await modelsApi.setCurrent(modelId, expectedProviderId)
+      if (revision !== undefined) await modelsApi.setCurrent(modelId, boundId, grantId, revision, checkSelection)
+      else if (grantId !== undefined) await modelsApi.setCurrent(modelId, boundId, grantId)
+      else if (boundId === undefined) await modelsApi.setCurrent(modelId)
+      else await modelsApi.setCurrent(modelId, boundId)
       owner.throwIfAborted()
+      if (version !== modelSaveVersion) return
+      checkSelection()
+      // A successful PUT supersedes the previous model even if its GET fails.
+      if (revision !== undefined) set({ currentModel: null })
       const { model, providerId } = await modelsApi.getCurrent()
       owner.throwIfAborted()
       if (version !== modelSaveVersion) return
-      checkModelOwner(expectedProviderId, providerId)
-      checkModelOwner(get().modelCatalogProviderId, providerId === undefined ? expectedProviderId : providerId)
+      checkSelection()
+      checkModelOwner(boundId, providerId)
+      checkModelOwner(get().modelCatalogProviderId, providerId === undefined ? boundId : providerId)
+      if (revision !== undefined && model.id !== modelId) {
+        throw new ApiError(409, { error: 'CONFLICT', message: 'The selected model could not be confirmed.' })
+      }
       set({ currentModel: model })
     } catch (error) {
-      if (!owner.aborted && version === modelSaveVersion && error instanceof ModelWriteConflictError) {
+      if (owner.aborted || version !== modelSaveVersion) throw error
+      // A lost PUT response may already have replaced the model on the host.
+      if (revision !== undefined && get().currentModel === previousModel &&
+          (!(error instanceof ApiError) || error.status >= 500)) {
+        set({ currentModel: null })
+      }
+      if (error instanceof ModelWriteConflictError) {
         // The paired refresh uses fetchAll, which skips models during a pending save.
         pendingModelSave = undefined
         await reconcileSelectionConflict(owner, version)
@@ -597,23 +687,56 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       throw error
     } finally {
       if (modelSaveVersion === version) pendingModelSave = undefined
+      finishSelection()
     }
   },
 
-  setEffort: async (level, expectedProviderId = get().modelCatalogProviderId) => {
+  setEffort: async (level, expectedProviderId = get().modelCatalogProviderId, expectedRevision) => {
+    if (get().modelSelectionPending) return
     const owner = connectionSignal()
     const version = modelSaveVersion
-    const prev = get().effortLevel
-    set({ effortLevel: level })
+    let target
     try {
-      if (expectedProviderId === undefined) await modelsApi.setEffort(level)
-      else await modelsApi.setEffort(level, expectedProviderId)
+      target = modelWriteTarget(expectedProviderId, undefined, expectedRevision)
     } catch (error) {
-      if (owner.aborted || get().effortLevel !== level) return
-      set({ effortLevel: prev })
-      if (expectedProviderId !== undefined && error instanceof ApiError && error.status === 409) {
+      if (error instanceof ApiError && error.status === 409) return
+      throw error
+    }
+    const { boundId, revision, checkSelection } = target
+    if (revision !== undefined && !get().currentModel) return
+    const effortVersion = ++effortSaveVersion
+    const latest = () => !owner.aborted && effortVersion === effortSaveVersion
+    set({ pendingEffortLevel: level })
+    let dispatched = false
+    try {
+      await queueModelWrite(async () => {
+        checkSelection()
+        dispatched = true
+        if (revision !== undefined) await modelsApi.setEffort(level, boundId, revision)
+        else if (expectedProviderId === undefined) await modelsApi.setEffort(level)
+        else await modelsApi.setEffort(level, expectedProviderId)
+        dispatched = false
+        owner.throwIfAborted()
+        checkSelection()
+        // Every successful stop is a fallback if the next stop fails.
+        set({ effortLevel: level })
+      }, 'select')
+    } catch (error) {
+      if (!dispatched || !latest()) return
+      if (boundId !== undefined && error instanceof ApiError && error.status === 409) {
         await reconcileSelectionConflict(owner, version)
       }
+      if (!latest()) return
+      try {
+        const saved = await modelsApi.getEffort()
+        if (!latest()) return
+        checkSelection()
+        set({ effortLevel: saved.level })
+      } catch {
+        // Keep the last confirmation if the host or the selected provider changed.
+      }
+    } finally {
+      if (latest()) set({ pendingEffortLevel: undefined })
     }
   },
 
@@ -940,11 +1063,16 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 subscribeConnection(() => {
   preferences = createPreferenceQueues()
   terminalLoaded = false
+  pendingSelection = undefined
   // Composite edits reuse the displayed fields. Don't feed the old host's
   // shell paths, redaction words or question timeout into the next edit.
   const initial = useSettingsStore.getInitialState()
   useSettingsStore.setState({
+    modelSelectionPending: false,
+    pendingEffortLevel: undefined,
     modelCatalogProviderId: undefined,
+    modelCatalogGrantId: undefined,
+    modelCatalogRevision: undefined,
     webSearch: initial.webSearch,
     autoModeOptInAccepted: initial.autoModeOptInAccepted,
     responseLanguage: initial.responseLanguage,

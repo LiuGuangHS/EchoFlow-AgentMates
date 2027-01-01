@@ -63,7 +63,7 @@ describe('SettingsSearch', () => {
     const props = { onSelect: vi.fn(), onLocate: locate }
     const view = render(<SettingsSearch {...props} />)
     const input = screen.getByRole('combobox')
-    const label = translate('en', 'echoflowsihub.model')
+    const label = translate('en', 'settings.providers.defaultModel')
     fireEvent.change(input, { target: { value: label } })
     expect(screen.queryByText(label)).not.toBeInTheDocument()
     act(() => useSettingsStore.setState({ availableModels: models, activeProviderName: relay.name }))
@@ -78,9 +78,9 @@ describe('SettingsSearch', () => {
     expect(screen.getByText(label)).toBeInTheDocument()
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(locate).toHaveBeenCalledExactlyOnceWith('providers', label)
-    view.rerender(<SettingsSearch {...props} providerLoginActive />)
-    fireEvent.change(input, { target: { value: label } })
-    expect(screen.queryByText(label)).not.toBeInTheDocument()
+    view.rerender(<SettingsSearch {...props} />)
+    fireEvent.change(input, { target: { value: 'SiHub' } })
+    expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
   })
 
   it.each(['desktop', 'local', 'lan', 'remote'])('withdraws Default model for a stale or changing source on %s', host => {
@@ -103,7 +103,7 @@ describe('SettingsSearch', () => {
     const locate = vi.fn()
     render(<SettingsSearch onSelect={vi.fn()} onLocate={locate} />)
     const input = screen.getByRole('combobox')
-    const label = translate('en', 'echoflowsihub.model')
+    const label = translate('en', 'settings.providers.defaultModel')
     fireEvent.change(input, { target: { value: label } })
     expect(screen.getByText(label)).toBeVisible()
     for (const patch of [
@@ -143,11 +143,53 @@ describe('SettingsSearch', () => {
     expect(select).toHaveBeenCalledExactlyOnceWith('providers')
   })
 
-  it('uses the provider panel’s confirmed model visibility and hides actions while signing in', () => {
+  it('locates the account only where a local OAuth flow is supported', () => {
+    const props = { onSelect: vi.fn(), onLocate: vi.fn() }
+    const view = render(<SettingsSearch {...props} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'SiHub' } })
+    expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+    window.desktopHost = {
+      ...browserHost, isDesktop: true, kind: 'electron',
+      capabilities: { ...browserHost.capabilities, echoFlowAccount: true },
+    }
+    view.rerender(<SettingsSearch {...props} />)
+    expect(screen.getByRole('option')).toHaveTextContent('EchoFlow SiHub')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(props.onLocate).toHaveBeenCalledExactlyOnceWith('providers', 'EchoFlow SiHub')
+    act(() => useProviderStore.setState({ providers: [{ ...relay, hasModelCatalog: true }] }))
+    fireEvent.change(input, { target: { value: 'SiHub' } })
+    expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it.each([
+    ['main', 'echoflowsihub.main'], ['dedicated', 'echoflowsihub.expressName'],
+    ['free', 'echoflowsihub.main'], ['OAuth', 'echoflowsihub.expressName'],
+  ] as const)('locates the corresponding local account for %s', (query, target) => {
+    window.desktopHost = {
+      ...browserHost, isDesktop: true, kind: 'electron',
+      capabilities: { ...browserHost.capabilities, echoFlowAccount: true },
+    }
+    const props = { onSelect: vi.fn(), onLocate: vi.fn() }
+    const view = render(<SettingsSearch {...props} />)
+    const input = screen.getByRole('combobox')
+    fireEvent.change(input, { target: { value: query } })
+    const name = query === 'free' ? translate('en', 'settings.echoflowAPIOfficialLogin.freeTier')
+      : query === 'OAuth' ? 'OAuth' : translate('en', target)
+    const match = screen.getAllByRole('option').find(row => row.textContent?.includes(name))
+    expect(match).toBeDefined()
+    fireEvent.click(match!)
+    expect(props.onLocate).toHaveBeenCalledWith('providers', translate('en', target))
+    view.rerender(<SettingsSearch {...props} providerLoginActive />)
+    fireEvent.change(input, { target: { value: query } })
+    expect(screen.queryByRole('option', { name: new RegExp('EchoFlow SiHub') })).toBeNull()
+  })
+
+  it('uses the provider panel’s confirmed model visibility and keeps Add Model available', () => {
     const props = { onSelect: vi.fn(), onLocate: vi.fn(), activeTab: 'providers' as const }
     const view = render(<SettingsSearch {...props} defaultModelVisible />)
     const input = screen.getByRole('combobox')
-    const model = translate('en', 'echoflowsihub.model')
+    const model = translate('en', 'settings.providers.defaultModel')
     const add = translate('en', 'settings.providers.addProvider')
     fireEvent.change(input, { target: { value: model } })
     expect(screen.getByRole('option')).toHaveTextContent(model)
@@ -156,7 +198,11 @@ describe('SettingsSearch', () => {
       fireEvent.change(input, { target: { value } })
       expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
     }
+    fireEvent.change(input, { target: { value: model } })
     view.rerender(<SettingsSearch {...props} defaultModelVisible={false} />)
+    expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.change(input, { target: { value: add } })
+    expect(screen.getByRole('option')).toHaveTextContent(add)
     fireEvent.keyDown(input, { key: 'Enter' })
     expect(props.onLocate).toHaveBeenCalledExactlyOnceWith('providers', add)
     act(() => {
@@ -168,6 +214,12 @@ describe('SettingsSearch', () => {
     expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
     act(() => useSettingsStore.setState({ modelCatalogProviderId: relay.id }))
     expect(screen.getByRole('option')).toHaveTextContent(model)
+    view.rerender(<SettingsSearch {...props} defaultModelVisible providerLoginActive />)
+    for (const value of [model, add]) {
+      fireEvent.change(input, { target: { value } })
+      expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
+    }
+    fireEvent.change(input, { target: { value: model } })
     view.rerender(<SettingsSearch {...props} defaultModelVisible={false} />)
     expect(screen.getByRole('option')).toHaveAttribute('aria-disabled', 'true')
   })

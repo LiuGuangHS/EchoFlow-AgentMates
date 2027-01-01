@@ -591,6 +591,17 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         { level: 'error' },
       )
 
+      // An HTTP 429 can carry an overloaded_error body. Honor its explicit
+      // retry veto before either Fast fallback or the 529 heuristic can replay it.
+      if (
+        error instanceof APIError &&
+        error.status === 429 &&
+        error.headers?.get('x-should-retry') === 'false' &&
+        !isPersistentRetryEnabled()
+      ) {
+        throw new CannotRetryError(error, retryContext)
+      }
+
       // Fast mode fallback: on 429/529, either wait and retry (short delays)
       // or fall back to standard speed (long delays) to avoid cache thrashing.
       // Skip in persistent mode: the short-retry path below loops with fast

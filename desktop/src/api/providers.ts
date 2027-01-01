@@ -1,6 +1,7 @@
 // desktop/src/api/providers.ts
 
 import { api } from './client'
+import { siHubGrantExpectation } from './models'
 import type {
   SavedProvider,
   CreateProviderInput,
@@ -45,10 +46,15 @@ type AuthStatusResponse = {
   activeProvider?: string
 }
 
-function activate(path: string, selectModelId?: string) {
-  return selectModelId === undefined
-    ? api.post<ActivationResponse>(path)
-    : api.post<ActivationResponse>(path, { selectModelId })
+async function activate(path: string, selectModelId?: string, expectedGrantId?: string | null, expectedRevision?: string) {
+  if (selectModelId === undefined && expectedGrantId === undefined && expectedRevision === undefined) {
+    return api.post<ActivationResponse>(path)
+  }
+  return api.post<ActivationResponse>(path, {
+    ...(selectModelId !== undefined && { selectModelId }),
+    ...siHubGrantExpectation(expectedGrantId),
+    ...(expectedRevision !== undefined && { expectedRevision }),
+  })
 }
 
 export const providersApi = {
@@ -92,8 +98,8 @@ export const providersApi = {
     return api.delete<{ ok: true }>(`/api/providers/${id}`)
   },
 
-  activate(id: string, selectModelId?: string) {
-    return activate(`/api/providers/${id}/activate`, selectModelId)
+  activate(id: string, selectModelId?: string, expectedGrantId?: string | null, expectedRevision?: string) {
+    return activate(`/api/providers/${id}/activate`, selectModelId, expectedGrantId, expectedRevision)
   },
 
   activateOfficial(selectModelId?: string) {

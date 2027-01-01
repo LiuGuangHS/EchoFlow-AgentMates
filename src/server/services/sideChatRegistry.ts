@@ -198,6 +198,7 @@ export function sideChatSummary(entry: SideChat): SessionListItem {
     projectRoot: info.workDir, workDir: info.workDir, workDirExists: true,
     workspaceState: 'available', permissionMode: info.permissionMode,
     runtimeProviderId: info.runtimeProviderId, runtimeModelId: info.runtimeModelId,
+    ...(info.runtimePreserveProvider !== undefined && { runtimePreserveProvider: info.runtimePreserveProvider }),
     effortLevel: info.effortLevel,
   }
 }

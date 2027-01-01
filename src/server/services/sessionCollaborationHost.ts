@@ -13,7 +13,7 @@ import { getRepositoryContext } from './repositoryLaunchService.js'
 import { SessionCollaborationService } from './sessionCollaborationService.js'
 import { registerSessionTurnAdmissionGuard, observeSessionTurns, type SessionTurnEvent } from './sessionTurnEvents.js'
 import { getSessionTurnState, isSessionTurnStopped, listLiveSessionActivity, stopSessionTurn, submitSessionTurn, sendToSession } from '../ws/handler.js'
-import { listSessionModels, resolveSessionRuntime, validateSessionRuntime, type SessionRuntimeInput } from './sessionModelCatalog.js'
+import { listSessionModels, resolveSessionRuntime, sessionRuntimeMetadata, validateSessionRuntime, type SessionRuntimeInput } from './sessionModelCatalog.js'
 import { matchesDelegationUserInstruction } from './sessionDelegationEvidence.js'
 import { applyCollaborationRuntime, stopCollaborationRuntime, getCollaborationRuntime } from '../ws/handler.js'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -32,8 +32,7 @@ const settingsService = new SettingsService()
 
 async function prepareSession(sessionId: string, workDir: string, customTitle: string, selection: SessionRuntimeSelection, permissionMode?: string) {
   await sessionService.appendSessionMetadata(sessionId, {
-    workDir, customTitle, ...(permissionMode && { permissionMode }), runtimeProviderId: selection.providerId,
-    runtimeModelId: selection.modelId, effortLevel: selection.effortLevel, openAIFastMode: selection.openAIFastMode ?? false,
+    workDir, customTitle, ...(permissionMode && { permissionMode }), ...sessionRuntimeMetadata(selection),
   })
 }
 

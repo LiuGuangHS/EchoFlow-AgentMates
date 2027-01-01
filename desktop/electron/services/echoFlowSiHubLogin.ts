@@ -1,5 +1,7 @@
-import { ECHOFLOWSIHUB_APP } from '../../../src/server/services/echoFlowSiHubOAuthConfig'
-import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
+import {
+  createSiHubLoginDiagnostics, exchangeSiHubCallback, parseSiHubAuthorization, parseSiHubCallback,
+  siHubAttemptState, type SiHubCallbackStage,
+} from '../../src/lib/siHubAuthorization'
 import { DEDICATED_LOGIN_PROFILE, type EchoFlowLoginResult } from './echoFlowLogin'
 
 type EchoFlowSiHubLoginOptions = {
@@ -10,11 +12,14 @@ type EchoFlowSiHubLoginOptions = {
   openExternal: (url: string) => Promise<void>
   onCheck: (check: () => void) => () => void
   onSyncFailed: () => void
+  diagnostics?: ReturnType<typeof createSiHubLoginDiagnostics>
 }
 
 let activeCallbackReceiver: ((callbackUrl: string) => void) | undefined
-// Only a known prior browser attempt can explain a mismatched state.
-const retiredStates: string[] = []
+
+// Match the browser client's start budget. The sidecar waits for a previous
+// rotation, account validation or revocation before it requests a new ticket.
+const requestTimeoutMs = { 'browser-start': 120_000, callback: 70_000, cancel: 10_000 }
 
 export function deliverEchoFlowSiHubCallback(callbackUrl: string): boolean {
   if (!activeCallbackReceiver) return false
@@ -22,21 +27,16 @@ export function deliverEchoFlowSiHubCallback(callbackUrl: string): boolean {
   return true
 }
 
-async function loginFailure(response: Response): Promise<EchoFlowLoginResult> {
-  const body = await response.json().catch(() => null) as { error?: string } | null
-  const error = body?.error
-  if (error === 'not_configured' || error === 'invalid_redirect_uri' || error === 'cancelled') return error
-  return 'failed'
-}
-
 /** The system browser returns the callback to this process through its registered deep link. */
 export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions): Promise<EchoFlowLoginResult> {
   const { serverUrl, localAccessToken, bridgeToken, signal, openExternal, onCheck } = options
   if (signal.aborted) return 'cancelled'
-  const post = (action: 'browser-start' | 'cancel' | 'callback', body?: Record<string, string>) =>
-    fetch(serverUrl + '/api/echoflowsihub-app-oauth/' + action, {
-      // A callback can exchange the code, verify /me, get the channel key and list models.
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(action === 'callback' ? 70_000 : 10_000),
+  const diagnostics = options.diagnostics ?? createSiHubLoginDiagnostics()
+  const post = (action: keyof typeof requestTimeoutMs, body?: Record<string, string>) => {
+    const deadline = AbortSignal.timeout(requestTimeoutMs[action])
+    return fetch(serverUrl + '/api/echoflowsihub-app-oauth/' + action, {
+      method: 'POST', redirect: 'error',
+      signal: action === 'cancel' ? deadline : AbortSignal.any([signal, deadline]),
       headers: {
         Authorization: 'Bearer ' + localAccessToken,
         'x-echoflow-site-session-bridge': bridgeToken,
@@ -44,122 +44,80 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
       },
       body: JSON.stringify(body),
     })
+  }
 
   let state: string | undefined
-  let checking = false
   let completed = false
-  let settled = false
   try {
     const response = await post('browser-start')
-    if (!response.ok) return await loginFailure(response)
-    const start = await response.json() as { state: string; authorizeUrl: string; redirectUri: string }
-    state = start.state
+    const start: unknown = await response.json().catch(() => null)
+    if (!response.ok) return signal.aborted ? 'cancelled' : diagnostics.failure('start', response.status, start)
+    state = siHubAttemptState(start)
     if (signal.aborted) return 'cancelled'
-    const authorize = new URL(start.authorizeUrl)
-    const redirect = new URL(start.redirectUri)
-    const params = authorize.searchParams
-    const expected = {
-      ...ECHOFLOWSIHUB_APP, response_type: 'code', state,
-      redirect_uri: redirect.href, code_challenge_method: 'S256',
-    }
-    if (authorize.origin !== DEDICATED_LOGIN_PROFILE.origin || authorize.pathname !== '/app-oauth/authorize' ||
-        authorize.username || authorize.password || authorize.hash || !/^[\w-]{43}$/.test(state) ||
-        redirect.href !== new URL('/oauth/callback', PRODUCT_IDENTITY.legacyDocsUrls[0] ?? PRODUCT_IDENTITY.docsUrl).href ||
-        [...params].length !== Object.keys(expected).length + 1 ||
-        !/^[\w-]{43}$/.test(params.get('code_challenge') ?? '') ||
-        Object.entries(expected).some(([name, value]) => params.get(name) !== value)) return 'failed'
+    const authorization = parseSiHubAuthorization(start, DEDICATED_LOGIN_PROFILE.origin)
+    if (!authorization) return diagnostics.failure('start', response.status)
+    const { authorize, redirect, expiresAt } = authorization
+    const remaining = expiresAt - Date.now()
+    if (remaining <= 0) return diagnostics.timeout('start')
 
+    let settled = false
     let resolveOutcome!: (result: EchoFlowLoginResult) => void
     const outcome = new Promise<EchoFlowLoginResult>(resolve => { resolveOutcome = resolve })
     const finish = (result: EchoFlowLoginResult) => {
       if (settled) return
       settled = true
+      completed = result === 'authenticated' || typeof result === 'object'
       resolveOutcome(result)
     }
-    const cancel = () => finish('cancelled')
-    const timer = setTimeout(() => finish('failed'), 300_000)
+    let stage: SiHubCallbackStage = 'return'
+    const cancel = () => finish(diagnostics.report(stage, 'cancelled'))
+    const timer = setTimeout(() => finish(diagnostics.timeout(stage)), remaining)
     signal.addEventListener('abort', cancel, { once: true })
-    let closed = false
-    let callbackUrl: string | undefined
-    let syncFailed = false
-    const check = async () => {
-      if (closed || settled || !callbackUrl || checking || signal.aborted) return
-      checking = true
-      try {
-        const response = await post('callback', { callback: callbackUrl })
-        if (closed || settled || signal.aborted) return
-        if (response.ok) {
-          const result = await response.json() as { ok?: boolean; pending?: boolean; syncFailed?: boolean }
-          if (closed || settled || signal.aborted) return
-          if (result.pending && result.syncFailed) {
-            syncFailed = true
-            options.onSyncFailed()
-          } else if (result.ok === true) {
-            completed = true
-            syncFailed = false
-            finish('authenticated')
-          } else {
-            finish('unknown')
-          }
-        } else {
-          finish(await loginFailure(response))
-        }
-      } catch {
-        finish('unknown')
-      } finally {
-        checking = false
-      }
-    }
+    let retry: (() => void) | undefined
     const receiveCallback = (value: string) => {
-      if (callbackUrl) return
-      const callback = parseCallback(value)
-      if (!callback) return finish('failed')
-      if (callback.state !== start.state) {
-        if (!retiredStates.includes(callback.state)) finish('failed')
-        return
-      }
-      callbackUrl = redirect.href + callback.search
-      void check()
+      if (settled || stage !== 'return') return
+      const callback = parseSiHubCallback(value, 'desktop')
+      if (!callback) return finish(diagnostics.failure('return'))
+      // Other browser tabs and previous app processes can still return a valid link.
+      if (callback.state !== authorization.state) return
+      const callbackUrl = redirect.href + callback.search
+      exchangeSiHubCallback({
+        diagnostics, grantId: authorization.grantId, expiresAt, finish, active: () => !settled, denied: callback.denied,
+        async submit() {
+          stage = callback.denied ? 'denied' : 'callback'
+          const response = await post('callback', { callback: callbackUrl })
+          return { status: response.status, body: await response.json().catch(() => null) }
+        },
+        onSyncFailed(check) {
+          stage = 'sync'
+          retry = check
+          options.onSyncFailed()
+        },
+      })
     }
     let unsubscribe: (() => void) | undefined
     try {
       activeCallbackReceiver = receiveCallback
-      unsubscribe = onCheck(() => { if (syncFailed) void check() })
-      void openExternal(authorize.href).catch(() => finish('failed'))
+      unsubscribe = onCheck(() => retry?.())
+      void openExternal(authorize.href).catch(() => {
+        if (!settled && stage === 'return') finish(diagnostics.failure('start'))
+      })
       return await outcome
     } finally {
-      closed = true
-      retiredStates.push(start.state)
-      if (retiredStates.length > 32) retiredStates.shift()
+      retry = undefined
       unsubscribe?.()
       if (activeCallbackReceiver === receiveCallback) activeCallbackReceiver = undefined
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
     }
-  } catch {
-    return signal.aborted ? 'cancelled' : 'failed'
+  } catch (error) {
+    if (signal.aborted) return 'cancelled'
+    return diagnostics.failure('start', undefined, error)
   } finally {
-    if (state && !completed) await post('cancel', { state }).catch(() => {})
-  }
-}
-
-function parseCallback(value: string): { state: string; search: string } | undefined {
-  if (value.length > 8192) return
-  try {
-    const callback = new URL(value)
-    const params = callback.searchParams
-    const callbackState = params.getAll('state')
-    const code = params.getAll('code')
-    const error = params.getAll('error')
-    const validResult = code.length === 1 && Boolean(code[0]) && error.length === 0 &&
-      !/[\u0000-\u0020\u007f]/.test(code[0]!) ||
-      code.length === 0 && error.length === 1 && error[0] === 'access_denied'
-    const valid = callback.protocol === 'echoflowcode:' && callback.hostname === 'oauth' && !callback.port &&
-      !callback.username && !callback.password && callback.pathname === '/callback' && !callback.href.includes('#') &&
-      callbackState.length === 1 && /^[A-Za-z0-9_-]{43}$/.test(callbackState[0]!) &&
-      params.size === 2 && validResult
-    if (valid) return { state: callbackState[0]!, search: callback.search }
-  } catch {
-    return
+    if (state && !completed) {
+      // Release the login slot even if revocation is slow. The server only
+      // cancels the matching state, so late cleanup cannot cancel a new login.
+      void post('cancel', { state }).catch(() => {})
+    }
   }
 }

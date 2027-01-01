@@ -35,7 +35,8 @@ import { prepareScheduledReview, reviewRun, sameReviewTarget, scheduledReviewPro
 import { taskRunNotificationAllowed, type TaskReviewRun } from '../../shared/taskSchedule.js'
 import { resolveClaudeCodeRuntimePath } from './claudeCodeRuntimeService.js'
 import { captureTaskReminders, sendTaskNotification } from './notificationService.js'
-import { ProviderService } from './providerService.js'
+import { ProviderService, type ProviderProcessBinding } from './providerService.js'
+import { accountProxyRevision, usesAccountProxy } from './providerRuntimeEnv.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
 import { stripBOM } from '../../utils/jsonRead.js'
@@ -65,7 +66,7 @@ import {
   paginateScheduledRunRecords,
   type ScheduledRunSummary,
 } from './localIndex/scheduledRunIndex.js'
-import { deleteEnvWithLegacy, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
+import { deleteEnvWithLegacy, readEnvWithLegacy, setEnvWithLegacyCleanup } from '../../shared/brandCompatibility.js'
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -544,6 +545,7 @@ async function acquireTaskPreparation(): Promise<() => void> {
 }
 
 type TaskExecutionOptions = { createSession?: boolean; onStarted?: () => void; automatic?: boolean }
+type TaskProviderCapture = { binding?: ProviderProcessBinding }
 
 function reviewAwaitingAdmission(task: CronTask, receipt: ScheduledTaskReceipt, existing: TaskRun | null): boolean {
   const range = receipt.review?.range
@@ -581,7 +583,16 @@ export class CronScheduler {
   private stopGeneration = 0
   private runningTasks = new Map<
     string,
-    { proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>; leaseLoss: AbortSignal; startedAt: number; runId: string; resultReceived?: boolean; resultSucceeded?: boolean; migrationInterrupted?: boolean }
+    {
+      proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>
+      leaseLoss: AbortSignal
+      providerController?: AbortController
+      startedAt: number
+      runId: string
+      resultReceived?: boolean
+      resultSucceeded?: boolean
+      migrationInterrupted?: boolean
+    }
   >()
   /** Track which minute each task last fired (prevents same-process duplicate within a minute). */
   private lastFiredMinuteKey = new Map<string, string>()
@@ -681,6 +692,7 @@ export class CronScheduler {
     }
     for (const { controller } of this.sessionTasks.values()) controller.abort(new Error('Scheduler stopped'))
     for (const [taskId, entry] of this.runningTasks) {
+      entry.providerController?.abort()
       try {
         if (!entry.leaseLoss?.aborted) entry.proc.kill()
       } catch {
@@ -805,6 +817,7 @@ export class CronScheduler {
     powerActivityClock.changed()
     const generation = this.stopGeneration
     const ownership = new AbortController()
+    const providerCapture: TaskProviderCapture = {}
     const promise = migrationMaintenance.track(withScheduledTaskExecution(scheduledTaskReceiptsDir(), task, async () => {
       this.assertTaskPreparationAvailable(generation)
       if (options.automatic) {
@@ -812,10 +825,12 @@ export class CronScheduler {
         if (!latest || latest.enabled === false || latest.lastFiredAt !== task.lastFiredAt ||
             (latest.revision ?? 1) !== (task.revision ?? 1)) throw ApiError.conflict('Task changed before preparation')
       }
-      return this.executeTaskOnce(task, generation, options, ownership.signal)
+      return this.executeTaskOnce(task, generation, options, ownership.signal, providerCapture)
     }, error => ownership.abort(error)))
     this.standaloneTaskPromises.set(task.id, promise)
     void promise.finally(() => {
+      // Covers refusals and failures after binding but before a child exists.
+      providerCapture.binding?.controller.abort()
       this.standaloneTaskPromises.delete(task.id)
       powerActivityClock.changed()
     }).catch(() => {})
@@ -843,6 +858,7 @@ export class CronScheduler {
     await Promise.allSettled(pending)
     const entries = [...this.runningTasks.values()]
     for (const entry of entries) {
+      entry.providerController?.abort()
       if (!entry.resultReceived) entry.migrationInterrupted = true
     }
     if (this.intervalId) clearInterval(this.intervalId)
@@ -1429,7 +1445,13 @@ export class CronScheduler {
     if (generation !== this.stopGeneration) throw new Error('Scheduler stopped')
   }
 
-  private async executeTaskOnce(task: CronTask, generation: number, options: TaskExecutionOptions, leaseLoss: AbortSignal): Promise<TaskRun> {
+  private async executeTaskOnce(
+    task: CronTask,
+    generation: number,
+    options: TaskExecutionOptions,
+    leaseLoss: AbortSignal,
+    providerCapture: TaskProviderCapture,
+  ): Promise<TaskRun> {
     const runLogTarget = captureRunsFileMutationTarget()
     const manual = !options.automatic
 
@@ -1549,7 +1571,7 @@ export class CronScheduler {
         this.assertTaskPreparationAvailable(generation)
       }
       if (directoryError && options.onStarted) return failBeforeLaunch(directoryError)
-      if (!directoryError) childEnv = await this.buildTaskChildEnv(workDir, task)
+      if (!directoryError) childEnv = await this.buildTaskChildEnv(workDir, task, providerCapture)
       this.assertTaskPreparationAvailable(generation)
       admitted = manual
         ? await this.cronService.admitManualRun(task, startedAt)
@@ -1597,18 +1619,27 @@ export class CronScheduler {
       if (!hahaOAuthService.syncDesktopOAuthEnv(childEnv)) {
         throw ApiError.conflict('Claude OAuth login changed before the scheduled launch')
       }
+      providerCapture.binding?.validateKey?.()
+      if (providerCapture.binding?.controller.signal.aborted) {
+        throw ApiError.conflict('Provider binding expired before the scheduled launch')
+      }
       assertHeld()
       proc = Bun.spawn(cliArgs, buildCronTaskSpawnOptions(workDir, childEnv))
     } catch (error) {
       return failBeforeLaunch(error)
     }
 
-    const runningEntry = { proc, leaseLoss, startedAt: Date.now(), runId, resultReceived: false, resultSucceeded: false, migrationInterrupted: false }
+    const providerController = providerCapture.binding?.controller
+    const runningEntry = {
+      proc, leaseLoss, providerController, startedAt: Date.now(), runId,
+      resultReceived: false, resultSucceeded: false, migrationInterrupted: false,
+    }
     this.runningTasks.set(task.id, runningEntry)
     // A late renewal callback belongs only to this child. Keep tracking it
     // until exit even if the lease was lost during spawn.
     const killChild = () => {
       if (this.runningTasks.get(task.id) !== runningEntry) return
+      providerController?.abort()
       try { proc.kill() } catch { /* already exited */ }
     }
     if (leaseLoss.aborted) killChild()
@@ -1664,6 +1695,7 @@ export class CronScheduler {
 
       // Wait for exit
       const exitCode = await proc.exited
+      providerController?.abort()
 
       clearTimeout(timeoutId)
       this.runningTasks.delete(task.id)
@@ -1763,9 +1795,24 @@ export class CronScheduler {
     ]
   }
 
+  private async resolveTaskProvider(id: string, capture?: TaskProviderCapture) {
+    const provider = await this.providerService.getProvider(id)
+    // Ordinary scheduled providers retain their provider-scoped URL and key refresh behavior.
+    if (!usesAccountProxy(provider)) {
+      return { provider, env: this.providerService.buildProviderRuntimeEnv(provider) }
+    }
+    // A replacement account may have reused the same provider ID since the first read.
+    const resolved = await this.providerService.resolveProcessProvider(id, capture)
+    if (!capture?.binding || accountProxyRevision(provider) !== accountProxyRevision(resolved.provider)) {
+      throw ApiError.conflict('Provider binding changed during scheduled task preparation')
+    }
+    return resolved
+  }
+
   private async buildTaskChildEnv(
     workDir: string,
     task: CronTask,
+    providerCapture?: TaskProviderCapture,
   ): Promise<Record<string, string | undefined>> {
     const cleanEnv = await getProcessEnvWithTerminalShellEnvironment()
     delete cleanEnv.CLAUDE_CODE_OAUTH_TOKEN
@@ -1781,16 +1828,11 @@ export class CronScheduler {
       }
     }
 
-    const explicitProviderEnv =
+    const explicit =
       typeof task.providerId === 'string'
-        ? await this.providerService.getProviderRuntimeEnv(task.providerId)
+        ? await this.resolveTaskProvider(task.providerId, providerCapture)
         : null
-    // The provider's own proxy override (direct / manual) wins over the global setting, the same
-    // way an interactive session resolves it.
-    const explicitProvider =
-      typeof task.providerId === 'string'
-        ? await this.providerService.getProvider(task.providerId).catch(() => null)
-        : null
+    const explicitProviderEnv = explicit?.env
     if (explicitProviderEnv && task.model?.trim()) {
       explicitProviderEnv.ANTHROPIC_MODEL = task.model.trim()
     }
@@ -1802,7 +1844,7 @@ export class CronScheduler {
     const networkEnv = buildNetworkEnvironment(
       resolveProviderNetworkSettings(
         await loadNetworkSettings(),
-        explicitProvider?.proxy,
+        explicit?.provider.proxy,
       ),
       cleanEnv,
     )
@@ -1810,6 +1852,11 @@ export class CronScheduler {
     const officialOAuthEnv = this.shouldMarkManagedOAuth(task.providerId)
       ? await hahaOAuthService.prepareDesktopOAuthEnv(cleanEnv)
       : undefined
+    if (explicitProviderEnv || officialOAuthEnv?.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST === '1') {
+      // An Agent can select its own account even when the task uses a direct
+      // provider. Only this host can issue the corresponding process reference.
+      setEnvWithLegacyCleanup(cleanEnv, 'DESKTOP_SERVER_URL', `http://127.0.0.1:${ProviderService.getServerPort()}`)
+    }
 
     return {
       ...cleanEnv,

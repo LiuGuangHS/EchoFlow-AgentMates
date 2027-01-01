@@ -6,7 +6,11 @@ import { parseFrontmatter } from '../../../utils/frontmatterParser.js'
 import { clearAgentDefinitionsCache } from '../../../tools/AgentTool/loadAgentsDir.js'
 import { clearSkillCaches } from '../../../skills/loadSkillsDir.js'
 import { clearCommandsCache } from '../../../commands.js'
-import { MainStationContentClient, MainStationContentError } from '../mainStationContent/contentClient.js'
+import {
+  MAIN_STATION_CONTENT_AUTH_MESSAGE,
+  MainStationContentClient,
+  MainStationContentError,
+} from '../mainStationContent/contentClient.js'
 import { ECHOFLOW_BASE_URLS } from '../echoflowApiService.js'
 import { EXPERT_SIDECAR_FILE, readTarGz } from './targz.js'
 import { adaptExpertPersonas, assertSkillArchive, parseExpertContent, sanitizeAgentSegment } from './personaAdapter.js'
@@ -223,7 +227,8 @@ export async function fetchExpertDetailSafe(client: ExpertArchiveSource, slug: s
     const profile = data.expert_profile as { default_init_prompt?: unknown } | undefined
     const defaultInitPrompt = typeof profile?.default_init_prompt === 'string' ? profile.default_init_prompt.trim() : ''
     return { prompts, bundledSkills: Array.from(new Set(bundledSkills)), defaultInitPrompt }
-  } catch {
+  } catch (error) {
+    if (error instanceof MainStationContentError && error.code === 'auth_required') throw error
     return { prompts: [], bundledSkills: [], defaultInitPrompt: '' }
   }
 }
@@ -371,6 +376,7 @@ export async function installExpert(options: {
         availableSkills.push(skillSlug)
         skillsToTrack.push({ slug: skillSlug, installedByMarket: true })
       } catch (error) {
+        if (error instanceof ExpertMarketError && error.code === 'EXPERT_MARKET_AUTH_REQUIRED') throw error
         const reason = error instanceof ExpertMarketError ? error.code : (error as { code?: string })?.code || 'SKILL_INSTALL_FAILED'
         skillFailed.push({ slug: skillSlug, reason })
         skillWarnings.push(`Bundled skill ${skillSlug} could not be installed: ${reason}`)
@@ -531,7 +537,9 @@ export async function installExpert(options: {
 function mapArchiveDownloadError(error: unknown, fallback: string): unknown {
   if (error instanceof ExpertMarketError) return error
   if (error instanceof MainStationContentError) {
-    if (error.code === 'auth_required') return new ExpertMarketError('EXPERT_MARKET_AUTH_REQUIRED', 'Bind a main-station key before installing')
+    if (error.code === 'auth_required') {
+      return new ExpertMarketError('EXPERT_MARKET_AUTH_REQUIRED', MAIN_STATION_CONTENT_AUTH_MESSAGE)
+    }
     if (error.code === 'not_found') return new ExpertMarketError('EXPERT_NOT_FOUND', fallback)
   }
   return new ExpertMarketError('EXPERT_UPSTREAM_UNAVAILABLE', error instanceof Error ? error.message : fallback)

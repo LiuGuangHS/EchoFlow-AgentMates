@@ -122,6 +122,16 @@ function makeProvider(overrides: Partial<SavedProvider> = {}): SavedProvider {
   }
 }
 
+function siHubProvider(grantId?: string): SavedProvider {
+  return makeProvider({
+    apiKey: '', presetId: 'echoflowsihub',
+    credentialSource: {
+      kind: 'echoflowsihub-app-oauth', subject: 'same', bindingId: 'channel', grantId,
+      models: ['model-main', 'extra'].map(id => ({ id, protocol: 'openai_responses' as const })),
+    },
+  })
+}
+
 describe('providerStore presets', () => {
   it('starts with the provider presets bundled into the desktop app', async () => {
     const { useProviderStore } = await import('./providerStore')
@@ -134,7 +144,9 @@ describe('providerStore presets', () => {
 })
 
 describe('providerStore runtime refresh', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    const { useProviderStore } = await import('./providerStore')
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
     vi.clearAllMocks()
     chatStoreState.sessions = {}
     runtimeStoreState.selections = {}
@@ -155,7 +167,7 @@ describe('providerStore runtime refresh', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
-  it('ignores a late list and reconciles removed OAuth models without changing the default', async () => {
+  it('ignores a late list and keeps retired OAuth selections until the user chooses a replacement', async () => {
     const { useProviderStore } = await import('./providerStore')
     const provider = makeProvider()
     const oauth = {
@@ -166,17 +178,22 @@ describe('providerStore runtime refresh', () => {
     const before = { ...fresh, credentialSource: {
       ...oauth, models: [...oauth.models, { id: 'removed', protocol: 'openai_responses' as const }],
     } }
-    runtimeStoreState.selections = { idle: { providerId: provider.id, modelId: 'removed' } }
+    const retired = { providerId: provider.id, modelId: 'removed' }
+    runtimeStoreState.selections = { idle: retired, __draft__: retired }
+    chatStoreState.sessions = { idle: { connectionState: 'connected', chatState: 'idle' } }
     useProviderStore.setState({ providers: [before], activeId: provider.id, hasLoadedProviders: true })
     let resolveList!: (value: { providers: SavedProvider[]; activeId: string }) => void
     providersApiMock.list.mockReturnValueOnce(new Promise(resolve => { resolveList = resolve }))
     const previous = useProviderStore.getState().fetchProviders()
+    await vi.dynamicImportSettled()
     providersApiMock.list.mockResolvedValue({ providers: [fresh], activeId: provider.id })
     await useProviderStore.getState().fetchProviders()
     resolveList({ providers: [before], activeId: provider.id })
     await previous
     expect(useProviderStore.getState().providers).toEqual([fresh])
-    expect(setSelectionMock).toHaveBeenCalledExactlyOnceWith('idle', { providerId: provider.id, modelId: provider.models.main })
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+    expect(runtimeStoreState.selections).toEqual({ idle: retired, __draft__: retired })
     expect(settingsFetchAllMock).not.toHaveBeenCalled()
     useProviderStore.setState({ providers: [], activeId: null, hasLoadedProviders: false })
   })
@@ -271,6 +288,84 @@ describe('providerStore runtime refresh', () => {
     expect(setSessionRuntimeMock.mock.calls).toEqual([['idle', selection]])
   })
 
+  it.each(['before receipt', 'after receipt', 'rejected edit'])(
+    'reconciles each restored selection once when first load overlaps an edit (%s)', async timing => {
+      const { useProviderStore } = await import('./providerStore')
+      const flags = { main: true, fable: false, haiku: false, sonnet: false, opus: false }
+      const edited = makeProvider({ model1mSupport: flags })
+      const other = makeProvider({ id: 'provider-b', model1mSupport: flags })
+      const result = { providers: [edited, other], activeId: edited.id }
+      const first = deferred<typeof result>()
+      const receipt = deferred<void>()
+      providersApiMock.list.mockReturnValueOnce(first.promise).mockResolvedValue(result)
+      providersApiMock.update.mockImplementationOnce(async () => {
+        await receipt.promise
+        if (timing === 'rejected edit') throw new Error('edit rejected')
+        return { provider: edited, modelSelectionCommitted: true }
+      })
+      for (const provider of result.providers) {
+        chatStoreState.sessions[provider.id] = { connectionState: 'connected', chatState: 'idle' }
+        runtimeStoreState.selections[provider.id] = { providerId: provider.id, modelId: provider.models.main }
+      }
+      const publish = (id: string, selection: typeof runtimeStoreState.selections[string]) => {
+        runtimeStoreState.selections[id] = selection
+      }
+      setSelectionMock.mockImplementationOnce(publish).mockImplementationOnce(publish)
+      const loading = useProviderStore.getState().fetchProviders()
+      // Leave just the list response pending, with the chat store already loaded.
+      await vi.dynamicImportSettled()
+      const saving = useProviderStore.getState().updateProvider(edited.id, { model1mSupport: flags })
+      if (timing !== 'after receipt') {
+        first.resolve(result)
+        await loading
+        expect(setSessionRuntimeMock).toHaveBeenCalledWith(other.id, expect.anything())
+      }
+      receipt.resolve()
+      if (timing === 'rejected edit') await expect(saving).rejects.toThrow('edit rejected')
+      else await saving
+      if (timing === 'after receipt') {
+        first.resolve(result)
+        await loading
+      }
+      expect(useProviderStore.getState()).toMatchObject({ ...result, isLoading: false, error: null })
+      for (const provider of result.providers) {
+        const selection = { providerId: provider.id, modelId: 'model-main[1m]' }
+        expect(setSessionRuntimeMock).toHaveBeenCalledWith(provider.id, selection)
+        expect(runtimeStoreState.selections[provider.id]).toEqual(selection)
+      }
+      expect(setSelectionMock).toHaveBeenCalledTimes(2)
+      expect(setSessionRuntimeMock).toHaveBeenCalledTimes(2)
+      expect(providersApiMock.update).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('reapplies an unchanged model once when a newer first list supersedes the key edit read', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const provider = makeProvider()
+    const selection = { providerId: provider.id, modelId: provider.models.opus }
+    runtimeStoreState.selections = { idle: selection }
+    chatStoreState.sessions = { idle: { connectionState: 'connected', chatState: 'idle' } }
+    const result = { providers: [provider], activeId: provider.id }
+    const entered = deferred<void>()
+    const first = deferred<typeof result>()
+    const last = deferred<typeof result>()
+    providersApiMock.update.mockResolvedValueOnce({ provider })
+    providersApiMock.list.mockImplementationOnce(() => {
+      entered.resolve()
+      return first.promise
+    }).mockReturnValueOnce(last.promise)
+    const saving = useProviderStore.getState().updateProvider(provider.id, { apiKey: 'rotated' })
+    await entered.promise
+    await vi.dynamicImportSettled()
+    const latest = useProviderStore.getState().fetchProviders()
+    first.resolve(result)
+    await saving
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+    last.resolve(result)
+    await latest
+    expect(setSessionRuntimeMock).toHaveBeenCalledExactlyOnceWith('idle', selection)
+  })
+
   it('does not restart busy sessions while a provider update is saved', async () => {
     const provider = makeProvider()
     providersApiMock.update.mockResolvedValue({ provider })
@@ -307,7 +402,44 @@ describe('providerStore runtime refresh', () => {
     expect(resolveDefaultRuntimeSelection(provider.id, null, [provider], 'extra')).toEqual(runtimeStoreState.selections.restored)
   })
 
-  it('keeps free catalog selections across reload, then reconciles only idle choices when the model disappears', async () => {
+  it.each(['reauthorized', 'rejected'])('does not assign a refreshed grant to a %s session', async reason => {
+    const { useProviderStore } = await import('./providerStore')
+    const { providerIntent, setProviderIntent } = await import('../lib/runtimeSelection')
+    const source = {
+      kind: 'echoflowsihub-app-oauth' as const, subject: 'same', bindingId: 'binding', grantId: crypto.randomUUID(),
+      models: ['model-main', 'new'].map(id => ({ id, protocol: 'openai_responses' as const })),
+    }
+    const previous = makeProvider({ credentialSource: source })
+    const next = {
+      ...previous, models: { ...previous.models, main: 'new' },
+      credentialSource: { ...source, grantId: crypto.randomUUID() },
+    }
+    const choice = { providerId: previous.id, modelId: previous.models.main }
+    setProviderIntent(choice, reason === 'rejected' ? 'rejected' : providerIntent(previous))
+    useProviderStore.setState({ hasLoadedProviders: true, providers: [previous], activeId: null })
+    providersApiMock.list.mockResolvedValue({ providers: [next], activeId: null })
+    chatStoreState.sessions = { idle: { connectionState: 'connected', chatState: 'idle' } }
+    runtimeStoreState.selections = { idle: choice }
+    await useProviderStore.getState().fetchProviders()
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+  })
+
+  it('refreshes the active catalog without rebinding an existing idle session to a different grant', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const before = siHubProvider('before')
+    const after = { ...siHubProvider('after'), models: { ...before.models, main: 'extra' } }
+    useProviderStore.setState({ providers: [before], activeId: before.id, hasLoadedProviders: true })
+    providersApiMock.list.mockResolvedValue({ providers: [after], activeId: after.id })
+    activeModel = 'extra'
+    chatStoreState.sessions = { idle: { connectionState: 'connected', chatState: 'idle' } }
+    await useProviderStore.getState().fetchProviders()
+    expect(useSettingsStore.getState()).toMatchObject({ modelCatalogGrantId: 'after', currentModel: { id: 'extra' } })
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps explicit free model selections across reload and removal until the user chooses a replacement', async () => {
     const { useProviderStore } = await import('./providerStore')
     const source = {
       kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'fixture',
@@ -337,13 +469,40 @@ describe('providerStore runtime refresh', () => {
     const changed = { ...provider, credentialSource: { ...source, freeModels: ['free-a'] } }
     providersApiMock.list.mockResolvedValue({ providers: [changed], activeId: provider.id })
     await useProviderStore.getState().fetchProviders()
-    const fallback = { ...selection, modelId: 'free-a' }
-    expect(setSelectionMock).toHaveBeenCalledTimes(3)
-    for (const sessionId of ['idle', 'offline', '__draft__']) {
-      expect(setSelectionMock).toHaveBeenCalledWith(sessionId, fallback)
+    expect(useProviderStore.getState().providers).toEqual([changed])
+    expect(setSelectionMock).not.toHaveBeenCalled()
+    expect(setSessionRuntimeMock).not.toHaveBeenCalled()
+    for (const sessionId of ['idle', 'offline', '__draft__', 'busy']) {
+      expect(runtimeStoreState.selections[sessionId]).toEqual({
+        providerId: provider.id, modelId: 'free-b', effortLevel: 'high',
+      })
     }
-    expect(setSessionRuntimeMock).toHaveBeenCalledExactlyOnceWith('idle', fallback)
     expect(settingsFetchAllMock).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('recommends a delivered free model only to an idle connected session without a choice', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const source = { kind: 'echoflow-main-free' as const, tokenId: '9', tokenName: 'fixture', freeModels: ['free-a'] }
+    const previous = makeProvider({ credentialSource: source })
+    const changed = {
+      ...previous, models: { ...previous.models, main: 'retired' },
+      credentialSource: { ...source, freeModels: ['free-new'] },
+    }
+    chatStoreState.sessions = {
+      idle: { connectionState: 'connected', chatState: 'idle' },
+      selected: { connectionState: 'connected', chatState: 'idle' },
+      offline: { connectionState: 'disconnected', chatState: 'idle' },
+      busy: { connectionState: 'connected', chatState: 'streaming' },
+    }
+    runtimeStoreState.selections = { selected: { providerId: previous.id, modelId: 'free-a' } }
+    useProviderStore.setState({ providers: [previous], activeId: previous.id, hasLoadedProviders: true })
+    providersApiMock.list.mockResolvedValue({ providers: [changed], activeId: changed.id })
+    activeModel = 'free-new'
+    await useProviderStore.getState().fetchProviders()
+    const firstUse = { providerId: changed.id, modelId: 'free-new' }
+    expect(setSelectionMock).toHaveBeenCalledExactlyOnceWith('idle', firstUse)
+    expect(setSessionRuntimeMock).toHaveBeenCalledExactlyOnceWith('idle', firstUse)
     expect(api.put).not.toHaveBeenCalled()
   })
 
@@ -509,6 +668,492 @@ describe('current provider writes', () => {
     })
     return { started: started.promise, release: finish.resolve }
   }
+
+  it('reads the actual picker model when only the active provider ID changes', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const { resolveActiveProviderRuntimeSelection } = await import('../lib/runtimeSelection')
+    const next = { ...siHubProvider('grant'), editRevision: 'a'.repeat(64) }
+    const previous = { ...b, editRevision: 'b'.repeat(64) }
+    providers = [next, previous]
+    useProviderStore.setState({ providers })
+    useSettingsStore.setState({
+      currentModel: model(activeModel), modelCatalogProviderId: previous.id, modelCatalogRevision: previous.editRevision,
+    })
+    activeId = next.id
+    activeModel = 'extra'
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({
+      provider: { id: next.id, name: next.name }, models: [model(next.models.main), model(activeModel)],
+    })
+    const read = Promise.withResolvers<Awaited<ReturnType<typeof modelsApi.getCurrent>>>()
+    const entered = deferred<void>()
+    vi.spyOn(modelsApi, 'getCurrent').mockImplementationOnce(() => {
+      entered.resolve()
+      return read.promise
+    })
+    const refreshing = useProviderStore.getState().fetchProviders()
+    await Promise.race([entered.promise, refreshing])
+    const loading = useProviderStore.getState().isLoading
+    read.resolve({ providerId: next.id, model: model(activeModel) })
+    await refreshing
+    const settings = useSettingsStore.getState()
+    expect(loading).toBe(true)
+    expect(useProviderStore.getState()).toMatchObject({ activeId: next.id, isLoading: false, error: null })
+    expect(settings).toMatchObject({
+      modelCatalogProviderId: next.id, modelCatalogGrantId: 'grant', modelCatalogRevision: next.editRevision,
+      activeProviderName: next.name, currentModel: { id: activeModel },
+    })
+    expect(resolveActiveProviderRuntimeSelection(activeId, settings.activeProviderName, providers, settings.currentModel?.id))
+      .toEqual({ providerId: next.id, modelId: 'extra' })
+    expect(modelsApi.getCurrent).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+  })
+
+  it('retries only the unconfirmed catalog after a failed active-ID switch read on an older host', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    activeId = a.id
+    activeModel = a.models.sonnet
+    const current = vi.spyOn(modelsApi, 'getCurrent').mockRejectedValueOnce(new Error('missing current model'))
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState()).toMatchObject({ activeId, error: 'missing current model', isLoading: false })
+    expect(useSettingsStore.getState().currentModel).toBeNull()
+    await useProviderStore.getState().fetchProviders()
+    expect(useSettingsStore.getState()).toMatchObject({ currentModel: { id: activeModel }, modelCatalogProviderId: a.id })
+    expect(useProviderStore.getState()).toMatchObject({ error: null, isLoading: false })
+    expect(current).toHaveBeenCalledTimes(2)
+    expect(api.put).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newest read when another list observes the same active-ID switch during confirmation', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    activeId = a.id
+    activeModel = a.models.opus
+    const entered = deferred<void>()
+    const first = deferred<Awaited<ReturnType<typeof modelsApi.getCurrent>>>()
+    vi.spyOn(modelsApi, 'getCurrent').mockImplementationOnce(() => {
+      entered.resolve()
+      return first.promise
+    })
+    const pending = useProviderStore.getState().fetchProviders()
+    await Promise.race([entered.promise, pending])
+    await useProviderStore.getState().fetchProviders()
+    const observed = useSettingsStore.getState().currentModel?.id
+    first.resolve({ model: model(a.models.main), providerId: a.id })
+    await pending
+    expect(observed).toBe(activeModel)
+    expect(useSettingsStore.getState().currentModel?.id).toBe(activeModel)
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('retires the failed catalog read on reset before loading an unrelated default', async () => {
+    const { useProviderStore, reloadProviderDefaults } = await import('./providerStore')
+    activeId = a.id
+    const current = vi.spyOn(modelsApi, 'getCurrent').mockRejectedValueOnce(new Error('offline'))
+    await useProviderStore.getState().fetchProviders()
+    expect(useProviderStore.getState().error).toBe('offline')
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
+    const choice = model('already-selected')
+    useSettingsStore.setState({ modelCatalogProviderId: null, currentModel: choice })
+    providersApiMock.list.mockResolvedValue({ providers: [a], activeId: null })
+    await useProviderStore.getState().fetchProviders()
+    expect(await reloadProviderDefaults(undefined, a.id)).toBe(true)
+    expect(useSettingsStore.getState().currentModel).toBe(choice)
+    expect(current).toHaveBeenCalledOnce()
+  })
+
+  it('discards an older explicit default read even when both lists have the same active provider', async () => {
+    const { reloadProviderDefaults } = await import('./providerStore')
+    const first = deferred<Awaited<ReturnType<typeof modelsApi.getCurrent>>>()
+    const entered = deferred<void>()
+    const current = vi.spyOn(modelsApi, 'getCurrent').mockImplementationOnce(() => {
+      entered.resolve()
+      return first.promise
+    })
+    const stale = reloadProviderDefaults()
+    await entered.promise
+    activeModel = b.models.opus
+    expect(await reloadProviderDefaults()).toBe(true)
+    first.resolve({ providerId: b.id, model: model('former') })
+    expect(await stale).toBe(false)
+    expect(useSettingsStore.getState().currentModel?.id).toBe(activeModel)
+    expect(current).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps activation pending from the queue through the final read and retries only the unconfirmed model read', async () => {
+    const { useProviderStore, reloadProviderDefaults } = await import('./providerStore')
+    const { queueModelWrite } = await import('../api/models')
+    const account = { ...a, editRevision: 'a'.repeat(64) }
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    useSettingsStore.setState({ currentModel: model('previous') })
+    const hold = deferred<void>()
+    const earlier = queueModelWrite(() => hold.promise)
+    const entered = deferred<void>()
+    const read = deferred<void>()
+    providersApiMock.activate.mockImplementationOnce(async () => {
+      activeId = account.id
+      activeModel = account.models.main
+      return { ok: true, modelSelectionCommitted: true }
+    })
+    vi.spyOn(modelsApi, 'getCurrent').mockImplementationOnce(async () => {
+      entered.resolve()
+      await read.promise
+      throw new Error('read failed')
+    })
+    const activation = useProviderStore.getState().activateProvider(account.id)
+    const queued = useSettingsStore.getState().modelSelectionPending
+    hold.resolve()
+    await earlier
+    await entered.promise
+    const confirming = useSettingsStore.getState().modelSelectionPending
+    read.resolve()
+    await expect(activation).rejects.toThrow('read failed')
+    expect([queued, confirming]).toEqual([true, true])
+    expect(useSettingsStore.getState()).toMatchObject({ modelSelectionPending: false, currentModel: null })
+    expect(await reloadProviderDefaults()).toBe(true)
+    expect(useSettingsStore.getState().currentModel?.id).toBe(activeModel)
+    expect(providersApiMock.activate).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it.each(['picker', 'activation'])('retires the old model when a versioned %s response is lost on the same provider', async kind => {
+    const { useProviderStore, reloadProviderDefaults } = await import('./providerStore')
+    const account = { ...b, editRevision: 'a'.repeat(64) }
+    providers = [a, account]
+    useProviderStore.setState({ providers })
+    useSettingsStore.setState({
+      currentModel: model(activeModel), modelCatalogProviderId: account.id, modelCatalogRevision: account.editRevision,
+    })
+    const selectModelId = account.models.opus
+    const lost = async () => {
+      activeModel = selectModelId
+      throw new Error('response lost')
+    }
+    if (kind === 'picker') vi.mocked(api.put).mockImplementationOnce(lost)
+    else providersApiMock.activate.mockImplementationOnce(lost)
+    const write = kind === 'picker'
+      ? useSettingsStore.getState().setModel(selectModelId)
+      : useProviderStore.getState().activateProvider(account.id, { selectModelId })
+    await expect(write).rejects.toThrow('response lost')
+    expect(useSettingsStore.getState()).toMatchObject({ currentModel: null, modelSelectionPending: false })
+    expect(await reloadProviderDefaults()).toBe(true)
+    expect(useSettingsStore.getState().currentModel?.id).toBe(selectModelId)
+    expect(api.put).toHaveBeenCalledTimes(kind === 'picker' ? 1 : 0)
+    expect(providersApiMock.activate).toHaveBeenCalledTimes(kind === 'activation' ? 1 : 0)
+  })
+
+  it('keeps the prior model out of a versioned activation whose requested model was not confirmed', async () => {
+    const { useProviderStore, reloadProviderDefaults } = await import('./providerStore')
+    const account = { ...b, editRevision: 'a'.repeat(64) }
+    providers = [a, account]
+    useProviderStore.setState({ providers })
+    providersApiMock.activate.mockResolvedValueOnce({ ok: true, modelSelectionCommitted: true })
+    const onAccepted = vi.fn()
+    const selectModelId = account.models.opus
+    await expect(useProviderStore.getState().activateProvider(account.id, { selectModelId, onAccepted }))
+      .rejects.toMatchObject({ name: 'ProviderRefreshError' })
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(useSettingsStore.getState()).toMatchObject({ modelSelectionPending: false, currentModel: null })
+    activeModel = selectModelId
+    await reloadProviderDefaults()
+    expect(useSettingsStore.getState().currentModel?.id).toBe(selectModelId)
+    expect(providersApiMock.activate).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('keeps the displayed revision through activation, old-host model repair and a subsequent picker write', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const expectedRevision = 'a'.repeat(64)
+    const account = { ...siHubProvider('grant'), editRevision: expectedRevision }
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    await useProviderStore.getState().activateProvider(account.id, {
+      expectedGrantId: 'grant', expectedRevision, selectModelId: 'extra',
+    })
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id, 'extra', 'grant', expectedRevision)
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogRevision: expectedRevision, modelCatalogGrantId: 'grant', currentModel: { id: 'extra' },
+    })
+    await useSettingsStore.getState().setModel('model-main')
+    const target = { expectedProviderId: account.id, expectedGrantId: 'grant', expectedRevision }
+    expect(vi.mocked(api.put).mock.calls).toStrictEqual([
+      ['/api/models/current', { ...target, modelId: 'extra' }],
+      ['/api/models/current', { ...target, modelId: 'model-main' }],
+    ])
+    endConnection()
+    expect(useSettingsStore.getState().modelCatalogRevision).toBeUndefined()
+  })
+
+  it.each(['rendered', 'queued', 'in flight'])('rejects a same-ID revision change while activation is %s', async when => {
+    const { useProviderStore } = await import('./providerStore')
+    const { queueModelWrite } = await import('../api/models')
+    const before = { ...a, editRevision: 'a'.repeat(64) }
+    const after = { ...a, editRevision: 'b'.repeat(64) }
+    providers = [after, b]
+    useProviderStore.setState({ providers: when === 'rendered' ? providers : [before, b] })
+    const hold = deferred<void>()
+    const pending = when === 'queued' ? queueModelWrite(() => hold.promise) : undefined
+    if (when === 'in flight') providersApiMock.activate.mockReturnValueOnce(hold.promise)
+    const onAccepted = vi.fn()
+    const activation = useProviderStore.getState().activateProvider(a.id, {
+      onAccepted, ...(when === 'rendered' && { expectedRevision: before.editRevision }),
+    })
+    useProviderStore.setState({ providers })
+    hold.resolve()
+    await pending
+    await expect(activation).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    expect(providersApiMock.activate.mock.calls).toStrictEqual(
+      when === 'in flight' ? [[a.id, undefined, undefined, before.editRevision]] : [],
+    )
+    expect(useProviderStore.getState().activeId).toBe(b.id)
+    expect(onAccepted).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('does not repair a selected model onto a replacement revision after an acknowledged activation', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const before = { ...a, editRevision: 'a'.repeat(64) }
+    const after = { ...a, editRevision: 'b'.repeat(64) }
+    providers = [after, b]
+    useProviderStore.setState({ providers: [before, b] })
+    const onAccepted = vi.fn()
+    const activation = useProviderStore.getState().activateProvider(a.id, {
+      selectModelId: a.models.opus, expectedRevision: before.editRevision, onAccepted,
+    })
+    await expect(activation).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(a.id, a.models.opus, undefined, before.editRevision)
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().modelCatalogRevision).toBe(after.editRevision)
+  })
+
+  it('refreshes an active revision after a rejected picker PUT and never replays the choice', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const before = { ...b, editRevision: 'a'.repeat(64) }
+    const after = { ...b, editRevision: 'b'.repeat(64) }
+    providers = [a, after]
+    useProviderStore.setState({ providers: [a, before] })
+    useSettingsStore.setState({ modelCatalogProviderId: b.id, modelCatalogRevision: before.editRevision })
+    vi.mocked(api.put).mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    await expect(useSettingsStore.getState().setModel('chosen')).rejects.toMatchObject({ status: 409 })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'chosen', expectedProviderId: b.id, expectedRevision: before.editRevision,
+    })
+    expect(providersApiMock.list).toHaveBeenCalledOnce()
+    expect(vi.mocked(api.get).mock.calls).toStrictEqual([['/api/models'], ['/api/models/current']])
+    expect(useSettingsStore.getState()).toMatchObject({ modelCatalogRevision: after.editRevision, currentModel: { id: activeModel } })
+  })
+
+  it.each(['model', 'effort'])('rechecks the provider revision just before a queued %s write', async kind => {
+    const { useProviderStore } = await import('./providerStore')
+    const { queueModelWrite } = await import('../api/models')
+    const before = { ...b, editRevision: 'a'.repeat(64) }
+    const after = { ...b, editRevision: 'b'.repeat(64) }
+    useProviderStore.setState({ providers: [a, before] })
+    useSettingsStore.setState({ currentModel: model(b.models.main) })
+    const hold = deferred<void>()
+    const pending = queueModelWrite(() => hold.promise)
+    const settings = useSettingsStore.getState()
+    const choice = kind === 'model' ? settings.setModel('picked') : settings.setEffort('high', b.id, before.editRevision)
+    providers = [a, after]
+    useProviderStore.setState({ providers })
+    hold.resolve()
+    await pending
+    if (kind === 'model') await expect(choice).rejects.toMatchObject({ status: 409, body: { error: 'CONFLICT' } })
+    else await choice
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().effortLevel).toBe(settings.effortLevel)
+  })
+
+  it.each([undefined, 'new-grant'])('pins the activation, old-host repair and picker to the displayed grant %s', async grantId => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider(grantId)
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    await useProviderStore.getState().activateProvider(account.id)
+    const expectedGrantId = grantId ?? null
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id, undefined, expectedGrantId)
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'model-main', expectedProviderId: account.id, expectedGrantId,
+    })
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogProviderId: account.id, modelCatalogGrantId: expectedGrantId, currentModel: { id: 'model-main' },
+    })
+    await useSettingsStore.getState().setModel('extra')
+    expect(api.put).toHaveBeenLastCalledWith('/api/models/current', {
+      modelId: 'extra', expectedProviderId: account.id, expectedGrantId,
+    })
+    endConnection()
+    expect(useSettingsStore.getState().modelCatalogGrantId).toBeUndefined()
+  })
+
+  it('sends the selected model and the displayed grant together and never downgrades a rejection', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('displayed')
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    const rejected = new ApiError(409, { error: 'grant_changed' })
+    providersApiMock.activate.mockRejectedValueOnce(rejected)
+    const request = { isCurrent: () => true, onAccepted: vi.fn(), selectModelId: 'extra', expectedGrantId: 'displayed' }
+    await expect(useProviderStore.getState().activateProvider(account.id, request)).rejects.toBe(rejected)
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id, 'extra', 'displayed')
+    expect(request.onAccepted).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('accepts the settings card grant without requiring dialog callbacks', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('displayed')
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    activeModel = account.models.main
+    await useProviderStore.getState().activateProvider(account.id, { expectedGrantId: 'displayed' })
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id, undefined, 'displayed')
+    expect(useSettingsStore.getState().modelCatalogGrantId).toBe('displayed')
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('binds an uncatalogued choice queued during SiHub activation to the same local grant', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('shown')
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    const hold = deferred<void>()
+    providersApiMock.activate.mockImplementationOnce(async () => {
+      await hold.promise
+      activeId = account.id
+      return { ok: true, modelSelectionCommitted: true }
+    })
+    const activation = useProviderStore.getState().activateProvider(account.id)
+    const selecting = useSettingsStore.getState().setModel('extra')
+    expect(api.put).not.toHaveBeenCalled()
+    hold.resolve()
+    await Promise.all([activation, selecting])
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'extra', expectedProviderId: account.id, expectedGrantId: 'shown',
+    })
+    expect(useSettingsStore.getState().currentModel?.id).toBe('extra')
+  })
+
+  it.each(['dialog', 'queued', 'in flight'] as const)('rejects a replaced authorization while activation is %s', async when => {
+    const { useProviderStore } = await import('./providerStore')
+    const before = siHubProvider('first')
+    const after = siHubProvider('second')
+    const blocker = deferred<void>()
+    providers = [after, b]
+    useProviderStore.setState({ providers: when === 'dialog' ? providers : [before, b] })
+    const request = {
+      isCurrent: () => true, onAccepted: vi.fn(), selectModelId: 'extra',
+      ...(when === 'dialog' && { expectedGrantId: 'first' }),
+    }
+    const { queueModelWrite } = await import('../api/models')
+    const pending = when === 'queued' ? queueModelWrite(() => blocker.promise) : undefined
+    if (when === 'in flight') providersApiMock.activate.mockReturnValueOnce(blocker.promise)
+    const activation = useProviderStore.getState().activateProvider(before.id, request)
+    useProviderStore.setState({ providers })
+    blocker.resolve()
+    await pending
+    await expect(activation).rejects.toMatchObject({ status: 409, body: { error: 'grant_changed' } })
+    expect(providersApiMock.activate).toHaveBeenCalledTimes(when === 'in flight' ? 1 : 0)
+    expect(request.onAccepted).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().activeId).toBe(b.id)
+  })
+
+  it('never repairs the old selection onto a new grant returned after activation', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('first')
+    providers = [siHubProvider('replacement'), b]
+    useProviderStore.setState({ providers: [account, b] })
+    const request = { isCurrent: () => true, onAccepted: vi.fn(), selectModelId: 'extra' }
+    await expect(useProviderStore.getState().activateProvider(account.id, request))
+      .rejects.toMatchObject({ status: 409, body: { error: 'grant_changed' } })
+    expect(request.onAccepted).toHaveBeenCalledOnce()
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id, 'extra', 'first')
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('rejects confirmation if the grant changes during the final activation catalog read', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('first')
+    providers = [account, b]
+    useProviderStore.setState({ providers })
+    const started = deferred<void>()
+    const release = deferred<void>()
+    vi.mocked(api.get).mockImplementationOnce(async path => {
+      expect(path).toBe('/api/models')
+      started.resolve()
+      await release.promise
+      return { provider: account, models: [model('extra')] }
+    })
+    const onAccepted = vi.fn()
+    const activation = useProviderStore.getState().activateProvider(account.id, { selectModelId: 'extra', onAccepted })
+    await started.promise
+    providers = [siHubProvider('replacement'), b]
+    activeModel = account.models.main
+    await useProviderStore.getState().fetchProviders()
+    release.resolve()
+    await expect(activation).rejects.toMatchObject({ status: 409, body: { error: 'grant_changed' } })
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(providersApiMock.activate).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogGrantId: 'replacement', currentModel: { id: account.models.main },
+    })
+  })
+
+  it('discards an earlier readback after a grant-only provider refresh', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('first')
+    providers = [account, b]
+    activeId = account.id
+    activeModel = 'model-main'
+    useProviderStore.setState({ providers, activeId })
+    const { reloadProviderDefaults } = await import('./providerStore')
+    await reloadProviderDefaults()
+    const hold = deferred<{ model: ReturnType<typeof model>; providerId: string }>()
+    const entered = deferred<void>()
+    vi.mocked(api.get).mockImplementationOnce(() => {
+      entered.resolve()
+      return hold.promise
+    })
+    const pending = useSettingsStore.getState().setModel('extra')
+    await entered.promise
+    providers = [siHubProvider('replacement'), b]
+    activeModel = 'model-main'
+    await useProviderStore.getState().fetchProviders()
+    hold.resolve({ model: model('extra'), providerId: account.id })
+    await expect(pending).rejects.toMatchObject({ status: 409, body: { error: 'grant_changed' } })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'extra', expectedProviderId: account.id, expectedGrantId: 'first',
+    })
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogGrantId: 'replacement', currentModel: { id: 'model-main' },
+    })
+  })
+
+  it('reconciles a rejected grant once and never repeats a rejected model change', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('old')
+    activeId = account.id
+    providers = [siHubProvider('replacement'), b]
+    useProviderStore.setState({ providers: [account, b], activeId })
+    useSettingsStore.setState({ modelCatalogProviderId: activeId, modelCatalogGrantId: 'old' })
+    activeModel = 'model-main'
+    vi.mocked(api.put).mockRejectedValueOnce(new ApiError(409, { error: 'grant_changed' }))
+    await expect(useSettingsStore.getState().setModel('extra')).rejects.toMatchObject({
+      status: 409, body: { error: 'grant_changed' },
+    })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'extra', expectedProviderId: activeId, expectedGrantId: 'old',
+    })
+    expect(providersApiMock.list).toHaveBeenCalledOnce()
+    expect(vi.mocked(api.get).mock.calls).toStrictEqual([['/api/models'], ['/api/models/current']])
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogGrantId: 'replacement', currentModel: { id: 'model-main' },
+    })
+  })
 
   it('keeps the Magpie creation receipt without reloading a replacement connection', async () => {
     const { useProviderStore } = await import('./providerStore')
@@ -1123,6 +1768,86 @@ describe('phone provider activation', () => {
     useProviderStore.setState(useProviderStore.getInitialState(), true)
   })
 
+  it.each(['unpublished', 'wrong revision', 'failed'])(
+    'reads a switched paired default once and permits a later explicit retry (%s)', async outcome => {
+      const { reloadProviderDefaults } = await import('./providerStore')
+      const next = { ...saved, id: 'next', editRevision: 'a'.repeat(64) }
+      providersApiMock.list.mockResolvedValue({ providers: [next], activeId: next.id })
+      const publish = (revision: string) => useSettingsStore.setState({
+        modelCatalogProviderId: next.id, modelCatalogRevision: revision,
+        availableModels: [model('chosen')], currentModel: model('chosen'),
+      })
+      settingsFetchAllMock.mockImplementationOnce(async () => {
+        if (outcome === 'failed') throw new Error('offline')
+        if (outcome === 'wrong revision') publish('b'.repeat(64))
+      })
+      expect(await reloadProviderDefaults()).toBe(false)
+      expect(settingsFetchAllMock).toHaveBeenCalledOnce()
+      settingsFetchAllMock.mockImplementationOnce(async () => publish(next.editRevision))
+      expect(await reloadProviderDefaults()).toBe(true)
+      expect(settingsFetchAllMock).toHaveBeenCalledTimes(2)
+      expect(providersApiMock.list).toHaveBeenCalledTimes(2)
+      expect(api.put).not.toHaveBeenCalled()
+    },
+  )
+
+  it('requires a new paired model as well as its catalog when the active provider is unchanged', async () => {
+    const { reloadProviderDefaults } = await import('./providerStore')
+    providersApiMock.list.mockResolvedValue({ providers: [saved], activeId: saved.id })
+    useSettingsStore.setState({ modelCatalogProviderId: saved.id, currentModel: model('old') })
+    expect(await reloadProviderDefaults(undefined, 'inactive')).toBe(true)
+    expect(settingsFetchAllMock).not.toHaveBeenCalled()
+    settingsFetchAllMock.mockImplementationOnce(async () => {
+      useSettingsStore.setState({ availableModels: [model('old')] })
+    })
+    expect(await reloadProviderDefaults()).toBe(false)
+    settingsFetchAllMock.mockImplementationOnce(async () => {
+      useSettingsStore.setState({ availableModels: [model('old')], currentModel: model('old') })
+    })
+    expect(await reloadProviderDefaults()).toBe(true)
+    expect(settingsFetchAllMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not confirm a superseded paired read from a newer snapshot or read a third time', async () => {
+    const { reloadProviderDefaults } = await import('./providerStore')
+    const next = { ...saved, id: 'other' }
+    providersApiMock.list.mockResolvedValue({ providers: [next], activeId: next.id })
+    const entered = deferred<void>()
+    const first = deferred<void>()
+    settingsFetchAllMock.mockImplementationOnce(() => {
+      entered.resolve()
+      return first.promise
+    }).mockImplementationOnce(async () => {
+      useSettingsStore.setState({
+        modelCatalogProviderId: next.id, availableModels: [model('new')], currentModel: model('new'),
+      })
+    })
+    const older = reloadProviderDefaults()
+    await entered.promise
+    const latest = await reloadProviderDefaults()
+    first.resolve()
+    expect(await older).toBe(false)
+    expect(latest).toBe(true)
+    expect(settingsFetchAllMock).toHaveBeenCalledTimes(2)
+    expect(useSettingsStore.getState().currentModel?.id).toBe('new')
+  })
+
+  it('keeps legacy inline credentials out of paired activation, repair and selection', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const account = siHubProvider('local-only')
+    useProviderStore.setState({ providers: [account], activeId: null })
+    providersApiMock.authStatus.mockResolvedValueOnce({ hasAuth: true })
+    providersApiMock.list.mockResolvedValue({ providers: [account], activeId: account.id })
+    await useProviderStore.getState().activateProvider(account.id)
+    await useSettingsStore.getState().setModel('extra', account.id)
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id)
+    expect(api.put).toHaveBeenCalledTimes(2)
+    for (const [, body] of vi.mocked(api.put).mock.calls) {
+      expect(body).not.toHaveProperty('expectedGrantId')
+      expect(body).not.toHaveProperty('grantId')
+    }
+  })
+
   it.each([
     ['claude-official', false],
     ['openai-official', true],
@@ -1340,6 +2065,47 @@ describe('providerStore reorderProviders', () => {
     chatStoreState.sessions = {}
     runtimeStoreState.selections = {}
     providersApiMock.list.mockResolvedValue({ providers: [], activeId: null })
+  })
+
+  it('reconciles a replacement revision returned by reorder without writing the old model', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const before = makeProvider({ editRevision: 'a'.repeat(64) })
+    const after = { ...before, editRevision: 'b'.repeat(64) }
+    const other = makeProvider({ id: 'other' })
+    useProviderStore.setState({ providers: [before, other], activeId: before.id, hasLoadedProviders: true })
+    useSettingsStore.setState({
+      modelCatalogProviderId: before.id, modelCatalogRevision: before.editRevision, currentModel: model('old'),
+    })
+    activeModel = 'replacement'
+    providersApiMock.reorder.mockResolvedValueOnce({ providers: [other, after] })
+    providersApiMock.list.mockResolvedValueOnce({ providers: [other, after], activeId: after.id })
+    await useProviderStore.getState().reorderProviders([other.id, before.id])
+    expect(providersApiMock.reorder).toHaveBeenCalledOnce()
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogRevision: after.editRevision, currentModel: { id: 'replacement' },
+    })
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it.each(['accepted', 'rejected'])('does not restore a local grant after a late %s reorder on another host', async result => {
+    const { useProviderStore } = await import('./providerStore')
+    const local = siHubProvider('local-only')
+    const projected = makeProvider({ hasModelCatalog: true, apiKey: '' })
+    const other = makeProvider({ id: 'other' })
+    useProviderStore.setState({ providers: [local, other], activeId: local.id })
+    const hold = deferred<void>()
+    providersApiMock.reorder.mockImplementationOnce(async () => {
+      await hold.promise
+      if (result === 'rejected') throw new Error('old host')
+      return { providers: [other, local] }
+    })
+    const pending = useProviderStore.getState().reorderProviders([other.id, local.id])
+    endConnection()
+    useProviderStore.setState({ providers: [projected], activeId: projected.id })
+    hold.resolve()
+    await pending
+    expect(useProviderStore.getState().providers).toEqual([projected])
+    expect(useProviderStore.getState().error).toBeNull()
   })
 
   it('optimistically applies the new order before the request resolves', async () => {

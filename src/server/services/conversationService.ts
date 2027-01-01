@@ -222,6 +222,8 @@ type SendMessageOptions = {
   planExecution?: boolean
   expertise?: ExpertiseSelection
   canSend?: () => boolean
+  /** Revalidate the captured account after attachment and credential preparation. */
+  beforeSend?: () => Promise<boolean>
   /** The caller retains durable mail until the SDK accepts the frame. */
   requireConnected?: boolean
   messageUuid?: string
@@ -510,6 +512,9 @@ export type SessionStartOptions = RuntimeModes & {
   effort?: string
   thinking?: 'enabled' | 'adaptive' | 'disabled'
   providerId?: string | null
+  /** Session metadata only. The CLI receives the resolved provider and model. */
+  runtimePreserveProvider?: boolean
+  runtimeAccountRevision?: string
   cliRuntimeId?: ClaudeCodeRuntimeId
   persistCliRuntimeId?: boolean
   resumeInterruptedTurn?: boolean
@@ -1016,12 +1021,15 @@ export class ConversationService {
       )
       // Replacing the empty placeholder must not erase the session's runtime
       // choice before its first turn writes a real transcript.
-      if (launchInfo.runtimeModelId || launchInfo.cliRuntimeId) {
+      if (launchInfo.runtimeProviderId !== undefined || launchInfo.runtimePreserveProvider !== undefined ||
+          launchInfo.runtimeModelId || launchInfo.cliRuntimeId) {
         await sessionService.appendSessionMetadata(sessionId, {
           workDir,
           ...(launchInfo.cliRuntimeId ? { cliRuntimeId: launchInfo.cliRuntimeId } : {}),
+          ...(launchInfo.runtimeProviderId !== undefined && { runtimeProviderId: launchInfo.runtimeProviderId }),
+          ...(launchInfo.runtimePreserveProvider !== undefined && { runtimePreserveProvider: launchInfo.runtimePreserveProvider }),
+          ...(launchInfo.runtimeAccountRevision && { runtimeAccountRevision: launchInfo.runtimeAccountRevision }),
           ...(launchInfo.runtimeModelId ? {
-            runtimeProviderId: launchInfo.runtimeProviderId,
             runtimeModelId: launchInfo.runtimeModelId,
             ...(launchInfo.effortLevel ? { effortLevel: launchInfo.effortLevel } : {}),
             ...readRuntimeModes(launchInfo),
@@ -1352,6 +1360,7 @@ export class ConversationService {
 
     const shouldPersistRuntimeMetadata =
       options?.providerId !== undefined ||
+      options?.runtimePreserveProvider !== undefined ||
       !!options?.model ||
       !!options?.effort ||
       options?.persistCliRuntimeId === true
@@ -1370,6 +1379,8 @@ export class ConversationService {
           ...(options?.providerId !== undefined
             ? { runtimeProviderId: options.providerId }
             : {}),
+          ...(options?.runtimePreserveProvider !== undefined && { runtimePreserveProvider: options.runtimePreserveProvider }),
+          ...(options?.runtimeAccountRevision && { runtimeAccountRevision: options.runtimeAccountRevision }),
           ...(options?.model ? { runtimeModelId: options.model } : {}),
           ...(options?.effort ? { effortLevel: options.effort } : {}),
           ...readRuntimeModes(options ?? {}),
@@ -1505,6 +1516,7 @@ export class ConversationService {
     // can all suspend this call. Stop may revoke the owning desktop turn while
     // one of those awaits is pending, so check ownership at the last possible
     // point before writing the user message to the SDK socket.
+    if (options?.beforeSend && (!ownsChannel() || !await options.beforeSend())) return false
     if (migrationMaintenance.isActive || (options?.canSend && !options.canSend())) return false
     if (!ownsChannel() || session.providerBinding?.controller.signal.aborted) return false
     if (options?.requireConnected && !session.sdkSocket) return false

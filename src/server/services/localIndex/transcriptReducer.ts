@@ -89,6 +89,7 @@ type ReducerState = {
   agentProfile: 'standard' | 'lean'
   permissionMode: string | undefined
   runtimeProviderId: string | null | undefined
+  runtimePreserveProvider: boolean | undefined
   runtimeModelId: string | undefined
   effortLevel: string | undefined
   modes: RuntimeModes
@@ -143,6 +144,19 @@ const VALID_SESSION_PERMISSION_MODES = new Set([
   'auto',
 ])
 const VALID_SESSION_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
+
+/** Provenance follows the provider across model changes and partial metadata writes. */
+export function resolveSessionProvider(
+  record: Record<string, unknown>,
+  previous: Pick<SessionListSummary, 'runtimeProviderId' | 'runtimePreserveProvider'>,
+) {
+  const runtimeProviderId = record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string'
+    ? record.runtimeProviderId as string | null : previous.runtimeProviderId
+  const runtimePreserveProvider = typeof record.runtimePreserveProvider === 'boolean'
+    ? record.runtimePreserveProvider
+    : runtimeProviderId === previous.runtimeProviderId ? previous.runtimePreserveProvider : undefined
+  return { runtimeProviderId, runtimePreserveProvider }
+}
 
 export function resolveSessionModes(
   record: Record<string, unknown>,
@@ -302,6 +316,7 @@ function createInitialState(
     agentProfile: 'standard',
     permissionMode: undefined,
     runtimeProviderId: undefined,
+    runtimePreserveProvider: undefined,
     runtimeModelId: undefined,
     effortLevel: undefined,
     modes: {},
@@ -564,9 +579,7 @@ function applyEntry(state: ReducerState, entry: ReducerEntry): void {
     ) {
       state.permissionMode = entry.permissionMode
     }
-    if (record.runtimeProviderId === null || typeof record.runtimeProviderId === 'string') {
-      state.runtimeProviderId = record.runtimeProviderId as string | null
-    }
+    Object.assign(state, resolveSessionProvider(record, state))
     if (typeof record.runtimeModelId === 'string') {
       state.runtimeModelId = record.runtimeModelId
     }
@@ -637,6 +650,7 @@ function summaryFromState(state: ReducerState): SessionListSummary {
     ...(state.runtimeProviderId !== undefined
       ? { runtimeProviderId: state.runtimeProviderId }
       : {}),
+    ...(state.runtimePreserveProvider !== undefined && { runtimePreserveProvider: state.runtimePreserveProvider }),
     ...(state.runtimeModelId ? { runtimeModelId: state.runtimeModelId } : {}),
     ...(state.effortLevel ? { effortLevel: state.effortLevel } : {}),
     ...readRuntimeModes(state.modes),

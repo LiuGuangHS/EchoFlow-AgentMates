@@ -6,7 +6,10 @@ import { rawRecordDiagnosticEvent } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { sessionCollaborationApi } from '../api/sessionCollaboration'
 import { workflowsApi } from '../api/workflows'
+import { t } from '../i18n'
 import { PhoneWorkspace } from '../lib/phoneWorkspace'
+import { setProviderIntent } from '../lib/runtimeSelection'
+import type { SavedProvider } from '../types/provider'
 import type { WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
 import { parseSlashCommand } from '../../../src/utils/slashCommandParsing'
 import { ContentRouter } from '../components/layout/ContentRouter'
@@ -128,6 +131,7 @@ vi.mock('../api/agents', () => ({
 vi.mock('../api/providers', () => ({
   providersApi: {
     authStatus: mocks.getProviderAuthStatus,
+    list: vi.fn(() => { throw new Error('No provider list fixture') }),
   },
 }))
 
@@ -214,12 +218,14 @@ vi.mock('../components/controls/PermissionModeSelector', async importOriginal =>
 vi.mock('../components/controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
   return {
-    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean; runtimeKey?: string }>(({ compact, fluid, runtimeKey }, ref) => {
+    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean; runtimeKey?: string; disabled?: boolean }>(({ compact, fluid, runtimeKey, disabled }, ref) => {
       const [open, setOpen] = React.useState(false)
-      React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
+      // The picker drops its panel when session creation disables the trigger.
+      React.useImperativeHandle(ref, () => ({ open: () => setOpen(!disabled) }), [disabled])
+      React.useEffect(() => { if (disabled) setOpen(false) }, [disabled])
       return (
         <>
-          <button type="button" data-testid="model-selector" data-runtime-key={runtimeKey} data-compact={compact ? 'true' : 'false'} data-fluid={fluid ? 'true' : 'false'}>
+          <button type="button" disabled={disabled} data-testid="model-selector" data-runtime-key={runtimeKey} data-compact={compact ? 'true' : 'false'} data-fluid={fluid ? 'true' : 'false'}>
             Model
           </button>
           {open && <div data-testid="model-selector-dropdown">Model selector opened</div>}
@@ -236,7 +242,7 @@ import { wsManager } from '../api/websocket'
 import { useChatStore } from '../stores/chatStore'
 import { installHiddenSessionRelease } from '../stores/hiddenSessionRelease'
 import { useProviderStore } from '../stores/providerStore'
-import { draftRuntimeKey, useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
+import { draftRuntimeKey, setSessionRuntimeOwner, useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTabStore } from '../stores/tabStore'
@@ -434,6 +440,27 @@ describe('EmptySession', () => {
   const phoneProvider = {
     id: 'ready', name: 'Ready', presetId: 'custom', baseUrl: 'https://fixture.invalid', apiKey: '',
     apiFormat: 'anthropic' as const, hasApiKey: true, models: { main: 'ready-model', haiku: '', sonnet: '', opus: '' },
+  }
+  const pairedAccount = {
+    ...phoneProvider, id: 'catalog', name: 'Catalog', hasApiKey: false, hasModelCatalog: true, presetId: 'zhipuglm',
+  }
+
+  async function confirmFirstRuntime(sessionId: string) {
+    const config = mocks.wsSend.mock.calls[0]![1]
+    expect(config).toMatchObject({ type: 'set_runtime_config', preserveProvider: true })
+    const { providerId, modelId, effortLevel, runtimeRequestId } = config
+    expect(runtimeRequestId).toEqual(expect.any(String))
+    await act(async () => {
+      mocks.wsOnMessage.mock.lastCall![1]({
+        type: 'runtime_config_applied', providerId, modelId, effortLevel, configVersion: 1,
+      })
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    await act(async () => {
+      mocks.wsOnMessage.mock.lastCall![1]({
+        type: 'runtime_config_applied', providerId, modelId, effortLevel, runtimeRequestId, configVersion: 1,
+      })
+    })
   }
 
   function phoneDrafts(projectRoot?: string) {
@@ -922,8 +949,14 @@ describe('EmptySession', () => {
       return { promise, resolve }
     }
 
-    async function start() {
-      const workspace = phoneDrafts('/projects')
+    async function start(paired = false) {
+      const workspace = phoneDrafts(paired ? undefined : '/projects')
+      if (paired) {
+        useProviderStore.setState({ providers: [pairedAccount], activeId: pairedAccount.id })
+        useSessionRuntimeStore.getState().setSelection(draftRuntimeKey(origin), {
+          providerId: pairedAccount.id, modelId: pairedAccount.models.main,
+        })
+      }
       workspace.connected = true
       workspace.durableDrafts = true
       const flush = vi.spyOn(workspace, 'flushDrafts').mockResolvedValue(true)
@@ -937,6 +970,40 @@ describe('EmptySession', () => {
 
     afterEach(() => {
       mocks.createSession.mockReset()
+    })
+
+    it.each(['unchanged', 'during ACK', 'during flush'])('commits the paired draft only for the confirmed selection (%s)', async change => {
+      const { workspace, flush } = await start(true)
+      await run()
+      expect(flush).toHaveBeenCalledOnce()
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('create once')
+      const writing = deferred<boolean>()
+      flush.mockReturnValueOnce(writing.promise)
+      const replaceSelection = () => {
+        const runtime = useSessionRuntimeStore.getState()
+        runtime.setSelection(sessionId, { ...runtime.selections[sessionId]! })
+      }
+      if (change === 'during ACK') {
+        const unsubscribe = useChatStore.subscribe(({ sessions }) => {
+          if (!sessions[sessionId]?.confirmedRuntime) return
+          unsubscribe()
+          replaceSelection()
+        })
+        onTestFinished(unsubscribe)
+      }
+      await confirmFirstRuntime(sessionId)
+      expect(flush).toHaveBeenCalledTimes(change === 'during ACK' ? 1 : 2)
+      expect(sent()).toEqual([])
+      await act(async () => {
+        if (change === 'during flush') replaceSelection()
+        writing.resolve(true)
+      })
+      if (change === 'unchanged') {
+        expect(sent()).toEqual([[sessionId, expect.objectContaining({ content: 'create once' })]])
+      } else {
+        expect(sent()).toEqual([])
+        expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('create once')
+      }
     })
 
     it('gates create and the first frame on their own native acknowledgements', async () => {
@@ -1711,12 +1778,190 @@ describe('EmptySession', () => {
       expect(frames().map(frame => frame.type)).not.toContain('user_message')
     })
 
+    async function runPaired(explicit: boolean, provider: SavedProvider = pairedAccount) {
+      const previous = useSettingsStore.getState()
+      onTestFinished(() => useSettingsStore.setState(previous, true))
+      const selection = { providerId: provider.id, modelId: provider.models.main }
+      const socket = await run(true, false, undefined, async () => {
+        await act(async () => {
+          useProviderStore.setState({ providers: [provider], activeId: provider.id })
+          useSettingsStore.setState({ activeProviderName: provider.name, currentModel: null })
+          if (explicit) useSessionRuntimeStore.getState().setSelection(draftRuntimeKey(''), selection)
+        })
+      })
+      const { receive, frames, id } = socket
+      const configs = () => frames().filter(frame => frame.type === 'set_runtime_config')
+      const ack = (kind: 'matched' | 'legacy' | 'stale' | 'corrected' = 'matched', config = configs()[0]) => {
+        expect(config).toMatchObject({ ...selection, preserveProvider: true, runtimeRequestId: expect.any(String) })
+        receive({ type: 'message', id, data: JSON.stringify({
+          type: 'runtime_config_applied', ...selection, effortLevel: config.effortLevel, configVersion: 1,
+          ...(kind === 'corrected' && { providerId: phoneProvider.id, requestedConfig: { ...selection, effortLevel: config.effortLevel } }),
+          ...(kind !== 'legacy' && { runtimeRequestId: kind === 'stale' ? 'unrelated' : config.runtimeRequestId }),
+        }) })
+      }
+      return { ...socket, ack, configs }
+    }
+
+    it.each([
+      { explicit: true, early: true, reply: 'matched' }, { explicit: true, early: false, reply: 'matched' },
+      { explicit: false, early: true, reply: 'legacy' }, { explicit: false, early: false, reply: 'matched' },
+    ] as const)('sends one paired first turn with attachments after ACK (explicit=$explicit, early=$early)', async ({ explicit, early, reply }) => {
+      const { receive, frames, id, ack, clears, configs } = await runPaired(explicit)
+      await act(async () => {
+        receive({ type: 'open', id })
+        if (early) ack(reply)
+      })
+      if (!early || reply === 'legacy') {
+        await act(async () => {
+          if (!early) ack('stale')
+          await vi.advanceTimersByTimeAsync(12_500)
+        })
+        expect(frames().map(frame => frame.type)).not.toContain('user_message')
+        expect(clears()).toHaveLength(0)
+        expect(useChatStore.getState().getSession(sessionId).isPreparingTurn).toBe(true)
+        await act(async () => { ack() })
+      }
+      expect(configs()).toHaveLength(1)
+      expect(frames().filter(frame => frame.type === 'user_message')).toEqual([
+        expect.objectContaining({
+          content: 'review this', attachments: [expect.objectContaining({ name: 'notes.md' })],
+          runtimeRequestId: configs()[0].runtimeRequestId,
+        }),
+      ])
+      const session = useChatStore.getState().getSession(sessionId)
+      expect(session.confirmedRuntime).toBe(useSessionRuntimeStore.getState().selections[sessionId])
+      expect(session.composerDraft).toBeNull()
+      await act(async () => {
+        ack(reply)
+        ack()
+      })
+      expect(frames().filter(frame => frame.type === 'user_message')).toHaveLength(1)
+      expect(clears()).toHaveLength(1)
+    })
+
+    it.each(['main-key', 'dedicated-key'] as const)('confirms a paired first turn on a projected %s without a catalog', async accountRoute => {
+      const provider = { ...phoneProvider, accountRoute, hasModelCatalog: false, editRevision: 'selected-revision' }
+      const { receive, frames, id, ack, configs, clears } = await runPaired(false, provider)
+      await act(async () => {
+        receive({ type: 'open', id })
+        receive({ type: 'message', id, data: JSON.stringify({ type: 'connected', sessionId, runtimeRequestIds: true }) })
+        ack('legacy')
+      })
+      expect(configs()[0]).toMatchObject({ editRevision: provider.editRevision, preserveProvider: true })
+      expect(frames().some(frame => frame.type === 'user_message')).toBe(false)
+      expect(clears()).toHaveLength(0)
+      await act(async () => { ack() })
+      expect(frames().filter(frame => frame.type === 'user_message')).toMatchObject([
+        { content: 'review this', runtimeRequestId: configs()[0].runtimeRequestId },
+      ])
+      expect(clears()).toHaveLength(1)
+    })
+
+    it('keeps a paired first draft when a replacement selection is confirmed in the socket-open tick', async () => {
+      const { receive, frames, id, ack, configs, restore } = await runPaired(true)
+      await act(async () => {
+        receive({ type: 'open', id })
+        ack('legacy')
+        const runtime = useSessionRuntimeStore.getState()
+        const next = { ...runtime.selections[sessionId]! }
+        runtime.setSelection(sessionId, next)
+        useChatStore.getState().setSessionRuntime(sessionId, next)
+        expect(configs()).toHaveLength(2)
+        ack('matched', configs()[1])
+      })
+      expect(frames().some(frame => frame.type === 'user_message')).toBe(false)
+      expect(await restore()).toMatchObject({ input: 'review this', attachments: [{ name: 'notes.md' }] })
+    })
+
+    it('keeps a paired first draft if native handoff replaces its confirmed account before dispatch', async () => {
+      const { workspace, receive, frames, id, ack, restore } = await runPaired(true)
+      const markPending = workspace.markFirstDraftPending.bind(workspace)
+      vi.spyOn(workspace, 'markFirstDraftPending').mockImplementationOnce((...args) => {
+        const entry = markPending(...args)
+        useSessionRuntimeStore.getState().setSelection(sessionId, { providerId: null, modelId: 'other' })
+        return entry
+      })
+      await act(async () => {
+        receive({ type: 'open', id })
+        ack()
+      })
+      expect(workspace.markFirstDraftPending).toHaveBeenCalledOnce()
+      expect(frames().some(frame => frame.type === 'user_message')).toBe(false)
+      expect(await restore()).toMatchObject({ input: 'review this', attachments: [{ name: 'notes.md' }] })
+    })
+
+    it('retries a timed-out paired first draft once after the new request is confirmed in ChatInput', async () => {
+      const { receive, frames, id, ack, configs, showRetry, clears } = await runPaired(true)
+      await act(async () => {
+        receive({ type: 'open', id })
+        ack('legacy')
+        await vi.advanceTimersByTimeAsync(15_000)
+      })
+      await showRetry()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(configs()).toHaveLength(2)
+      expect(configs()[1].runtimeRequestId).not.toBe(configs()[0].runtimeRequestId)
+      await act(async () => {
+        ack()
+        ack('legacy', configs()[1])
+      })
+      expect(getComposerText()).toBe('review this')
+      expect(clears()).toHaveLength(0)
+      expect(frames().some(frame => frame.type === 'user_message')).toBe(false)
+      await act(async () => { ack('matched', configs()[1]) })
+      expect(frames().filter(frame => frame.type === 'user_message')).toMatchObject([{
+        content: 'review this', runtimeRequestId: configs()[1].runtimeRequestId, attachments: [{ name: 'notes.md' }],
+      }])
+      expect(clears()).toHaveLength(1)
+      expect(getComposerText()).toBe('')
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+    })
+
+    it.each(['refused', 'closed', 'offline', 'timeout', 'edited', 'superseded', 'corrected', 'legacy host', 'new key'])('keeps a paired first draft when the runtime wait is %s', async outcome => {
+      const { receive, frames, id, ack, restore } = await runPaired(true)
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(useChatStore.getState().getSession(sessionId).isPreparingTurn).toBe(true)
+      await act(async () => {
+        if (outcome === 'legacy host') {
+          receive({ type: 'message', id, data: JSON.stringify({ type: 'connected', sessionId }) })
+          ack('legacy')
+        }
+        if (outcome === 'corrected') {
+          ack('legacy')
+          ack('corrected')
+        }
+        if (outcome === 'new key') {
+          useProviderStore.setState({ providers: [{ ...pairedAccount, editRevision: 'new-key' }] })
+          ack()
+        }
+        if (outcome === 'refused') receive({ type: 'message', id, data: JSON.stringify({
+          type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'refused', runtimeRequestId: frames()[0].runtimeRequestId,
+        }) })
+        if (outcome === 'closed') receive({ type: 'closed', id })
+        if (outcome === 'offline') window.dispatchEvent(new Event('offline'))
+        if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(15_000)
+        if (outcome === 'edited') setComposerText('revised')
+        if (outcome === 'superseded') {
+          const runtime = useSessionRuntimeStore.getState()
+          const next = { ...runtime.selections[sessionId]! }
+          runtime.setSelection(sessionId, next)
+          useChatStore.getState().setSessionRuntime(sessionId, next)
+        }
+      })
+      const draft = { input: outcome === 'edited' ? 'revised' : 'review this', attachments: [{ name: 'notes.md' }] }
+      expect(useChatStore.getState().getSession(sessionId)).toMatchObject({ isPreparingTurn: false, composerDraft: draft })
+      await act(async () => { ack() })
+      expect(frames().map(frame => frame.type)).not.toContain('user_message')
+      expect(await restore()).toMatchObject(draft)
+    })
+
     it('keeps the phone draft through the first handshake, then sends once after the runtime config', async () => {
       const { workspace, receive, frames, connects, clears, id } = await run(true)
       expect(workspace.newDraft?.input).toBe('review this')
       await act(async () => { receive({ type: 'open', id }) })
       expect(workspace.newDraft).toBeUndefined()
       expect(frames()[0]).toMatchObject({ type: 'set_runtime_config', providerId: phoneProvider.id })
+      expect(frames()[0]).not.toHaveProperty('preserveProvider')
       await act(async () => {
         receive({ type: 'closed', id })
         await vi.advanceTimersByTimeAsync(1000)
@@ -3273,6 +3518,270 @@ describe('EmptySession', () => {
     expect(panel).not.toHaveClass('overflow-hidden')
   })
 
+  describe('protected desktop first turn', () => {
+    const sessionId = 'draft-session'
+    const account = {
+      ...phoneProvider, id: 'linked', name: 'Linked', hasApiKey: false,
+      models: { ...phoneProvider.models, main: 'linked-model' },
+      credentialSource: {
+        kind: 'echoflowsihub-app-oauth' as const, subject: 'user', bindingId: 'first',
+        models: [{ id: 'linked-model', protocol: 'anthropic_messages' as const }],
+      },
+    }
+    const choice = { providerId: account.id, modelId: account.models.main }
+
+    beforeEach(() => {
+      const previous = useSettingsStore.getState()
+      onTestFinished(() => useSettingsStore.setState(previous, true))
+      mocks.isDesktopRuntime = true
+      useProviderStore.setState({ providers: [account, phoneProvider], activeId: account.id, hasLoadedProviders: true })
+      useSettingsStore.setState({ activeProviderName: account.name, currentModel: null })
+    })
+
+    it.each(['default', 'picked', 'failed'] as const)(
+      'waits for the current model after the provider list arrives (%s)', async mode => {
+        const { modelsApi } = await import('../api/models')
+        const { providersApi } = await import('../api/providers')
+        const extra = { id: 'saved-off-slot', name: 'Saved', description: '', context: '' }
+        const linked = {
+          ...account, editRevision: 'a'.repeat(64),
+          credentialSource: {
+            ...account.credentialSource,
+            models: [...account.credentialSource.models, { id: extra.id, protocol: 'anthropic_messages' as const }],
+          },
+        }
+        useProviderStore.setState({ activeId: phoneProvider.id, providers: [linked, phoneProvider] })
+        if (mode === 'picked') useSessionRuntimeStore.getState().setSelection('__draft__', { ...choice })
+        vi.mocked(providersApi.list).mockResolvedValueOnce({
+          providers: [linked, phoneProvider], activeId: linked.id, providerOrder: [linked.id, phoneProvider.id],
+        })
+        const catalog = vi.spyOn(modelsApi, 'list').mockResolvedValue({ models: [extra], provider: { id: linked.id, name: linked.name } })
+        const pending = Promise.withResolvers<Awaited<ReturnType<typeof modelsApi.getCurrent>>>()
+        const current = vi.spyOn(modelsApi, 'getCurrent').mockReturnValue(pending.promise)
+        onTestFinished(() => {
+          catalog.mockRestore()
+          current.mockRestore()
+        })
+        const loading = useProviderStore.getState().fetchProviders()
+        await waitFor(() => expect(current).toHaveBeenCalled())
+        expect(useProviderStore.getState()).toMatchObject({ activeId: linked.id, hasLoadedProviders: true, isLoading: true })
+        expect(useSettingsStore.getState().currentModel).toBeNull()
+        render(<EmptySession />)
+        setComposerText('keep this task')
+        const run = screen.getByRole('button', { name: 'Run' })
+        await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+        expect(mocks.createSession).not.toHaveBeenCalled()
+        expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+        expect(run).toBeDisabled()
+        expect(screen.getByTestId('model-selector')).toBeDisabled()
+        expect(screen.queryByRole('button', { name: 'Improve draft' })).not.toBeInTheDocument()
+        expect(getComposerText()).toBe('keep this task')
+        await act(async () => {
+          if (mode === 'failed') pending.reject(new Error('current model unavailable'))
+          else pending.resolve({ providerId: linked.id, model: extra })
+          await loading
+        })
+        expect(run).toBeEnabled()
+        expect(mocks.wsSend).not.toHaveBeenCalled()
+        await act(async () => { fireEvent.click(run) })
+        if (mode === 'failed') {
+          expect(mocks.createSession).not.toHaveBeenCalled()
+          expect(getComposerText()).toBe('keep this task')
+          expect(screen.getByTestId('model-selector-dropdown')).toBeVisible()
+          return
+        }
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+          type: 'set_runtime_config', providerId: linked.id, modelId: mode === 'picked' ? choice.modelId : extra.id,
+          preserveProvider: true, editRevision: linked.editRevision,
+        }))
+        act(() => vi.mocked(wsManager.onConnectionState).mock.lastCall![1]('connected'))
+        await confirmFirstRuntime(sessionId)
+        expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
+      },
+    )
+
+    it('keeps the editor when the active catalog starts loading during the credential check', async () => {
+      const auth = Promise.withResolvers<{ hasAuth: boolean }>()
+      mocks.getProviderAuthStatus.mockReturnValueOnce(auth.promise)
+      render(<EmptySession />)
+      setComposerText('still editing')
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await waitFor(() => expect(mocks.getProviderAuthStatus).toHaveBeenCalledOnce())
+      await act(async () => {
+        useProviderStore.setState({ isLoading: true })
+        auth.resolve({ hasAuth: true })
+      })
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe('still editing')
+      act(() => useProviderStore.setState({ isLoading: false }))
+      expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { source: 'default', during: 'create', change: 'removed' },
+      { source: 'default', during: 'auth', change: 'rebound' },
+      { source: 'picked', during: 'create', change: 'rebound' },
+      { source: 'restored', during: 'auth', change: 'rebound' },
+      { source: 'protected', during: 'auth', change: 'rebound' },
+    ] as const)('keeps the $source account binding when $change during $during', async ({ source, during, change }) => {
+      if (source === 'picked') useSessionRuntimeStore.getState().setSelection('__draft__', { ...choice })
+      if (source === 'restored' || source === 'protected') {
+        const restored = { ...choice }
+        setProviderIntent(restored, source)
+        useSessionRuntimeStore.setState({ selections: { __draft__: restored } })
+      }
+      const pending = Promise.withResolvers<void>()
+      const request = during === 'auth' ? mocks.getProviderAuthStatus : mocks.createSession
+      request.mockImplementationOnce(async () => {
+        await pending.promise
+        return during === 'auth' ? { hasAuth: true } : { sessionId }
+      })
+      render(<EmptySession />)
+      setComposerText('private task')
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await waitFor(() => expect(request).toHaveBeenCalledOnce())
+      const replacement = change === 'removed' ? phoneProvider : {
+        ...account, credentialSource: { ...account.credentialSource, bindingId: 'replacement' },
+      }
+      await act(async () => {
+        useProviderStore.setState({ activeId: replacement.id, providers: [replacement] })
+        pending.resolve()
+      })
+      expect(mocks.getProviderAuthStatus).toHaveBeenCalledWith(account.id)
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'set_runtime_config' }))
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+      expect(useSessionRuntimeStore.getState().selections[sessionId]).toMatchObject(choice)
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('private task')
+    })
+
+    it('keeps the desktop draft if opening its tab replaces the selected account', async () => {
+      const unsubscribe = useTabStore.subscribe(({ activeTabId }) => {
+        if (activeTabId !== sessionId) return
+        unsubscribe()
+        useSessionRuntimeStore.getState().setSelection(sessionId, {
+          providerId: phoneProvider.id, modelId: phoneProvider.models.main,
+        })
+      })
+      onTestFinished(unsubscribe)
+      render(<EmptySession />)
+      setComposerText('private task')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(useSessionRuntimeStore.getState().selections[sessionId]?.providerId).toBe(phoneProvider.id)
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+      expect(useChatStore.getState().getSession(sessionId).composerDraft?.input).toBe('private task')
+    })
+
+    it.each(['retired model', 'new authorization'])('offers a new choice before creating a session with a %s', async reason => {
+      const retired = reason === 'retired model'
+      useSessionRuntimeStore.getState().setSelection('__draft__', retired ? { ...choice, modelId: 'retired' } : { ...choice })
+      if (!retired) useProviderStore.setState({
+        providers: [{ ...account, credentialSource: { ...account.credentialSource, grantId: 'replaced' } }],
+      })
+      render(<EmptySession />)
+      setComposerText('private task')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(screen.getByTestId('model-selector-dropdown')).toBeVisible()
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t(retired ? 'echoflowsihub.modelUnavailable' : 'delegation.unavailable'))
+      expect(getComposerText()).toBe('private task')
+    })
+
+    it.each(['same', 'replaced', 'removed', 'unversioned', 'legacy'] as const)(
+      'checks the reconnected desktop draft before creating a session (%s)', async state => {
+        const key = 'agentmates-session-runtime'
+        const previous = localStorage.getItem(key)
+        onTestFinished(() => {
+          if (previous === null) localStorage.removeItem(key)
+          else localStorage.setItem(key, previous)
+        })
+        localStorage.removeItem(key)
+        const original = { ...account, editRevision: state === 'unversioned' ? undefined : 'a'.repeat(64) }
+        useProviderStore.setState({ providers: [original] })
+        if (state === 'legacy') localStorage.setItem(key, JSON.stringify({ __draft__: choice }))
+        else useSessionRuntimeStore.getState().setSelection('__draft__', { ...choice })
+        setSessionRuntimeOwner('disconnected')
+        setSessionRuntimeOwner('desktop')
+        const current = state === 'replaced' ? {
+          ...account, editRevision: 'b'.repeat(64), credentialSource: { ...account.credentialSource, grantId: 'replacement' },
+        } : original
+        useProviderStore.setState({ providers: state === 'removed' ? [phoneProvider] : [current, phoneProvider] })
+        render(<EmptySession />)
+        setComposerText('private draft')
+        const run = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+        await run()
+        if (state !== 'same' && state !== 'legacy') {
+          expect(mocks.createSession).not.toHaveBeenCalled()
+          expect(mocks.getProviderAuthStatus).not.toHaveBeenCalled()
+          expect(mocks.wsSend).not.toHaveBeenCalled()
+          expect(getComposerText()).toBe('private draft')
+          expect(screen.getByTestId('model-selector-dropdown')).toBeVisible()
+          expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('delegation.unavailable'))
+          if (state !== 'replaced') return
+          act(() => useSessionRuntimeStore.getState().setSelection('__draft__', { ...choice }))
+          await run()
+        }
+        expect(mocks.createSession).toHaveBeenCalledTimes(1)
+        expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+          type: 'set_runtime_config', ...choice, preserveProvider: true, editRevision: current.editRevision,
+        }))
+        act(() => vi.mocked(wsManager.onConnectionState).mock.lastCall![1]('connected'))
+        await confirmFirstRuntime(sessionId)
+        expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toEqual([
+          [sessionId, expect.objectContaining({ content: 'private draft' })],
+        ])
+        expect(JSON.parse(localStorage.getItem(key)!).__draft__).toBeUndefined()
+      },
+    )
+
+    it('sends the submitted default once after its ACK even when another provider becomes active', async () => {
+      const auth = Promise.withResolvers<{ hasAuth: boolean }>()
+      mocks.getProviderAuthStatus.mockReturnValueOnce(auth.promise)
+      render(<EmptySession />)
+      setComposerText('private task')
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await act(async () => {
+        useProviderStore.setState({ activeId: phoneProvider.id })
+        auth.resolve({ hasAuth: true })
+      })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'set_runtime_config', ...choice, preserveProvider: true,
+      }))
+      act(() => vi.mocked(wsManager.onConnectionState).mock.lastCall![1]('connected'))
+      await confirmFirstRuntime(sessionId)
+      expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toEqual([
+        [sessionId, expect.objectContaining({ content: 'private task' })],
+      ])
+    })
+
+    it.each(['expert', 'directory'])('preserves the %s when saving an unmodified refused queue entry', async mode => {
+      mocks.search.mockResolvedValueOnce({
+        currentPath: '/workspace/project', parentPath: null, query: 'backend',
+        entries: [{ name: 'backend', path: '/workspace/project/backend', relativePath: 'backend', isDirectory: true }],
+      })
+      const view = render(<EmptySession />)
+      if (mode === 'expert') {
+        act(() => useUIStore.getState().requestExpertLaunch({ agentType: 'reviewer', prompt: 'Review this', displayName: 'Peer' }))
+      } else {
+        setComposerText('@backend review this', '@backend'.length)
+        fireEvent.click(await screen.findByRole('option', { name: /backend/i }))
+        await waitFor(() => expect(getComposerText()).toBe('@backend/ review this'))
+      }
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      const chat = useChatStore.getState()
+      act(() => vi.mocked(wsManager.onConnectionState).mock.lastCall![1]('connected'))
+      const content = mode === 'expert' ? '/agent reviewer Review this' : '@"/workspace/project/backend" review this'
+      expect(chat.getSession(sessionId).queuedUserMessages?.[0]?.content).toBe(content)
+      act(() => chat.handleServerMessage(sessionId, { type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'refused' }))
+      view.rerender(<ChatInput sessionId={sessionId} />)
+      const row = within(await screen.findByTestId('pending-user-message'))
+      fireEvent.click(row.getByRole('button', { name: 'Edit queued message' }))
+      fireEvent.click(row.getByRole('button', { name: 'Save' }))
+      expect(chat.getSession(sessionId).queuedUserMessages?.[0]).toMatchObject({ content, paused: true })
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+    })
+  })
+
   it('keeps the unsent document when the connection changes during provider lookup', async () => {
     const auth = Promise.withResolvers<{ hasAuth: boolean }>()
     mocks.getProviderAuthStatus.mockReturnValueOnce(auth.promise)
@@ -3832,10 +4341,10 @@ describe('EmptySession', () => {
   it.each([
     { leanModeEnabled: false, phone: true },
     { leanModeEnabled: true, phone: true },
-  ])('leaves the phone toolbar as it always was (%j)', ({ leanModeEnabled, phone }) => {
+  ])('leaves the phone toolbar as it always was (%j)', async ({ leanModeEnabled, phone }) => {
     mocks.isMobile = phone
     useSettingsStore.setState({ leanModeEnabled })
-    render(<EmptySession />)
+    await act(async () => { render(<EmptySession />) })
     const toolbar = screen.getByTestId('empty-session-toolbar')
     const trailing = screen.getByTestId('empty-session-toolbar-trailing')
     const model = screen.getByTestId('model-selector')
@@ -3847,6 +4356,22 @@ describe('EmptySession', () => {
     // No slot around the picker: it is a direct child of the trailing group.
     expect(model.parentElement).toBe(trailing)
     expect(screen.queryByTestId('agent-profile-control')).not.toBeInTheDocument()
+  })
+
+  it('opens the model picker from the narrow phone toolbar without consuming the draft', async () => {
+    phoneDrafts()
+    const model = 'a-long-model-id-for-a-narrow-column'
+    useSessionRuntimeStore.getState().setSelection('__draft__', { providerId: phoneProvider.id, modelId: model })
+    await act(async () => { render(<EmptySession />) })
+    setComposerText('keep these details')
+    expect(screen.getByTestId('model-selector')).toHaveAttribute('data-fluid', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+    const sheet = within(screen.getByTestId('mobile-composer-sheet'))
+    fireEvent.click(sheet.getByRole('button', { name: /a-long-model-id/ }))
+    expect(await screen.findByTestId('model-selector-dropdown')).toBeVisible()
+    expect(screen.queryByTestId('mobile-composer-sheet')).not.toBeInTheDocument()
+    expect(getComposerText()).toBe('keep these details')
+    expect(mocks.createSession).not.toHaveBeenCalled()
   })
 
   it('keeps the mode off the phone toolbar and in the + sheet, beside permissions and model', async () => {
@@ -4956,10 +5481,7 @@ describe('EmptySession', () => {
   })
 
   describe('paired first-message runtime', () => {
-    const account = {
-      ...phoneProvider, id: 'catalog', name: 'Catalog', hasApiKey: false, hasModelCatalog: true,
-      presetId: 'zhipuglm',
-    }
+    const account = pairedAccount
     const extra = { id: 'glm-5.3', name: 'Extra', description: '', context: '' }
 
     beforeEach(() => {
@@ -4989,8 +5511,9 @@ describe('EmptySession', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
 
       const runtime = { providerId: account.id, modelId: extra.id, ...(expected ? { effortLevel: expected } : {}) }
+      await confirmFirstRuntime('draft-session')
       expect(mocks.wsSend.mock.calls).toEqual([
-        ['draft-session', { type: 'set_runtime_config', ...runtime }],
+        ['draft-session', expect.objectContaining({ type: 'set_runtime_config', ...runtime, preserveProvider: true })],
         ['draft-session', { type: 'prewarm_session' }],
         ['draft-session', expect.objectContaining({ type: 'user_message', content: 'first' })],
       ])
@@ -5005,9 +5528,11 @@ describe('EmptySession', () => {
       render(<EmptySession />)
       setComposerText('first')
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
-      expect(mocks.wsSend).toHaveBeenNthCalledWith(1, 'draft-session', {
-        type: 'set_runtime_config', providerId: account.id, modelId: extra.id, effortLevel: 'xhigh',
-      })
+      expect(mocks.wsSend).toHaveBeenNthCalledWith(1, 'draft-session', expect.objectContaining({
+        type: 'set_runtime_config', providerId: account.id, modelId: extra.id, effortLevel: 'xhigh', preserveProvider: true,
+      }))
+      await confirmFirstRuntime('draft-session')
+      expect(mocks.wsSend).toHaveBeenLastCalledWith('draft-session', expect.objectContaining({ type: 'user_message', content: 'first' }))
     })
 
     it('moves a real picker choice into the first frame without applying the active provider defaults', async () => {
@@ -5035,12 +5560,15 @@ describe('EmptySession', () => {
       setComposerText('chosen')
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
       expect(mocks.getProviderAuthStatus).toHaveBeenLastCalledWith(account.id)
+      await confirmFirstRuntime('draft-session')
       expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'set_runtime_config')).toEqual([
-        ['draft-session', { type: 'set_runtime_config', ...runtime }],
+        ['draft-session', expect.objectContaining({ type: 'set_runtime_config', ...runtime, preserveProvider: true })],
       ])
       expect(mocks.wsSend).toHaveBeenLastCalledWith('draft-session', expect.objectContaining({ type: 'user_message', content: 'chosen' }))
       expect(useSessionRuntimeStore.getState().selections.__draft__).toBeUndefined()
       expect(useSessionRuntimeStore.getState().selections['draft-session']).toEqual(runtime)
+      expect(useChatStore.getState().getSession('draft-session').confirmedRuntime)
+        .toBe(useSessionRuntimeStore.getState().selections['draft-session'])
       expect(useProviderStore.getState().activeId).toBe(phoneProvider.id)
     })
   })

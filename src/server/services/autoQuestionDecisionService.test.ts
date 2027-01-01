@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { ProviderService } from './providerService.js'
+import { ECHOFLOW_BASE_URLS } from './echoflowApiService.js'
+import { echoFlowSiHubOAuthService } from './echoFlowSiHubOAuthService.js'
 import { drainTraceCaptureForTests } from './traceCaptureService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { hahaOpenAIOAuthService } from './hahaOpenAIOAuthService.js'
@@ -300,6 +302,97 @@ describe('autoQuestionDecisionService', () => {
     } finally {
       server.stop(true)
     }
+  })
+
+  async function addAccountProvider(apiFormat: 'anthropic' | 'openai_chat') {
+    return new ProviderService().addProvider({
+      name: 'Question fixture', presetId: 'echoflowai', baseUrl: ECHOFLOW_BASE_URLS.main,
+      apiKey: 'sk-question-fixture', apiFormat, authStrategy: 'auth_token', supportsNestedToolResultMedia: true,
+      credentialSource: {
+        kind: 'echoflow-token', endpoint: 'main', accountId: 'fixture', tokenId: '1', tokenName: 'fixture',
+      },
+      models: { main: 'large', haiku: 'small', sonnet: 'large', opus: 'large' },
+    })
+  }
+
+  test.each(['accepted', 'shape retry', 'cancelled', 'rate limited', 'retry forbidden'] as const)(
+    'binds a native account Key for one automatic answer and releases it when %s', async outcome => {
+      const provider = await addAccountProvider('anthropic')
+      const controller = new AbortController()
+      const attempts: Array<{ model: string; thinking?: unknown }> = []
+      const auth: Array<string | null> = []
+      using routes = spyOn(ProviderService.prototype, 'getProviderForProxy')
+      globalThis.fetch = offlineFetch(async (input, init) => {
+        expect(String(input)).toBe(ECHOFLOW_BASE_URLS.main + '/v1/messages')
+        const headers = new Headers(init?.headers)
+        auth.push(headers.get('authorization'))
+        attempts.push(JSON.parse(String(init?.body)))
+        if (outcome === 'cancelled') controller.abort()
+        if (outcome === 'rate limited') return new Response(null, { status: 429 })
+        if (outcome === 'retry forbidden') return new Response(null, { status: 400, headers: { 'x-should-retry': 'false' } })
+        if (outcome === 'shape retry' && attempts.length === 1) return new Response(null, { status: 422 })
+        return Response.json({ content: [{ type: 'text', text: '{"answers":[{"questionIndex":0,"optionLabels":["JSON"]}]}' }] })
+      })
+      const answer = await decideAutoQuestionAnswers({
+        questions: [undecided], conversationText: 'fixture', providerId: provider.id, signal: controller.signal,
+      })
+      expect(attempts).toHaveLength(outcome === 'shape retry' ? 2 : 1)
+      expect(attempts[0]).toMatchObject({ model: 'small', thinking: { type: 'disabled' } })
+      if (outcome === 'shape retry') expect(attempts[1]).not.toHaveProperty('thinking')
+      expect(auth).toEqual(attempts.map(() => 'Bearer sk-question-fixture'))
+      expect(answer).toEqual(outcome === 'accepted' || outcome === 'shape retry' ? { 'Which format?': 'JSON' } : null)
+      const [reference] = routes.mock.calls[0]!
+      expect(reference).toMatch(/^~process-/)
+      expect(routes.mock.calls.every(([id]) => id === reference)).toBe(true)
+      expect(await new ProviderService().getProviderForProxy(reference)).toBeNull()
+    },
+  )
+
+  test.each(['before binding', 'before shape retry'] as const)(
+    'never borrows an account Key replaced %s', async stage => {
+      const providers = new ProviderService()
+      const saved = await addAccountProvider('openai_chat')
+      const replace = () => providers.updateEchoFlowAccountTokenKey('main', '1', 'fixture', 'sk-new-fixture')
+      using read = spyOn(ProviderService.prototype, 'getProvider')
+      if (stage === 'before binding') {
+        await replace()
+        read.mockResolvedValueOnce(saved)
+      }
+      const sent: Array<string | null> = []
+      globalThis.fetch = offlineFetch(async (_input, init) => {
+        sent.push(new Headers(init?.headers).get('authorization'))
+        if (stage === 'before shape retry') await replace()
+        return new Response(null, { status: 400 })
+      })
+      expect(await decideAutoQuestionAnswers({
+        questions: [undecided], conversationText: 'fixture', providerId: saved.id, signal: new AbortController().signal,
+      })).toBeNull()
+      expect(sent).toEqual(stage === 'before binding' ? [] : ['Bearer sk-question-fixture'])
+    },
+  )
+
+  test('automatic answers keep the exact SiHub catalog ID even when a shorter model exists', async () => {
+    const service = new ProviderService()
+    const signal = new AbortController().signal
+    const id = 'question[1m]'
+    await service.configureEchoFlowSiHub({
+      kind: 'echoflowsihub-app-oauth', subject: 'fixture', bindingId: 'fixture',
+      models: [{ id, protocol: 'anthropic_messages' }, { id: 'question', protocol: 'anthropic_messages' }],
+    }, id, signal)
+    const [provider] = (await service.listProviders()).providers
+    using route = spyOn(echoFlowSiHubOAuthService, 'resolveInference').mockResolvedValue({
+      token: 'sk-app.fixture', format: 'anthropic', signal,
+    })
+    const sent: string[] = []
+    globalThis.fetch = offlineFetch(async (_input, init) => {
+      sent.push(JSON.parse(String(init?.body)).model)
+      return Response.json({ content: [{ type: 'text', text: '{"answers":[{"questionIndex":0,"optionLabels":["JSON"]}]}' }] })
+    })
+    expect(await decideAutoQuestionAnswers({
+      questions: [undecided], conversationText: 'fixture', providerId: provider!.id, signal,
+    })).toEqual({ 'Which format?': 'JSON' })
+    expect(sent).toEqual([id])
+    expect(route).toHaveBeenCalledTimes(1)
   })
 
   test('uses the provider proxy for OpenAI-format small models', async () => {

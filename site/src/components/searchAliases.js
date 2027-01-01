@@ -10,7 +10,12 @@ export const tutorialAliases = {
     },
     {
       path: '/start/account',
-      terms: ['账号', '帐号', '账户', '登录', '登陆', '注册', 'sihub', '登录失败', '授权失败', '401', '403', 'api key invalid', '令牌', 'token']
+      terms: [
+        '账号', '帐号', '账户', '登录', '登陆', '注册', 'sihub', '切换账号', '退出登录',
+        '主站', 'desktop-auth', '登录并使用福利', '福利模型', '主站计费模型', '手动绑定',
+        '专线', 'oauth', 'pkce', '登录并使用', '个人 api key',
+        '登录失败', '授权失败', '401', '403', 'api key invalid', '令牌', 'token'
+      ]
     },
     {
       path: '/mobile',
@@ -40,7 +45,12 @@ export const tutorialAliases = {
     },
     {
       path: '/en/start/account',
-      terms: ['account', 'accounts', 'login', 'log in', 'sign in', 'signin', 'sign-in', 'register', 'sihub', 'login failed', 'authorization failed', '401', '403', 'token', 'tokens']
+      terms: [
+        'account', 'accounts', 'login', 'log in', 'sign in', 'signin', 'sign-in', 'register', 'sihub', 'switch account', 'sign out',
+        'main site', 'desktop-auth', 'sign in for free models', 'free models', 'paid main models', 'manual binding',
+        'dedicated', 'oauth', 'pkce', 'sign in and start', 'personal api key',
+        'login failed', 'authorization failed', '401', '403', 'token', 'tokens'
+      ]
     },
     {
       path: '/en/mobile',

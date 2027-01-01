@@ -14,6 +14,7 @@ import { SelectField } from '@/components/ui/SelectField'
 import { cx } from '@/lib/cx'
 import { useTranslation } from '../../i18n'
 import { getAutoCompactWindowErrorKey, parseAutoCompactWindowInput } from '../../lib/providerModelContext'
+import { checkProviderRevision } from '../../lib/providerModels'
 import { ProviderRefreshError, useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import {
@@ -44,16 +45,31 @@ const saveErrors = {
   unknown: 'remoteHost.syncUnknown',
 } as const
 
-type SaveFailure = { step: keyof typeof saveErrors } | { step: 'activate'; providerId: string }
+type SaveFailure = { step: keyof typeof saveErrors } | { step: 'activate'; providerId: string; expectedRevision?: string }
 
-function activationFailure(providerId: string, refused: boolean): SaveFailure {
-  // The store reconciles a lost activation reply by reading the current provider list.
-  const { activeId, providers, isLoading, error } = useProviderStore.getState()
-  const listed = !isLoading && !error
-  if (listed && activeId === providerId && providers.some(entry => entry.id === providerId && isMagpieProvider(entry))) {
-    return { step: 'settings' }
-  }
-  if (refused) return { step: 'activate', providerId }
+function listedMagpieRevision(providerId: string) {
+  const { providers, isLoading, error } = useProviderStore.getState()
+  if (isLoading || error) throw new ProviderRefreshError(error)
+  const listed = providers.find(entry => entry.id === providerId)
+  if (listed && !isMagpieProvider(listed)) throw new ApiError(409, { error: 'CONFLICT' })
+  return listed?.editRevision
+}
+
+type CatalogRead = ReturnType<typeof useProviderStore.getState>['catalogRead']
+
+function activationFailure(
+  providerId: string,
+  refused: boolean,
+  expectedRevision: string | undefined,
+  priorCatalog: CatalogRead,
+): SaveFailure {
+  // A changed default can be visible in a successful list even if the following model read failed.
+  const { activeId, providers, isLoading, error, catalogRead } = useProviderStore.getState()
+  const listed = !isLoading && (!error || (catalogRead && catalogRead !== priorCatalog))
+  const saved = listed && providers.find(entry => entry.id === providerId)
+  if (saved && (!isMagpieProvider(saved) || saved.editRevision !== expectedRevision)) return { step: 'conflict' }
+  if (saved && activeId === providerId) return { step: 'settings' }
+  if (refused) return { step: 'activate', providerId, expectedRevision }
   return { step: listed ? 'verify' : 'unknown' }
 }
 
@@ -225,7 +241,9 @@ function MagpieProviderForm({ onClose, provider }: FormProps) {
     submitting.current = true
     setSaving(true)
     let accepted = refreshOnly
+    let priorCatalog: CatalogRead
     let createdId = failure?.step === 'activate' ? failure.providerId : undefined
+    let expectedRevision = failure?.step === 'activate' ? failure.expectedRevision : undefined
     const mapping: ModelMapping = {
       ...saved,
       main,
@@ -263,15 +281,33 @@ function MagpieProviderForm({ onClose, provider }: FormProps) {
           return
         }
         createdId = created.id
-        // The server writes each model's window and reply limit onto the new
-        // provider when it reads the catalog; do that before it becomes the
-        // default so the settings it syncs already carry them.
-        await refresh({ force: true, providerId: createdId })
+        // createProvider reads the list, where the host supplies the initial revision.
+        expectedRevision = listedMagpieRevision(createdId)
+        if (created.editRevision !== undefined) checkProviderRevision(created.editRevision, expectedRevision)
+        const probe = await refresh({ force: true, providerId: createdId })
+        if (!isCurrent()) return
+        if (!probe && expectedRevision !== undefined) {
+          setFailure({ step: 'saved' })
+          return
+        }
+        // Only this probe's port and model limit write can advance the creation revision.
+        const change = probe?.catalogUpdate
+        if (change) {
+          if (!expectedRevision || change.previousRevision !== expectedRevision || !change.editRevision) {
+            setFailure({ step: 'conflict' })
+            return
+          }
+          expectedRevision = change.editRevision
+          await fetchProviders()
+        }
       }
       if (createdId) {
         if (!isCurrent()) return
+        checkProviderRevision(expectedRevision, listedMagpieRevision(createdId))
+        priorCatalog = useProviderStore.getState().catalogRead
         await activateProvider(createdId, {
           isCurrent,
+          expectedRevision,
           // The POST may already have succeeded when a later model or settings read fails.
           onAccepted: () => { accepted = true },
         })
@@ -281,6 +317,12 @@ function MagpieProviderForm({ onClose, provider }: FormProps) {
           return
         }
       }
+      if (refreshOnly && useProviderStore.getState().error) {
+        await fetchProviders()
+        if (!isCurrent()) return
+        const { error, isLoading } = useProviderStore.getState()
+        if (error || isLoading) throw new ProviderRefreshError(error)
+      }
       if (accepted && isCurrent()) await fetchSettings()
       if (isCurrent()) close()
     } catch (error) {
@@ -288,9 +330,13 @@ function MagpieProviderForm({ onClose, provider }: FormProps) {
       const refused = error instanceof ApiError && [400, 401, 403, 404, 405, 409, 422].includes(error.status)
       if (accepted) {
         setFailure({ step: 'settings' })
+      } else if (createdId && error instanceof ApiError && error.status === 409) {
+        setFailure({ step: 'conflict' })
+      } else if (error instanceof ProviderRefreshError) {
+        setFailure({ step: 'saved' })
       } else if (createdId) {
-        setFailure(activationFailure(createdId, refused))
-      } else if (error instanceof ProviderRefreshError || error instanceof ModelWriteConflictError) {
+        setFailure(activationFailure(createdId, refused, expectedRevision, priorCatalog))
+      } else if (error instanceof ModelWriteConflictError) {
         setFailure({ step: 'saved' })
       } else if (editing && error instanceof ApiError && error.status === 409) {
         setFailure({ step: 'conflict' })
@@ -547,6 +593,7 @@ function MagpieProviderForm({ onClose, provider }: FormProps) {
 
         {failure && !saving && !disconnected && (
           <p id={saveErrorId} role="alert" className="text-[13px] text-[var(--color-error)]">
+            {!editing && failure.step === 'conflict' && <>{t('settings.adapters.saved')} · </>}
             {failure.step === 'activate'
               ? <>{t('settings.adapters.saved')} · {t('settings.providers.requestFailed')}</>
               : t(saveErrors[failure.step])}
