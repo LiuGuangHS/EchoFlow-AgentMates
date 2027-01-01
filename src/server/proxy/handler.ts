@@ -37,6 +37,7 @@ import {
   classifyEchoFlowMainFreeHttpFailure,
   echoFlowMainFreeRetryAfterMs,
   echoFlowMainFreeRetryDelayMs,
+  MAX_RETRY_TIMER_MS,
   runEchoFlowMainFreeWithRetry,
   standaloneRetryKey,
   type EchoFlowMainFreeAttemptResult,
@@ -260,6 +261,8 @@ type ProxyNetworkSettings = NetworkSettings & ProxyBinding & {
   singleAttempt?: boolean
   standalone?: boolean
   standaloneBudget?: ApiAttemptBudget
+  freeRelay?: boolean
+  retryAfterMs?: number
   retryHeaders?: Headers
 }
 type ProxyAccountSnapshot = {
@@ -369,6 +372,7 @@ async function fetchUpstreamWithTimeout(
   // Only time out the handshake on a stream. The body has its own idle timer.
   const timeout = isStream ? createTimeoutController(timeoutMs) : undefined
   settings.retryHeaders = undefined
+  settings.retryAfterMs = undefined
   try {
     const response = await mediaFetch(url, {
       ...init,
@@ -376,7 +380,9 @@ async function fetchUpstreamWithTimeout(
     })
     // Conversion can fail even on HTTP 200. Keep the retry directives for
     // this attempt so that a generated error respects the same restrictions.
-    settings.retryHeaders = proxyRetryHeaders(response, settings.standalone || settings.singleAttempt)
+    const now = Date.now()
+    settings.retryAfterMs = echoFlowMainFreeRetryAfterMs(response.headers, now)
+    settings.retryHeaders = proxyRetryHeaders(response, settings, now)
     return response
   } finally {
     timeout?.clear()
@@ -1312,7 +1318,7 @@ async function handleAnthropicCompatible(
             error: new Error('Upstream returned no body for stream'),
           })
         }
-        return missingStreamResponse(upstream)
+        return missingStreamResponse(networkSettings.retryHeaders)
       }
       // Keep SSE framing headers while passing through request/rate-limit
       // metadata from the upstream (request_id, ratelimit-*, custom headers).
@@ -1400,39 +1406,77 @@ function setRetryAfter(headers: Headers, retryAfter?: string | null, retryAfterM
   if (millis) headers.set('retry-after-ms', millis)
 }
 
-// Older desktop clients and unbudgeted account bindings can replay an HTTP
-// 429 using integer seconds only. The in-process compatibility proxy and
-// single-attempt clients already honor the longer of both waits.
+const LEGACY_LONG_WAIT_MS = 60_000
+
 function preventEarlyRetry(headers: Headers, status: number, settings?: ProxyNetworkSettings) {
-  if (status !== 429 || settings?.singleAttempt) return
-  if (settings?.standalone && !settings.validateBinding) return
+  if (settings?.freeRelay || headers.get('x-should-retry') === 'false') return
   const wait = headers.get('retry-after')
   const millis = headers.get('retry-after-ms')
   if (!wait && !millis) return
-  const seconds = Number(wait)
-  if (!wait || !Number.isInteger(seconds) || seconds * 1000 < Number(millis) || seconds * 1000 > 2_147_483_647) {
+
+  // Older desktop clients and unbudgeted account bindings only understand
+  // integer seconds on a 429. Keep their existing stop rule.
+  if (status === 429 && !settings?.singleAttempt && (!settings?.standalone || settings.validateBinding)) {
+    const seconds = Number(wait)
+    if (!wait || !Number.isInteger(seconds) || seconds * 1000 < Number(millis) || seconds * 1000 > MAX_RETRY_TIMER_MS) {
+      headers.set('x-should-retry', 'false')
+      return
+    }
+  }
+
+  if (!settings || settings.retryAfterMs === undefined) return
+  if (status < 500 && status !== 408 && status !== 409 && status !== 429) return
+  const delay = settings.retryAfterMs
+  if (delay > MAX_RETRY_TIMER_MS) {
     headers.set('x-should-retry', 'false')
+    return
+  }
+  // The SDK prefers milliseconds when both headers are present.
+  if (millis && Number(millis) < delay) {
+    headers.set('retry-after-ms', String(Math.ceil(delay)))
+  }
+  // Desktop retries read only integer seconds, including a 502 from a
+  // failed conversion. Round up only when the resulting timer is safe.
+  if (!settings.standalone && status !== 429 && (settings.validateBinding || delay >= LEGACY_LONG_WAIT_MS)) {
+    const seconds = Math.ceil(delay / 1000)
+    if (seconds * 1000 > MAX_RETRY_TIMER_MS) headers.set('x-should-retry', 'false')
+    else headers.set('retry-after', String(seconds))
   }
 }
 
 // Forward only retry metadata. A positive directive must not turn a rejected
 // request shape into a blind SDK replay of the same body.
-function proxyRetryHeaders(upstream: Response, includeDelay = false): Headers | undefined {
+function proxyRetryHeaders(upstream: Response, settings: ProxyNetworkSettings, now: number): Headers | undefined {
+  const { status } = upstream
+  const { retryAfterMs, freeRelay, standalone, singleAttempt, validateBinding } = settings
   const stop = upstream.headers.get('x-should-retry') === 'false' ||
-    ((upstream.status === 400 || upstream.status === 422) && echoFlowMainFreeRetryAfterMs(upstream.headers) !== undefined)
-  if (!stop && !includeDelay) {
-    const mayFallBack = upstream.ok || upstream.status === 404 || upstream.status === 429
-    if (!mayFallBack || !upstream.headers.has('retry-after') && !upstream.headers.has('retry-after-ms')) return undefined
-  }
+    ((status === 400 || status === 422) && retryAfterMs !== undefined)
+  const seconds = upstream.headers.get('retry-after')
+  const millis = upstream.headers.get('retry-after-ms')
+  if (!stop && !freeRelay && !seconds && !millis) return undefined
+
   const headers = new Headers()
-  if (stop) headers.set('x-should-retry', 'false')
-  setRetryAfter(headers, upstream.headers.get('retry-after'), upstream.headers.get('retry-after-ms'))
+  setRetryAfter(headers, seconds, millis)
+  // Only the free relay can schedule from the private, unfiltered wait.
+  // Compare HTTP dates at the same instant on both sides of the allowlist.
+  const filtered = (seconds && !headers.has('retry-after')) || (millis && !headers.has('retry-after-ms'))
+  if (stop || (filtered && (!freeRelay || singleAttempt) && retryAfterMs !== undefined &&
+      (echoFlowMainFreeRetryAfterMs(headers, now) ?? 0) < retryAfterMs)) {
+    headers.set('x-should-retry', 'false')
+    return headers
+  }
+
+  // Keep the saved-provider route's short 5xx response shape. Bound
+  // processes and registered listeners also need shorter waits.
+  const mayFallBack = upstream.ok || status === 404 || status === 429
+  if (!mayFallBack && !freeRelay && !standalone && !validateBinding &&
+      (retryAfterMs ?? 0) < LEGACY_LONG_WAIT_MS) return undefined
+  preventEarlyRetry(headers, upstream.ok ? 502 : status, settings)
   return headers
 }
 
-function missingStreamResponse(upstream: Response, stop = false): Response {
-  const headers = proxyRetryHeaders(upstream, stop)
-  if (stop) headers?.set('x-should-retry', 'false')
+function missingStreamResponse(headers = new Headers(), stop = false): Response {
+  if (stop) headers.set('x-should-retry', 'false')
   return Response.json(
     { type: 'error', error: { type: 'api_error', message: 'Upstream returned no body for stream' } },
     { status: 502, headers },
@@ -1449,7 +1493,6 @@ function proxyStreamHeaders(retryHeaders?: Headers): Headers {
 
 type FreeTierAttempt = {
   failure?: EchoFlowMainFreeFailure
-  headers?: Headers
   takeCompatibilityRetry: () => boolean
 }
 
@@ -1536,13 +1579,8 @@ async function handleOpenaiChat(
   }
 
   // A successful handshake may still carry a terminal error in JSON or SSE.
-  const retryAfterMs = echoFlowMainFreeRetryAfterMs(upstream.headers)
-  const retryHeaders = requestOptions.freeTier ? proxyRetryHeaders(upstream, true) : networkSettings.retryHeaders
-  if (requestOptions.freeTier) requestOptions.freeTier.headers = retryHeaders
+  const { retryAfterMs, retryHeaders } = networkSettings
   if (!upstream.ok) {
-    if (retryHeaders && !requestOptions.freeTier) {
-      preventEarlyRetry(retryHeaders, upstream.status, networkSettings)
-    }
     const detail = await upstream.text().catch(() => '')
     const errText = azure ? cloudErrorRedactor(apiKey, auth)(detail) : detail
     const policyError = parseOpenAIPolicyError(errText)
@@ -1673,7 +1711,7 @@ async function handleOpenaiChat(
           error: new Error('Upstream returned no body for stream'),
         })
       }
-      return missingStreamResponse(upstream, networkSettings.singleAttempt)
+      return missingStreamResponse(retryHeaders, networkSettings.singleAttempt)
     }
     const upstreamBody = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
     const observedBody = traceContext?.protocolTrace
@@ -1709,7 +1747,7 @@ async function handleOpenaiChat(
   const responseBody = await upstream.json()
   const policyError = getOpenAIPolicyError(responseBody)
   if (requestOptions.freeTier && responseBody?.error?.code === 'insufficient_quota') {
-    requestOptions.freeTier.headers?.set('x-should-retry', 'false')
+    retryHeaders?.set('x-should-retry', 'false')
   }
   const anthropicResponse = policyError
     ? { type: 'error', error: { type: 'permission_error', ...policyError } }
@@ -1759,9 +1797,11 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
   // stalled stream reaches the retry policy while the user is still watching.
   // Non-streaming calls keep the user's own budget because a slow completed
   // answer is still a single body, not a stalled stream.
-  const settings: ProxyNetworkSettings = input.isStream
-    ? { ...input.networkSettings, aiRequestTimeoutMs: ECHOFLOW_MAIN_FREE_STREAM_IDLE_TIMEOUT_MS }
-    : input.networkSettings
+  const settings: ProxyNetworkSettings = {
+    ...input.networkSettings,
+    freeRelay: true,
+    ...(input.isStream && { aiRequestTimeoutMs: ECHOFLOW_MAIN_FREE_STREAM_IDLE_TIMEOUT_MS }),
+  }
   const policy = { ...ECHOFLOW_MAIN_FREE_RETRY_POLICY }
   if (settings.singleAttempt) policy.maxRetries = 0
   let lastHttpFailure: Response | undefined
@@ -1788,13 +1828,13 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
           },
         }
         const failed = (failure: EchoFlowMainFreeFailure): EchoFlowMainFreeAttemptResult<Response> => {
-          lastHeaders = freeTier.headers
+          lastHeaders = settings.retryHeaders
           return {
             outcome: 'failure',
             failure: {
               ...failure,
               retryForbidden: lastHeaders?.get('x-should-retry') === 'false',
-              retryAfterMs: echoFlowMainFreeRetryAfterMs(lastHeaders),
+              retryAfterMs: settings.retryAfterMs,
             },
             outputStarted: false,
           }
@@ -1843,7 +1883,7 @@ async function handleEchoFlowMainFreeChat(input: EchoFlowMainFreeChatInput): Pro
         }
         // The relay releases a stream only after seeing output. A later
         // disconnect cannot safely start another budgeted request.
-        if (settings.singleAttempt || freeTier.headers?.get('x-should-retry') === 'false') {
+        if (settings.singleAttempt || settings.retryHeaders?.get('x-should-retry') === 'false') {
           response.headers.set('x-should-retry', 'false')
         }
         return {
@@ -2012,11 +2052,9 @@ async function handleOpenaiResponses(
         responseHeaders: upstream.headers,
       })
     }
-    const headers = networkSettings.retryHeaders
-    if (headers) preventEarlyRetry(headers, upstream.status, networkSettings)
     return Response.json(
       errorBody,
-      { status: policyError ? 403 : upstream.status, headers },
+      { status: policyError ? 403 : upstream.status, headers: networkSettings.retryHeaders },
     )
   }
 
@@ -2036,7 +2074,7 @@ async function handleOpenaiResponses(
           error: new Error('Upstream returned no body for stream'),
         })
       }
-      return missingStreamResponse(upstream)
+      return missingStreamResponse(networkSettings.retryHeaders)
     }
     const stream = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
     // The protocol observer also retains upstream error codes. Filter before
@@ -2117,7 +2155,7 @@ async function handleCloud(
     const bindingSignal = binding && signal ? AbortSignal.any([binding, signal]) : binding ?? signal
     return fetchUpstreamWithTimeout(url, {
       method: 'POST', headers: upstreamRequestHeaders, body: payload, redirect: 'error', ...proxyOptions,
-    }, { ...networkSettings, bindingSignal }, isStream)
+    }, signal ? { ...networkSettings, bindingSignal } : networkSettings, isStream)
   }
   const startedAtMs = Date.now()
   const startedAt = new Date(startedAtMs).toISOString()
@@ -2169,14 +2207,26 @@ async function handleCloud(
     })
     return Response.json(errorBody, {
       status: upstream.status,
-      headers: proxyRetryHeaders(upstream, networkSettings.standalone),
+      headers: networkSettings.retryHeaders,
     })
   }
 
   // Only the first request is traced; continuations carry the same body plus a token.
   const requestId = upstream.headers.get('x-amzn-requestid')
+  let continuationHeaders: Headers | undefined
   const resend = async (continuationToken: string, signal?: AbortSignal): Promise<Response> => {
+    // Retrying the outer request would restart an accepted generation, even
+    // if the continuation failed before receiving its response headers.
+    continuationHeaders = new Headers({ 'x-should-retry': 'false' })
+    networkSettings.bindingSignal?.throwIfAborted()
+    signal?.throwIfAborted()
+    const budget = networkSettings.standaloneBudget
+    if (budget) {
+      if (budget.remaining <= 0) throw new GeminiUpstreamError('No API attempts left for Gemini continuation')
+      budget.remaining--
+    }
     const response = await send(JSON.stringify({ ...transformed, continuationToken }), signal)
+    setRetryAfter(continuationHeaders, response.headers.get('retry-after'), response.headers.get('retry-after-ms'))
     if (response.ok) return response
     const errText = await response.text().catch(() => '')
     let message: string | undefined
@@ -2194,7 +2244,7 @@ async function handleCloud(
   if (isStream) {
     if (!upstream.body) {
       trace({ error: new Error('Upstream returned no body for stream') })
-      return missingStreamResponse(upstream)
+      return missingStreamResponse(networkSettings.retryHeaders)
     }
     const idle = (stream: ReadableStream<Uint8Array>) => withStreamIdleTimeout(stream, networkSettings.aiRequestTimeoutMs)
     const source = idle(upstream.body)
@@ -2231,7 +2281,7 @@ async function handleCloud(
       : anthropicStream
     return new Response(tracedStream, {
       status: 200,
-      headers: proxyStreamHeaders(proxyRetryHeaders(upstream)),
+      headers: proxyStreamHeaders(networkSettings.retryHeaders),
     })
   }
 
@@ -2249,7 +2299,9 @@ async function handleCloud(
   } catch (err) {
     const failure = cloudFailure(err, redact, err instanceof GeminiUpstreamError ? err.status : undefined)
     trace({ responseStatus: failure.status, anthropicResponseBody: failure.body, responseHeaders: upstream.headers })
-    return Response.json(failure.body, { status: failure.status, headers: proxyRetryHeaders(upstream) })
+    return Response.json(failure.body, {
+      status: failure.status, headers: continuationHeaders ?? networkSettings.retryHeaders,
+    })
   }
 }
 

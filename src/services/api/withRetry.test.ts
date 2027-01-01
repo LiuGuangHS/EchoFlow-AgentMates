@@ -1,7 +1,8 @@
 import { feature } from 'bun:bundle'
 import { describe, expect, mock, spyOn, test } from 'bun:test'
-import { APIConnectionError, APIError, APIUserAbortError } from '@anthropic-ai/sdk'
-import { clearFastModeCooldown, getFastModeRuntimeState } from '../../utils/fastMode.js'
+import Anthropic, { APIConnectionError, APIError, APIUserAbortError } from '@anthropic-ai/sdk'
+import { bindStandaloneRetryBudget } from '../../server/proxy/echoFlowMainFreeRetry.js'
+import { clearFastModeCooldown, getFastModeRuntimeState, onFastModeOverageRejection } from '../../utils/fastMode.js'
 import { _resetKeepAliveForTesting, getProxyFetchOptions } from '../../utils/proxy.js'
 import type { RequestAuthorization } from './requestAuthorization.js'
 import { StreamEndedEarlyError } from './streamFallback.js'
@@ -100,6 +101,28 @@ describe('withRetry stale connections', () => {
     expect(getProxyFetchOptions().keepalive).toBe(false)
     _resetKeepAliveForTesting()
   })
+})
+
+test.each([
+  ['Fast mode is not enabled for your organization', true, undefined],
+  ['input length and `max_tokens` exceed context limit: 195000 + 8192 > 200000', false, 4000],
+] as const)('HTTP 400 waits before rewriting %s', async (message, fastMode, maxTokens) => {
+  using rejectFast = spyOn(await import('../../utils/fastMode.js'), 'handleFastModeRejectedByAPI')
+    .mockImplementation(() => {})
+  const error = new APIError(400, { error: { message } }, undefined,
+    new Headers({ 'retry-after-ms': '1', 'retry-after': '0.1' }))
+  const budget = { remaining: 2 }
+  const run = withRetry(retryClient, async (_client, attempt, context) => {
+    if (attempt === 1) throw error
+    return { fast: context.fastMode, max: context.maxTokensOverride }
+  }, {
+    model: 'claude-opus-4-8', thinkingConfig: { type: 'disabled' }, fastMode, maxRetries: 1, apiAttemptBudget: budget,
+  })
+  expect(await run.next()).toMatchObject({ done: false, value: { error, retryInMs: 100 } })
+  expect(budget.remaining).toBe(1)
+  expect(await run.next()).toEqual({ done: true, value: { fast: false, max: maxTokens } })
+  expect(rejectFast).toHaveBeenCalledTimes(fastMode ? 1 : 0)
+  expect(budget.remaining).toBe(0)
 })
 
 describe('withRetry context overflow recovery', () => {
@@ -836,6 +859,50 @@ describe('consecutive overload fallback', () => {
   })
 })
 
+test.each([
+  ['standalone', 503, 'veto', true],
+  ...(feature('UNATTENDED_RETRY') ? [
+    ['standalone', 429, 'veto', true],
+    ['standalone', 429, 'quota', true],
+    ['standalone', 429, 'capacity', false],
+    ['desktop free', 529, 'veto', true],
+    ['desktop free', 429, 'capacity', false],
+    ['desktop key', 429, 'veto', false],
+    ['direct', 529, 'veto', false],
+  ] as const : []),
+] as const)('%s HTTP %d %s respects retry ownership', async (route, status, reason, terminal) => {
+  const port = 37842
+  const origin = 'http://127.0.0.1:' + port
+  const reference = route === 'desktop free' ? '~process-b1-' : '~process-'
+  const baseURL = route === 'standalone' ? origin + '/proxy' : origin + '/proxy/providers/' + reference + crypto.randomUUID()
+  const env = {
+    CLAUDE_CODE_UNATTENDED_RETRY: '1', USER_TYPE: status === 503 ? 'ant' : 'external',
+    CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', ECHOFLOW_DESKTOP_SERVER_URL: origin, ANTHROPIC_BASE_URL: baseURL,
+  }
+  const previous = Object.keys(env).map(key => [key, process.env[key]] as const)
+  const client = route === 'direct' ? await retryClient() : new Anthropic({ apiKey: 'proxy-managed', baseURL })
+  const headers = new Headers({ 'retry-after': '60' })
+  if (reason === 'veto') headers.set('x-should-retry', 'false')
+  const body = reason === 'quota' ? { error: { code: 'insufficient_quota' } } : {}
+  const error = new APIError(status, body, 'busy', headers)
+  const run = withRetry(async () => client, async (): Promise<void> => { throw error }, {
+    model: 'fixture', querySource: 'sdk', thinkingConfig: { type: 'disabled' }, maxRetries: status === 503 ? 1 : 0,
+  })
+  try {
+    Object.assign(process.env, env)
+    if (route === 'standalone') bindStandaloneRetryBudget(port)
+    if (terminal) await expect(run.next()).rejects.toMatchObject({ originalError: error })
+    else expect(await run.next()).toMatchObject({ done: false, value: { error, retryInMs: 60_000 } })
+  } finally {
+    if (route === 'standalone') bindStandaloneRetryBudget()
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await run.return(undefined)
+  }
+})
+
 describe('explicit 429 quota boundary', () => {
   test.each([
     { code: 'insufficient_quota', message: 'exhausted' },
@@ -1030,6 +1097,43 @@ describe('fast Retry-After compatibility', () => {
       }
     })
   }
+
+  test.each(['direct', 'managed proxy'])('a %s overage disables Fast before the retry wait and keeps the shared budget', async source => {
+    const origin = 'http://127.0.0.1:37841'
+    const baseURL = origin + '/proxy/providers/fixture'
+    const env = {
+      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', ECHOFLOW_DESKTOP_SERVER_URL: origin, ANTHROPIC_BASE_URL: baseURL,
+    }
+    const previous = Object.keys(env).map(key => [key, process.env[key]] as const)
+    const client = source === 'direct' ? await retryClient() : new Anthropic({ baseURL, apiKey: 'proxy-managed' })
+    const notify = mock(() => {})
+    const unsubscribe = onFastModeOverageRejection(notify)
+    const error = new APIError(429, {}, 'busy', new Headers({
+      'retry-after-ms': '50', 'anthropic-ratelimit-unified-overage-disabled-reason': 'out_of_credits',
+    }))
+    const budget = { remaining: 2 }
+    const run = withRetry(async () => client, async (current, attempt, context) => {
+      expect(current).toBe(client)
+      if (attempt === 1) throw error
+      return context.fastMode
+    }, {
+      model: 'claude-opus-4-8', thinkingConfig: { type: 'disabled' }, fastMode: true, apiAttemptBudget: budget,
+    })
+    try {
+      if (source === 'managed proxy') Object.assign(process.env, env)
+      expect(await run.next()).toMatchObject({ done: false, value: { error, retryInMs: 50 } })
+      expect(notify).toHaveBeenCalledTimes(1)
+      expect(budget.remaining).toBe(1)
+      expect(await run.next()).toEqual({ done: true, value: false })
+      expect(budget.remaining).toBe(0)
+    } finally {
+      unsubscribe()
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
 
   test.each(['0', '60'])('a 429 retry veto prevents both Fast retries and cooldown for %s seconds', async delay => {
     const previous = process.env.CLAUDE_CODE_DISABLE_FAST_MODE

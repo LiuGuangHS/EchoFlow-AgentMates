@@ -28,6 +28,7 @@ import { runWithAgentContext } from '../../utils/agentContext.js'
 import { clearOAuthTokenCache } from '../../utils/auth.js'
 import { enableConfigs } from '../../utils/config.js'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { clearFastModeCooldown, getFastModeRuntimeState } from '../../utils/fastMode.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { PROVIDER_CLIENT_IDENTITY_ENV_KEY } from '../../utils/managedEnvConstants.js'
 import { createUserMessage } from '../../utils/messages.js'
@@ -705,6 +706,7 @@ test('a named built-in agent stops on 529 even with another attempt available', 
 async function withStandaloneChat(
   respond: (body: Record<string, unknown>) => Response,
   run: () => Promise<void>,
+  requestModel = model,
 ) {
   const upstream = Bun.serve({
     hostname: '127.0.0.1', port: 0,
@@ -722,10 +724,10 @@ async function withStandaloneChat(
     const provider = await service.addProvider({
       presetId: 'custom', name: 'Chat fixture', apiKey: 'fixture-only',
       baseUrl: upstream.url.origin, apiFormat: 'openai_chat',
-      models: { main: model, haiku: model, sonnet: model, opus: model },
+      models: { main: requestModel, haiku: requestModel, sonnet: requestModel, opus: requestModel },
     })
     providerId = provider.id
-    const route = await resolveAgentProviderRoute({ providerId, agentType: 'fixture', model })
+    const route = await resolveAgentProviderRoute({ providerId, agentType: 'fixture', model: requestModel })
     await runWithAgentProviderRoute(route, run)
   } finally {
     switchSession(priorSession, priorDirectory)
@@ -819,12 +821,77 @@ test.each([2, 3])('standalone Chat shares %i attempts across image and field rej
 })
 
 test.each([
+  ['short dual wait', { 'retry-after': '0.125', 'retry-after-ms': '1' }, true],
+  ['long padded wait', { 'retry-after': '60'.padStart(65, '0') }, false],
+] as const)('standalone Chat handles a 404 with a %s', async (_name, headers, fallback) => {
+  const calls: { stream: boolean; at: number }[] = []
+  const apiAttemptBudget = fallback ? { remaining: 2 } : undefined
+  await withStandaloneChat(body => {
+    calls.push({ stream: body.stream === true, at: performance.now() })
+    if (body.stream) return Response.json({ error: { message: 'no stream' } }, { status: 404, headers })
+    return Response.json({
+      id: 'fixture', model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    })
+  }, async () => {
+    const result = await conversation(model, 'fixture', { apiAttemptBudget })
+    expect(calls.map(call => call.stream)).toEqual(fallback ? [true, false] : [true])
+    expect(result).toEqual({ failed: !fallback, fallbacks: fallback ? ['404_stream_creation'] : [] })
+    if (apiAttemptBudget) {
+      expect(apiAttemptBudget.remaining).toBe(0)
+      expect(calls[1]!.at - calls[0]!.at).toBeGreaterThanOrEqual(125)
+    }
+  })
+})
+
+test.each([
+  [429, { 'retry-after': '60', 'retry-after-ms': '1' }],
+  [503, { 'retry-after-ms': '2147483648' }],
+] as const)('standalone sideQuery cannot resend HTTP %d before the upstream wait', async (status, headers) => {
+  let sends = 0
+  await withStandaloneChat(() => {
+    sends++
+    return Response.json({ error: { message: 'busy' } }, { status, headers })
+  }, async () => {
+    await expect(sideQuery({
+      model, messages, querySource: 'permission_explainer', maxRetries: 1, signal: AbortSignal.timeout(1_000),
+    })).rejects.toBeInstanceOf(Error)
+    expect(sends).toBe(1)
+  })
+})
+
+test('a standalone 429 starts Fast cooldown while honoring the long wait', async () => {
+  const fastModel = 'claude-opus-4-8'
+  await withStandaloneChat(() => Response.json({ error: { message: 'busy' } }, {
+    status: 429, headers: { 'retry-after': '20' },
+  }), async () => {
+    clearFastModeCooldown()
+    const run = withRetry(
+      () => getAnthropicClient({ model: fastModel, maxRetries: 0 }),
+      async client => {
+        await client.beta.messages.create({ model: fastModel, messages, max_tokens: 32, speed: 'fast' })
+      },
+      { model: fastModel, thinkingConfig: { type: 'disabled' }, fastMode: true, maxRetries: 1 },
+    )
+    try {
+      expect(await run.next()).toMatchObject({ done: false, value: { retryInMs: 20_000 } })
+      expect(getFastModeRuntimeState()).toMatchObject({ status: 'cooldown', reason: 'rate_limit' })
+    } finally {
+      await run.return(undefined)
+      clearFastModeCooldown()
+    }
+  }, fastModel)
+})
+
+test.each([
   ['shared', 429, { 'retry-after': '60' }, 60_000],
   ['ordinary', 429, { 'retry-after': '60' }, 60_000],
   ['shared', 429, { 'retry-after-ms': '60000' }, 60_000],
   ['ordinary', 429, { 'retry-after-ms': '60000' }, 60_000],
   ['shared', 503, { 'retry-after': '60' }, 60_000],
   ['ordinary', 503, { 'retry-after': '60' }, 60_000],
+  ['ordinary', 429, { 'retry-after': '1', 'retry-after-ms': '60000' }, 60_000],
+  ['shared', 503, { 'retry-after': '60', 'retry-after-ms': '1' }, 60_000],
+  ['ordinary', 503, { 'retry-after-ms': '9'.repeat(65) }, null],
   ['ordinary', 503, { 'retry-after-ms': '60000', 'retry-after': '1' }, 60_000],
   ['ordinary', 503, { 'retry-after': 'Thu, 01 Jan 2099 00:00:00 GMT', 'retry-after-ms': '10' }, null],
   ['shared', 429, { 'retry-after-ms': '2147483648' }, null],

@@ -181,6 +181,10 @@ export class GeminiToAnthropicConverter {
     return this.finishReason === CONTINUATION ? this.continuationToken : undefined
   }
 
+  get hasContinuation(): boolean {
+    return this.finishReason === CONTINUATION || this.resumed.size > 0
+  }
+
   /** Usage is cumulative within one request, so the next request counts from zero. */
   startContinuation(): void {
     if (this.continuationToken) {
@@ -477,7 +481,10 @@ export function geminiStreamToAnthropic(
         controller.enqueue(encoder.encode(formatSse('error', {
           type: 'error',
           error: {
-            type: err instanceof GeminiUpstreamError ? cloudErrorType(err.status ?? 502) : 'stream_error',
+            // Headers are already committed. The CLI treats a request rejection
+            // as terminal for both stream retry and non-streaming fallback.
+            type: converter.hasContinuation ? 'invalid_request_error'
+              : err instanceof GeminiUpstreamError ? cloudErrorType(err.status ?? 502) : 'stream_error',
             message: redact(err instanceof Error ? err.message : String(err)),
           },
         })))

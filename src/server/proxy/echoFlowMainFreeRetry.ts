@@ -19,6 +19,8 @@ import type { ApiAttemptBudget } from '../../services/api/withRetry.js'
 // references remain unmarked. A standalone listener is known only in-process.
 export const FREE_BUDGET_REFERENCE = '~process-b1-'
 export const FREE_SINGLE_ATTEMPT_QUERY = '_am_once'
+// Larger single-shot delays overflow the timer and can trigger an immediate retry.
+export const MAX_RETRY_TIMER_MS = 2_147_483_647
 
 const FREE_BUDGET_PATH = '/proxy/providers/' + FREE_BUDGET_REFERENCE
 
@@ -278,7 +280,7 @@ export function classifyEchoFlowMainFreeFailure(message: string): EchoFlowMainFr
 }
 
 /** Both headers are minimum waits. Keep numeric overflow above the retry cap. */
-export function echoFlowMainFreeRetryAfterMs(headers: Headers | undefined): number | undefined {
+export function echoFlowMainFreeRetryAfterMs(headers: Headers | undefined, now?: number): number | undefined {
   if (!headers) return undefined
   const numeric = /^(?:\d+|\d*\.\d+)$/
   const millis = headers.get('retry-after-ms')
@@ -287,7 +289,7 @@ export function echoFlowMainFreeRetryAfterMs(headers: Headers | undefined): numb
   if (seconds && numeric.test(seconds)) {
     delayMs = Math.max(delayMs, Number(seconds) * 1000)
   } else if (seconds && /^[a-z]+[, ].*\d\d:\d\d:\d\d/i.test(seconds)) {
-    const remaining = Date.parse(seconds) - Date.now()
+    const remaining = Date.parse(seconds) - (now ?? Date.now())
     if (remaining > delayMs) delayMs = remaining
   }
   return delayMs > 0 ? delayMs : undefined

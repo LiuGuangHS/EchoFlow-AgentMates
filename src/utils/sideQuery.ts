@@ -1,5 +1,5 @@
 import { getOutputBudgetHeaders } from '../services/api/outputBudget.js'
-import type Anthropic from '@anthropic-ai/sdk'
+import type { Anthropic, Middleware } from '@anthropic-ai/sdk'
 import type { BetaToolUnion } from '@anthropic-ai/sdk/resources/beta/messages.js'
 import {
   getLastApiCompletionTimestamp,
@@ -20,6 +20,7 @@ import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 
 import { getAPIMetadata, getAPIRequestIdentity } from '../services/api/claude.js'
 import { getAnthropicClient } from '../services/api/client.js'
 import { normalizeUsage } from '../services/api/emptyUsage.js'
+import { getCompatibilityRetryAfterMs, MAX_RETRY_TIMER_MS } from '../services/api/withRetry.js'
 import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
 import { getModelMaxOutputTokens } from './context.js'
 import { computeFingerprint } from './fingerprint.js'
@@ -211,6 +212,31 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
 
   const normalizedModel = normalizeModelStringForAPI(model)
   const start = Date.now()
+
+  // The SDK prefers milliseconds even when seconds specify a longer wait,
+  // and falls back to jitter on timer overflow. Only adjust its scheduling
+  // headers, restoring the provider's values on any final SDK error.
+  let restoreHeader: (() => void) | undefined
+  const honorRetryWait: Middleware = async (request, next) => {
+    const response = await next(request)
+    if (response.ok || response.headers.get('x-should-retry') === 'false') return response
+    const wait = getCompatibilityRetryAfterMs(response.headers)
+    if (wait === undefined) return response
+    const overflow = wait > MAX_RETRY_TIMER_MS
+    const name = overflow ? 'x-should-retry' : 'retry-after-ms'
+    const value = overflow ? 'false' : String(Math.ceil(wait))
+    const original = response.headers.get(name)
+    if (original === value) return response
+    const adjusted = new Response(response.body, response)
+    const { headers } = adjusted
+    headers.set(name, value)
+    restoreHeader = () => {
+      if (original === null) headers.delete(name)
+      else headers.set(name, original)
+    }
+    return adjusted
+  }
+
   // biome-ignore lint/plugin: this IS the wrapper that handles OAuth attribution
   const response = await client.beta.messages.create(
     {
@@ -229,8 +255,12 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
       ...(betas.length > 0 && { betas }),
       metadata: getAPIMetadata(identity),
     },
-    { signal, headers: { ...getOutputBudgetHeaders({}), ...identity.headers } },
-  )
+    {
+      signal,
+      headers: { ...getOutputBudgetHeaders({}), ...identity.headers },
+      ...(maxRetries > 0 && { middleware: [honorRetryWait] }),
+    },
+  ).finally(() => restoreHeader?.())
 
   const requestId =
     (response as { _request_id?: string | null })._request_id ?? undefined

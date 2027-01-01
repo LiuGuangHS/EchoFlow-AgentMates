@@ -233,6 +233,15 @@ describe('geminiStreamToAnthropic', () => {
     }
   })
 
+  test('a lost continuation cannot restart the original generation or release a pending tool', async () => {
+    const first = { candidates: [{ content: { parts: [lookup] }, finishReason: 'CONTINUATION', continuationToken: 'next' }] }
+    const output = await events(geminiStreamToAnthropic(sse(first), MODEL, async () => {
+      throw new TypeError('connection reset')
+    }))
+    expect(output.map(event => event.type)).toEqual(['message_start', 'error'])
+    expect(output.at(-1)?.error).toEqual({ type: 'invalid_request_error', message: 'connection reset' })
+  })
+
   test('a named SSE error or a transport reset after STOP wins over a pending tool', async () => {
     const encoder = new TextEncoder()
     for (const tail of ['event: error\r\ndata: {"code":429,"message":"quota"}', undefined]) {

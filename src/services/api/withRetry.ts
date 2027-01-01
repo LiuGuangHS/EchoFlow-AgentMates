@@ -13,6 +13,7 @@ import {
   echoFlowMainFreeRetryAfterMs as getCompatibilityRetryAfterMs,
   FREE_SINGLE_ATTEMPT_QUERY,
   isFreeBudgetProxyPath,
+  MAX_RETRY_TIMER_MS,
   standaloneRetryKey,
 } from '../../server/proxy/echoFlowMainFreeRetry.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
@@ -73,8 +74,7 @@ const DEFAULT_MAX_RETRIES = 10
 const FLOOR_OUTPUT_TOKENS = 3000
 const MAX_529_RETRIES = 3
 const LOCAL_SERVICE_REFUSED_MAX_RETRIES = 2
-const MAX_TIMER_DELAY_MS = 2_147_483_647
-export { getCompatibilityRetryAfterMs }
+export { getCompatibilityRetryAfterMs, MAX_RETRY_TIMER_MS }
 export const BASE_DELAY_MS = 500
 
 // Foreground query sources where the user IS blocking on the result — these
@@ -475,20 +475,21 @@ export function getMaxStreamRetries(kind: StreamRetryKind): number {
 type RetryClient = Pick<Anthropic, 'baseURL' | 'authToken' | 'apiKey'>
 type LocalRetryKey = '1' | NonNullable<ReturnType<typeof standaloneRetryKey>>
 
-// Only our own listener or the exact desktop-spawned free binding may
-// delegate retries. A loopback URL or a proxy-managed key alone is insufficient.
-function localRetryKey(client: RetryClient, allowDesktop = true): LocalRetryKey | undefined {
+// Both local relays forward waits. Only our listener and desktop free
+// bindings can also delegate individual attempts to the caller's budget.
+function localRetryTarget(client: RetryClient): { budgetKey?: LocalRetryKey } | undefined {
   if (client.apiKey !== 'proxy-managed' || !isLocalProtocolProxy(client.baseURL)) return
   const base = new URL(client.baseURL)
   if (base.username || base.password || base.search || base.hash ||
       !/^\/proxy(?:\/providers\/[^/]+)?$/.test(base.pathname)) return
   const standaloneKey = standaloneRetryKey(base.origin)
-  if (standaloneKey || !allowDesktop) return standaloneKey
+  if (standaloneKey) return { budgetKey: standaloneKey }
   if (base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
-      isFreeBudgetProxyPath(base.pathname) &&
       isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) &&
       client.baseURL === readProviderEnv('ANTHROPIC_BASE_URL') &&
-      base.origin === readLegacyProductEnv('DESKTOP_SERVER_URL')) return '1'
+      base.origin === readLegacyProductEnv('DESKTOP_SERVER_URL')) {
+    return isFreeBudgetProxyPath(base.pathname) ? { budgetKey: '1' } : {}
+  }
 }
 
 // Scope the SDK override to one outer attempt. Only its exact local
@@ -504,7 +505,7 @@ function singleAttemptClient<T extends Anthropic>(
       const url = new URL(request.url)
       if (request.method !== 'POST' || url.origin + url.pathname !== endpoint ||
           'unix' in request || 'dispatcher' in request) return next(request)
-      if (sent || key !== localRetryKey(client)) throw new Error('Local provider attempt expired')
+      if (sent || key !== localRetryTarget(client)?.budgetKey) throw new Error('Local provider attempt expired')
       sent = true
       const nonce = key === '1' ? key : crypto.randomUUID()
       url.searchParams.set(FREE_SINGLE_ATTEMPT_QUERY, nonce)
@@ -551,7 +552,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
     ...(isFastModeEnabled() && { fastMode: options.fastMode }),
   }
   let client: Client | null = null
-  let relayKey: LocalRetryKey | undefined
+  let relay: ReturnType<typeof localRetryTarget>
   const previous = options.authorization?.previous?.()
   let oauthRequest = previous?.oauth ?? null
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0
@@ -635,7 +636,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           if (authFailure && nextRequest.accessToken !== identity.accessToken) break
         }
         client = nextClient
-        relayKey = options.apiAttemptBudget && nextClient instanceof Anthropic ? localRetryKey(nextClient) : undefined
+        relay = nextClient instanceof Anthropic ? localRetryTarget(nextClient) : undefined
         oauthRequest = nextRequest
         if (options.authorization) options.authorization.previous = () => ({ baseURL, oauth: nextRequest })
       }
@@ -644,32 +645,40 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       // A peer's credentials can change before the config watcher runs.
       if (retrying && oauthRequest && !(await oauthRequest.canRetry())) break
       if (options.signal?.aborted) break
-      const current = relayKey && options.apiAttemptBudget && client instanceof Anthropic
-        ? singleAttemptClient(client, relayKey, options.apiAttemptBudget)
+      const current = relay?.budgetKey && options.apiAttemptBudget && client instanceof Anthropic
+        ? singleAttemptClient(client, relay.budgetKey, options.apiAttemptBudget)
         : client
       return await operation(current, attempt, retryContext)
     } catch (error) {
       // Stop before fast-mode changes, request rewrites, auth refresh or model fallback.
-      if (isOpenAIPolicyError(error) || isRetryForbidden(error, client?.baseURL) ||
-          (relayKey && error instanceof APIConnectionError)) {
+      if (isOpenAIPolicyError(error) || isRetryForbidden(error, client?.baseURL, relay?.budgetKey) ||
+          (relay?.budgetKey && options.apiAttemptBudget && error instanceof APIConnectionError)) {
         throw new CannotRetryError(error, retryContext)
       }
       const retryWithoutImages =
         !retryContext.withoutImages && options.shouldRetryWithoutImages?.(error)
-      // The standalone listener forwards waits even when the caller owns no budget.
-      const relay = relayKey ?? (client instanceof Anthropic && localRetryKey(client, false))
       const compatibilityFallback = retryWithoutImages || (error instanceof APIError && error.status === 404)
-      const requested = error instanceof APIError && (relay || compatibilityFallback)
+      const overloaded = is529Error(error)
+      const persistent = isPersistentRetryEnabled() && isTransientCapacityError(error)
+      const fastCapacityError = wasFastModeActive && !persistent && error instanceof APIError &&
+        (error.status === 429 || overloaded)
+        ? error
+        : undefined
+      const overageReason = fastCapacityError?.headers?.get(
+        'anthropic-ratelimit-unified-overage-disabled-reason',
+      ) ?? undefined
+      const fastRejected = wasFastModeActive && isFastModeNotEnabledError(error)
+      const overflow = error instanceof APIError ? parseMaxTokensContextOverflowError(error) : undefined
+      const canRewrite = fastRejected || overflow !== undefined || overageReason !== undefined
+      const requested = error instanceof APIError && (relay || compatibilityFallback || canRewrite)
         ? getCompatibilityRetryAfterMs(error.headers)
         : undefined
       // The stream caller handles short 404 waits. Oversized timers can fire immediately.
-      const persistent = isPersistentRetryEnabled() && isTransientCapacityError(error)
-      const maxWait = persistent ? PERSISTENT_RESET_CAP_MS : MAX_TIMER_DELAY_MS
+      const maxWait = persistent ? PERSISTENT_RESET_CAP_MS : MAX_RETRY_TIMER_MS
       if (requested !== undefined && (compatibilityFallback || requested > maxWait)) {
         throw new CannotRetryError(error, retryContext)
       }
-      const relayWait = requested === undefined ? undefined : Math.ceil(requested)
-      const overloaded = is529Error(error)
+      const retryWait = requested === undefined ? undefined : Math.ceil(requested)
       if (!overloaded) consecutive529Errors = 0
       lastError = error
       logForDebugging(
@@ -677,60 +686,32 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         { level: 'error' },
       )
 
-      // Fast mode fallback: on 429/529, either wait and retry (short delays)
-      // or fall back to standard speed (long delays) to avoid cache thrashing.
-      // Skip in persistent mode: the short-retry path below loops with fast
-      // mode still active, so its `continue` never reaches the attempt clamp
-      // and the for-loop terminates. Persistent sessions want the chunked
-      // keep-alive path instead of fast-mode cache-preservation anyway.
-      if (
-        wasFastModeActive &&
-        relayWait === undefined &&
-        !persistent &&
-        error instanceof APIError &&
-        (error.status === 429 || overloaded)
-      ) {
-        // If the 429 is specifically because extra usage (overage) is not
-        // available, permanently disable fast mode with a specific message.
-        const overageReason = error.headers?.get(
-          'anthropic-ratelimit-unified-overage-disabled-reason',
-        )
-        if (overageReason !== null && overageReason !== undefined) {
+      // Apply Fast state changes even when a relay requires a wait. Only
+      // direct Fast retries use the short, cache-preserving sleep here.
+      // Persistent retries always use the chunked keep-alive path below.
+      if (fastCapacityError) {
+        const retryAfterMs = retryWait ?? getRetryAfterMs(fastCapacityError)
+        if (overageReason !== undefined) {
           handleFastModeOverageRejection(overageReason)
           retryContext.fastMode = false
-          continue
-        }
-
-        const retryAfterMs = getRetryAfterMs(error)
-        if (retryAfterMs !== null && retryAfterMs < SHORT_RETRY_THRESHOLD_MS) {
-          // Short retry-after: wait and retry with fast mode still active
-          // to preserve prompt cache (same model name on retry).
-          await sleep(retryAfterMs, options.signal, { abortError })
-          continue
-        }
-        // Long or unknown retry-after: enter cooldown (switches to standard
-        // speed model), with a minimum floor to avoid flip-flopping.
-        const cooldownMs = Math.max(
-          retryAfterMs ?? DEFAULT_FAST_MODE_FALLBACK_HOLD_MS,
-          MIN_COOLDOWN_MS,
-        )
-        const cooldownReason: CooldownReason = overloaded
-          ? 'overloaded'
-          : 'rate_limit'
-        triggerFastModeCooldown(Date.now() + cooldownMs, cooldownReason)
-        if (isFastModeEnabled()) {
+        } else if (retryAfterMs === null || retryAfterMs >= SHORT_RETRY_THRESHOLD_MS) {
+          const cooldownMs = Math.max(
+            retryAfterMs ?? DEFAULT_FAST_MODE_FALLBACK_HOLD_MS,
+            MIN_COOLDOWN_MS,
+          )
+          const cooldownReason: CooldownReason = overloaded ? 'overloaded' : 'rate_limit'
+          triggerFastModeCooldown(Date.now() + cooldownMs, cooldownReason)
           retryContext.fastMode = false
+        } else if (retryWait === undefined) {
+          await sleep(retryAfterMs, options.signal, { abortError })
         }
-        continue
+        if (retryWait === undefined) continue
       }
 
-      // Fast mode fallback: if the API rejects the fast mode parameter
-      // (e.g., org doesn't have fast mode enabled), permanently disable fast
-      // mode and retry at standard speed.
-      if (wasFastModeActive && isFastModeNotEnabledError(error)) {
+      if (fastRejected) {
         handleFastModeRejectedByAPI()
         retryContext.fastMode = false
-        continue
+        if (retryWait === undefined) continue
       }
 
       if (retryWithoutImages) {
@@ -759,7 +740,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         consecutive529Errors++
         if (consecutive529Errors >= MAX_529_RETRIES) {
           // Check if fallback model is specified
-          if (options.fallbackModel && relayWait === undefined) {
+          if (options.fallbackModel && retryWait === undefined) {
             logEvent('tengu_api_opus_fallback_triggered', {
               original_model:
                 options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -811,6 +792,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         handleAwsCredentialError(error) || handleGcpCredentialError(error)
       if (
         !handledCloudAuthError &&
+        !canRewrite &&
         (!(error instanceof APIError) || !shouldRetry(error))
       ) {
         throw new CannotRetryError(error, retryContext)
@@ -820,46 +802,42 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       // NOTE: With extended-context-window beta, this 400 error should not occur.
       // The API now returns 'model_context_window_exceeded' stop_reason instead.
       // Keeping for backward compatibility.
-      if (error instanceof APIError) {
-        const overflowData = parseMaxTokensContextOverflowError(error)
-        if (overflowData) {
-          const { inputTokens, contextLimit } = overflowData
+      if (overflow) {
+        const { inputTokens, contextLimit } = overflow
 
-          const safetyBuffer = 1000
-          const availableContext = Math.max(
-            0,
-            contextLimit - inputTokens - safetyBuffer,
+        const safetyBuffer = 1000
+        const availableContext = Math.max(
+          0,
+          contextLimit - inputTokens - safetyBuffer,
+        )
+        if (availableContext < FLOOR_OUTPUT_TOKENS) {
+          logError(
+            new Error(
+              `availableContext ${availableContext} is less than FLOOR_OUTPUT_TOKENS ${FLOOR_OUTPUT_TOKENS}`,
+            ),
           )
-          if (availableContext < FLOOR_OUTPUT_TOKENS) {
-            logError(
-              new Error(
-                `availableContext ${availableContext} is less than FLOOR_OUTPUT_TOKENS ${FLOOR_OUTPUT_TOKENS}`,
-              ),
-            )
-            throw error
-          }
-          const adjustedMaxTokens = availableContext
-          if (
-            retryContext.maxTokensOverride !== undefined &&
-            adjustedMaxTokens >= retryContext.maxTokensOverride
-          ) {
-            throw new CannotRetryError(error, retryContext)
-          }
-          retryContext.maxTokensOverride = adjustedMaxTokens
-
-          logEvent('tengu_max_tokens_context_overflow_adjustment', {
-            inputTokens,
-            contextLimit,
-            adjustedMaxTokens,
-            attempt,
-          })
-
-          continue
+          throw error
         }
+        const adjustedMaxTokens = availableContext
+        if (
+          retryContext.maxTokensOverride !== undefined &&
+          adjustedMaxTokens >= retryContext.maxTokensOverride
+        ) {
+          throw new CannotRetryError(error, retryContext)
+        }
+        retryContext.maxTokensOverride = adjustedMaxTokens
+
+        logEvent('tengu_max_tokens_context_overflow_adjustment', {
+          inputTokens,
+          contextLimit,
+          adjustedMaxTokens,
+          attempt,
+        })
+
+        if (retryWait === undefined) continue
       }
 
-      // For other errors, proceed with normal retry logic
-      // Get retry-after header if available
+      // A request rewrite with a provider wait shares the normal backoff path.
       const retryAfter = getRetryAfter(error)
       let delayMs: number
       if (persistent) {
@@ -872,9 +850,9 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           getRetryDelay(persistentAttempt, retryAfter, PERSISTENT_MAX_BACKOFF_MS),
           PERSISTENT_RESET_CAP_MS,
         )
-        if (relayWait !== undefined) delayMs = Math.max(delayMs, relayWait)
+        if (retryWait !== undefined) delayMs = Math.max(delayMs, retryWait)
       } else {
-        delayMs = relayWait ?? getRetryDelay(attempt, retryAfter)
+        delayMs = retryWait ?? getRetryDelay(attempt, retryAfter)
       }
 
       // In persistent mode the for-loop `attempt` is clamped at maxRetries+1;
@@ -1114,12 +1092,10 @@ function handleGcpCredentialError(error: unknown): boolean {
 }
 
 function shouldForceRetry(error: APIError): boolean {
-  // Persistent mode: 429/529 always retryable, bypass subscriber gates and
-  // x-should-retry header.
-  if (isPersistentRetryEnabled() && isTransientCapacityError(error)) {
-    return true
-  }
+  return (isPersistentRetryEnabled() && isTransientCapacityError(error)) || isCCRAuthError(error)
+}
 
+function isCCRAuthError(error: APIError): boolean {
   // CCR mode: auth is via infrastructure-provided JWTs, so a 401/403 is a
   // transient blip (auth service flap, network hiccup) rather than bad
   // credentials. Bypass x-should-retry:false — the server assumes we'd retry
@@ -1142,11 +1118,14 @@ function isQuotaRejection(body: unknown, baseURL?: string): boolean {
   return isQuotaRejection(safeParseJSONWithoutCache(message.slice(prefix.length), false))
 }
 
-function isRetryForbidden(error: unknown, baseURL?: string): boolean {
+function isRetryForbidden(error: unknown, baseURL?: string, relayKey?: LocalRetryKey): boolean {
   if (!(error instanceof APIError)) return false
   const stop = error.headers?.get?.('x-should-retry') === 'false' ||
     (error.status === 429 && isQuotaRejection(error.error, baseURL))
   if (!stop) return false
+  // A registered listener or bound desktop free relay may already have
+  // spent its entire retry budget, even without a caller-supplied budget.
+  if (relayKey) return !isCCRAuthError(error)
   // Ants can ignore a negative directive for 5xx errors only.
   if (process.env.USER_TYPE === 'ant' && error.status !== undefined && error.status >= 500) return false
   return !shouldForceRetry(error)
@@ -1160,11 +1139,6 @@ function shouldRetry(error: APIError): boolean {
   // The SDK sometimes fails to properly pass the 529 status code during streaming,
   // so we need to check the error message directly
   if (error.message?.includes('"type":"overloaded_error"')) {
-    return true
-  }
-
-  // Check for max tokens context overflow errors that we can handle
-  if (parseMaxTokensContextOverflowError(error)) {
     return true
   }
 

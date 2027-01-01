@@ -1,3 +1,4 @@
+import { InternalServerError, RateLimitError } from '@anthropic-ai/sdk'
 import type { Tool } from '@anthropic-ai/sdk/resources/messages.js'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -47,7 +48,7 @@ test('local proxy side queries keep their explicit small budget despite a provid
 async function withCapturedRequests<T>(
   model: string,
   run: () => Promise<T>,
-  responseContent: unknown[] = [{
+  responseContent: unknown[] | (() => Response) = [{
     type: 'tool_use', id: 'toolu_fixture', name: 'explain_command', input: explanation,
   }],
 ) {
@@ -64,6 +65,7 @@ async function withCapturedRequests<T>(
     const body = capturedRequest.parse(await request.json())
     requests.push(body)
     headers.push(request.headers)
+    if (typeof responseContent === 'function') return responseContent()
     if (model === 'claude-fable-5-1' &&
       (body.tool_choice?.type === 'tool' || body.tool_choice?.type === 'any' ||
         body.thinking?.type === 'disabled' || 'temperature' in body)) {
@@ -104,6 +106,44 @@ async function withCapturedRequests<T>(
     await rm(sandbox, { recursive: true, force: true })
   }
 }
+
+test('side query SDK retries honor both waits and retain the final provider error', async () => {
+  const model = 'claude-sonnet-4-6'
+  const sent: number[] = []
+  const { result, requests, headers } = await withCapturedRequests(model, () => sideQuery({
+    model, messages: [{ role: 'user', content: 'Return OK' }], querySource: 'permission_explainer',
+  }).catch((error: unknown) => error), () => {
+    sent.push(performance.now())
+    return Response.json({ error: { type: 'rate_limit_error', message: 'busy' } }, {
+      status: 429, headers: { 'retry-after': '0.1', 'retry-after-ms': '1', 'request-id': 'try-' + sent.length },
+    })
+  })
+  expect(result).toBeInstanceOf(RateLimitError)
+  if (!(result instanceof RateLimitError)) throw result
+  expect(result.requestID).toBe('try-3')
+  expect(result.headers.get('retry-after-ms')).toBe('1')
+  expect(requests).toHaveLength(3)
+  const sessions = headers.map(header => header.get('x-claude-code-session-id'))
+  expect(sessions[0]).toBeTruthy()
+  expect(new Set(sessions).size).toBe(1)
+  for (const [index, time] of sent.slice(1).entries()) {
+    expect(time - sent[index]!).toBeGreaterThanOrEqual(95)
+  }
+})
+
+test('side query stops on timer overflow without replacing the SDK error or retry directive', async () => {
+  const model = 'claude-sonnet-4-6'
+  const { result, requests } = await withCapturedRequests(model, () => sideQuery({
+    model, messages: [{ role: 'user', content: 'Return OK' }], querySource: 'permission_explainer', maxRetries: 1,
+  }).catch((error: unknown) => error), () => Response.json({ error: { message: 'upstream timeout' } }, {
+    status: 503, headers: { 'retry-after-ms': '2147483648', 'x-should-retry': 'true' },
+  }))
+  expect(requests).toHaveLength(1)
+  expect(result).toBeInstanceOf(InternalServerError)
+  if (!(result instanceof InternalServerError)) throw result
+  expect(result.error).toEqual({ error: { message: 'upstream timeout' } })
+  expect(result.headers.get('x-should-retry')).toBe('true')
+})
 
 test('side query fixtures require a clearable model capability cache', async () => {
   const originalCache = get3PModelCapabilityOverride.cache

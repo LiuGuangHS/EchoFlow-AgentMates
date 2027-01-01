@@ -4,10 +4,11 @@ import { fromUtf8, toUtf8 } from '@smithy/util-utf8'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ProviderService } from '../services/providerService.js'
+import { ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
 import { resetPersistentStorageMigrationsForTests } from '../services/persistentStorageMigrations.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import type { ApiFormat } from '../types/provider.js'
+import { bindStandaloneRetryBudget, FREE_SINGLE_ATTEMPT_QUERY, standaloneRetryKey } from './echoFlowMainFreeRetry.js'
 import { handleProxyRequest } from './handler.js'
 import type { AnthropicRequest } from './transform/types.js'
 
@@ -63,6 +64,7 @@ async function request(
   fields: Partial<AnthropicRequest> = {},
   apiKey = 'mock-cloud-key',
   signal?: AbortSignal,
+  nonce?: string,
 ) {
   const service = new ProviderService()
   const provider = await service.addProvider({
@@ -73,7 +75,9 @@ async function request(
   const env = await service.getProviderRuntimeEnv(provider.id)
   expect(env.ANTHROPIC_API_KEY).toBe('proxy-managed')
   expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES).toContain('thinking')
-  const req = new Request(env.ANTHROPIC_BASE_URL + '/v1/messages', {
+  const url = new URL(env.ANTHROPIC_BASE_URL + '/v1/messages')
+  if (nonce) url.searchParams.set(FREE_SINGLE_ATTEMPT_QUERY, nonce)
+  const req = new Request(url, {
     method: 'POST', signal,
     body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hello' }], max_tokens: 1024, tools, ...fields }),
   })
@@ -177,6 +181,168 @@ describe('cloud requests through the saved-provider proxy', () => {
     expect(response.status).toBe(502)
     expect(response.headers.get('x-should-retry')).toBe('false')
     expect(response.headers.has('set-cookie')).toBe(false)
+  })
+
+  test.each([
+    ['openai_chat', 503, '60', null],
+    ['anthropic', 503, null, '60000'],
+    ['openai_responses', 502, null, '60000'],
+    ['gemini', 503, '1', '60000'],
+    ['openai_responses', 503, '60', '1'],
+  ] as const)('a bound desktop %s preserves the longer wait on HTTP %d', async (apiFormat, status, seconds, millis) => {
+    const service = new ProviderService()
+    const provider = await service.addProvider({
+      presetId: 'custom', name: 'Bound fixture', apiFormat, apiKey: 'mock-cloud-key', baseUrl: 'https://gw.invalid',
+      supportsNestedToolResultMedia: false,
+      models: { main: model, haiku: '', sonnet: '', opus: '' },
+    })
+    const capture: { binding?: ProviderProcessBinding } = {}
+    const { env } = await service.resolveProcessProvider(provider.id, capture)
+    try {
+      expect(capture.binding).toBeDefined()
+      const headers = new Headers()
+      if (seconds) headers.set('retry-after', seconds)
+      if (millis) headers.set('retry-after-ms', millis)
+      if (apiFormat !== 'anthropic') headers.set('set-cookie', 'private')
+      respond = () => status === 502
+        ? Response.json({ status: 'failed', error: { code: 'server_error', message: 'busy' } }, { headers })
+        : Response.json({ error: { message: 'busy' } }, { status, headers })
+      const url = new URL(env.ANTHROPIC_BASE_URL + '/v1/messages')
+      const response = await handleProxyRequest(new Request(url, {
+        method: 'POST',
+        body: JSON.stringify({ model, max_tokens: 128, messages: [{ role: 'user', content: 'hello' }] }),
+      }), url)
+      expect(calls).toHaveLength(1)
+      expect(response.status).toBe(status)
+      expect(response.headers.get('retry-after')).toBe('60')
+      expect(response.headers.get('retry-after-ms')).toBe(millis ? '60000' : null)
+      expect(response.headers.has('x-should-retry')).toBe(false)
+      expect(response.headers.has('set-cookie')).toBe(false)
+    } finally {
+      capture.binding?.controller.abort()
+    }
+  })
+
+  test.each(['openai_chat', 'openai_responses', 'gemini'])('%s keeps a shorter millisecond hint from overriding the SDK wait', async format => {
+    bindStandaloneRetryBudget(ProviderService.getServerPort())
+    try {
+      respond = () => Response.json({}, { status: 429, headers: { 'retry-after': '60', 'retry-after-ms': '1' } })
+      const response = await request(format, 'https://gw.invalid')
+      expect(response.headers.get('retry-after')).toBe('60')
+      expect(response.headers.get('retry-after-ms')).toBe('60000')
+      expect(response.headers.has('x-should-retry')).toBe(false)
+    } finally {
+      bindStandaloneRetryBudget()
+    }
+  })
+
+  test('a saved provider gives an integer-only client the full long 503 wait', async () => {
+    respond = () => Response.json({}, { status: 503, headers: { 'retry-after-ms': '60500' } })
+    const response = await request('openai_chat', 'https://gw.invalid')
+    expect(response.status).toBe(503)
+    expect(response.headers.get('retry-after-ms')).toBe('60500')
+    expect(response.headers.get('retry-after')).toBe('61')
+    expect(response.headers.has('x-should-retry')).toBe(false)
+  })
+
+  test('a filtered, shorter hint leaves a safe 404 wait usable', async () => {
+    respond = () => Response.json({}, { status: 404, headers: {
+      'retry-after': '.001', 'retry-after-ms': '125',
+    } })
+    const response = await request('openai_chat', 'https://gw.invalid', { stream: true })
+    expect(response.headers.has('retry-after')).toBe(false)
+    expect(response.headers.get('retry-after-ms')).toBe('125')
+    expect(response.headers.has('x-should-retry')).toBe(false)
+  })
+
+  test.each(['openai_chat', 'openai_responses', 'gemini'])('%s never shortens a filtered wait on a 404', async format => {
+    for (const delay of ['60'.padStart(65, '0'), '.75', '9'.repeat(320)]) {
+      respond = () => Response.json({}, { status: 404, headers: {
+        'retry-after': delay, 'retry-after-ms': '1', 'set-cookie': 'private',
+      } })
+      const response = await request(format, 'https://gw.invalid', { stream: true })
+      expect(response.status).toBe(404)
+      expect(response.headers.has('retry-after')).toBe(false)
+      expect(response.headers.has('set-cookie')).toBe(false)
+      expect(response.headers.get('x-should-retry')).toBe('false')
+    }
+  })
+
+  test.each([0, 1])('a Gemini continuation uses the shared attempts left after stream creation (%d)', async remaining => {
+    const budget = { remaining }
+    const port = ProviderService.getServerPort()
+    bindStandaloneRetryBudget(port)
+    try {
+      const nonce = crypto.randomUUID()
+      standaloneRetryKey('http://127.0.0.1:' + port)!.pending.set(nonce, budget)
+      respond = call => call.body.continuationToken
+        ? sse(geminiReply)
+        : sse({ candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'more' }] })
+      const response = await request('gemini', 'https://gw.invalid', { stream: true }, 'fixture', undefined, nonce)
+      const output = await events(response)
+      expect(calls.map(call => call.body.continuationToken)).toEqual(remaining ? [undefined, 'more'] : [undefined])
+      expect(output.at(-1)?.type).toBe(remaining ? 'message_stop' : 'error')
+      expect(budget.remaining).toBe(0)
+    } finally {
+      bindStandaloneRetryBudget()
+    }
+  })
+
+  test('an exhausted Gemini continuation budget cannot inherit the first response wait', async () => {
+    const port = ProviderService.getServerPort()
+    bindStandaloneRetryBudget(port)
+    try {
+      const nonce = crypto.randomUUID()
+      standaloneRetryKey('http://127.0.0.1:' + port)!.pending.set(nonce, { remaining: 0 })
+      respond = () => Response.json({ candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'next' }] },
+        { headers: { 'retry-after': '1' } })
+      const response = await request('gemini', 'https://gw.invalid', {}, 'fixture', undefined, nonce)
+      expect(calls).toHaveLength(1)
+      expect(response.status).toBe(502)
+      expect(response.headers.get('x-should-retry')).toBe('false')
+      expect(response.headers.has('retry-after')).toBe(false)
+    } finally {
+      bindStandaloneRetryBudget()
+    }
+  })
+
+  test.each(['stop', 'wait', 'disconnect'])('a failed Gemini continuation ends the generation (%s)', async kind => {
+    respond = call => {
+      if (!call.body.continuationToken) {
+        return Response.json({ candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'next' }] },
+          { headers: { 'retry-after': '1' } })
+      }
+      if (kind === 'disconnect') throw new Error('connection lost mock-cloud-key')
+      const headers = new Headers({ 'set-cookie': 'private' })
+      if (kind === 'stop') headers.set('x-should-retry', 'false')
+      else headers.set('retry-after-ms', '60000')
+      return Response.json({ error: { message: 'busy mock-cloud-key' } }, { status: 503, headers })
+    }
+    const response = await request('gemini', 'https://gw.invalid')
+    expect(calls.map(call => call.body.continuationToken)).toEqual([undefined, 'next'])
+    expect(response.status).toBe(kind === 'disconnect' ? 502 : 503)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect(response.headers.get('retry-after-ms')).toBe(kind === 'wait' ? '60000' : null)
+    expect(response.headers.has('retry-after')).toBe(false)
+    expect(response.headers.has('set-cookie')).toBe(false)
+    expect(await response.text()).not.toContain('mock-cloud-key')
+  })
+
+  test.each(['stop', 'wait'])('Gemini continuation HTTP 503 ends the stream without replay (%s)', async kind => {
+    respond = call => {
+      if (!call.body.continuationToken) {
+        return sse({ candidates: [{ finishReason: 'CONTINUATION', continuationToken: 'next' }] })
+      }
+      return Response.json({ error: { message: 'busy mock-cloud-key' } }, {
+        status: 503, headers: kind === 'stop' ? { 'x-should-retry': 'false' } : { 'retry-after': '60' },
+      })
+    }
+    const output = await events(await request('gemini', 'https://gw.invalid', { stream: true }))
+    expect(calls.map(call => call.body.continuationToken)).toEqual([undefined, 'next'])
+    expect(output.map(event => event.type)).toEqual(['message_start', 'error'])
+    expect(output.at(-1)?.error).toEqual({
+      type: 'invalid_request_error', message: 'Gemini continuation returned HTTP 503: busy [redacted]',
+    })
   })
 
   test('retargets Gemini action URLs, drops stale SSE settings and keeps the gateway route', async () => {

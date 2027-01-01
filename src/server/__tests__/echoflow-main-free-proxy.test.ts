@@ -549,6 +549,18 @@ describe('main free-tier provider proxy', () => {
     expect(retryWaits).toEqual([])
   })
 
+  test('a free relay cannot shorten an oversized wait to ordinary backoff', async () => {
+    const id = await configuredProvider()
+    scriptUpstream([() => Response.json({ error: { message: 'busy' } }, {
+      status: 429, headers: { 'retry-after': '9'.repeat(65) },
+    })])
+    const response = await inferenceRequest(id, cliRequest.model)
+    expect(response.status).toBe(429)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect(inferenceCalls).toHaveLength(1)
+    expect(retryWaits).toEqual([])
+  })
+
   test('honors short relay waits and keeps only the final error headers', async () => {
     const id = await configuredProvider()
     scriptUpstream([
