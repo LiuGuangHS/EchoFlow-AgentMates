@@ -121,7 +121,8 @@ export type EchoFlowChannelSource =
   | { kind: 'personal'; id: string }
   | ({ kind: 'oauth' } & EchoFlowSiHubTarget)
 type ChannelWriteTarget = { providerId?: string | null; expectedRevision?: string }
-export type EchoFlowCatalog = {
+export type EchoFlowProviderTarget = { providerId?: string; editRevision?: string }
+export type EchoFlowCatalog = EchoFlowProviderTarget & {
   supportsProviderTarget?: boolean
   models: { id: string; protocol?: string }[]
   group?: string
@@ -211,7 +212,7 @@ export const echoflowApi = {
   createToken: (endpoint: EchoFlowEndpoint, name?: string, userId?: string) =>
     api.post<{ account: EchoFlowAccount }>('/api/echoflow/create-token', { endpoint, ...(name && { name }), ...(userId && { userId }) }),
   prepareMainToken: (userId: string) =>
-    api.post<{ token: EchoFlowTokenOption }>('/api/echoflow/prepare-main-token', { userId }),
+    api.post<EchoFlowProviderTarget & { token: EchoFlowTokenOption }>('/api/echoflow/prepare-main-token', { userId }),
   freeTier: (force = false, userId?: string) => {
     const query = new URLSearchParams()
     if (force) query.set('refresh', '1')

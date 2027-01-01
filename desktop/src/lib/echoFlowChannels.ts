@@ -1,5 +1,5 @@
 import { ApiError } from '@/api/client'
-import { echoflowApi, ECHOFLOW_BASE_URLS, type EchoFlowAccount, type EchoFlowChannelSource, type EchoFlowEndpoint, type EchoFlowFreeSelection, type EchoFlowTokenOption, type EchoFlowTokenSource } from '@/api/echoflow'
+import { echoflowApi, ECHOFLOW_BASE_URLS, type EchoFlowAccount, type EchoFlowChannelSource, type EchoFlowEndpoint, type EchoFlowFreeSelection, type EchoFlowProviderTarget, type EchoFlowTokenOption, type EchoFlowTokenSource } from '@/api/echoflow'
 import type { TranslationKey } from '@/i18n'
 import { PRODUCT_IDENTITY } from './productIdentity.generated'
 import { reloadProviderDefaults, useProviderStore } from '@/stores/providerStore'
@@ -110,10 +110,23 @@ function paidSourceMatches(provider: SavedProvider, userId: string, tokenId: str
     source.accountId === userId && source.tokenId === tokenId
 }
 
+// Older hosts return just the token or catalog. A verified legacy target
+// always carries both the host's provider ID and its opaque edit revision.
+export function mainKeyTarget({ providerId, editRevision }: EchoFlowProviderTarget) {
+  if (providerId === undefined && editRevision === undefined) return
+  if (typeof providerId !== 'string' || !providerId.trim() ||
+      typeof editRevision !== 'string' || !editRevision.trim()) {
+    throw new ApiError(409, { error: 'CONFLICT' })
+  }
+  return { providerId, expectedRevision: editRevision }
+}
+
 /** An explicit paid action can reuse the app key. Never overwrite an existing custom mapping. */
 export async function preparePaidModels(userId: string, isCurrent: () => boolean): Promise<MainSetup | EchoFlowTokenSource> {
-  const { token } = await echoflowApi.prepareMainToken(userId)
+  const prepared = await echoflowApi.prepareMainToken(userId)
+  const { token } = prepared
   if (!isCurrent() || !token.id || !hasKey(token)) throw new ApiError(400, { error: 'token_unavailable' })
+  const target = mainKeyTarget(prepared)
   const source = { kind: 'account', endpoint: 'main', userId, id: token.id } as const
   const { models, group, supportsProviderTarget } = await echoflowApi.channel(source)
   if (!isCurrent()) throw new ApiError(409, { error: 'grant_changed' })
@@ -121,6 +134,11 @@ export async function preparePaidModels(userId: string, isCurrent: () => boolean
   const state = useProviderStore.getState()
   if (!isCurrent() || !state.hasLoadedProviders || state.isLoading || state.error) throw new ApiError(503, { error: 'catalog_failed' })
   const existing = boundProvider(state.providers.filter(provider => paidSourceMatches(provider, userId, token.id)), state.activeId)
+  // A host that adopted a v0.7.7 mapping pins its receipt across the catalog
+  // lookup. A deleted or replaced mapping must never fall through to creation.
+  if (target && (!existing || existing.id !== target.providerId || existing.editRevision !== target.expectedRevision)) {
+    throw new ApiError(409, { error: 'CONFLICT' })
+  }
   const supported = models.find(model => model.id.trim() && model.protocol && channelFormat(model.protocol, source))
   const receipt = { kind: 'echoflow-token', userId, tokenId: token.id } as const
   if (existing) {

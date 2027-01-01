@@ -1,4 +1,5 @@
 import * as fs from 'fs/promises'
+import { readFileSync } from 'node:fs'
 import * as os from 'os'
 import * as path from 'path'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -370,6 +371,12 @@ export const ECHOFLOW_BASE_URLS: Record<EchoFlowEndpoint, string> = {
   dedicated: 'https://expapi.echoflowai.cc',
 }
 
+function uniqueMainToken(account: StoredEchoFlowAccount, tokenId: string) {
+  if (account.endpoint === 'dedicated' || account.credential === 'bearer') return
+  const [token, duplicate] = account.tokens?.filter(item => publicTokenId(item) === tokenId) ?? []
+  if (token && !duplicate && !tokenKeyState(token)) return token
+}
+
 export class EchoFlowApiService {
   constructor(private defaultBaseUrl = ECHOFLOW_BASE_URLS.main) {}
 
@@ -455,6 +462,45 @@ export class EchoFlowApiService {
   async getAccount(endpoint: EchoFlowEndpoint = 'main'): Promise<EchoFlowAccount | null> {
     const accounts = await this.getAccounts()
     return accounts[endpoint]
+  }
+
+  // Read the published snapshot without triggering a migration or login.
+  private storedMainKey(tokenId: string, apiKey: string, credential?: AccountCredential) {
+    if (!usableKey(apiKey)) return
+    try {
+      const stored = normalizeStoredAccounts(JSON.parse(readFileSync(this.getAccountPath(), 'utf8')))
+      const account = stored?.accounts.main
+      if (!account) return
+      if (credential) requireAccountOwner(account, credential)
+      const token = uniqueMainToken(account, tokenId)
+      if (!token) return
+      const key = usableKey(token.key)
+      if (key && withApiKeyPrefix(key) === apiKey) return { account, token }
+    } catch {
+      // Without an exact local match the old provider retains its unowned identity.
+    }
+  }
+
+  // Session identity is available before a browser login is restored.
+  storedMainKeyOwner(tokenId: string, apiKey: string) {
+    return this.storedMainKey(tokenId, apiKey)?.account.userId
+  }
+
+  async confirmLegacyMainKey(userId: string, tokenId: string, apiKey: string, request: AbortSignal) {
+    const signal = AbortSignal.any([request, this.accountSignal('main')])
+    const { account, credential } = await this.managementAccount('main', signal, userId)
+    const token = uniqueMainToken(account, tokenId)
+    const key = usableKey(token?.key)
+    if (!token || !key || unavailableToken(token)) throw new EchoFlowApiError('token_unavailable')
+    // A different full key belongs to the current login, not the old mapping.
+    if (withApiKeyPrefix(key) !== apiKey) return
+    // Other processes can replace the login or list without aborting our signal.
+    const isCurrent = () => {
+      const current = this.storedMainKey(tokenId, apiKey, credential)
+      return !signal.aborted && !!current && current.account.tokenRevision === account.tokenRevision &&
+        this.isLive('main', current.account) && !unavailableToken(current.token)
+    }
+    return { signal, isCurrent }
   }
 
   /** Resolve the credential only after checking the owner of the saved token list. */

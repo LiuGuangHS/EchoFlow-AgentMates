@@ -15,7 +15,7 @@ import { useTranslation, type TranslationKey } from '@/i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { MainStationKeyEditor } from './MainStationKeyEditor'
 import { connectionSignal } from '@/api/connectionLifetime'
-import { boundProvider, channelFailure, channelFormat, isStationKey, siHubSelection, stationKeyLabel, tokenIssue } from '@/lib/echoFlowChannels'
+import { boundProvider, channelFailure, channelFormat, isStationKey, mainKeyTarget, siHubSelection, stationKeyLabel, tokenIssue } from '@/lib/echoFlowChannels'
 import { resolveProviderSlotModelId } from '@/lib/runtimeSelection'
 import type { RuntimeSelection } from '@/types/runtime'
 import { publicAssetPath } from '@/lib/publicAsset'
@@ -231,12 +231,13 @@ function EchoFlowModelDialog({ choices, draft, setDraft, busy, close, verified, 
     let accepted = receipt
     setSaving(true)
     try {
+      const legacy = source.kind === 'account' && source.endpoint === 'main' ? mainKeyTarget(catalog) : undefined
       if (!accepted) {
         if (!canSave) return
         const canPin = catalog.choice.supportsProviderTarget || catalog.supportsProviderTarget
         const target = original?.editRevision
           ? { providerId: original.id, expectedRevision: original.editRevision }
-          : !original && canPin ? { providerId: null } : undefined
+          : !original && canPin ? legacy ?? { providerId: null } : undefined
         const result = await echoflowApi.channel(source, {
           model: selected.id, apiFormat: format, group: catalog.group, ...target,
         })
@@ -244,7 +245,7 @@ function EchoFlowModelDialog({ choices, draft, setDraft, busy, close, verified, 
         accepted = { providerId: result.id, model: selected.id, format, group: result.group ?? catalog.group }
         if (request === version.current) setReceipt(accepted)
       }
-      const confirmed = await confirmChannel(catalog.choice, accepted)
+      const confirmed = (!legacy || legacy.providerId === accepted.providerId) && await confirmChannel(catalog.choice, accepted)
       if (owner.aborted || request !== version.current) return
       if (!confirmed) setError('echoflowsihub.confirmFailed')
       else saved(catalog.choice, accepted.group)

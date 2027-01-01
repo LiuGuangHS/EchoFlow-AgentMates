@@ -4,7 +4,10 @@ import {
   ECHOFLOW_BASE_URLS, echoFlowAccountService as service, EchoFlowApiError, type EchoFlowEndpoint,
   formatEchoFlowQuota, isApplicationTokenName, isMaskedApplicationToken, maskKey, toTokenSummary, usableKey,
 } from '../services/echoflowApiService.js'
-import { providerEditRevision, ProviderService, toPublicProvider, type ExpectedEchoFlowProvider } from '../services/providerService.js'
+import {
+  legacyMainTarget, providerEditRevision, ProviderService, toPublicProvider,
+  type ExpectedEchoFlowProvider, type LegacyMainTarget,
+} from '../services/providerService.js'
 import { ECHOFLOW_MAIN_FREE_BASE_URL, EchoFlowMainFreeError, echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
 import { echoFlowDesktopAuthService } from '../services/echoFlowDesktopAuthService.js'
 import { fetchProviderModels } from '../services/providerModelCatalog.js'
@@ -259,7 +262,15 @@ async function verifyChannel(input: ChannelSelection, signal: AbortSignal) {
       if (source.kind === 'personal' && currentGroup !== current.group) {
         await service.updatePersonalKey({ id: source.id, group: currentGroup })
       }
-      return { models, group: currentGroup, supportsProviderTarget: true }
+      // The editor must pin a legacy mapping by revision before it can change
+      // a model. The public token preview alone cannot identify that mapping.
+      const target = source.kind === 'account' && endpoint === 'main'
+        ? legacyMainTarget(await providerService.listProviders(), source.userId, current) : undefined
+      signal.throwIfAborted()
+      return {
+        models, group: currentGroup, supportsProviderTarget: true,
+        ...(target && { providerId: target.provider.id, editRevision: providerEditRevision(target.provider) }),
+      }
     }
     const selected = models.find(item => item.id === model)
     if (!selected || currentGroup !== input.group) {
@@ -330,7 +341,10 @@ export function hasSiteSessionBridgeToken(req: Request): boolean {
 }
 
 /** Reuse an existing main-station binding only for the same account and billing mode. */
-async function boundMainToken(userId: string, kind: 'echoflow-main-free' | 'echoflow-token', prepare?: AbortSignal) {
+async function boundMainToken(userId: string, kind: 'echoflow-main-free' | 'echoflow-token', prepare?: AbortSignal): Promise<{
+  tokenId: string
+  legacy?: LegacyMainTarget
+} | undefined> {
   const { providers, activeId } = await providerService.listProviders()
   const baseUrl = kind === 'echoflow-main-free' ? ECHOFLOW_MAIN_FREE_BASE_URL : ECHOFLOW_BASE_URLS.main
   const matches = providers.flatMap(provider => {
@@ -341,10 +355,21 @@ async function boundMainToken(userId: string, kind: 'echoflow-main-free' | 'echo
     return [{ active: provider.id === activeId, tokenId: source.tokenId }]
   })
   const bound = matches.find(binding => binding.active) ?? (matches.length === 1 ? matches[0] : undefined)
+  if (!matches.length && kind === 'echoflow-token' && prepare) {
+    const target = legacyMainTarget({ providers, activeId }, userId)
+    if (!target) return
+    const { provider, source } = target
+    const proof = await service.confirmLegacyMainKey(userId, source.tokenId, provider.apiKey, prepare)
+    if (!proof) return
+    return {
+      tokenId: source.tokenId,
+      legacy: { providerId: provider.id, expectedRevision: providerEditRevision(provider), ...proof },
+    }
+  }
   if (!bound) return undefined
   const account = await service.getAccount('main')
   const token = account?.tokens?.find(candidate => candidate.id === bound.tokenId)
-  if (!token || !isMaskedApplicationToken(token)) return bound.tokenId
+  if (!token || !isMaskedApplicationToken(token)) return bound
   if (!prepare) return
   // Returning to an account can leave only the mask in the account list, while
   // an existing paid mapping still holds its key. Verify ownership before reuse.
@@ -362,7 +387,7 @@ async function boundMainToken(userId: string, kind: 'echoflow-main-free' | 'echo
   prepare.throwIfAborted()
   await service.bindAccountTokenKey('main', bound.tokenId, chosen.apiKey, userId)
   prepare.throwIfAborted()
-  return bound.tokenId
+  return bound
 }
 
 // Capture both versions before the body reveals the endpoint. Legacy callers
@@ -544,12 +569,15 @@ export async function handleEchoFlowApi(
       const attempt = service.beginDeviceTokenAttempt('main')
       const { userId } = PrepareMainTokenSchema.parse(await req.json().catch(() => null))
       const signal = AbortSignal.any([req.signal, attempt.credential])
-      const tokenId = await boundMainToken(userId, 'echoflow-token', signal)
+      const bound = await boundMainToken(userId, 'echoflow-token', signal)
+      const target = bound?.legacy
       const token = await service.getOrPrepareDeviceToken('main', {
-        userId, tokenId, signal, createIfNeeded: true,
+        userId, tokenId: bound?.tokenId, signal: target?.signal ?? signal, createIfNeeded: !target,
       }, attempt)
+      const attached = target && await commitChannel(() =>
+        providerService.attachLegacyMainOwner(target, userId, token.id, token.key))
       signal.throwIfAborted()
-      return Response.json({ token: toTokenSummary(token) }, { headers: { 'Cache-Control': 'no-store' } })
+      return Response.json({ token: toTokenSummary(token), ...attached }, { headers: { 'Cache-Control': 'no-store' } })
     }
 
     if (action === 'free-tier' && req.method === 'GET') {
@@ -557,7 +585,7 @@ export async function handleEchoFlowApi(
       const read = async () => {
         const login = service.liveSessionCredential('main')
         const { signal } = service.accountVersion('main')
-        const tokenId = login && await boundMainToken(login.userId, 'echoflow-main-free')
+        const tokenId = login && (await boundMainToken(login.userId, 'echoflow-main-free'))?.tokenId
         const status = await echoFlowMainFreeService.status(
           _url.searchParams.get('refresh') === '1', AbortSignal.any([req.signal, signal]), tokenId ?? undefined,
         )
@@ -579,7 +607,7 @@ export async function handleEchoFlowApi(
       }
       const expected = expectedProvider(input)
       if (expected && !input.tokenId) throw ApiError.badRequest('A targeted sync requires a token ID.')
-      input.tokenId ??= await boundMainToken(login.userId, 'echoflow-main-free', prepareSignal)
+      input.tokenId ??= (await boundMainToken(login.userId, 'echoflow-main-free', prepareSignal))?.tokenId
       const prepared = await echoFlowMainFreeService.prepareProvider(input, prepareSignal, attempt)
       const signal = AbortSignal.any([prepareSignal, service.accountSignal('main')])
       signal.throwIfAborted()

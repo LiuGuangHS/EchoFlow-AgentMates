@@ -7,6 +7,7 @@ import { handleEchoFlowApi } from './echoflow.js'
 import { deviceTokenName, echoFlowAccountService } from '../services/echoflowApiService.js'
 import { echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
 import { providerEditRevision, ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
+import { runtimeProviderBinding } from '../services/sessionModelCatalog.js'
 
 let temporaryConfigDir: string
 let previousConfigDir: string | undefined
@@ -87,6 +88,7 @@ function signIn(extra: Record<string, unknown> = {}): Promise<Response> {
 }
 
 function mainStation(options: {
+  userId?: number
   tokens?: Record<string, unknown>[]
   list?: () => Response | Promise<Response>
   status?: () => Response
@@ -97,6 +99,7 @@ function mainStation(options: {
   const calls: string[] = []
   const catalogKeys: string[] = []
   const paidKeys: string[] = []
+  const usageKeys: string[] = []
   const ok = (data: unknown) => Response.json({ success: true, data })
   globalThis.fetch = offlineFetch(async (input, init) => {
     const url = new URL(String(input))
@@ -104,7 +107,7 @@ function mainStation(options: {
     const method = init?.method ?? 'GET'
     calls.push(`${method} ${url.pathname}`)
     switch (url.pathname) {
-      case '/api/user/self': return ok({ id: 851842 })
+      case '/api/user/self': return ok({ id: options.userId ?? 851842 })
       case '/api/status': return ok({})
       case '/api/desktop/attest': return ok({ key: 'dsk-fixture', expires_at: Date.now() / 1000 + 172800 })
       case '/desktop/v1/free-tier/status':
@@ -115,7 +118,9 @@ function mainStation(options: {
       case '/v1/models':
         paidKeys.push(new Headers(init?.headers).get('authorization') ?? '')
         return ok([{ id: 'paid-model', protocol: 'openai_chat' }])
-      case '/api/usage/token/': return ok({})
+      case '/api/usage/token/':
+        usageKeys.push(new Headers(init?.headers).get('authorization') ?? '')
+        return ok({})
       case '/api/token/':
         if (method === 'GET') return options.list?.() ?? ok({ items: tokens })
         if (method === 'POST') {
@@ -127,7 +132,7 @@ function mainStation(options: {
     }
     throw new Error('unexpected main-station request')
   })
-  return { calls, catalogKeys, paidKeys, tokens, creations: () => calls.filter(call => call === 'POST /api/token/').length }
+  return { calls, catalogKeys, paidKeys, usageKeys, tokens, creations: () => calls.filter(call => call === 'POST /api/token/').length }
 }
 
 function enableFree(input: Record<string, string> = {}) {
@@ -140,7 +145,243 @@ function prepareMain(userId = '851842') {
   return route('/api/echoflow/prepare-main-token', { method: 'POST', body: JSON.stringify({ userId }) })
 }
 
+// v0.7.7 wrote the station, token ID and key, without an account ID.
+async function legacyMainProvider(tokenId = '11', name = 'Before upgrade') {
+  const result = await route('/api/echoflow/provider', {
+    method: 'POST',
+    body: JSON.stringify({
+      endpoint: 'main', tokenId, name, baseUrl: 'https://api.echoflowai.cc', apiFormat: 'anthropic',
+      models: { main: 'sonnet', sonnet: 'sonnet', opus: 'opus', haiku: 'haiku' },
+    }),
+  })
+  expect(result.status).toBe(201)
+  const { provider } = await result.json()
+  expect(provider.credentialSource).not.toHaveProperty('accountId')
+  return new ProviderService().getProvider(provider.id)
+}
+
 describe('main-station application credentials', () => {
+  test('v0.7.7 an explicit model editor can target its exact legacy row after a read-only catalog lookup', async () => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const providers = new ProviderService()
+    const source = { kind: 'account', endpoint: 'main', userId: '851842', id: '11' }
+    const channel = (selection = {}) => route('/api/echoflow/channel', {
+      method: 'POST', body: JSON.stringify({ source, ...selection }),
+    })
+    const read = await channel()
+    expect(read.status).toBe(200)
+    const result = await read.json()
+    expect(result).toMatchObject({ providerId: original.id, editRevision: providerEditRevision(original) })
+    expect(JSON.stringify(result)).not.toContain('sk-original')
+    expect(await providers.getProvider(original.id)).toEqual(original)
+    const selection = {
+      model: 'paid-model', apiFormat: 'openai_chat', providerId: result.providerId, expectedRevision: result.editRevision,
+    }
+    expect((await channel(selection)).status).toBe(200)
+    expect((await channel(selection)).status).toBe(409)
+    expect((await providers.listProviders()).providers).toMatchObject([{
+      id: original.id, models: { main: 'paid-model', opus: 'opus' }, credentialSource: { accountId: source.userId },
+    }])
+    expect(station.creations()).toBe(0)
+  })
+
+  test('v0.7.7 a delayed automatic create cannot overwrite a newly restored legacy mapping', async () => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'echoflow-code', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const { token } = await (await prepareMain()).json()
+    const original = await legacyMainProvider()
+    const providers = new ProviderService()
+    await providers.activateProvider(original.id, undefined, 'opus')
+    const source = { kind: 'account', endpoint: 'main', userId: '851842', id: token.id }
+    const response = await route('/api/echoflow/channel', {
+      method: 'POST', body: JSON.stringify({ source, model: 'paid-model', providerId: null }),
+    })
+    expect(response.status).toBe(409)
+    expect(await providers.getProvider(original.id)).toEqual(original)
+    expect((await providers.getManagedSettings()).model).toBe('opus')
+    expect(station.creations()).toBe(0)
+  })
+
+  test.each(['credential', 'token'])('v0.7.7 checks a peer %s change at the owner commit point', async field => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const directory = path.join(temporaryConfigDir, 'echoflow-code')
+    const file = path.join(directory, 'echoflow-account.json')
+    const write = fs.writeFile
+    let replaced = false
+    const staged = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (!String(args[0]).startsWith(path.join(directory, 'providers.json.tmp.'))) return
+      const data = JSON.parse(await fs.readFile(file, 'utf8'))
+      data.accounts.main[field + 'Revision'] = crypto.randomUUID()
+      await write(file, JSON.stringify(data))
+      replaced = true
+    })
+    try {
+      const response = await prepareMain()
+      expect(replaced).toBe(true)
+      expect(response.status).toBe(409)
+      expect(await new ProviderService().getProvider(original.id)).toEqual(original)
+      expect(station.creations()).toBe(0)
+    } finally {
+      staged.mockRestore()
+    }
+  })
+
+  test('v0.7.7 matching token IDs and masked tails cannot move a provider to another account', async () => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'echoflow-code', key: 'sk-original-1234' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const before = runtimeProviderBinding(original)!
+    const nextStation = mainStation({
+      userId: 222, tokens: [{ id: 11, name: 'echoflow-code', key: 'sk-replaced-1234' }],
+    })
+    await signIn({ userId: '222' })
+    await echoFlowAccountService.refreshAccount()
+    const response = await route('/api/echoflow/select-token', {
+      method: 'POST', body: JSON.stringify({ endpoint: 'main', userId: '222', tokenId: '11', providerId: original.id }),
+    })
+    expect(response.status).toBe(409)
+    expect((await prepareMain('222')).status).toBe(200)
+    const saved = await new ProviderService().getProvider(original.id)
+    expect(saved).toEqual(original)
+    expect(runtimeProviderBinding(saved)?.runtimeAccountRevision).not.toBe(before.runtimeAccountRevision)
+    expect(nextStation.usageKeys).toEqual(['Bearer sk-replaced-1234'])
+    expect(nextStation.creations()).toBe(0)
+    expect(station.creations()).toBe(0)
+  })
+
+  test.each(['missing', 'masked', 'duplicate', 'disabled'])('v0.7.7 refuses a %s legacy key without issuing a replacement', async state => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const file = path.join(temporaryConfigDir, 'echoflow-code', 'echoflow-account.json')
+    const data = JSON.parse(await fs.readFile(file, 'utf8'))
+    const tokens = data.accounts.main.tokens
+    if (state === 'missing') tokens.length = 0
+    if (state === 'masked') delete tokens[0].key
+    if (state === 'duplicate') tokens.push({ ...tokens[0], key: 'sk-other' })
+    if (state === 'disabled') tokens[0].status = 'disabled'
+    await fs.writeFile(file, JSON.stringify(data))
+    const response = await prepareMain()
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ error: 'token_unavailable' })
+    expect(station.creations()).toBe(0)
+    expect(station.usageKeys).toEqual([])
+    expect(await new ProviderService().getProvider(original.id)).toEqual(original)
+  })
+
+  test('v0.7.7 ambiguous legacy bindings require an explicit provider choice', async () => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const first = await legacyMainProvider()
+    const second = await legacyMainProvider('11', 'Second mapping')
+    const providers = new ProviderService()
+    expect((await prepareMain()).status).toBe(409)
+    expect((await providers.listProviders()).providers).toEqual([first, second])
+    await providers.activateProvider(second.id)
+    const receipt = await prepareMain()
+    expect((await receipt.json()).providerId).toBe(second.id)
+    expect(await providers.getProvider(first.id)).toEqual(first)
+    expect(station.creations()).toBe(0)
+  })
+
+  test.each(['edit', 'delete', 'new login', 'peer login'])('v0.7.7 rejects a stale paid preparation after %s', async change => {
+    const station = mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const providers = new ProviderService()
+    const previousFetch = globalThis.fetch
+    let probes = 0
+    globalThis.fetch = offlineFetch(async (input, init) => {
+      if (String(input).endsWith('/api/usage/token/')) {
+        probes++
+        if (change === 'edit') await providers.updateProvider(original.id, { notes: 'concurrent' })
+        if (change === 'delete') await providers.deleteProvider(original.id)
+        if (change === 'new login') await signIn()
+        if (change === 'peer login') {
+          const file = path.join(temporaryConfigDir, 'echoflow-code', 'echoflow-account.json')
+          const data = JSON.parse(await fs.readFile(file, 'utf8'))
+          data.accounts.main.credentialRevision = crypto.randomUUID()
+          await fs.writeFile(file, JSON.stringify(data))
+        }
+      }
+      return previousFetch(input, init)
+    })
+    expect((await prepareMain()).ok).toBe(false)
+    expect(probes).toBe(1)
+    expect(station.creations()).toBe(0)
+    const expected = change === 'edit' ? { ...original, notes: 'concurrent' } : original
+    expect((await providers.listProviders()).providers).toEqual(change === 'delete' ? [] : [expected])
+  })
+
+  test.each(['echoflow-code', 'business'])('v0.7.7 paid preparation reuses the bound %s key without selecting a new default', async name => {
+    const station = mainStation({ tokens: [{ id: 11, name, key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const providers = new ProviderService()
+    await providers.activateProvider(original.id, undefined, 'opus')
+    const settings = await providers.getManagedSettings()
+    expect(settings.model).toBe('opus')
+    const response = await prepareMain()
+    expect(response.status).toBe(200)
+    expect(await response.clone().text()).not.toContain('sk-original')
+    const receipt = await response.json()
+    expect(receipt.token.id).toBe('11')
+    expect(station.creations()).toBe(0)
+    const saved = await providers.getProvider(original.id)
+    expect(receipt).toMatchObject({ providerId: saved.id, editRevision: providerEditRevision(saved) })
+    expect(saved).toEqual({
+      ...original, credentialSource: { ...original.credentialSource, accountId: '851842' },
+    })
+    expect(await providers.getManagedSettings()).toEqual(settings)
+    expect((await providers.listProviders()).activeId).toBe(original.id)
+    expect((await prepareMain()).status).toBe(200)
+    expect((await providers.listProviders()).providers).toEqual([saved])
+    expect(station.creations()).toBe(0)
+  })
+
+  test('v0.7.7 keeps the private session revision when the same main key gains its verified owner', async () => {
+    mainStation({ tokens: [{ id: 11, name: 'business', key: 'sk-original' }] })
+    await signIn()
+    await echoFlowAccountService.refreshAccount()
+    const original = await legacyMainProvider()
+    const before = runtimeProviderBinding(original)!
+    const result = await route('/api/echoflow/select-token', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: 'main', userId: '851842', tokenId: '11', providerId: original.id }),
+    })
+    expect(result.status).toBe(200)
+    const saved = await new ProviderService().getProvider(original.id)
+    const source = saved.credentialSource
+    if (source?.kind !== 'echoflow-token') throw new Error('Expected the account key')
+    expect(source.accountId).toBe('851842')
+    expect(runtimeProviderBinding(saved)?.runtimeAccountRevision).toBe(before.runtimeAccountRevision)
+    expect(runtimeProviderBinding(saved)?.providerBinding).toBe(before.providerBinding)
+    expect(providerEditRevision(saved)).not.toBe(providerEditRevision(original))
+    for (const changed of [
+      { ...saved, apiKey: 'sk-rotated' },
+      { ...saved, credentialSource: { ...source, accountId: 'other' } },
+      { ...saved, credentialSource: { ...source, tokenId: '12' } },
+      { ...saved, credentialSource: { ...source, keyRevision: crypto.randomUUID() } },
+      { ...saved, credentialSource: { ...source, endpoint: 'dedicated' as const } },
+    ]) {
+      expect(runtimeProviderBinding(changed)?.runtimeAccountRevision).not.toBe(before.runtimeAccountRevision)
+    }
+    expect(await result.text()).not.toContain(before.runtimeAccountRevision)
+  })
+
   test.each(['free', 'paid'] as const)('a late %s catalog cannot recreate its deleted provider', async kind => {
     const station = mainStation({ tokens: [{ id: 11, name: deviceTokenName(), key: 'sk-fixture' }] })
     await signIn()

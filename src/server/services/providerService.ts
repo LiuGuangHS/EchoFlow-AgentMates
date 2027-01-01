@@ -320,6 +320,7 @@ type ProviderEdit = UpdateProviderInput & {
   expectedCredentialSource?: UpdateProviderInput['credentialSource']
 }
 export type ExpectedEchoFlowProvider = { providerId: string; expectedRevision?: string }
+export type LegacyMainTarget = Required<ExpectedEchoFlowProvider> & { signal: AbortSignal; isCurrent: () => boolean }
 type CatalogUpdate = { previousRevision: string; editRevision: string }
 
 // Include redacted credentials in the comparison without exposing a reusable
@@ -538,7 +539,9 @@ function freeModelUnavailable() {
 
 // A token can back several saved mappings. The order in the picker does not
 // indicate which mapping the user meant to edit.
-function boundEchoFlowProvider(matches: SavedProvider[], index: ProvidersIndex, expected?: ExpectedEchoFlowProvider) {
+function boundEchoFlowProvider(
+  matches: SavedProvider[], index: Pick<ProvidersIndex, 'activeId' | 'providers'>, expected?: ExpectedEchoFlowProvider,
+) {
   if (expected !== undefined) {
     // A targeted refresh must still own the exact row after a catalog lookup.
     const [target, duplicate] = index.providers.filter(provider => provider.id === expected.providerId)
@@ -552,6 +555,38 @@ function boundEchoFlowProvider(matches: SavedProvider[], index: ProvidersIndex, 
   const active = matches.find(provider => provider.id === index.activeId)
   if (!active) throw ApiError.conflict('Multiple EchoFlow providers match. Activate the intended provider before saving.')
   return active
+}
+
+function mainKeySource(provider: SavedProvider) {
+  const source = provider.credentialSource
+  if (provider.presetId === 'echoflowai' && provider.baseUrl === ECHOFLOW_BASE_URLS.main &&
+      source?.kind === 'echoflow-token' && source.endpoint === 'main' && !source.personal) return source
+}
+
+export function legacyMainSource(provider: SavedProvider) {
+  const source = mainKeySource(provider)
+  return source?.accountId === undefined ? source : undefined
+}
+
+export function legacyMainTarget(
+  index: Pick<ProvidersIndex, 'activeId' | 'providers'>, userId: string, token?: { id: string; key: string },
+) {
+  // A known binding takes priority over any legacy candidate. The editor
+  // names a particular token, while first use can only infer one active row.
+  if (index.providers.some(provider => {
+    const source = mainKeySource(provider)
+    return source?.accountId === userId && (!token || source.tokenId === token.id)
+  })) return
+  const candidates = index.providers.filter(provider => {
+    const source = legacyMainSource(provider)
+    return source && (!token || (source.tokenId === token.id && provider.apiKey === token.key))
+  })
+  const provider = boundEchoFlowProvider(candidates, index)
+  if (!provider) return
+  if (index.providers.filter(row => row.id === provider.id).length !== 1) {
+    throw ApiError.conflict('Duplicate main station provider ID.')
+  }
+  return { provider, source: legacyMainSource(provider)! }
 }
 
 function needsFreeModelSelection(source: EchoFlowMainFreeSource, main: string, pick?: string) {
@@ -1256,6 +1291,32 @@ export class ProviderService {
     }, signal)
   }
 
+  // First paid use can confirm a v0.7.7 owner, but cannot select a model or
+  // reapply managed settings. Recheck the target after the station probe.
+  async attachLegacyMainOwner(
+    expected: LegacyMainTarget, userId: string, tokenId: string, key: string,
+  ) {
+    const account = path.join(this.getInternalStorageDir(), 'echoflow-account.json')
+    const write = () => this.withProviderWrite(async ({ index, commit }) => {
+      const target = legacyMainTarget(index, userId)
+      if (!target || target.provider.id !== expected.providerId || target.source.tokenId !== tokenId ||
+          target.provider.apiKey !== key) {
+        throw ApiError.conflict('The main station binding changed. Reload before continuing.')
+      }
+      const { provider, source } = target
+      assertProviderRevision(provider, expected.expectedRevision)
+      provider.credentialSource = { ...source, accountId: userId }
+      await commit({
+        beforePublish: () => {
+          if (!expected.isCurrent()) throw ApiError.conflict('The main station key changed. Reload before continuing.')
+        },
+        onCommitted: () => revokeProcessProxies(provider.id),
+      })
+      return { providerId: provider.id, editRevision: providerEditRevision(provider) }
+    }, expected.signal)
+    return withJsonFileLease(account, write)
+  }
+
   async configureEchoFlowKey(input: CreateProviderInput, signal: AbortSignal, expected?: ExpectedEchoFlowProvider | null) {
     const source = input.credentialSource
     if (!source) throw ApiError.badRequest('Missing credential source')
@@ -1275,8 +1336,10 @@ export class ProviderService {
           matching.push(provider)
         }
       }
-      // A verified legacy row is still eligible for migration on first use.
-      if (expected === null && matching.length) throw ApiError.conflict('This Key is already configured. Reload before saving.')
+      // A creation started with no target cannot edit a restored main mapping.
+      if (expected === null && (matching.length || (source.endpoint === 'main' && legacy.length))) {
+        throw ApiError.conflict('This Key is already configured. Reload before saving.')
+      }
       const existing = boundEchoFlowProvider(matching.length ? matching : legacy, index, expected ?? undefined)
       const provider = existing ? {
         ...existing,

@@ -636,6 +636,23 @@ describe('Main station models', () => {
     expect(activate).toHaveBeenCalledOnce()
   })
 
+  it.each(['deleted', 'edited'])('keeps a v0.7.7 mapping %s during paid catalog lookup from being replayed', async change => {
+    const receipt = { token: appKey, providerId: paid.id, editRevision: 'a'.repeat(64) }
+    vi.mocked(echoflowApi.prepareMainToken).mockResolvedValue(receipt)
+    vi.mocked(echoflowApi.channel).mockResolvedValue({
+      models: [{ id: model, protocol: 'anthropic_messages' }], supportsProviderTarget: true,
+    })
+    reload.mockImplementation(async () => {
+      useProviderStore.setState({ providers: change === 'deleted' ? [] : [{ ...paid, editRevision: 'b'.repeat(64) }] })
+    })
+    render(<EchoFlowAPIOfficialLogin onStart={start} />)
+    await screen.findByText(/free-model-a/)
+    fireEvent.click(button('echoflowsihub.payUse'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(L('echoflowsihub.providerConflict'))
+    expect(echoflowApi.channel).toHaveBeenCalledTimes(1)
+    expect(start).not.toHaveBeenCalled()
+  })
+
   it('prepares paid models only on request and validates the exact account, credential and model', async () => {
     vi.mocked(echoflowApi.prepareMainToken).mockResolvedValue({ token: appKey })
     const models = [{ id: model, protocol: 'anthropic_messages' }]

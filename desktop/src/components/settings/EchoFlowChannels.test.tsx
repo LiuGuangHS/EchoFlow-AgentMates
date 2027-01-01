@@ -406,6 +406,39 @@ describe('EchoFlowChannels', () => {
     expect(saveButton()).toBeDisabled()
   })
 
+  it('pins the host-verified v0.7.7 main mapping when explicitly saving a model', async () => {
+    const catalog = { models: [model], supportsProviderTarget: true, providerId: 'old-main', editRevision: 'a'.repeat(64) }
+    channel.mockResolvedValueOnce(catalog).mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    render(<EchoFlowChannels {...props} />)
+    openModels()
+    await dialog().findByRole('option', { name: model.id })
+    choose('echoflowsihub.model', model.id)
+    fireEvent.click(saveButton())
+    await dialog().findByText(l('echoflowsihub.providerConflict'))
+    expect(channel.mock.calls[1]?.[1]).toMatchObject({
+      providerId: catalog.providerId, expectedRevision: catalog.editRevision, model: model.id,
+    })
+    expect(channel).toHaveBeenCalledTimes(2)
+  })
+
+  it('never confirms a v0.7.7 edit against a different mapping for the same key', async () => {
+    const catalog = { models: [model], supportsProviderTarget: true, providerId: 'old-main', editRevision: 'a'.repeat(64) }
+    const other = mainProvider(first)
+    const saved = vi.fn()
+    channel.mockResolvedValueOnce(catalog).mockResolvedValueOnce({ models: [model], id: other.id })
+    reloadWith(other)
+    render(<EchoFlowChannels {...props} onChannelSaved={saved} />)
+    openModels()
+    await dialog().findByRole('option', { name: model.id })
+    choose('echoflowsihub.model', model.id)
+    fireEvent.click(saveButton())
+    expect(await screen.findByRole('alert')).toHaveTextContent(l('echoflowsihub.confirmFailed'))
+    fireEvent.click(dialog().getByRole('button', { name: l('common.retry') }))
+    await waitFor(() => expect(dialog().getByRole('button', { name: l('common.retry') })).toBeEnabled())
+    expect(saved).not.toHaveBeenCalled()
+    expect(channel).toHaveBeenCalledTimes(2)
+  })
+
   it('never accepts a receipt for another provider backed by the same Key', async () => {
     const original = { ...mainProvider(first), editRevision: 'a'.repeat(64) }
     const other = { ...original, id: 'other' }

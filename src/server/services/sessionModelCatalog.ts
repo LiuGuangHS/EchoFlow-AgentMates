@@ -4,7 +4,8 @@ import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { resolveModelReasoningProfile, getModelReasoningCapabilityOverride } from '../../shared/modelReasoning.js'
 import { applyAccountCatalog } from '../../shared/pairedProviderCatalog.js'
 import { mappedProviderModels } from '../../shared/providerModelSlots.js'
-import { providerEditRevision, ProviderService } from './providerService.js'
+import { legacyMainSource, providerEditRevision, ProviderService } from './providerService.js'
+import { echoFlowAccountService } from './echoflowApiService.js'
 import { echoFlowMainFreeService } from './echoFlowMainFreeService.js'
 import { echoFlowSiHubOAuthService, sameSiHubGrant } from './echoFlowSiHubOAuthService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
@@ -38,7 +39,18 @@ export async function hasCurrentProviderAccount(provider: SavedProvider): Promis
   return true
 }
 
-export function runtimeProviderBinding(provider: SavedProvider) {
+// A v0.7.7 row can already identify its owner before explicit paid setup.
+// Use the same snapshot for both session checks. Editor revisions still
+// cover the actual saved row and expire when the owner is filled in.
+function sessionProvider(provider: SavedProvider): SavedProvider {
+  const source = legacyMainSource(provider)
+  if (!source) return provider
+  const accountId = echoFlowAccountService.storedMainKeyOwner(source.tokenId, provider.apiKey)
+  return accountId ? { ...provider, credentialSource: { ...source, accountId } } : provider
+}
+
+export function runtimeProviderBinding(saved: SavedProvider) {
+  const provider = sessionProvider(saved)
   const source = provider.credentialSource
   if (!source) return
   // Missing fields retain their position in legacy records as JSON null.
