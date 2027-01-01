@@ -171,7 +171,7 @@ export type WorkspaceBrowserBounds = PreviewBounds
 export type EchoFlowLoginEndpoint = 'main' | 'dedicated'
 export type EchoFlowLoginResult =
   | 'authenticated' | 'cancelled' | 'failed' | 'unknown' | 'no_models'
-  | 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri' | 'timeout'
+  | 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri' | 'timeout' | 'browser_unavailable'
   | { status: 'authenticated'; grantId: string }
 
 export type DeepSeekHarnessState = 'unavailable' | 'installing' | 'starting' | 'running' | 'stopped' | 'error'
@@ -536,6 +536,8 @@ export type DesktopHost = {
     openLogin(endpoint: EchoFlowLoginEndpoint | 'echoflowsihub', attemptId: string, bounds: PreviewBounds | null): Promise<EchoFlowLoginResult>
     setLoginBounds(attemptId: string, bounds: PreviewBounds | null): Promise<void>
     checkLogin?(attemptId: string): Promise<void>
+    reopenLoginBrowser?(attemptId: string): Promise<boolean>
+    onEchoFlowSiHubBrowserOpened?(handler: (attemptId: string) => void): Promise<DesktopHostUnlisten>
     onEchoFlowSiHubSyncFailed?(handler: (attemptId: string) => void): Promise<DesktopHostUnlisten>
     cancelLogin(attemptId: string): Promise<void>
     signOut(endpoint?: EchoFlowLoginEndpoint, userId?: string): Promise<void>

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
@@ -78,6 +79,38 @@ function isBlockedExecutablePath(realPath: string, isDirectory: boolean) {
 export async function openExternalUrl(target: string): Promise<void> {
   const { shell } = await import('electron')
   await shell.openExternal(normalizeExternalUrl(target))
+}
+
+function launchBrowser(command: string, args: string[]): Promise<boolean> {
+  return new Promise(resolve => {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' })
+    // Some launchers stay alive for the lifetime of the browser. Never kill
+    // the user's browser or launch a second copy just because it is still open.
+    const timer = setTimeout(() => resolve(true), 1500)
+    const done = (started: boolean) => {
+      clearTimeout(timer)
+      resolve(started)
+    }
+    child.once('error', () => done(false))
+    child.once('exit', code => done(code === 0))
+    child.unref()
+  })
+}
+
+export async function openBrowserUrl(target: string, signal?: AbortSignal): Promise<void> {
+  const url = normalizeExternalUrl(target)
+  signal?.throwIfAborted()
+  if (process.platform !== 'linux' || url.startsWith('mailto:')) return openExternalUrl(url)
+
+  // Electron on Linux resolves shell.openExternal even if xdg-open is
+  // missing or exits with an error. Keep the full URL in one argument.
+  if (await launchBrowser('xdg-open', [url])) return
+  signal?.throwIfAborted()
+  if (await launchBrowser('gio', ['open', url])) return
+  signal?.throwIfAborted()
+  const browser = process.env.BROWSER?.trim()
+  if (browser && (path.isAbsolute(browser) || /^[\w.-]+$/.test(browser)) && await launchBrowser(browser, [url])) return
+  throw new Error('Cannot open the system browser')
 }
 
 export function normalizeSystemSettingsUrl(target: string): string {

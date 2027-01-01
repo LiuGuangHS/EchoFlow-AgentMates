@@ -9,7 +9,8 @@ type EchoFlowSiHubLoginOptions = {
   localAccessToken: string
   bridgeToken: string
   signal: AbortSignal
-  openExternal: (url: string) => Promise<void>
+  openExternal: (url: string, signal: AbortSignal) => Promise<void>
+  onBrowserOpened?: (reopen: () => Promise<boolean>) => void
   onCheck: (check: () => void) => () => void
   onSyncFailed: () => void
   diagnostics?: ReturnType<typeof createSiHubLoginDiagnostics>
@@ -61,11 +62,13 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
     if (remaining <= 0) return diagnostics.timeout('start')
 
     let settled = false
+    const browser = new AbortController()
     let resolveOutcome!: (result: EchoFlowLoginResult) => void
     const outcome = new Promise<EchoFlowLoginResult>(resolve => { resolveOutcome = resolve })
     const finish = (result: EchoFlowLoginResult) => {
       if (settled) return
       settled = true
+      browser.abort()
       completed = result === 'authenticated' || typeof result === 'object'
       resolveOutcome(result)
     }
@@ -80,6 +83,7 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
       if (!callback) return finish(diagnostics.failure('return'))
       // Other browser tabs and previous app processes can still return a valid link.
       if (callback.state !== authorization.state) return
+      browser.abort()
       const callbackUrl = redirect.href + callback.search
       exchangeSiHubCallback({
         diagnostics, grantId: authorization.grantId, expiresAt, finish, active: () => !settled, denied: callback.denied,
@@ -95,15 +99,37 @@ export async function openEchoFlowSiHubLogin(options: EchoFlowSiHubLoginOptions)
         },
       })
     }
+    let opening = false
+    const openBrowser = async (first = false) => {
+      if (opening || browser.signal.aborted) return false
+      if (Date.now() >= expiresAt) {
+        finish(diagnostics.timeout('return'))
+        return false
+      }
+      opening = true
+      try {
+        await openExternal(authorize.href, browser.signal)
+        if (first && !browser.signal.aborted) options.onBrowserOpened?.(openBrowser)
+        return true
+      } catch {
+        // A second launch can fail while the first tab is still authorizing.
+        if (!browser.signal.aborted) {
+          const result = diagnostics.report('browser', 'browser_unavailable')
+          if (first) finish(result)
+        }
+        return false
+      } finally {
+        opening = false
+      }
+    }
     let unsubscribe: (() => void) | undefined
     try {
       activeCallbackReceiver = receiveCallback
       unsubscribe = onCheck(() => retry?.())
-      void openExternal(authorize.href).catch(() => {
-        if (!settled && stage === 'return') finish(diagnostics.failure('start'))
-      })
+      void openBrowser(true)
       return await outcome
     } finally {
+      browser.abort()
       retry = undefined
       unsubscribe?.()
       if (activeCallbackReceiver === receiveCallback) activeCallbackReceiver = undefined

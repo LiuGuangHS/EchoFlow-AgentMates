@@ -65,6 +65,10 @@ describe('Electron IPC capabilities', () => {
   it('validates the login attempt and only accepts settings geometry, not site data', () => {
     const { echoFlowLoginOpen: open, echoFlowLoginSetBounds: resize, echoFlowLoginCancel: cancel } = ELECTRON_IPC_CHANNELS
     const attemptId = 'inline-1'
+    const reopen = ELECTRON_IPC_CHANNELS.echoFlowLoginReopen
+    expect(validateElectronIpcPayload(reopen, { attemptId })).toBe(true)
+    expect(validateElectronIpcPayload(reopen, { attemptId, url: 'https://invalid.test' })).toBe(false)
+    expect(validateElectronIpcPayload(reopen, { attemptId: '../other' })).toBe(false)
     const bounds = { x: 21.5, y: 40, width: 650, height: 420 }
     const payload = { endpoint: 'dedicated', attemptId, bounds }
     expect(validateElectronIpcPayload(open, payload)).toBe(true)
@@ -77,7 +81,7 @@ describe('Electron IPC capabilities', () => {
       expect(validateElectronIpcPayload(open, { ...payload, ...invalid })).toBe(false)
     }
     expect(validateElectronIpcPayload(cancel, { attemptId, bounds })).toBe(false)
-    for (const channel of [open, resize, cancel]) expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
+    for (const channel of [open, resize, cancel, reopen]) expect(isElectronIpcChannelAllowedForPetWindow(channel)).toBe(false)
   })
 
   it('limits restore settlement IPC to the desktop and an optional login endpoint', () => {

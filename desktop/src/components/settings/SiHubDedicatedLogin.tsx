@@ -44,6 +44,7 @@ type Feedback = {
 
 const loginErrors = {
   failed: 'echoflowsihub.signInFailed',
+  browser_unavailable: 'echoflowsihub.browserUnavailable',
   popup_blocked: 'echoflowsihub.popupBlocked',
   timeout: 'echoflowsihub.timeout',
   not_configured: 'echoflowsihub.notConfigured',
@@ -84,7 +85,7 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
   const [owner] = useState(connectionSignal)
   const version = useRef(0)
   const attempt = useRef<Attempt>()
-  const [pending, setPending] = useState<'waiting' | 'retry' | 'confirming' | 'rechecking'>()
+  const [pending, setPending] = useState<'opening' | 'waiting' | 'reopenFailed' | 'retry' | 'confirming' | 'rechecking'>()
   const [account, setAccount] = useState<EchoFlowSiHubStatus | null>(null)
   const [feedback, setFeedback] = useState<Feedback>({})
   const [busy, setBusy] = useState(false)
@@ -126,6 +127,9 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
         retry: { action: 'reload' },
       })
     })
+    const browserListener = native ? host.echoFlow.onEchoFlowSiHubBrowserOpened?.(id => {
+      if (attempt.current?.id === id) setPending(previous => previous === 'opening' ? 'waiting' : previous)
+    }) : undefined
     const listener = native ? host.echoFlow.onEchoFlowSiHubSyncFailed?.(id => {
       const current = attempt.current
       if (!current || current.id !== id) return
@@ -141,6 +145,7 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
       const current = attempt.current
       attempt.current = undefined
       current?.close(true)
+      void browserListener?.then(remove => remove()).catch(() => {})
       void listener?.then(remove => remove()).catch(() => {})
     }
   }, [native, supported])
@@ -281,6 +286,16 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
     setPending(undefined)
   }
 
+  const waitingForBrowser = pending === 'waiting' || pending === 'reopenFailed'
+  const reopenBrowser = async () => {
+    const login = attempt.current
+    if (!login || !waitingForBrowser || !host.echoFlow.reopenLoginBrowser) return
+    setPending('opening')
+    const opened = await host.echoFlow.reopenLoginBrowser(login.id).catch(() => false)
+    if (attempt.current !== login) return
+    setPending(previous => previous === 'opening' ? (opened ? 'waiting' : 'reopenFailed') : previous)
+  }
+
   const signIn = async () => {
     if (actionsDisabled || attempt.current) return
     const current = begin()
@@ -291,7 +306,7 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
       },
     }
     attempt.current = login
-    setPending('waiting')
+    setPending(native && host.echoFlow.onEchoFlowSiHubBrowserOpened ? 'opening' : 'waiting')
     let result: SiHubLoginResult
     try {
       if (native) {
@@ -480,6 +495,8 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
   }
 
   const statusText = pending === 'retry' ? 'echoflowsihub.syncFailed'
+    : pending === 'opening' ? 'echoflowsihub.openingBrowser'
+    : pending === 'reopenFailed' ? 'echoflowsihub.reopenFailed'
     : pending === 'waiting' ? 'echoflowsihub.waiting' : 'echoflowsihub.confirming'
   const emptyCatalog = (knownModels ?? fallbackModels)?.length === 0
   const replacementWarning = replacements && (emptyCatalog ? 'echoflowsihub.noModels' : 'echoflowsihub.modelUnavailable')
@@ -510,9 +527,12 @@ export function SiHubDedicatedLogin({ onStart, onOAuthChange, otherLoginActive, 
       {pending && <div className="flex flex-wrap items-center gap-2" onKeyDown={event => {
         if (event.key === 'Escape') cancel()
       }}>
-        <span role="status" className="min-w-0 flex-1 basis-44 text-[13px]">{t(statusText)}</span>
+        <span role={pending === 'reopenFailed' ? 'alert' : 'status'} className="min-w-0 flex-1 basis-44 text-[13px]">{t(statusText)}</span>
+        {waitingForBrowser && native && host.echoFlow.reopenLoginBrowser &&
+          <Button size="md" variant="secondary" icon={<ExternalLink size={14} strokeWidth={1.75} />}
+            onClick={() => void reopenBrowser()}>{t('echoflowsihub.reopenBrowser')}</Button>}
         {pending === 'retry' && <Button size="md" disabled={otherLoginActive || line.busy} onClick={() => {
-          setPending('waiting')
+          setPending('confirming')
           attempt.current?.retry?.()
         }}>{t('common.retry')}</Button>}
         {pending !== 'rechecking' && <Button autoFocus size="md" variant="secondary" onClick={cancel}>{t('common.cancel')}</Button>}
