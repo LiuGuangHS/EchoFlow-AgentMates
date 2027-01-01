@@ -134,6 +134,10 @@ export async function assertWindowsMigrationInventory(request: WindowsInventoryR
   try { result = await run(input) } catch { throw unavailable() }
   if (typeof result?.stdout !== 'string' || typeof result.stderr !== 'string' || result.stderr.trim()) throw unavailable()
   validateWindowsInventory(result.stdout, request, result.pid)
+  assertWindowsMigrationInventoryQualified()
+}
+
+export function assertWindowsMigrationInventoryQualified(): void {
   // Each architecture needs native handle/map/alias and inaccessible-identity
   // qualification before a complete receipt can authorize migration.
   throw new Error('Storage migration blocked: Windows native per-PID inspector is not platform-qualified; Windows handle, mapped-file, alias and foreign-identity evidence is required')

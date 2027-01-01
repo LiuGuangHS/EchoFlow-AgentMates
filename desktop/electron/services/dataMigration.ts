@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import path from 'node:path'
 import type { MigrationPreview, MigrationStatus } from '../../src/lib/desktopHost/types'
+import { assertWindowsMigrationInventoryQualified } from '../../../src/server/migrationInventoryWindows'
 import { resolveStorageBinding, type StorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import {
   cancelColdStorageApproval, canonicalPath, completeStorageMigration,
@@ -76,11 +77,16 @@ export class DataMigration {
     }
   }
 
+  private assertMovePlatformQualified(): void {
+    if ((this.hooks.platform ?? process.platform) === 'win32') assertWindowsMigrationInventoryQualified()
+  }
+
   async prepare(targetDir: string): Promise<MigrationPreview> {
     if (this.running || this.choosingFiles) throw new Error('Data migration is already running')
     this.previewState = null
     if (hasExternalDesktopStorageControls(this.env, this.sourceDir)) throw new Error('Storage paths are controlled by the launch environment')
     await assertNoPendingDesktopMove(this.sourceDir)
+    this.assertMovePlatformQualified()
     const binding = {
       ...resolveStorageBinding({ env: {}, roots: [await canonicalPath(normalizedCustomDir(this.app, targetDir))] }),
       location: { file: storageLocationFile(this.app.getPath('home')), moveSource: this.sourceDir },
@@ -209,7 +215,10 @@ export class DataMigration {
       this.notify('quiescing')
       this.abort!.signal.throwIfAborted()
       if (hasExternalDesktopStorageControls(this.env, this.sourceDir)) throw new Error('Storage paths are controlled by the launch environment')
-      if (!('approve' in cold)) await assertDesktopMovePreview(cold)
+      if (!('approve' in cold)) {
+        this.assertMovePlatformQualified()
+        await assertDesktopMovePreview(cold)
+      }
       if ((await this.hooks.preview()).externalProcesses) throw new Error('Another process is using this data directory')
       this.abort!.signal.throwIfAborted()
       quiesced = true

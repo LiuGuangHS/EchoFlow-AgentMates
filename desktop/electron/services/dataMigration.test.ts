@@ -727,6 +727,31 @@ describe('desktop durable cold handoff', () => {
     await expect(fs.lstat(f.source)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it('rejects an unqualified Windows move before previewing running tasks', async () => {
+    const f = await fixture(true)
+    f.hooks.platform = 'win32'
+    await expect(f.migration.prepare(f.target)).rejects.toThrow('not platform-qualified')
+    expect(f.hooks.preview).not.toHaveBeenCalled()
+    expect(f.hooks.assertQuiescent).not.toHaveBeenCalled()
+    await expect(fs.lstat(f.target)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('rechecks Windows qualification after preview before stopping work or arming a handoff', async () => {
+    const f = await fixture(true)
+    const preview = await f.migration.prepare(f.target)
+    f.hooks.platform = 'win32'
+    await f.migration.start(preview.id)
+    await f.migration.wait()
+    expect(f.migration.status).toMatchObject({ stage: 'failed', error: expect.stringContaining('not platform-qualified') })
+    expect(f.hooks.quiesce).not.toHaveBeenCalled()
+    expect(f.hooks.resume).not.toHaveBeenCalled()
+    expect(f.hooks.restart).not.toHaveBeenCalled()
+    await expect(fs.lstat(path.join(f.source, 'echoflow-code', 'storage-handoffs'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(fs.lstat(f.target)).rejects.toMatchObject({ code: 'ENOENT' })
+    const writer = await acquireStorageWriter(resolveStorageBinding({ env: f.env }))
+    await writer.release()
+  })
+
   it('uses captured provenance and schedules a durable request without copying live Chromium', async () => {
     const f = await fixture()
     const preview = await f.start()
@@ -1055,6 +1080,10 @@ describe('desktop durable cold handoff', () => {
     const launch = { binding: resolveStorageBinding({ env: {}, roots: [f.source] }), sources: [], issues: [] }
     await expect(initializeDesktopStorage(launch, { assertQuiescent: async () => {} }, async () => {})).rejects.toThrow('Pending desktop move')
     await expect(f.migration.prepare(f.target)).rejects.toThrow('Pending desktop move')
+    const pending = await fs.readFile(f.requestFile())
+    f.hooks.platform = 'win32'
+    await expect(f.migration.prepare(f.target)).rejects.toThrow('Pending desktop move')
+    expect(await fs.readFile(f.requestFile())).toEqual(pending)
     expect(await fs.readFile(path.join(f.source, 'echoflow-code/settings.json'), 'utf8')).toContain('preserve')
   })
 

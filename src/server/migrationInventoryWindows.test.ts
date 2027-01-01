@@ -60,6 +60,13 @@ test('even a complete offline receipt cannot qualify the native Windows inspecto
   await expect(assertWindowsMigrationInventory(request, async () => ({ stdout: JSON.stringify(receipt), stderr: '', pid: inspectorPid }))).rejects.toThrow('not platform-qualified')
 })
 
+test('live Windows inventory still reports a mapped file owner before platform qualification', async () => {
+  const receipt = { ...fixture(), architecture: process.arch }
+  receipt.processes[2]!.maps.roots = [0]
+  receipt.owners.push({ pid: 123, kind: 'maps', root: 0 })
+  await expect(assertWindowsMigrationInventory(request, async () => ({ stdout: JSON.stringify(receipt), stderr: '', pid: inspectorPid }))).rejects.toThrow('holds selected storage')
+})
+
 test('CIM-only, empty, malformed, unknown-version and unknown-state evidence cannot authorize migration', () => {
   for (const output of ['', '[]', '{', '{"owners":[]}', JSON.stringify([{ ProcessId: 123 }]), JSON.stringify({ version: 1, error: 'fake-secret C:\\private' })]) {
     expect(() => validateWindowsInventory(output, request, inspectorPid)).toThrow('per-PID completeness')
