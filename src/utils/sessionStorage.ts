@@ -62,6 +62,7 @@ import type {
   AssistantMessage,
   AttachmentMessage,
   Message,
+  StreamEvent,
   SystemCompactBoundaryMessage,
   SystemMemorySavedMessage,
   SystemMessage,
@@ -783,11 +784,19 @@ class Project {
 
   isMessageExcluded(uuid: UUID, sessionId = getSessionId()): boolean {
     if (!this.excludedMessages.size) return false
+    if (this.excludedMessages.get(this.root)?.has(uuid)) return true
     return this.excludedMessages.get(storageKey(sessionId, this.root))?.has(uuid) ?? false
   }
 
-  private excludeMessageUuids(uuids: Iterable<UUID>, sessionId = getSessionId()): void {
-    const key = storageKey(sessionId, this.root)
+  excludeMessageUuids(
+    uuids: Iterable<UUID>,
+    sessionId: SessionId | null = getSessionId(),
+    root = this.root,
+  ): void {
+    // A generated block can move to another session before its first render.
+    // Only those block IDs follow the root. Prompt and queue exclusions stay
+    // session-specific, keyed by the NUL-separated storageKey.
+    const key = sessionId === null ? root : storageKey(sessionId, root)
     let excluded = this.excludedMessages.get(key)
     if (!excluded) {
       excluded = new Set()
@@ -796,27 +805,40 @@ class Project {
     for (const uuid of uuids) excluded.add(uuid)
   }
 
-  filterPersistableMessages(
-    messages: Transcript,
-    owner: Partial<EntryTarget> = {},
-  ): Transcript {
+  canPersistTranscript(owner: Partial<EntryTarget>, disabled = this.shouldSkipPersistence()): boolean {
     const { sessionId = getSessionId(), promptId, disabledEpoch } = owner
-    const disabled = this.shouldSkipPersistence()
     const revoked = disabledEpoch !== undefined && disabledEpoch !== getSessionRetentionDisabledEpoch()
     // Drop invalid reservations before a growing history chooses its parent.
-    if (disabled || disabledEpoch === undefined) this.discardDisabledWrites(disabled)
+    if (disabled || revoked || disabledEpoch === undefined) this.discardDisabledWrites(disabled)
     const prompt = promptId && storageKey(`${sessionId}\0${promptId}`, this.root)
     if ((disabled || revoked) && prompt) this.excludedPrompts.add(prompt)
     if (disabled || revoked || (prompt && this.excludedPrompts.has(prompt))) {
       // Notify the original Trace guard during revocation, even when the
       // async UUID lookup completed before we could construct a single row.
       owner.canTrace?.()
-      this.excludeMessageUuids(messages.map(message => message.uuid), sessionId)
-      if (disabled && sessionId === getSessionId()) this.currentSessionLastPrompt = undefined
+      if (disabled && sessionId === getSessionId() && (promptId === undefined || promptId === getPromptId())) {
+        this.currentSessionLastPrompt = undefined
+      }
+      return false
+    }
+    return true
+  }
+
+  filterPersistableMessages(messages: Transcript, owner: Partial<EntryTarget> = {}): Transcript {
+    if (!this.canPersistTranscript(owner)) {
+      this.excludeMessageUuids(messages.map(message => message.uuid), owner.sessionId)
       return []
     }
+    return this.filterExcludedMessages(messages, owner.sessionId)
+  }
+
+  filterExcludedMessages(messages: Transcript, sessionId = getSessionId()): Transcript {
+    if (!this.excludedMessages.size) return messages
     const excluded = this.excludedMessages.get(storageKey(sessionId, this.root))
-    return excluded ? messages.filter(message => !excluded.has(message.uuid)) : messages
+    const blocks = this.excludedMessages.get(this.root)
+    return excluded || blocks
+      ? messages.filter(message => !excluded?.has(message.uuid) && !blocks?.has(message.uuid))
+      : messages
   }
 
   async discardDeletedTranscriptHistory(
@@ -2066,6 +2088,47 @@ export type TeamInfo = {
   agentName?: string
 }
 
+export function isTranscriptMessageExcluded(uuid: UUID, sessionId = getSessionId()): boolean {
+  return project !== null && project.root === getClaudeConfigHomeDir() && project.isMessageExcluded(uuid, sessionId)
+}
+
+/** Derived rows such as a compact summary have new IDs but retain the source's recording policy. */
+export function inheritTranscriptExclusion(
+  source: Pick<Message, 'uuid'>,
+  derived: readonly Pick<Message, 'uuid'>[],
+): boolean {
+  if (!isTranscriptMessageExcluded(source.uuid)) return false
+  getProject().excludeMessageUuids(derived.map(message => message.uuid), null)
+  return true
+}
+
+/** Bind a streamed turn across tool continuations. A fork never owns the parent prompt. */
+export function captureTranscriptTurn(sessionId: SessionId, scope: 'main' | 'sidechain') {
+  if (isSessionPersistenceDisabled()) return
+  const project = getProject()
+  const root = project.root
+  const owner = {
+    sessionId,
+    promptId: scope === 'main' ? getPromptId() : null,
+    disabledEpoch: getSessionRetentionDisabledEpoch(),
+  }
+  let revoked = !project.canPersistTranscript(owner)
+  const canTrace = beginCliCapture(sessionId)
+  return (message: StreamEvent | Message) => {
+    if (!revoked) {
+      if (root !== project.root || root !== getClaudeConfigHomeDir()) return
+      // Check cached settings by file identity even with Trace and snapshots off.
+      const disabled = isCliHistoryDisabled()
+      if (!disabled && owner.disabledEpoch === getSessionRetentionDisabledEpoch()) return
+      revoked = !project.canPersistTranscript({ ...owner, canTrace }, disabled)
+    }
+    // The REPL may log these blocks after the active prompt has changed.
+    if (revoked && message.type !== 'stream_event') {
+      project.excludeMessageUuids([message.uuid], null, root)
+    }
+  }
+}
+
 // Filter out already-recorded messages before passing to insertMessageChain.
 // Without this, after compaction messagesToKeep (same UUIDs as pre-compact
 // messages) are dedup-skipped by appendEntry but still advance the parentUuid
@@ -2092,14 +2155,31 @@ export async function recordTranscript(
   const project = getProject()
   const sessionId = getSessionId()
   const promptId = getPromptId()
-  const cleanedMessages = project.filterPersistableMessages(
-    cleanMessagesForLogging(messages, allMessages),
-    { sessionId, promptId },
-  )
+  const submitted = cleanMessagesForLogging(messages, allMessages)
+  const allowed = project.canPersistTranscript({ sessionId, promptId })
   // A writer may be seeded directly with an existing transcript.
   if (!project.sessionFile) inheritCliTraceExclusion(messages)
   const canTrace = beginCliCapture(sessionId)
-  if (cleanedMessages.length === 0) return null
+  if (!allowed) {
+    // A growing SDK submission also contains the recorded prefix. Consult
+    // only the existing UUID cache, without opening the file while disabled.
+    const root = project.root
+    const cache = sessionMessageCache.get(storageKey(sessionId, root))
+    const known = cache && await cache.catch(() => undefined)
+    const rejected = submitted.filter(message => !known?.has(message.uuid))
+    project.excludeMessageUuids(rejected.map(message => message.uuid), sessionId, root)
+  }
+  const cleanedMessages = allowed ? project.filterExcludedMessages(submitted, sessionId) : []
+  if (cleanedMessages.length === 0) {
+    // An excluded REPL slice must not disconnect the next visible turn.
+    if (
+      allMessages && submitted.length && startingParentUuidHint &&
+      !project.isMessageExcluded(startingParentUuidHint, sessionId)
+    ) {
+      return startingParentUuidHint
+    }
+    return null
+  }
   const pendingParent = startingParentUuidHint
     ? project.pendingTranscriptTails.get(storageKey(`${sessionId}:${startingParentUuidHint}`))
     : undefined

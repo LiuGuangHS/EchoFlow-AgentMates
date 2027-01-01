@@ -1019,7 +1019,7 @@ export async function* queryModelWithStreaming({
     isMainQuery || agentId ? { agentId } : undefined,
   )
   const authorization: RequestAuthorization = {}
-  return yield* withStreamingVCR(messages, async function* () {
+  const stream = withStreamingVCR(messages, async function* () {
     yield* withStreamRetry(
       () =>
         withRequestProviderRoute(options.model, queryModel(
@@ -1037,6 +1037,16 @@ export async function* queryModelWithStreaming({
       { signal, apiAttemptBudget: options.apiAttemptBudget },
     );
   });
+  // A cache-sharing compact fork already passes through query(). Only the
+  // direct streaming fallback consumes the summary without that observer.
+  if (options.querySource !== 'compact' || options.agentId) return yield* stream
+  const sessionId = getSessionId()
+  const { captureTranscriptTurn } = await import('../../utils/sessionStorage.js')
+  const observeTranscript = captureTranscriptTurn(sessionId, 'sidechain')
+  for await (const message of stream) {
+    observeTranscript?.(message)
+    yield message
+  }
 }
 
 function shouldDeferLspTool(tool: Tool): boolean {

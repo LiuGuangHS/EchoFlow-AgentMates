@@ -489,3 +489,97 @@ test('an exhausted blank-only fork returns its response without another API atte
   expect(requests).toBe(0)
   expect(budget.remaining).toBe(0)
 })
+
+for (const kind of ['full', 'fallback', 'from', 'up_to'] as const) {
+  test.each(['private', 'public'])(`compact summary inherits the selected block's exclusion (${kind}, %s)`, async visibility => {
+    const excluded = visibility === 'private'
+    const storage = await import('../../utils/sessionStorage.js')
+    const { loadMessagesFromJsonlPath } = await import('../../utils/conversationRecovery.js')
+    const { setSessionSettingsCache, resetSettingsCache } =
+      await import('../../utils/settings/settingsCache.js')
+    const priorSession = bootstrap.getSessionId()
+    const priorDir = bootstrap.getSessionProjectDir()
+    await storage.flushSessionStorage()
+    await storage.resetSessionFilePointer()
+    bootstrap.regenerateSessionId()
+    try {
+      const path = storage.getTranscriptPath()
+      const legacy = JSON.stringify({
+        ...messages.createUserMessage({ content: 'earlier question' }),
+        sessionId: bootstrap.getSessionId(), isSidechain: false, parentUuid: null,
+        version: '0.7.7', future: { keep: ['原样', 7] },
+      }) + '\n'
+      await Bun.write(path, legacy)
+      const resumed = await loadMessagesFromJsonlPath(path)
+      storage.adoptResumedSessionFile()
+      const history = [...resumed.messages, messages.createUserMessage({ content: 'later question' })]
+      await storage.recordTranscript(history)
+      await storage.flushSessionStorage()
+
+      // Seed the real writer's exclusion before the summary is assigned a new UUID.
+      const selected = summaryMessage(excluded ? 'PRIVATE COMPACT DELTA' : 'public compact text')
+      const tail = blankAfter(selected)
+      tail.message.model = 'fixture-model'
+      tail.message.stop_reason = 'end_turn'
+      tail.message.usage = normalizeUsage({ input_tokens: 5, output_tokens: 3 })
+      setSessionSettingsCache({ settings: { cleanupPeriodDays: 0 }, errors: [] })
+      await storage.recordSidechainTranscript([excluded ? selected : tail], 'compact-fixture')
+      setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
+      storage.clearSessionMessagesCache()
+
+      const fixture = [selected, tail]
+      cacheSharing = kind !== 'fallback'
+      forkSpy.mockResolvedValue({ messages: fixture, totalUsage: tail.message.usage })
+      streamSpy = spyOn(claudeApi, 'queryModelWithStreaming').mockImplementation(async function* () {
+        yield* fixture
+      } as never)
+      const params = {
+        systemPrompt: [] as never, userContext: {}, systemContext: {},
+        toolUseContext: context, forkContextMessages: history,
+      }
+      const result = kind === 'full' || kind === 'fallback'
+        ? await compact.compactConversation(history, context, params, true)
+        : await compact.partialCompactConversation(history, 1, context, params, undefined, kind)
+      expect(forkSpy).toHaveBeenCalledTimes(cacheSharing ? 1 : 0)
+      expect(streamSpy).toHaveBeenCalledTimes(cacheSharing ? 0 : 1)
+      const copy = result.summaryMessages[0]!
+      expect(copy.uuid).not.toBe(selected.uuid)
+      expect(copy.isCompactSummary).toBe(true)
+      expect(copy.message.content).toContain(excluded ? 'PRIVATE COMPACT DELTA' : 'public compact text')
+      expect(result.compactionUsage).toMatchObject({ input_tokens: 5, output_tokens: 3 })
+      expect(requests).toBe(0)
+
+      const kept = result.messagesToKeep ?? []
+      if (kind === 'up_to' || kind === 'from') {
+        expect(copy.summarizeMetadata).toMatchObject({ direction: kind, messagesSummarized: 1 })
+        const anchorUuid = kind === 'up_to' && !excluded ? copy.uuid : result.boundaryMarker.uuid
+        expect(result.boundaryMarker).toMatchObject({ compactMetadata: { preservedSegment: { anchorUuid } } })
+      } else {
+        expect(copy.isVisibleInTranscriptOnly).toBe(true)
+      }
+      const ordered = kind === 'from' ? [...kept, copy] : [copy, ...kept]
+      const live = [result.boundaryMarker, ...ordered]
+      await storage.recordTranscript(live)
+      await storage.flushSessionStorage()
+      storage.clearSessionMessagesCache()
+      const next = messages.createUserMessage({ content: 'next public turn' })
+      await storage.recordTranscript([...live, next])
+      await storage.flushSessionStorage()
+      const raw = await Bun.file(path).text()
+      expect(raw.startsWith(legacy)).toBe(true)
+      expect(raw).not.toContain('PRIVATE COMPACT DELTA')
+      if (!excluded) expect(raw).toContain('public compact text')
+      const restored = await loadMessagesFromJsonlPath(path)
+      expect(restored.messages.map(message => message.uuid)).toEqual([
+        result.boundaryMarker.uuid,
+        ...(excluded ? kept : ordered).map(message => message.uuid),
+        next.uuid,
+      ])
+    } finally {
+      resetSettingsCache()
+      await storage.flushSessionStorage()
+      await storage.resetSessionFilePointer()
+      bootstrap.switchSession(priorSession, priorDir)
+    }
+  })
+}

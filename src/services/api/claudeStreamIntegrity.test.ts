@@ -103,6 +103,48 @@ async function receiveResponse(events: unknown[], fallback = false, { finalBlank
   return assistants
 }
 
+test('a direct compact stream excludes the completed block after retention reopens', async () => {
+  const storage = await import('../../utils/sessionStorage.js')
+  const state = await import('../../bootstrap/state.js')
+  const settings = await import('../../utils/settings/settingsCache.js')
+  const session = state.getSessionId()
+  const directory = state.getSessionProjectDir()
+  state.regenerateSessionId()
+  try {
+    responseBody = [...fixtureEvents(), terminal(), { type: 'message_stop' }]
+      .map(event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join('')
+    const replies: AssistantMessage[] = []
+    for await (const message of queryModelWithStreaming({
+      messages: [createUserMessage({ content: 'summarize' })],
+      systemPrompt: asSystemPrompt([]), thinkingConfig: { type: 'disabled' }, tools: [],
+      signal: new AbortController().signal,
+      options: {
+        model: 'fixture-model', querySource: 'compact', agents: [], isNonInteractiveSession: true,
+        hasAppendSystemPrompt: false, mcpTools: [], getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+      },
+    })) {
+      if (message.type === 'assistant') replies.push(message)
+      if (message.type !== 'stream_event') continue
+      if (message.event.type === 'content_block_start') {
+        settings.setSessionSettingsCache({ settings: { cleanupPeriodDays: 0 }, errors: [] })
+      }
+      if (message.event.type === 'content_block_delta') {
+        settings.setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
+      }
+    }
+    expect(replies).toHaveLength(1)
+    expect(replies[0]!.message.content).toEqual(partialContent)
+    expect(await storage.recordTranscript(replies)).toBeNull()
+    expect(storage.isTranscriptMessageExcluded(replies[0]!.uuid)).toBe(true)
+  } finally {
+    await storage.flushSessionStorage()
+    storage.resetProjectForTesting()
+    storage.clearSessionMessagesCache()
+    settings.resetSettingsCache()
+    state.switchSession(session, directory)
+  }
+})
+
 for (const block of ['text', 'tool_use'] as const) {
   test(`missing message_stop after the terminal stop_reason completes ${block}`, async () => {
     const reason = block === 'text' ? 'end_turn' : 'tool_use'

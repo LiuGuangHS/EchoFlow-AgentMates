@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { randomUUID, type UUID } from 'node:crypto'
-import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { appendFile, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -207,6 +207,125 @@ describe('concurrent transcript recording', () => {
     const { messages } = await loadTranscriptFile(path)
     expect(messages.get(reply.uuid)?.parentUuid).toBe(prompt.uuid)
     expect(messages.get(next.uuid)?.parentUuid).toBe(reply.uuid)
+  })
+
+  it.each(['original prompt', 'delayed render', 'inherited tail', 'no prompt ID'])(
+    'keeps the clean REPL parent across a revoked stream with %s', async mode => {
+      const { query } = await import('../../query.js')
+      const { productionDeps } = await import('../../query/deps.js')
+      const { createToolUseContext } = await import('../../../tests/fixtures/toolUseContext.js')
+      const { asSystemPrompt } = await import('../systemPromptType.js')
+      const owner = getSessionId()
+      const prompt = mode === 'no prompt ID' ? null : randomUUID()
+      const nextPrompt = randomUUID()
+      setPromptId(prompt)
+      const first = createUserMessage({ content: 'Recorded question' })
+      const history: Message[] = [first]
+      await withLogMessages(async show => {
+        await show([first])
+        await flushSessionStorage()
+        const turn = query({
+          messages: [first], querySource: 'repl_main_thread:outputStyle:fixture',
+          systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
+          toolUseContext: createToolUseContext(getDefaultAppState(), { isNonInteractiveSession: false }),
+          canUseTool: async (_tool, input) => ({ behavior: 'allow', updatedInput: input }),
+          deps: {
+            ...productionDeps(),
+            callModel: async function* () {
+              switchSession(asSessionId(randomUUID()))
+              setPromptId(nextPrompt)
+              setSessionSettingsCache({ settings: { cleanupPeriodDays: 0 }, errors: [] })
+              yield {
+                type: 'stream_event', event: {
+                  type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'private' },
+                },
+              }
+              setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
+              switchSession(owner)
+              setPromptId(prompt)
+              yield createAssistantMessage({ content: 'private' })
+              yield createAssistantMessage({ content: 'same turn tail' })
+            },
+          },
+        })
+        for await (const event of turn) {
+          if (event.type === 'assistant') history.push(event)
+        }
+        expect(history).toHaveLength(3)
+        // A later row from the original prompt did not pass through callModel.
+        if (mode === 'original prompt') history.push(createUserMessage({ content: 'private continuation' }))
+        if (mode === 'delayed render') setPromptId(nextPrompt)
+        const destination = mode === 'inherited tail' ? randomUUID() : sessionId
+        if (destination !== sessionId) {
+          switchSession(asSessionId(destination))
+          setPromptId(nextPrompt)
+          await resetSessionFilePointer()
+        }
+        await show([...history])
+        await flushSessionStorage()
+        setPromptId(nextPrompt)
+        const next = createUserMessage({ content: 'Next question' })
+        await show([...history, next])
+        await flushSessionStorage()
+        expect(await transcriptUuids(getTranscriptPathForSession(destination))).toEqual([first.uuid, next.uuid])
+        expect((await getLastSessionLog(destination))?.messages.map(message => message.uuid))
+          .toEqual([first.uuid, next.uuid])
+      })
+    },
+  )
+
+  it.each(['compact', 'insights'] as const)('excludes a revoked %s fork without excluding the parent prompt', async querySource => {
+    const { runForkedAgent } = await import('../forkedAgent.js')
+    const { createToolUseContext } = await import('../../../tests/fixtures/toolUseContext.js')
+    const { asSystemPrompt } = await import('../systemPromptType.js')
+    const deps = await import('../../query/deps.js')
+    const storage = await import('../sessionStorage.js')
+    setPromptId(randomUUID())
+    const question = createUserMessage({ content: 'clean parent' })
+    await recordTranscript([question])
+    const response = createAssistantMessage({ content: 'private reply' })
+    const model = spyOn(deps, 'productionDeps').mockReturnValue({
+      ...deps.productionDeps(),
+      callModel: async function* () {
+        await flushSessionStorage()
+        setSessionSettingsCache({ settings: { cleanupPeriodDays: 0 }, errors: [] })
+        yield {
+          type: 'stream_event', event: {
+            type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'private' },
+          },
+        }
+        setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
+        yield response
+      },
+    })
+    try {
+      const result = await runForkedAgent({
+        querySource, forkLabel: querySource, promptMessages: [createUserMessage({ content: 'fork request' })],
+        canUseTool: async (_tool, input) => ({ behavior: 'allow', updatedInput: input }),
+        cacheSafeParams: {
+          toolUseContext: createToolUseContext(getDefaultAppState()), forkContextMessages: [question],
+          systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
+        },
+      })
+      expect(result.messages).toContainEqual(response)
+      await flushSessionStorage()
+      const folder = dirname(getAgentTranscriptPath(asAgentId('fixture')))
+      const files = (await readdir(folder)).filter(file => file.endsWith('.jsonl'))
+      expect(files).toHaveLength(1)
+      const side = await readFile(join(folder, files[0]!), 'utf8')
+      expect(side).toContain('fork request')
+      expect(side).not.toContain('private reply')
+      const boundary = createCompactBoundaryMessage('manual', 10)
+      const summary = createUserMessage({ content: 'private summary', isCompactSummary: true })
+      storage.inheritTranscriptExclusion(response, [boundary, summary])
+      const parent = createAssistantMessage({ content: 'parent answer' })
+      storage.inheritTranscriptExclusion(question, [parent])
+      await recordTranscript([question, boundary, summary, parent])
+      await flushSessionStorage()
+      expect(await transcriptUuids(getTranscriptPathForSession(sessionId))).toEqual([question.uuid, parent.uuid])
+    } finally {
+      model.mockRestore()
+    }
   })
 
   it('starts a fresh REPL cursor when another session inherits the same prefix', async () => {

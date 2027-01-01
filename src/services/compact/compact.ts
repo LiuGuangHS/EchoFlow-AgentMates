@@ -78,6 +78,7 @@ import {
 import { processSessionStartHooks } from '../../utils/sessionStart.js'
 import {
   getTranscriptPath,
+  inheritTranscriptExclusion,
   reAppendSessionMetadata,
 } from '../../utils/sessionStorage.js'
 import { sleep } from '../../utils/sleep.js'
@@ -757,6 +758,8 @@ export async function compactConversation(
         isVisibleInTranscriptOnly: true,
       }),
     ]
+    // The new user UUID carries the selected assistant block's text.
+    inheritTranscriptExclusion(summaryResponse, summaryMessages)
 
     // Previously "postCompactTokenCount" — renamed because this is the
     // compact API call's total usage (input_tokens ≈ preCompactTokenCount),
@@ -1178,6 +1181,7 @@ export async function partialCompactConversation(
           : { isVisibleInTranscriptOnly: true as const }),
       }),
     ]
+    const summaryExcluded = inheritTranscriptExclusion(summaryResponse, summaryMessages)
 
     if (feature('PROMPT_CACHE_BREAK_DETECTION')) {
       notifyCompaction(
@@ -1207,9 +1211,9 @@ export async function partialCompactConversation(
       context.abortController.signal,
     )
 
-    // 'from': prefix-preserving → boundary; 'up_to': suffix → last summary
+    // The preserved suffix must link to a row that will exist on resume.
     const anchorUuid =
-      direction === 'up_to'
+      direction === 'up_to' && !summaryExcluded
         ? (summaryMessages.at(-1)?.uuid ?? boundaryMarker.uuid)
         : boundaryMarker.uuid
     return {

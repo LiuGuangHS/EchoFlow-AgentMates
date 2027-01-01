@@ -1,13 +1,13 @@
 import type { BetaRawMessageDeltaEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { afterAll, expect, spyOn, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import type { SDKAssistantMessage, SDKCompactBoundaryMessage, SDKResultMessage } from '../entrypoints/agentSdkTypes.js'
 import type { QueryParams } from '../query.js'
 import type { QueryUsage } from '../query/requestUsage.js'
-import type { StreamEvent } from '../types/message.js'
+import type { Message, StreamEvent } from '../types/message.js'
 
 const home = mkdtempSync(join(tmpdir(), 'print-transcript-writes-'))
 const previousEnv = { ...process.env }
@@ -31,6 +31,7 @@ const {
   createCompactBoundaryMessage,
   createProgressMessage,
   createSystemStreamingFallbackMessage,
+  createUserMessage,
 } = await import('../utils/messages.js')
 const { normalizeUsage } = await import('../services/api/emptyUsage.js')
 const { createFileStateCacheWithSizeLimit } = await import('../utils/fileStateCache.js')
@@ -48,10 +49,10 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true })
 })
 
-function createEngine() {
+function createEngine(initialMessages?: Message[]) {
   let state = getDefaultAppState()
   return new QueryEngine({
-    cwd: home, tools: [], commands: [], mcpClients: [], agents: [],
+    cwd: home, tools: [], commands: [], mcpClients: [], agents: [], initialMessages,
     readFileCache: createFileStateCacheWithSizeLimit(4), customSystemPrompt: 'fixture',
     userSpecifiedModel: 'claude-sonnet-4-5', thinkingConfig: { type: 'disabled' },
     canUseTool: async () => ({ behavior: 'allow', updatedInput: {} }),
@@ -73,6 +74,120 @@ test('origin equality ignores key order but preserves channel and notice boundar
     { uuid: ids[3], prompt: 'notice', origin: { kind: 'channel', server: 'two' }, isSynthetic: true },
   ])
 })
+
+test.each([
+  'manual reopen', 'session handoff', 'block while off', 'watched cycle',
+  'preference edit', 'same value', 'temporary session',
+])(
+  'streamed transcript retention with Trace and snapshots off: %s', async mode => {
+    const state = await import('../bootstrap/state.js')
+    const settings = await import('../utils/settings/settingsCache.js')
+    const { loadMessagesFromJsonlPath } = await import('../utils/conversationRecovery.js')
+    const deps = await import('../query/deps.js')
+    const env = { ...process.env }
+    const session = state.getSessionId()
+    const project = state.getSessionProjectDir()
+    const prompt = state.getPromptId()
+    const disabled = state.isSessionPersistenceDisabled()
+    const root = mkdtempSync(join(home, 'retention-'))
+    Object.assign(process.env, {
+      CLAUDE_CONFIG_DIR: root, TEST_ENABLE_SESSION_PERSISTENCE: '1',
+      ECHOFLOW_TRACE_API_CALLS: '0', ECHOFLOW_PROMPT_SNAPSHOT: '0',
+    })
+    state.regenerateSessionId()
+    state.setSessionPersistenceDisabled(mode === 'temporary session')
+    storage.resetProjectForTesting()
+    settings.resetSettingsCache()
+    const path = storage.getTranscriptPath()
+    function save(days: number, theme?: string) {
+      const file = join(root, 'settings.json')
+      writeFileSync(file + '.tmp', JSON.stringify({ cleanupPeriodDays: days, theme }))
+      renameSync(file + '.tmp', file)
+    }
+    save(365)
+    let calls = 0
+    const model = spyOn(deps, 'productionDeps').mockReturnValue({
+      ...deps.productionDeps(),
+      callModel: async function* () {
+        if (++calls === 1) {
+          await storage.flushSessionStorage()
+          if (mode === 'manual reopen' || mode === 'session handoff' || mode === 'block while off') save(0)
+          if (mode === 'preference edit') save(365, 'dark')
+          if (mode === 'same value') save(365)
+          if (mode === 'watched cycle') {
+            settings.setSessionSettingsCache({ settings: { cleanupPeriodDays: 0 }, errors: [] })
+            settings.setSessionSettingsCache({ settings: { cleanupPeriodDays: 365 }, errors: [] })
+          }
+          yield {
+            type: 'stream_event', event: {
+              type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'private delta' },
+            },
+          }
+          if (mode === 'manual reopen' || mode === 'session handoff') save(365)
+          if (mode === 'session handoff') {
+            state.regenerateSessionId()
+            state.setPromptId(crypto.randomUUID())
+            await storage.resetSessionFilePointer()
+          }
+          yield createAssistantMessage({ content: 'assembled private delta' })
+          if (mode === 'block while off') save(365)
+          yield createAssistantMessage({ content: 'same turn tail' })
+        } else {
+          yield createAssistantMessage({ content: 'next answer' })
+        }
+      },
+    })
+    try {
+      const old = createUserMessage({ content: 'clean prefix' })
+      const prefix = JSON.stringify({ ...old, sessionId: state.getSessionId(), parentUuid: null }) + '\n'
+      if (mode !== 'temporary session') {
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, prefix)
+      }
+      const previous = existsSync(path) ? (await loadMessagesFromJsonlPath(path)).messages : []
+      const engine = createEngine(previous)
+      const replies: string[] = []
+      for (const question of ['first question', 'next question']) {
+        for await (const event of engine.submitMessage(question)) {
+          if (event.type === 'result' && event.subtype === 'success') replies.push(event.result)
+        }
+        await storage.flushSessionStorage()
+      }
+      expect(replies).toEqual(['same turn tail', 'next answer'])
+      if (mode === 'temporary session') {
+        expect(existsSync(path)).toBe(false)
+        return
+      }
+      const original = readFileSync(path, 'utf8')
+      expect(original.startsWith(prefix)).toBe(true)
+      const current = storage.getTranscriptPath()
+      if (mode === 'session handoff') {
+        expect(current).not.toBe(path)
+        expect(original).not.toMatch(/private delta|same turn tail/)
+      }
+      const raw = readFileSync(current, 'utf8')
+      const recovered = JSON.stringify((await loadMessagesFromJsonlPath(current)).messages)
+      const allowed = mode === 'preference edit' || mode === 'same value'
+      for (const data of [raw, recovered]) {
+        expect(data.includes('private delta')).toBe(allowed)
+        expect(data.includes('same turn tail')).toBe(allowed)
+        expect(data).toContain('clean prefix')
+        expect(data).toContain('next question')
+        expect(data).toContain('next answer')
+      }
+    } finally {
+      model.mockRestore()
+      storage.resetProjectForTesting()
+      storage.clearSessionMessagesCache()
+      settings.resetSettingsCache()
+      state.setSessionPersistenceDisabled(disabled)
+      state.setPromptId(prompt)
+      state.switchSession(session, project)
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, env)
+    }
+  },
+)
 
 test('streaming continues while an assistant write is pending, flush and result wait for it', async () => {
   const events: string[] = []
