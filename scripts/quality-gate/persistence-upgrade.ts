@@ -13,6 +13,15 @@ type Check = {
 }
 
 const storageLeases: RequiredTests = {
+  'src/migrations/settingsStartup.test.ts': [
+    'version 10 upgrades once while project approvals follow A → B → A',
+    'v0.7.7 version 11 leftovers migrate without replaying unrelated upgrades',
+    'future version 12 blocks global, project and changelog migration writes',
+    'both user write failures preserve the source and environment, then retry on restart',
+    'a failed project write retries after a partially successful unversioned migration',
+    'an occupied config lock defers the bridge update and leaves all source bytes intact',
+    'a concurrent upgrade to 12 stops cleanup and subsequent settings writes',
+  ],
   'src/utils/settings/__tests__/updateSettingsRawFallback.test.ts': [
     ...[
       'applies the effort patch to the latest server publication after a cached read',

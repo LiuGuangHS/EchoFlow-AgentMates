@@ -131,6 +131,11 @@ describe('evaluateChangePolicy', () => {
   })
 
   test.each([
+    'src/migrations/runMigrations.ts',
+    'src/migrations/migrateEnableAllProjectMcpServersToSettings.ts',
+    'src/migrations/settingsStartup.test.ts',
+    'src/utils/config.ts',
+    'src/utils/releaseNotes.ts',
     'src/utils/echoFlowConfigRoot.ts',
     'src/utils/envUtils.ts',
     'src/utils/managedStoragePath.test.ts',
@@ -1090,6 +1095,7 @@ describe('change-policy CLI owner exemption', () => {
 })
 
 describe('evaluateChangePolicy dependent-file widening', () => {
+  // The first full graph reads every source file, including on a cold filesystem.
   test('follows the shared Node version check into both bundled server launchers', () => {
     const files = ['harness/src/nodeFloor.js']
     const { dependents, degraded } = dependentFilesForChangeSet(process.cwd(), files)
@@ -1101,7 +1107,7 @@ describe('evaluateChangePolicy dependent-file widening', () => {
     expect(result.checks).toMatchObject({ harness: true, server: true, desktopNative: true, mobile: true })
     expect(result.areas).toEqual([])
     expect(result.requiredApprovalLabels).toEqual([])
-  })
+  }, 20_000)
 
   test('routes sidecar Vitest files and the launcher to desktop checks while recovery stays on Bun', () => {
     const files = ['desktop/sidecars/launcherRouting.ts']

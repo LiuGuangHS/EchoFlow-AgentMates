@@ -278,7 +278,10 @@ const agentFlowPrefixes = [
 ]
 
 const persistencePrefixes = [
+  'src/migrations/',
   'src/shared/brandCompatibility',
+  'src/utils/config.ts',
+  'src/utils/releaseNotes.ts',
   'src/utils/sessionArchiveData',
   'src/utils/sessionArchiveStore',
   'src/utils/cleanup.ts',
