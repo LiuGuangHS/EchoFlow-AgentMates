@@ -1090,8 +1090,23 @@ type SideChatStartup = ReturnType<typeof captureSideChatStartup>
 // another live input may take over from a stopped side chat startup.
 type SessionStartup = Promise<void | { skipped: true; error?: unknown; stoppedInput?: AbortSignal }>
 const sessionStartupPromises = new Map<string, SessionStartup>()
-// Concurrent settings reads share a lifetime only until terminal cleanup.
-const runtimeSettingsReads = new Map<string, { pending: number }>()
+// Overlapping reads, queued changes and restarts share the same session.
+// Only terminal cleanup retires them. A client disconnect leaves accepted work live.
+const runtimeOperations = new Map<string, { pending: number }>()
+
+function holdRuntimeSession(sessionId: string) {
+  const owner = runtimeOperations.get(sessionId) ?? { pending: 0 }
+  runtimeOperations.set(sessionId, owner)
+  owner.pending++
+  const current = () => runtimeOperations.get(sessionId) === owner
+  return {
+    current,
+    release() {
+      owner.pending--
+      if (!owner.pending && current()) runtimeOperations.delete(sessionId)
+    },
+  }
+}
 
 const runtimeOverrideVersions = new Map<string, number>()
 
@@ -3225,7 +3240,9 @@ function applyDeferredRuntimeRestartAfterActiveTurn(
   // Keep the pending restart visible until its own transition actually runs.
   if (deferred) deferred.queued = true
   deferredCliRuntimeRestarts.delete(sessionId)
+  const lifetime = holdRuntimeSession(sessionId)
   void enqueueRuntimeTransition(sessionId, async () => {
+    if (!lifetime.current()) return
     const pending = deferredRuntimeRestarts.get(sessionId)
     const modelSelection = pending && pending === deferred && runtimeOverrides.get(sessionId) === pending.runtime &&
       !rejectedRuntimeConfigs.has(sessionId) ? pending : undefined
@@ -3235,7 +3252,8 @@ function applyDeferredRuntimeRestartAfterActiveTurn(
     if (!modelSelection && !cliSelection) return
     if (!conversationService.hasSession(sessionId)) {
       if (cliSelection) {
-        await commitCliRuntime(sessionId, cliSelection.runtimeId)
+        await commitCliRuntime(sessionId, cliSelection.runtimeId, lifetime.current)
+        if (!lifetime.current()) return
         rejectedCliRuntimeConfigs.delete(sessionId)
         sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId: cliSelection.runtimeId })
       }
@@ -3247,11 +3265,12 @@ function applyDeferredRuntimeRestartAfterActiveTurn(
     const request = modelSelection?.request
     await restartSessionWithRuntimeConfig(ws, sessionId, { errorRecipient: cliSelection?.requester ?? request?.requester, request })
   }).catch((error) => {
+    if (!lifetime.current()) return
     if (deferredCliRuntime) rejectedCliRuntimeConfigs.set(sessionId, 'The CLI runtime selection could not be applied.')
     console.error(`[WS] Failed to apply deferred runtime for ${sessionId}:`, error)
     sendRuntimeTransitionError(deferredCliRuntime?.requester ?? deferred?.request?.requester ?? ws,
       'Unable to apply the deferred runtime selection.', 'CLI_RESTART_FAILED', deferred?.request)
-  })
+  }).finally(lifetime.release)
 }
 
 async function handleDesktopClearCommand(
@@ -4860,7 +4879,9 @@ async function handleSetCliRuntime(
     return
   }
   // Register before validation so a following input cannot use the old process.
+  const lifetime = holdRuntimeSession(sessionId)
   await enqueueRuntimeTransition(sessionId, async () => {
+    if (!lifetime.current()) return
     const cliRuntimeId = message.cliRuntimeId
     try {
       if (cliRuntimeId !== 'bundled' && cliRuntimeId !== 'installed') {
@@ -4880,11 +4901,13 @@ async function handleSetCliRuntime(
     }
 
     const launchInfo = await sessionService.getSessionLaunchInfo(sessionId)
+    if (!lifetime.current()) return
     const binding = launchInfo?.executionBinding
     if (binding && binding.driverId !== 'legacy-echoflow-runtime') {
       if (binding.driverId === 'dsh-native') {
         ws.data.nativeSelectionFailed = true
         await syncCliRuntime(ws)
+        if (!lifetime.current()) return
       }
       sendMessage(ws, {
         type: 'error', code: 'SESSION_ENGINE_UNAVAILABLE',
@@ -4904,7 +4927,8 @@ async function handleSetCliRuntime(
       : launchInfo?.cliRuntimeId
     if (currentRuntimeId === cliRuntimeId && !rejectedCliRuntimeConfigs.has(sessionId)) {
       deferredCliRuntimeRestarts.delete(sessionId)
-      await commitCliRuntime(sessionId, cliRuntimeId)
+      await commitCliRuntime(sessionId, cliRuntimeId, lifetime.current)
+      if (!lifetime.current()) return
       cliRuntimeOverrides.set(sessionId, cliRuntimeId)
       sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
       return
@@ -4922,20 +4946,23 @@ async function handleSetCliRuntime(
     const startupIncludesSelection = (sessionStartupRuntimeVersions.get(sessionId) ?? 0) >=
       (runtimeOverrideVersions.get(sessionId) ?? 0)
     if (pendingStartup) await pendingStartup.catch(() => undefined)
+    if (!lifetime.current()) return
     if (conversationService.hasSession(sessionId) && !startupIncludesSelection) {
       await restartSessionWithRuntimeConfig(ws, sessionId)
       return
     }
 
-    await commitCliRuntime(sessionId, cliRuntimeId)
+    await commitCliRuntime(sessionId, cliRuntimeId, lifetime.current)
+    if (!lifetime.current()) return
     sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
   }).catch((error) => {
+    if (!lifetime.current()) return
     if (cliRuntimeOverrides.has(sessionId)) {
       rejectedCliRuntimeConfigs.set(sessionId, 'The CLI runtime selection could not be applied.')
     }
     console.error(`[WS] Failed to select CLI runtime for ${sessionId}:`, error)
     sendMessage(ws, { type: 'error', message: 'Unable to apply the CLI runtime selection.', code: 'CLI_RUNTIME_CHANGE_FAILED' })
-  })
+  }).finally(lifetime.release)
 }
 
 async function handleSetRuntimeConfig(
@@ -5420,9 +5447,11 @@ async function resolveRuntimeRestartWorkDir(sessionId: string): Promise<string> 
 async function commitCliRuntime(
   sessionId: string,
   cliRuntimeId: ClaudeCodeRuntimeId,
+  current: () => boolean,
   knownWorkDir?: string,
 ): Promise<void> {
   const workDir = knownWorkDir ?? await resolveRuntimeRestartWorkDir(sessionId)
+  if (!current()) return
   resolveClaudeCodeRuntimePath(cliRuntimeId)
   await sessionService.appendSessionMetadata(sessionId, { workDir, cliRuntimeId })
 }
@@ -5440,8 +5469,10 @@ async function restartSessionWithRuntimeConfig(
   // A restart already committed to the session survives an ordinary disconnect.
   // Terminal cleanup removes its selection, even if the ID is immediately reused.
   const selection = runtimeOverrides.get(sessionId)
+  const lifetime = holdRuntimeSession(sessionId)
   let sessionClosed = false
-  const retired = () => sessionClosed || (selection && runtimeOverrides.get(sessionId) !== selection)
+  const retired = () => sessionClosed || !lifetime.current() ||
+    (selection !== undefined && runtimeOverrides.get(sessionId) !== selection)
   const cancelled = () => signal?.aborted || migrationMaintenance.isActive || retired()
   try {
     const workDir = await resolveRuntimeRestartWorkDir(sessionId)
@@ -5470,6 +5501,7 @@ async function restartSessionWithRuntimeConfig(
     conversationService.stopSession(sessionId, { keepTeamWorkers: true })
     endReplacedCliRun(sessionId)
     await emitAuthoritativeStoppedForActiveAgents(sessionId)
+    if (retired()) return false
     await emitStoppedForNonAgentTasksAfterRuntimeExit(sessionId)
 
     if (cancelled()) return false
@@ -5477,7 +5509,7 @@ async function restartSessionWithRuntimeConfig(
     await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
     if (cancelled()) return false
     if (cliRuntimeId) {
-      await commitCliRuntime(sessionId, cliRuntimeId, workDir)
+      await commitCliRuntime(sessionId, cliRuntimeId, lifetime.current, workDir)
       if (cancelled()) return false
     }
     bindSessionTurnObserver(sessionId)
@@ -5487,11 +5519,11 @@ async function restartSessionWithRuntimeConfig(
 
     if (cliRuntimeId) sendToSession(sessionId, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
     if (!await broadcastAppliedRuntimeConfig(sessionId, { requireLive: true, request })) return false
+    if (retired()) return false
     sendMessage(ws, { type: 'status', state: 'idle' })
     console.log(`[WS] Restarted CLI for ${sessionId} with runtime override`)
     return true
   } catch (err) {
-    // A CLI-only restart may have no model override to compare on cleanup.
     sessionClosed = err instanceof ConversationStartupError && err.code === 'SESSION_DELETED'
     if (cancelled()) return false
     if (err instanceof ApiError && err.code === 'RUNTIME_CONFIG_INVALID') {
@@ -5519,7 +5551,9 @@ async function restartSessionWithRuntimeConfig(
     return false
   } finally {
     // A disconnect watcher was bound to the replaced runtime's output.
-    if (!retired()) scheduleDisconnectedSessionCleanupIfIdle(sessionId)
+    const shouldScheduleCleanup = !retired()
+    lifetime.release()
+    if (shouldScheduleCleanup) scheduleDisconnectedSessionCleanupIfIdle(sessionId)
   }
 }
 
@@ -6801,7 +6835,7 @@ function cleanupSessionRuntimeState(
   cancelPlanApprovals(sessionId)
   approvalTransitions.delete(sessionId)
   sessionStartupPromises.delete(sessionId)
-  runtimeSettingsReads.delete(sessionId)
+  runtimeOperations.delete(sessionId)
   lastResolvedStartupWorkDirs.delete(sessionId)
   taskNotificationPersistence.delete(sessionId)
   clearPrewarmState(sessionId)
@@ -8819,11 +8853,9 @@ async function legacyRuntimeFallback(
 
 export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSettings> {
   if (!sessionId) return readRuntimeSettings()
-  const reads = runtimeSettingsReads.get(sessionId) ?? { pending: 0 }
-  runtimeSettingsReads.set(sessionId, reads)
-  reads.pending++
+  const lifetime = holdRuntimeSession(sessionId)
   const assertCurrent = () => {
-    if (runtimeSettingsReads.get(sessionId) !== reads) {
+    if (!lifetime.current()) {
       throw new ConversationStartupError('Session closed while loading runtime settings.', 'SESSION_DELETED')
     }
   }
@@ -8832,8 +8864,7 @@ export async function getRuntimeSettings(sessionId?: string): Promise<RuntimeSet
     assertCurrent()
     return settings
   } finally {
-    reads.pending--
-    if (!reads.pending && runtimeSettingsReads.get(sessionId) === reads) runtimeSettingsReads.delete(sessionId)
+    lifetime.release()
   }
 }
 
@@ -9362,7 +9393,7 @@ export function __resetWebSocketHandlerStateForTests(): void {
   for (const id of approvalTransitions.keys()) cancelPlanApprovals(id)
   approvalTransitions.clear()
   sessionStartupPromises.clear()
-  runtimeSettingsReads.clear()
+  runtimeOperations.clear()
   for (const [sessionId, callback] of sessionTurnObservers) {
     conversationService.removeOutputCallback(sessionId, callback)
   }

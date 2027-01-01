@@ -7,12 +7,16 @@ import { migrationMaintenance } from '../migrationMaintenance.js'
 import { ConversationStartupError, conversationService } from '../services/conversationService.js'
 import { echoFlowMainFreeService } from '../services/echoFlowMainFreeService.js'
 import { ProviderService } from '../services/providerService.js'
-import { sessionService, type SessionLaunchInfo } from '../services/sessionService.js'
+import { SessionService, sessionService, type SessionLaunchInfo } from '../services/sessionService.js'
 import { SettingsService } from '../services/settingsService.js'
 import * as sideChats from '../services/sideChatRegistry.js'
 import * as teamPlanRuntime from '../services/teamPlanRuntime.js'
 import {
+  __enqueueRuntimeTransitionForTests,
+  __markActiveTurnForTests,
+  __registerPendingSessionStartupForTests,
   __resetWebSocketHandlerStateForTests,
+  __settleActiveTurnForTests,
   closeSessionConnection,
   ensureCliSessionStartedForControl,
   getRuntimeSettings,
@@ -92,7 +96,7 @@ const CONTAINERS: Record<string, Classification> = {
   runtimeExitStoppedSessions: { kind: 'cleared' },
   runtimeExitFailedSessions: { kind: 'cleared' },
   runtimeOverrides: { kind: 'cleared' },
-  runtimeSettingsReads: { kind: 'cleared' },
+  runtimeOperations: { kind: 'cleared' },
   strictCollaborationRuntimeSessions: { kind: 'cleared' },
   runtimeTransitionPromises: { kind: 'cleared' },
   sessionDisconnectWatchers: { kind: 'cleared' },
@@ -554,6 +558,156 @@ describe('runtime requests during session cleanup', () => {
     await expect(pending).rejects.toMatchObject({ code: 'SESSION_DELETED' })
     expect(await getRuntimeSettings(sessionId)).toMatchObject({ providerId: provider.id, model: 'second' })
     expect(start).not.toHaveBeenCalled()
+  })
+
+  function selectBundled(ws: SessionConnection) {
+    ws.data.localRuntimeControl = true
+    handleWebSocket.message(ws, JSON.stringify({ type: 'set_cli_runtime', cliRuntimeId: 'bundled' }))
+  }
+
+  function cliWithoutModelOverride(live: boolean) {
+    const ordinary = { ...provider, apiKey: 'fixture', credentialSource: undefined }
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      providers: [ordinary], activeId: ordinary.id, providerOrder: [ordinary.id],
+    })
+    spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(ordinary)
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockResolvedValue({ model: 'first' })
+    const running = spyOn(conversationService, 'hasSession').mockReturnValue(live)
+    const stop = spyOn(conversationService, 'stopSession').mockImplementation(() => { running.mockReturnValue(false) })
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    return { running, stop, start }
+  }
+
+  test('a CLI-only switch cannot overwrite a different saved pin after forced cleanup', async () => {
+    const storage = new SessionService()
+    const created = await storage.createSession(sandbox.home)
+    sessionId = created.sessionId
+    const { workDir } = created
+    await storage.appendSessionMetadata(sessionId, { workDir, cliRuntimeId: 'bundled' })
+    spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(id => storage.getSessionLaunchInfo(id))
+    spyOn(sessionService, 'appendSessionMetadata').mockImplementation(storage.appendSessionMetadata.bind(storage))
+    const { entered, release, pause } = gate()
+    spyOn(sessionService, 'getSessionWorkDir').mockImplementationOnce(async id => {
+      const directory = await storage.getSessionWorkDir(id)
+      await pause()
+      return directory
+    })
+    selectBundled(client().ws)
+    await entered
+    closeSessionConnection(sessionId)
+    await storage.appendSessionMetadata(sessionId, { workDir, cliRuntimeId: 'installed' })
+    release()
+    await migrationMaintenance.drain()
+    expect((await new SessionService().getSessionLaunchInfo(sessionId))?.cliRuntimeId).toBe('installed')
+  })
+
+  test.each([
+    'queue', 'launch', 'pending startup', 'restart directory', 'start', 'failed start',
+    'commit directory', 'deferred commit', 'write', 'failed write',
+  ] as const)('a CLI-only switch paused at %s cannot act on a replacement session', async stage => {
+    const old = client()
+    const cold = ['commit directory', 'deferred commit', 'write', 'failed write'].includes(stage)
+    const { running, start, stop } = cliWithoutModelOverride(!cold)
+    const { entered, release, pause } = gate()
+    if (stage === 'deferred commit') __markActiveTurnForTests(sessionId)
+    if (stage === 'queue') {
+      void __enqueueRuntimeTransitionForTests(sessionId, pause())
+    } else if (stage === 'launch') {
+      const launch = { ...info }
+      spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async () => {
+        await pause()
+        return launch
+      })
+    } else if (stage === 'pending startup') {
+      const startup = Promise.withResolvers<void>()
+      __registerPendingSessionStartupForTests(sessionId, startup.promise)
+      spyOn(conversationService, 'getSessionCliRuntimeId').mockImplementationOnce(() => {
+        void pause().then(startup.resolve)
+        return undefined
+      })
+    } else if (stage === 'start' || stage === 'failed start') {
+      start.mockImplementationOnce(async () => {
+        await pause()
+        if (stage === 'failed start') throw new Error('retired start')
+      })
+    } else if (stage === 'write' || stage === 'failed write') {
+      spyOn(sessionService, 'appendSessionMetadata').mockImplementationOnce(async () => {
+        await pause()
+        if (stage === 'failed write') throw new Error('retired write')
+      })
+    } else {
+      spyOn(sessionService, 'getSessionWorkDir').mockImplementationOnce(async () => {
+        await pause()
+        return sandbox.home
+      })
+    }
+    selectBundled(old.ws)
+    if (stage === 'deferred commit') {
+      await migrationMaintenance.drain()
+      __settleActiveTurnForTests(sessionId, { type: 'result' })
+      handleWebSocket.message(old.ws, JSON.stringify({ type: 'user_message', content: 'pending' }))
+    }
+    await entered
+    closeSessionConnection(sessionId)
+    running.mockReturnValue(false)
+    delete info.cliRuntimeId
+    const fresh = client()
+    // Reuse both IDs. The replacement must be able to finish ahead of its predecessor.
+    selectBundled(fresh.ws)
+    await __enqueueRuntimeTransitionForTests(sessionId, Promise.resolve())
+    const applied = { type: 'cli_runtime_applied', cliRuntimeId: 'bundled' }
+    expect(fresh.frames).toContainEqual(applied)
+    running.mockReturnValue(true)
+    release()
+    await migrationMaintenance.drain()
+
+    const started = stage === 'start' || stage === 'failed start'
+    expect(stop).toHaveBeenCalledTimes(started ? 1 : 0)
+    expect(start).toHaveBeenCalledTimes(started ? 1 : 0)
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(stage === 'write' || stage === 'failed write' ? 2 : 1)
+    expect(fresh.frames.filter(frame => frame.type === 'cli_runtime_applied')).toEqual([applied])
+    if (stage === 'failed start' || stage === 'failed write') {
+      const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+      handleWebSocket.message(fresh.ws, JSON.stringify({ type: 'user_message', content: 'fresh input' }))
+      await migrationMaintenance.drain()
+      expect({
+        errors: fresh.frames.filter(frame => frame.type === 'error').map(frame => frame.code),
+        sent: send.mock.calls.map(call => call[1]),
+      }).toEqual({ errors: [], sent: ['fresh input'] })
+    }
+    expect([...old.frames, ...fresh.frames].some(frame => frame.type === 'error')).toBe(false)
+  })
+
+  test.each(['startup', 'deferral'] as const)('a CLI-only switch in %s finishes once after a normal disconnect', async stage => {
+    const old = client()
+    const peer = client()
+    const { running, start, stop } = cliWithoutModelOverride(true)
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    const { entered, release, pause } = gate()
+    start.mockImplementationOnce(async () => {
+      await pause()
+      running.mockReturnValue(true)
+    })
+    if (stage === 'deferral') __markActiveTurnForTests(sessionId)
+    selectBundled(old.ws)
+    if (stage === 'deferral') await migrationMaintenance.drain()
+    else await entered
+    handleWebSocket.close(old.ws, 1000, 'closed')
+    if (stage === 'deferral') {
+      expect(start).not.toHaveBeenCalled()
+      __settleActiveTurnForTests(sessionId, { type: 'result' })
+      handleWebSocket.message(peer.ws, JSON.stringify({ type: 'user_message', content: 'next input' }))
+      await entered
+    }
+    release()
+    await migrationMaintenance.drain()
+    expect(send.mock.calls.map(call => call[1])).toEqual(stage === 'deferral' ? ['next input'] : [])
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(sessionService.appendSessionMetadata).toHaveBeenCalledTimes(1)
+    expect(peer.frames.filter(frame => frame.type === 'cli_runtime_applied')).toEqual([
+      { type: 'cli_runtime_applied', cliRuntimeId: 'bundled' },
+    ])
   })
 
   test('a retired CLI-only restart cannot report a failed switch after its account read', async () => {
