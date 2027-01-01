@@ -36,6 +36,7 @@ import { builtInCommandNames } from '../commands.js'
 import { COMMAND_NAME_TAG, TICK_TAG } from '../constants/xml.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import * as sessionIngress from '../services/api/sessionIngress.js'
+import { beginCliCapture, inheritCliTraceExclusion, isCliHistoryDisabled } from '../services/api/traceCapture.js'
 import { FILE_READ_TOOL_NAME } from '../tools/FileReadTool/prompt.js'
 import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
 import {
@@ -98,6 +99,7 @@ import {
   SKIP_PRECOMPACT_THRESHOLD,
 } from './sessionStoragePortable.js'
 import { getSettings_DEPRECATED } from './settings/settings.js'
+import { getCachedParsedFile, getSessionRetentionDisabledEpoch, resetSettingsCache } from './settings/settingsCache.js'
 import { jsonParse, jsonStringify } from './slowOperations.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
 import { validateUuid } from './uuid.js'
@@ -117,12 +119,27 @@ type Transcript = (
 )[]
 
 // A main transcript append can outlive the active REPL session.
-type TranscriptTarget = {
+type EntryTarget = {
+  root: string
   sessionId: SessionId
   filePath: string
+  disabledEpoch: number
+  promptId?: string | null
+  canTrace?: (() => boolean) | null
+}
+
+type TranscriptTarget = EntryTarget & {
   cwd: string
-  promptId: string | null
   branch?: Promise<string | undefined>
+}
+
+function captureEntryTarget(filePath: string, sessionId = getSessionId()): EntryTarget {
+  return {
+    root: getClaudeConfigHomeDir(),
+    sessionId,
+    filePath,
+    disabledEpoch: getSessionRetentionDisabledEpoch(),
+  }
 }
 
 // Use getOriginalCwd() at each call site instead of capturing at module load
@@ -514,21 +531,47 @@ export function isCustomTitleEnabled(): boolean {
   return true
 }
 
-// Memoized: called 12+ times per turn via hooks.ts createBaseHookInput
-// (PostToolUse path, 5×/turn) + various save* functions. Input is a cwd
-// string; homedir/env/regex are all session-invariant so the result is
-// stable for a given input. Worktree switches just change the key — no
-// cache clear needed.
-export const getProjectDir = memoize((projectDir: string): string => {
-  return join(getProjectsDir(), sanitizePath(projectDir))
-})
+// A queued write can outlive the active root, even with the same cwd and ID.
+function storageKey(value: string, root = getClaudeConfigHomeDir()): string {
+  return `${root}\0${value}`
+}
+
+function checkTranscriptRoot(root: string): void {
+  // The environment can switch back while the active file still belongs to
+  // an intervening root. Reject before consulting that file or Trace policy.
+  if (root !== project?.root || root !== getClaudeConfigHomeDir()) {
+    throw new Error('Transcript storage root changed during write')
+  }
+}
+
+// Callers evict individual paths with getProjectDir.cache.delete(projectDir).
+let projectDirCacheRoot: string | undefined
+export const getProjectDir = memoize(
+  (projectDir: string): string => join(getProjectsDir(), sanitizePath(projectDir)),
+  (projectDir: string): string => {
+    const root = getClaudeConfigHomeDir()
+    if (root !== projectDirCacheRoot) {
+      getProjectDir.cache.clear?.()
+      projectDirCacheRoot = root
+    }
+    return projectDir
+  },
+)
 
 let project: Project | null = null
 let cleanupRegistered = false
 
 function getProject(): Project {
+  const root = getClaudeConfigHomeDir()
+  if (project && project.root !== root) {
+    // Release the outgoing file under its original cache key. The old
+    // queues keep their destination when the active root changes.
+    project.resetSessionFile()
+    project.root = root
+    clearSessionMetadata()
+  }
   if (!project) {
-    project = new Project()
+    project = new Project(root)
 
     // Register flush as a cleanup handler (only once)
     if (!cleanupRegistered) {
@@ -635,6 +678,66 @@ export function setRemoteIngressUrlForTesting(url: string): void {
 
 const REMOTE_FLUSH_INTERVAL_MS = 10
 
+function isRetentionDisabled(): boolean {
+  if (isCliHistoryDisabled()) return true
+  if (getSettings_DEPRECATED()?.cleanupPeriodDays !== 0) return false
+  // A user setting was just reopened. Re-merge only on this stale-zero edge
+  // so a project, --settings or policy zero still takes precedence.
+  const user = join(getClaudeConfigHomeDir(), 'settings.json')
+  if (getCachedParsedFile(user)?.settings?.cleanupPeriodDays !== 0) return true
+  resetSettingsCache()
+  return getSettings_DEPRECATED()?.cleanupPeriodDays === 0
+}
+
+type TranscriptIdentity = { dev: number; ino: number; confirmedEnd?: number }
+type ReceiptProof = { identity: TranscriptIdentity; offset: number; bytes: Buffer }
+type PendingReceipt = { filePath: string; written?: ReceiptProof }
+type PendingEntry = { entry: Entry; target: EntryTarget }
+type TranscriptWrite = PendingEntry & {
+  identity: TranscriptIdentity
+  onWritten?: (proof: ReceiptProof) => void
+  proof?: ReceiptProof
+  // Only the head of an attempted chunk owns its immutable JSONL bytes.
+  attempt?: {
+    offset: number
+    ctimeMs: number
+    content: string
+    count: number
+    confirmed: number
+  }
+}
+
+// An append can reject after writing any number of bytes. Compare the exact
+// region, including unknown fields and newlines, without scanning the history.
+async function unwrittenTranscriptSuffix(
+  file: Awaited<ReturnType<typeof fsOpen>>,
+  attempt: NonNullable<TranscriptWrite['attempt']>,
+  size: number,
+  ctimeMs: number,
+): Promise<Buffer> {
+  const expected = Buffer.from(attempt.content)
+  const written = size - attempt.offset
+  const uncertain = new Error('Cannot confirm transcript append boundary')
+  if (written < attempt.confirmed || written > expected.length) throw uncertain
+  if (written === 0 && ctimeMs !== attempt.ctimeMs) throw uncertain
+  // The byte comparison below also proves a complete serialized object
+  // when the first unwritten byte is its LF. Never resume inside a row.
+  if (written > 0 && expected[written - 1] !== 10 && expected[written] !== 10) throw uncertain
+  const buffer = Buffer.allocUnsafe(Math.min(written, 64 * 1024))
+  for (let pos = 0; pos < written;) {
+    const length = Math.min(buffer.length, written - pos)
+    const { bytesRead } = await file.read(buffer, 0, length, attempt.offset + pos)
+    if (!bytesRead || !buffer.subarray(0, bytesRead).equals(expected.subarray(pos, pos + bytesRead))) {
+      throw uncertain
+    }
+    pos += bytesRead
+  }
+  const latest = await file.stat()
+  if (latest.size !== size || latest.ctimeMs !== ctimeMs) throw uncertain
+  attempt.confirmed = written
+  return expected.subarray(written)
+}
+
 class Project {
   rewindExitPath?: string
   // Minimal cache for current session only (not all sessions)
@@ -658,17 +761,19 @@ class Project {
   private sessionFileOwner?: SessionId
   // Entries buffered while sessionFile is null. Flushed by materializeSessionFile
   // on the first user/assistant message — prevents metadata-only session files.
-  private pendingEntries: Entry[] = []
+  private pendingEntries: PendingEntry[] = []
   // UUIDs observed while recording was disabled must never be backfilled by
   // growing-history callers. Keep these separate from the on-disk dedup cache:
   // excluded messages cannot become parents, even after cache invalidation.
   private excludedMessages = new Map<string, Set<UUID>>()
+  // A late reply still belongs to the prompt accepted with retention off.
+  private excludedPrompts = new Set<string>()
   // UI metadata remains available in memory while recording is disabled,
   // but those values must not later be replayed by materialize/exit cleanup.
   private excludedMetadata = new Set<Entry['type']>()
 
   markMetadataPersistence(type: Entry['type']): void {
-    if (getSettings_DEPRECATED()?.cleanupPeriodDays === 0) this.excludedMetadata.add(type)
+    if (isRetentionDisabled()) this.excludedMetadata.add(type)
     else this.excludedMetadata.delete(type)
   }
 
@@ -677,35 +782,48 @@ class Project {
   }
 
   isMessageExcluded(uuid: UUID, sessionId = getSessionId()): boolean {
-    return this.excludedMessages.get(sessionId)?.has(uuid) ?? false
+    if (!this.excludedMessages.size) return false
+    return this.excludedMessages.get(storageKey(sessionId, this.root))?.has(uuid) ?? false
   }
 
   private excludeMessageUuids(uuids: Iterable<UUID>, sessionId = getSessionId()): void {
-    let excluded = this.excludedMessages.get(sessionId)
+    const key = storageKey(sessionId, this.root)
+    let excluded = this.excludedMessages.get(key)
     if (!excluded) {
       excluded = new Set()
-      this.excludedMessages.set(sessionId, excluded)
+      this.excludedMessages.set(key, excluded)
     }
     for (const uuid of uuids) excluded.add(uuid)
   }
 
-  filterPersistableMessages(messages: Transcript, sessionId = getSessionId()): Transcript {
-    if (this.shouldSkipPersistence()) {
+  filterPersistableMessages(
+    messages: Transcript,
+    owner: Partial<EntryTarget> = {},
+  ): Transcript {
+    const { sessionId = getSessionId(), promptId, disabledEpoch } = owner
+    const disabled = this.shouldSkipPersistence()
+    const revoked = disabledEpoch !== undefined && disabledEpoch !== getSessionRetentionDisabledEpoch()
+    // Drop invalid reservations before a growing history chooses its parent.
+    if (disabled || disabledEpoch === undefined) this.discardDisabledWrites(disabled)
+    const prompt = promptId && storageKey(`${sessionId}\0${promptId}`, this.root)
+    if ((disabled || revoked) && prompt) this.excludedPrompts.add(prompt)
+    if (disabled || revoked || (prompt && this.excludedPrompts.has(prompt))) {
+      // Notify the original Trace guard during revocation, even when the
+      // async UUID lookup completed before we could construct a single row.
+      owner.canTrace?.()
       this.excludeMessageUuids(messages.map(message => message.uuid), sessionId)
-      if (sessionId === getSessionId()) {
-        this.pendingEntries = []
-        this.currentSessionLastPrompt = undefined
-      }
+      if (disabled && sessionId === getSessionId()) this.currentSessionLastPrompt = undefined
       return []
     }
-    return messages.filter(message => !this.isMessageExcluded(message.uuid, sessionId))
+    const excluded = this.excludedMessages.get(storageKey(sessionId, this.root))
+    return excluded ? messages.filter(message => !excluded.has(message.uuid)) : messages
   }
 
   async discardDeletedTranscriptHistory(
     messageSet: Set<UUID>,
-    { sessionId, filePath }: TranscriptTarget,
+    { root, sessionId, filePath }: TranscriptTarget,
   ): Promise<void> {
-    if (messageSet.size === 0 && !this.writeQueues.get(filePath)?.length) return
+    if (!this.getWriteQueue(filePath, root)?.length && messageSet.size === 0) return
     try {
       const identity = await stat(filePath)
       const previous = this.transcriptFileIdentities.get(filePath)
@@ -713,9 +831,10 @@ class Project {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return
     }
+    checkTranscriptRoot(root)
     this.excludeMessageUuids(messageSet, sessionId)
     messageSet.clear()
-    const queue = this.writeQueues.get(filePath)
+    const queue = this.getWriteQueue(filePath, root)
     if (queue) this.discardQueuedEntries(queue.splice(0))
     if (sessionId === getSessionId()) {
       this.pendingEntries = []
@@ -733,19 +852,19 @@ class Project {
   private flushResolvers: Array<() => void> = []
   // Per-file queues capture the destination's identity before returning to
   // the caller. Actual disk writes are awaited by flush(), not enqueueWrite.
-  private writeQueues = new Map<
-    string,
-    Array<{ entry: Entry; identity: { dev: number; ino: number }; onWritten?: () => void }>
-  >()
-  private transcriptFileIdentities = new Map<string, { dev: number; ino: number; lastTurnTimestamp?: string }>()
+  private writeQueues = new Map<string, TranscriptWrite[]>()
+  private pendingReceipts = new Map<string, PendingReceipt>()
+  // Disabling persistence must forget the payload even if the last append
+  // left half a line. Keep only the path until the next safe boundary.
+  private unverifiedTails = new Set<string>()
+  private transcriptFileIdentities = new Map<string, TranscriptIdentity & { lastTurnTimestamp?: string }>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
-  private activeDrain: Promise<void> | null = null
   private flushInFlight: Promise<void> | null = null
-  private messageCacheInvalidationPending = false
+  private readonly pendingMessageCacheInvalidations = new Set<string>()
   private FLUSH_INTERVAL_MS = 100
   private readonly MAX_CHUNK_BYTES = 100 * 1024 * 1024
 
-  constructor() {}
+  constructor(public root: string) {}
 
   /** @internal Reset flush/queue state for testing. */
   _resetFlushState(): void {
@@ -754,10 +873,11 @@ class Project {
     this.flushResolvers = []
     if (this.flushTimer) clearTimeout(this.flushTimer)
     this.flushTimer = null
-    this.activeDrain = null
     this.flushInFlight = null
-    this.messageCacheInvalidationPending = false
+    this.pendingMessageCacheInvalidations.clear()
     this.writeQueues = new Map()
+    this.pendingReceipts.clear()
+    this.unverifiedTails.clear()
   }
 
   private incrementPendingWrites(): void {
@@ -784,8 +904,26 @@ class Project {
     }
   }
 
-  private enqueueWrite(filePath: string, entry: Entry, onWritten?: () => void): Promise<void> {
+  private getWriteQueue(filePath: string, root: string): TranscriptWrite[] | undefined {
+    // An explicit resume directory can survive a switch of config roots.
+    const queue = this.writeQueues.get(filePath)
+    if (queue?.length && queue[0]!.target.root !== root) {
+      throw new Error('Transcript queue belongs to another storage root')
+    }
+    return queue
+  }
+
+  private enqueueWrite(
+    filePath: string,
+    entry: Entry,
+    onWritten?: TranscriptWrite['onWritten'],
+    target?: EntryTarget,
+  ): Promise<void> {
     return this.trackWrite(async () => {
+      const owner = target ?? captureEntryTarget(
+        filePath, 'sessionId' in entry ? entry.sessionId as SessionId : getSessionId(),
+      )
+      const { root } = owner
       let identity = this.transcriptFileIdentities.get(filePath)
       if (!identity) {
         const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
@@ -794,7 +932,7 @@ class Project {
           file = await fsOpen(filePath, constants.O_WRONLY | constants.O_APPEND | noFollow)
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          this.discardQueuedEntries([{ entry }])
+          this.discardQueuedEntries([{ entry, target: owner }])
           return
         }
         try {
@@ -806,15 +944,22 @@ class Project {
           await file.close()
         }
       }
-      let queue = this.writeQueues.get(filePath)
+      checkTranscriptRoot(root)
+      if (owner.disabledEpoch !== getSessionRetentionDisabledEpoch()) {
+        this.discardQueuedEntries([{ entry, target: owner }], true)
+        return
+      }
+      let queue = this.getWriteQueue(filePath, root)
       if (!queue) {
         queue = []
         this.writeQueues.set(filePath, queue)
+      } else {
+        this.discardRevokedBatch(queue, owner.disabledEpoch)
       }
       if ((entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain) {
         identity.lastTurnTimestamp = entry.timestamp
       }
-      queue.push({ entry, identity, onWritten })
+      queue.push({ entry, identity, onWritten, target: owner })
       this.scheduleDrain()
     })
   }
@@ -823,15 +968,11 @@ class Project {
     if (this.flushTimer) {
       return
     }
-    this.flushTimer = setTimeout(async () => {
+    this.flushTimer = setTimeout(() => {
       this.flushTimer = null
-      this.activeDrain = this.drainWriteQueue()
-      await this.activeDrain
-      this.activeDrain = null
-      // If more items arrived during drain, schedule again
-      if (this.writeQueues.size > 0) {
-        this.scheduleDrain()
-      }
+      // Share ownership with explicit/exit flushes. A failed drain stays
+      // queued for the next request, without a background retry loop.
+      void this.flush().catch(logError)
     }, this.FLUSH_INTERVAL_MS)
   }
 
@@ -839,22 +980,53 @@ class Project {
   // Keep the identity with each queued entry so a later turn recreating the
   // same path cannot receive a batch belonging to the deleted transcript.
   async prepareTranscriptFile(filePath: string): Promise<void> {
+    const root = getClaudeConfigHomeDir()
     if (this.shouldSkipPersistence()) return
     await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+    checkTranscriptRoot(root)
     if (this.shouldSkipPersistence()) return
     const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
     const file = await fsOpen(filePath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | noFollow, 0o600)
     try {
       const identity = await file.stat()
       if (!identity.isFile()) throw new Error(`Refusing non-regular transcript target: ${filePath}`)
-      this.transcriptFileIdentities.set(filePath, { dev: identity.dev, ino: identity.ino })
+      const previous = this.transcriptFileIdentities.get(filePath)
+      if (previous?.dev !== identity.dev || previous.ino !== identity.ino) {
+        this.transcriptFileIdentities.set(filePath, { dev: identity.dev, ino: identity.ino })
+      }
     } finally {
       await file.close()
     }
   }
 
-  private discardQueuedEntries(batch: Array<{ entry: Entry }>): void {
-    for (const { entry } of batch) {
+  private discardDisabledWrites(disabled: boolean): void {
+    if (!this.writeQueues.size && !this.pendingEntries.length) return
+    const epoch = disabled ? undefined : getSessionRetentionDisabledEpoch()
+    for (const queue of this.writeQueues.values()) this.discardRevokedBatch(queue, epoch)
+    this.discardRevokedBatch(this.pendingEntries, epoch)
+  }
+
+  // Each queue holds one root and one uninterrupted recording interval.
+  // Enforce that invariant before adding a new row as well as at flush.
+  private discardRevokedBatch(batch: PendingEntry[], enabledEpoch: number | undefined): void {
+    const target = batch[0]?.target
+    if (target?.root === this.root && target.disabledEpoch !== enabledEpoch) {
+      this.discardQueuedEntries(batch.splice(0), true)
+    }
+  }
+
+  private discardQueuedEntries(batch: PendingEntry[], revoked = false): void {
+    let previous: EntryTarget | undefined
+    for (const { entry, target } of batch) {
+      // A failed batch may be flushed from another session or prompt. Notify
+      // the original guard once per submission, including assistant-only rows.
+      if (revoked && target !== previous) {
+        previous = target
+        if (target.promptId) {
+          this.excludedPrompts.add(storageKey(`${target.sessionId}\0${target.promptId}`, target.root))
+        }
+        target.canTrace?.()
+      }
       if ('uuid' in entry) this.excludeMessageUuids([entry.uuid], entry.sessionId as SessionId)
       if ('sessionId' in entry && entry.sessionId === getSessionId()) {
         this.currentSessionLastPrompt = undefined
@@ -862,69 +1034,139 @@ class Project {
     }
   }
 
-  private async drainWriteQueue(): Promise<void> {
-    for (const [filePath, queue] of this.writeQueues) {
-      if (queue.length === 0) {
-        continue
+  private async drainTranscriptChunk(filePath: string, queue: TranscriptWrite[]): Promise<void> {
+    const head = queue[0]!
+    const { root, disabledEpoch } = head.target
+    if (root !== this.root || root !== getClaudeConfigHomeDir()) return
+    if (this.shouldSkipPersistence() || disabledEpoch !== getSessionRetentionDisabledEpoch()) {
+      this.discardQueuedEntries(queue.splice(0), true)
+      return
+    }
+    const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
+    let file: Awaited<ReturnType<typeof fsOpen>>
+    try {
+      file = await fsOpen(filePath, constants.O_RDWR | constants.O_APPEND | noFollow)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (queue[0] === head && root === getClaudeConfigHomeDir()) this.discardQueuedEntries(queue.splice(0))
+      return
+    }
+    try {
+      const info = await file.stat()
+      if (!info.isFile()) throw new Error(`Refusing non-regular transcript target: ${filePath}`)
+      if (queue[0] !== head || root !== getClaudeConfigHomeDir()) return
+      if (head.identity.dev !== info.dev || head.identity.ino !== info.ino) {
+        this.discardQueuedEntries(queue.splice(0, head.attempt?.count ?? 1))
+        return
       }
-      const batch = queue.splice(0)
-      // Cleanup can disable recording while a batch is waiting for its timer.
-      // Discard it instead of recreating a transcript removed by cleanup.
-      if (this.shouldSkipPersistence()) {
-        this.discardQueuedEntries(batch)
-        continue
-      }
-
-      const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
-      let file: Awaited<ReturnType<typeof fsOpen>>
-      try {
-        file = await fsOpen(filePath, constants.O_WRONLY | constants.O_APPEND | noFollow)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        this.discardQueuedEntries(batch)
-        continue
-      }
-      const confirmations: Array<() => void> = []
-      try {
-        const identity = await file.stat()
-        if (!identity.isFile()) throw new Error(`Refusing non-regular transcript target: ${filePath}`)
-        let content = ''
-        for (const item of batch) {
-          if (this.shouldSkipPersistence() ||
-            item.identity.dev !== identity.dev || item.identity.ino !== identity.ino) {
-            this.discardQueuedEntries([item])
-            continue
+      const offset = head.attempt?.offset ?? info.size
+      // A restart loses unverifiedTails. Only reuse a boundary established
+      // by this writer for the same file and the same length.
+      const retry = !!head.attempt || this.unverifiedTails.has(filePath)
+      let separator = ''
+      if (offset && (retry || head.identity.confirmedEnd !== offset)) {
+        const tail = Buffer.allocUnsafe(1)
+        const { bytesRead } = await file.read(tail, 0, 1, offset - 1)
+        if (bytesRead !== 1) throw new Error('Cannot read transcript tail')
+        const needsSeparator = tail[0] !== 10
+        const attemptedSeparator = head.attempt?.content.startsWith('\n') ?? false
+        if (retry && needsSeparator !== attemptedSeparator) {
+          throw new Error('Incomplete transcript tail')
+        }
+        if (needsSeparator) separator = transcriptSeparator(file.fd, offset)
+        if (!head.attempt) {
+          const latest = await file.stat()
+          if (latest.size !== info.size || latest.ctimeMs !== info.ctimeMs) {
+            throw new Error('Cannot confirm transcript append boundary')
           }
+        }
+        if (queue[0] !== head) return
+      }
+      let suffix: string | Buffer
+      if (head.attempt) {
+        suffix = await unwrittenTranscriptSuffix(file, head.attempt, info.size, info.ctimeMs)
+      } else {
+        // Include the LF in both the retry bytes and receipt offsets, even
+        // when an interrupted append writes only the separator.
+        let content = separator
+        let count = 0
+        for (const item of queue) {
+          if (item.identity.dev !== info.dev || item.identity.ino !== info.ino) break
           const line = jsonStringify(item.entry) + '\n'
-          if (content.length + line.length >= this.MAX_CHUNK_BYTES) {
-            await file.appendFile(content)
-            content = ''
+          if (count && content.length + line.length >= this.MAX_CHUNK_BYTES) break
+          if (item.onWritten) {
+            item.proof = {
+              identity: item.identity,
+              offset: offset + Buffer.byteLength(content),
+              bytes: Buffer.from(line),
+            }
           }
           content += line
-          if (item.onWritten) confirmations.push(item.onWritten)
+          count++
         }
-        if (content.length > 0) {
-          await file.appendFile(content)
-        }
-      } finally {
-        await file.close()
+        head.attempt = { offset, ctimeMs: info.ctimeMs, content, count, confirmed: 0 }
+        suffix = content
       }
-      for (const confirm of confirmations) confirm()
+      if (queue[0] !== head || root !== getClaudeConfigHomeDir()) return
+      if (this.shouldSkipPersistence() || disabledEpoch !== getSessionRetentionDisabledEpoch()) {
+        this.discardQueuedEntries(queue.splice(0), true)
+        return
+      }
+      this.unverifiedTails.add(filePath)
+      if (suffix.length) await file.appendFile(suffix)
+      head.attempt.confirmed = Buffer.byteLength(head.attempt.content)
+    } finally {
+      await file.close()
     }
-
-    // Clean up empty queues
-    for (const [filePath, queue] of this.writeQueues) {
-      if (queue.length === 0) {
-        this.writeQueues.delete(filePath)
-      }
+    if (queue[0] !== head) return
+    this.unverifiedTails.delete(filePath)
+    head.identity.confirmedEnd = head.attempt.offset + head.attempt.confirmed
+    const committed = queue.splice(0, head.attempt.count)
+    for (const item of committed) {
+      if (item.proof) item.onWritten?.(item.proof)
     }
   }
 
+  private async drainWriteQueue(): Promise<void> {
+    let failure: unknown
+    for (const [filePath, queue] of this.writeQueues) {
+      try {
+        if (queue.length) await this.drainTranscriptChunk(filePath, queue)
+      } catch (error) {
+        // An uncertain file must not prevent independent sessions from flushing.
+        failure ??= error
+      }
+      if (!queue.length) this.writeQueues.delete(filePath)
+    }
+    if (failure) throw failure
+  }
+
   resetSessionFile(): void {
+    const released = this.sessionFile && this.transcriptFileIdentities.get(this.sessionFile)
+    if (released) released.confirmedEnd = undefined
+    if (this.sessionFileOwner !== getSessionId() || this.root !== getClaudeConfigHomeDir()) {
+      this.currentSessionLastPrompt = undefined
+      // After /branch or /resume another CLI can continue the released
+      // session. Keep its UUID reservations until outstanding writes settle.
+      if (this.sessionFileOwner) {
+        this.pendingMessageCacheInvalidations.add(storageKey(this.sessionFileOwner, this.root))
+      }
+    }
+    if (this.pendingWriteCount === 0) this.finishMessageCacheInvalidation()
     this.sessionFile = null
     this.sessionFileOwner = undefined
     this.rewindExitPath = undefined
     this.pendingEntries = []
+  }
+
+  releasedSessionKey(log: LogOption): string | undefined {
+    if (
+      !log.sessionId || !log.fullPath || log.isSidechain ||
+      this.sessionFileOwner === log.sessionId ||
+      !this.transcriptFileIdentities.has(log.fullPath)
+    ) return
+    const key = storageKey(log.sessionId, this.root)
+    return sessionMessageCache.has(key) ? undefined : key
   }
 
   adoptSessionFile(filePath: string): void {
@@ -963,9 +1205,15 @@ class Project {
    * external-writer concern — their caches are authoritative.
    */
   reAppendSessionMetadata(skipTitleRefresh = false, allowCreate = false): void {
-    if (!this.sessionFile || this.shouldSkipPersistence()) return
+    if (!this.sessionFile || this.root !== getClaudeConfigHomeDir() ||
+        this.unverifiedTails.has(this.sessionFile) || this.shouldSkipPersistence()) return
     const sessionId = getSessionId() as UUID
     if (!sessionId) return
+
+    // Resume can still display the intact history. Skip automatic metadata
+    // refreshes on an unreadable tail, including the initial profile stamp.
+    const tail = readFileTailSync(this.sessionFile)
+    if (tail === undefined) return
 
     // Standard remains the legacy default. Only the experimental profile needs
     // an explicit record, preserving the ordinary transcript shape. Written
@@ -977,11 +1225,6 @@ class Project {
         agentProfile: 'lean', timestamp: new Date().toISOString(),
       }, allowCreate)
     }
-
-    // One sync tail read to refresh SDK-mutable fields. Same
-    // LITE_READ_BUF_SIZE window readLiteMetadata uses. Empty string on
-    // failure → extract returns null → cache is the only source of truth.
-    const tail = readFileTailSync(this.sessionFile)
 
     // Absorb any fresher SDK-written title/tag into our cache. If the SDK
     // wrote while we had the session open, our cache is stale — the tail
@@ -1095,43 +1338,65 @@ class Project {
   }
 
   private hasPendingWrites(): boolean {
-    return this.pendingWriteCount > 0 || this.writeQueues.size > 0 ||
-      this.flushTimer !== null || this.activeDrain !== null
+    if (this.pendingWriteCount > 0 || this.flushTimer) return true
+    for (const queue of this.writeQueues.values()) {
+      if (queue[0]?.target.root === this.root && this.root === getClaudeConfigHomeDir()) return true
+    }
+    return false
   }
 
   invalidateSessionMessageCache(): void {
-    if (!this.hasPendingWrites()) {
-      getSessionMessages.cache.clear?.()
+    const pending = this.hasPendingWrites()
+    if (!pending && !this.writeQueues.size) {
+      this.pendingMessageCacheInvalidations.clear()
+      sessionMessageCache.clear()
       return
     }
-    if (this.messageCacheInvalidationPending) return
-    this.messageCacheInvalidationPending = true
+    for (const key of sessionMessageCache.keys()) {
+      this.pendingMessageCacheInvalidations.add(key)
+    }
+    if (!pending) return this.finishMessageCacheInvalidation()
     // Appends can still hold the old Set across an await. Reloading it from
     // disk before their queue is durable gives other writers a second Set
     // without those UUIDs, so the same text can be written after its tool.
-    void this.flush().then(() => {
-      this.messageCacheInvalidationPending = false
-      if (project === this) this.invalidateSessionMessageCache()
-    }, error => {
-      this.messageCacheInvalidationPending = false
-      logError(error)
-    })
+    void this.flush().catch(logError)
   }
 
-  flush(): Promise<void> {
-    if (this.flushInFlight) {
-      return this.flushInFlight.then(() => {
-        // A writer can start after the shared drain's final idle check but
-        // before its promise settles. A caller that joined after that writer
-        // must wait for the next drain as well.
-        if (this.hasPendingWrites()) return this.flush()
-      })
+  private finishMessageCacheInvalidation(): void {
+    if (!this.pendingMessageCacheInvalidations.size || project !== this) return
+    // Dormant queues own their UUIDs until retry or discard. Other sessions
+    // can reload external appends as soon as their own writes have drained.
+    const reserved = new Set<string>()
+    for (const queue of this.writeQueues.values()) {
+      const target = queue[0]?.target
+      if (target) reserved.add(storageKey(target.sessionId, target.root))
     }
-    const inFlight = this.flushPendingWrites().finally(() => {
-      if (this.flushInFlight === inFlight) this.flushInFlight = null
-    })
+    for (const key of this.pendingMessageCacheInvalidations) {
+      if (reserved.has(key)) continue
+      sessionMessageCache.delete(key)
+      this.pendingMessageCacheInvalidations.delete(key)
+    }
+  }
+
+  async flush(): Promise<void> {
+    // A joined flush may reject before the drain observes the new policy.
+    if ((this.writeQueues.size || this.pendingEntries.length) && this.root === getClaudeConfigHomeDir()) {
+      this.discardDisabledWrites(this.shouldSkipPersistence())
+    }
+    if (this.flushInFlight) {
+      await this.flushInFlight
+      // A writer can start between the last idle check and settlement.
+      if (this.hasPendingWrites()) return this.flush()
+      return
+    }
+    // Publish ownership before even the first open can re-enter flush().
+    const inFlight = Promise.resolve().then(() => this.flushPendingWrites())
     this.flushInFlight = inFlight
-    return inFlight
+    try {
+      await inFlight
+    } finally {
+      if (this.flushInFlight === inFlight) this.flushInFlight = null
+    }
   }
 
   private async flushPendingWrites(): Promise<void> {
@@ -1143,19 +1408,14 @@ class Project {
         this.flushTimer = null
       }
 
-      // Wait for any in-flight drain to finish before taking ownership of the
-      // remaining queue.
-      if (this.activeDrain) {
-        await this.activeDrain
-      }
-
       await this.drainWriteQueue()
 
       if (this.pendingWriteCount === 0) {
         // A tracked writer may have enqueued after the drain above and then
         // completed. Loop once more so flush() only returns after that late
         // enqueue has also been written.
-        if (!this.flushTimer && !this.activeDrain && this.writeQueues.size === 0) {
+        if (!this.hasPendingWrites()) {
+          this.finishMessageCacheInvalidation()
           return
         }
         continue
@@ -1278,7 +1538,7 @@ class Project {
     )
     return (
       (getNodeEnv() === 'test' && !allowTestPersistence) ||
-      getSettings_DEPRECATED()?.cleanupPeriodDays === 0 ||
+      isRetentionDisabled() ||
       isSessionPersistenceDisabled() ||
       isEnvTruthy(process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY)
     )
@@ -1295,7 +1555,9 @@ class Project {
     if (this.shouldSkipPersistence()) return
     const filePath = this.ensureCurrentSessionFile()
     const sessionId = getSessionId()
+    const root = this.root
     await this.prepareTranscriptFile(filePath)
+    checkTranscriptRoot(root)
     if (this.sessionFile !== filePath || getSessionId() !== sessionId) return
     // Only a new user/assistant turn may create a transcript. Exit/compaction
     // metadata refreshes must never resurrect a file removed by cleanup.
@@ -1303,8 +1565,8 @@ class Project {
     if (this.pendingEntries.length > 0) {
       const buffered = this.pendingEntries
       this.pendingEntries = []
-      for (const entry of buffered) {
-        await this.appendEntry(entry, sessionId as UUID, filePath)
+      for (const { entry, target } of buffered) {
+        await this.appendEntry(entry, target)
       }
     }
   }
@@ -1319,7 +1581,8 @@ class Project {
   ) {
     // Capture the policy before any async work: a later settings change must
     // not make the history submitted while disabled eligible for persistence.
-    messages = this.filterPersistableMessages(messages, target?.sessionId)
+    const root = target?.root ?? this.root
+    messages = this.filterPersistableMessages(messages, target)
     return this.trackWrite(async () => {
       if (messages.length === 0) return
       let parentUuid: UUID | null = startingParentUuid && !this.isMessageExcluded(startingParentUuid, target?.sessionId)
@@ -1333,6 +1596,7 @@ class Project {
         messages.some(m => m.type === 'user' || m.type === 'assistant')
       ) {
         await this.materializeSessionFile()
+        checkTranscriptRoot(root)
       }
       if (messages.some(m => m.type === 'user' || m.type === 'assistant')) {
         const targetFile = isSidechain && agentId
@@ -1354,9 +1618,11 @@ class Project {
       const sessionId = target?.sessionId ?? getSessionId()
       const slug = getPlanSlugCache().get(sessionId)
       const promptId = (target ? target.promptId : getPromptId()) ?? undefined
+      checkTranscriptRoot(root)
+      const traceExcluded = target && !target.canTrace?.()
 
       for (const message of messages) {
-        if (this.filterPersistableMessages([message], sessionId).length === 0) continue
+        checkTranscriptRoot(root)
         const isCompactBoundary = isCompactBoundaryMessage(message)
 
         // For tool_result messages, use the assistant message UUID from the message
@@ -1388,6 +1654,9 @@ class Project {
           promptId: message.type === 'user' ? promptId : undefined,
           agentId,
           ...message,
+          // Keep provenance on new messages (including compact summaries).
+          // Replayed rows carry their own decision, including a clean prefix.
+          ...(traceExcluded && !('sessionId' in message) && { traceExcluded: true }),
           ...(!isSidechain && receiptSessionId && receiptSessionId !== sessionId && {
             forkedFrom: { sessionId: receiptSessionId, messageUuid: message.uuid },
           }),
@@ -1407,7 +1676,7 @@ class Project {
           gitBranch,
           slug,
         }
-        await this.appendEntry(transcriptMessage, target?.sessionId as UUID | undefined, target?.filePath)
+        await this.appendEntry(transcriptMessage, target)
         if (isChainParticipant(message) && !this.isMessageExcluded(message.uuid, sessionId)) {
           parentUuid = message.uuid
         }
@@ -1416,9 +1685,9 @@ class Project {
       // Cache this turn's user prompt for reAppendSessionMetadata —
       // the --resume picker shows what the user was last doing.
       // Overwritten every turn by design.
-      if (!isSidechain && sessionId === getSessionId() && !this.shouldSkipPersistence()) {
+      if (!isSidechain && root === getClaudeConfigHomeDir() && sessionId === getSessionId() && !this.shouldSkipPersistence()) {
         const text = getFirstMeaningfulUserMessageTextContent(
-          this.filterPersistableMessages(messages),
+          messages.filter(message => !this.isMessageExcluded(message.uuid, sessionId)),
         )
         if (text) {
           const flat = text.replace(/\n/g, ' ').trim()
@@ -1453,16 +1722,47 @@ class Project {
 
   async flushSessionMessage(sourceUuid: string): Promise<void> {
     if (this.shouldSkipPersistence()) return this.flush()
-    if (!this.sessionFile) throw new Error('Missing transcript for session message receipt')
-    // A normal flush can discard a deleted or replaced file's entire batch.
-    // Only the original writer can confirm this particular metadata entry.
-    let written = false
-    await this.enqueueWrite(this.sessionFile, {
-      type: 'queue-operation', operation: 'consumed', source_uuid: sourceUuid,
-      sessionId: getSessionId(), timestamp: new Date().toISOString(),
-    }, () => { written = true })
+    // A generic flush can finish the original receipt after its caller saw EIO.
+    // Join that confirmation instead of enqueueing a second consumed record.
+    const key = storageKey(sourceUuid)
+    const pending = this.pendingReceipts.get(key)
+    const filePath = pending?.filePath ?? this.sessionFile
+    if (!filePath || filePath !== getTranscriptPath()) {
+      throw new Error('Missing matching transcript for session message receipt')
+    }
+    const receipt: PendingReceipt = pending ?? { filePath }
+    if (!pending) {
+      this.pendingReceipts.set(key, receipt)
+      try {
+        await this.enqueueWrite(filePath, {
+          type: 'queue-operation', operation: 'consumed', source_uuid: sourceUuid,
+          sessionId: getSessionId(), timestamp: new Date().toISOString(),
+        }, proof => { receipt.written = proof })
+      } catch (error) {
+        this.pendingReceipts.delete(key)
+        throw error
+      }
+    }
     await this.flush()
-    if (!written) throw new Error('Session message consumption could not be confirmed')
+    const proof = receipt.written
+    const uncertain = new Error('Session message consumption could not be confirmed')
+    // A discarded queue has no proof. Keep the reservation so a new file
+    // at this same path can never inherit the original delivery.
+    if (!proof) throw uncertain
+    // The file may have been replaced or rewritten in place since a separate
+    // flush completed this receipt. Verify only its original JSONL row.
+    const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
+    const file = await fsOpen(filePath, constants.O_RDONLY | noFollow)
+    try {
+      const info = await file.stat()
+      if (info.dev !== proof.identity.dev || info.ino !== proof.identity.ino) throw uncertain
+      const bytes = Buffer.allocUnsafe(proof.bytes.length)
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, proof.offset)
+      if (bytesRead !== bytes.length || !bytes.equals(proof.bytes)) throw uncertain
+    } finally {
+      await file.close()
+    }
+    if (this.pendingReceipts.get(key) === receipt) this.pendingReceipts.delete(key)
   }
 
   async insertAttributionSnapshot(snapshot: AttributionSnapshotMessage) {
@@ -1510,17 +1810,28 @@ class Project {
     }
   }
 
-  async appendEntry(
-    entry: Entry,
-    sessionId: UUID = getSessionId() as UUID,
-    originalFile?: string,
-  ) {
-    if (this.shouldSkipPersistence()) {
-      if (isTranscriptMessage(entry)) this.filterPersistableMessages([entry], sessionId as SessionId)
-      return
+  async appendEntry(entry: Entry, target?: EntryTarget) {
+    const root = target?.root ?? this.root
+    checkTranscriptRoot(root)
+    // Check each completed row once before yielding. A revocation here must
+    // also suppress later blocks belonging to the submitting prompt.
+    if (isTranscriptMessage(entry)) {
+      const owner = target ?? { sessionId: entry.sessionId as SessionId }
+      if (!this.filterPersistableMessages([entry], owner).length) return
+    } else {
+      if (this.shouldSkipPersistence()) {
+        this.discardDisabledWrites(true)
+        return
+      }
+      if (target && target.disabledEpoch !== getSessionRetentionDisabledEpoch()) {
+        this.discardQueuedEntries([{ entry, target }], true)
+        return
+      }
     }
 
     const currentSessionId = getSessionId()
+    const sessionId = (target?.sessionId ?? currentSessionId) as UUID
+    const originalFile = target?.filePath
     const isCurrentSession = sessionId === (currentSessionId as UUID) &&
       (!originalFile || this.sessionFile === null || this.sessionFileOwner === currentSessionId)
 
@@ -1528,12 +1839,15 @@ class Project {
     if (isCurrentSession) {
       // Buffer until materializeSessionFile runs (first user/assistant message).
       if (this.sessionFile === null) {
-        this.pendingEntries.push(entry)
+        const owner = target ?? captureEntryTarget(getTranscriptPath(), currentSessionId)
+        this.discardRevokedBatch(this.pendingEntries, owner.disabledEpoch)
+        this.pendingEntries.push({ entry, target: owner })
         return
       }
       sessionFile = this.sessionFile
     } else {
       const existing = originalFile ?? (await this.getExistingSessionFile(sessionId))
+      checkTranscriptRoot(root)
       if (!existing) {
         logError(
           new Error(
@@ -1605,10 +1919,12 @@ class Project {
       // Always append. Last-wins on restore — later entries supersede.
       await this.enqueueWrite(sessionFile, entry)
     } else {
+      const owner = target ?? captureEntryTarget(sessionFile, sessionId as SessionId)
       const messageSet = await getSessionMessages(sessionId)
+      checkTranscriptRoot(root)
       if (entry.type === 'queue-operation') {
         // Queue operations are always appended to the session file
-        await this.enqueueWrite(sessionFile, entry)
+        await this.enqueueWrite(sessionFile, entry, undefined, owner)
       } else {
         // At this point, entry must be a TranscriptMessage (user/assistant/attachment/system)
         // All other entry types have been handled above
@@ -1638,13 +1954,13 @@ class Project {
           if (!isAgentSidechain) messageSet.add(entry.uuid)
           // The message-chain entry point has already materialized the file.
           try {
-            await this.enqueueWrite(targetFile, entry)
+            await this.enqueueWrite(targetFile, entry, undefined, owner)
           } catch (error) {
             if (!isAgentSidechain) messageSet.delete(entry.uuid)
             throw error
           }
 
-          if (!isAgentSidechain) {
+          if (!isAgentSidechain && !this.isMessageExcluded(entry.uuid, sessionId as SessionId)) {
             // messageSet is main-file-authoritative. Sidechain entries go to a
             // separate agent file — adding their UUIDs here causes recordTranscript
             // to skip them on the main thread (line ~1270), so the message is never
@@ -1684,13 +2000,14 @@ class Project {
   private async getExistingSessionFile(
     sessionId: UUID,
   ): Promise<string | null> {
-    const cached = this.existingSessionFiles.get(sessionId)
+    const key = storageKey(sessionId)
+    const cached = this.existingSessionFiles.get(key)
     if (cached) return cached
 
     const targetFile = getTranscriptPathForSession(sessionId)
     try {
       await stat(targetFile)
-      this.existingSessionFiles.set(sessionId, targetFile)
+      this.existingSessionFiles.set(key, targetFile)
       return targetFile
     } catch (e) {
       if (isFsInaccessible(e)) return null
@@ -1811,19 +2128,24 @@ export async function recordTranscript(
   allMessages?: readonly Message[],
 ): Promise<UUID | null> {
   const project = getProject()
+  const sessionId = getSessionId()
+  const promptId = getPromptId()
   const cleanedMessages = project.filterPersistableMessages(
     cleanMessagesForLogging(messages, allMessages),
+    { sessionId, promptId },
   )
+  // A writer may be seeded directly with an existing transcript.
+  if (!project.sessionFile) inheritCliTraceExclusion(messages)
+  const canTrace = beginCliCapture(sessionId)
   if (cleanedMessages.length === 0) return null
-  const sessionId = getSessionId()
   const pendingParent = startingParentUuidHint
-    ? project.pendingTranscriptTails.get(`${sessionId}:${startingParentUuidHint}`)
+    ? project.pendingTranscriptTails.get(storageKey(`${sessionId}:${startingParentUuidHint}`))
     : undefined
   const target: TranscriptTarget = {
-    sessionId,
-    filePath: getTranscriptPath(),
+    ...captureEntryTarget(getTranscriptPath(), sessionId),
     cwd: getCwd(),
-    promptId: getPromptId(),
+    promptId,
+    canTrace,
   }
   // Streaming callers can flush immediately without awaiting this write.
   // Register before the first async lookup, while the queue is still empty.
@@ -1832,7 +2154,7 @@ export async function recordTranscript(
   )
   const last = cleanedMessages.findLast(isChainParticipant)
   if (!last) return write
-  const tail = `${sessionId}:${last.uuid}`
+  const tail = storageKey(`${sessionId}:${last.uuid}`)
   project.pendingTranscriptTails.set(tail, write)
   try {
     return await write
@@ -1857,9 +2179,11 @@ async function appendTranscript(
   const messages = getSessionMessages(sessionId as UUID)
   if (pendingParent) target.branch = getBranch().catch(() => undefined)
   const [messageSet, recordedParent] = await Promise.all([messages, pendingParent])
+  checkTranscriptRoot(target.root)
   // A compacted tail may name a preserved message but record the summary.
   if (pendingParent) startingParentUuidHint = recordedParent ?? undefined
   await project.discardDeletedTranscriptHistory(messageSet, target)
+  checkTranscriptRoot(target.root)
   const newMessages: typeof cleanedMessages = []
   let startingParentUuid: UUID | undefined = startingParentUuidHint &&
     !project.isMessageExcluded(startingParentUuidHint, sessionId) && messageSet.has(startingParentUuidHint)
@@ -3164,7 +3488,7 @@ export async function fetchLogs(limit?: number): Promise<LogOption[]> {
  * a stale process may not have observed retention-zero before it was restored.
  */
 /* eslint-disable custom-rules/no-sync-fs -- sync callers (exit cleanup, materialize) */
-function readTranscriptFileIdentitySync(fullPath: string): { dev: number; ino: number } | undefined {
+function readTranscriptFileIdentitySync(fullPath: string): TranscriptIdentity | undefined {
   let fd: number | undefined
   try {
     const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
@@ -3178,47 +3502,69 @@ function readTranscriptFileIdentitySync(fullPath: string): { dev: number; ino: n
   }
 }
 
+// Only a missing final LF needs parsing. Walk back to the preceding LF on
+// the open descriptor, including records larger than the metadata window.
+function transcriptSeparator(fd: number, end: number): string {
+  const chunks: Buffer[] = []
+  const limit = Math.max(0, end - MAX_TRANSCRIPT_READ_BYTES)
+  while (end > limit) {
+    const length = Math.min(end - limit, LITE_READ_BUF_SIZE)
+    const chunk = Buffer.allocUnsafe(length)
+    end -= length
+    if (readSync(fd, chunk, 0, length, end) !== length) throw new Error('Cannot read transcript tail')
+    const lf = chunk.lastIndexOf(10)
+    chunks.push(chunk.subarray(lf + 1))
+    if (lf === -1 && end > 0) continue
+    try {
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: lf !== -1 })
+      const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks.reverse())
+      const row: unknown = jsonParse(decoder.decode(bytes))
+      if (row && typeof row === 'object' && !Array.isArray(row)) return '\n'
+    } catch {
+      // Do not expose the raw transcript through a parser error.
+    }
+    break
+  }
+  throw new Error('Incomplete transcript tail')
+}
+
 function appendEntryToFile(
   fullPath: string,
   entry: Record<string, unknown>,
   allowCreate = false,
 ): void {
-  if (getSettings_DEPRECATED()?.cleanupPeriodDays === 0) return
-  const fs = getFsImplementation()
+  if (isRetentionDisabled()) return
   const line = jsonStringify(entry) + '\n'
-  if (!allowCreate) {
-    let fd: number
-    try {
-      const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
-      fd = openSync(fullPath, constants.O_WRONLY | constants.O_APPEND | noFollow)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw error
-    }
-    try {
-      if (!fstatSync(fd).isFile()) throw new Error(`Refusing non-regular append target: ${fullPath}`)
-      if (process.platform !== 'win32') fchmodSync(fd, 0o600)
-      fsAppendFileSync(fd, line)
-    } finally {
-      closeSync(fd)
-    }
-    return
+  const noFollow = process.platform === 'win32' ? 0 : constants.O_NOFOLLOW
+  const create = allowCreate ? constants.O_CREAT : 0
+  let fd: number
+  try {
+    fd = openSync(fullPath, constants.O_RDWR | constants.O_APPEND | noFollow | create, 0o600)
+  } catch (error) {
+    if (!allowCreate && (error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
   }
   try {
-    fs.appendFileSync(fullPath, line, { mode: 0o600 })
-  } catch {
-    fs.mkdirSync(dirname(fullPath), { mode: 0o700 })
-    fs.appendFileSync(fullPath, line, { mode: 0o600 })
+    const info = fstatSync(fd)
+    if (!info.isFile()) throw new Error(`Refusing non-regular append target: ${fullPath}`)
+    let separator = ''
+    if (info.size) {
+      const tail = Buffer.allocUnsafe(1)
+      if (readSync(fd, tail, 0, 1, info.size - 1) !== 1) throw new Error('Cannot read transcript tail')
+      if (tail[0] !== 10) separator = transcriptSeparator(fd, info.size)
+    }
+    if (process.platform !== 'win32') fchmodSync(fd, 0o600)
+    fsAppendFileSync(fd, separator + line)
+  } finally {
+    closeSync(fd)
   }
 }
 
 /**
  * Sync tail read for reAppendSessionMetadata's external-writer check.
- * fstat on the already-open fd (no extra path lookup); reads the same
- * LITE_READ_BUF_SIZE window that readLiteMetadata scans. Returns empty
- * string on any error so callers fall through to unconditional behavior.
+ * An empty file is writable. A failed read cannot establish a boundary.
  */
-function readFileTailSync(fullPath: string): string {
+function readFileTailSync(fullPath: string): string | undefined {
   let fd: number | undefined
   try {
     fd = openSync(fullPath, 'r')
@@ -3228,15 +3574,17 @@ function readFileTailSync(fullPath: string): string {
       Math.min(LITE_READ_BUF_SIZE, st.size - tailOffset),
     )
     const bytesRead = readSync(fd, buf, 0, buf.length, tailOffset)
+    if (bytesRead !== buf.length) return
+    if (bytesRead && buf[bytesRead - 1] !== 10) transcriptSeparator(fd, st.size)
     return buf.toString('utf8', 0, bytesRead)
   } catch {
-    return ''
+    return undefined
   } finally {
     if (fd !== undefined) {
       try {
         closeSync(fd)
       } catch {
-        // closeSync can throw; swallow to preserve return '' contract
+        // Metadata refresh is best effort.
       }
     }
   }
@@ -3388,6 +3736,7 @@ export function getCurrentSessionAgentColor(): string | undefined {
  * agent banner) and re-appended on session exit via reAppendSessionMetadata.
  */
 export function restoreSessionMetadata(meta: {
+  messages?: readonly Message[]
   customTitle?: string
   tag?: string
   agentName?: string
@@ -3400,6 +3749,20 @@ export function restoreSessionMetadata(meta: {
   prRepository?: string
 }): void {
   const project = getProject()
+  const loaded = resumeMessageIds.get(meta)
+  if (loaded) {
+    resumeMessageIds.delete(meta)
+    if (
+      loaded.key === storageKey(getSessionId()) &&
+      loaded.path === getTranscriptPath() &&
+      !sessionMessageCache.has(loaded.key)
+    ) {
+      sessionMessageCache.set(loaded.key, Promise.resolve(loaded.ids))
+    }
+  }
+  // Bind the selected --resume/--fork-session context before print.ts removes
+  // an interrupted prompt and requeues just its content under a fresh UUID.
+  if (meta.messages) inheritCliTraceExclusion(meta.messages)
   // ??= so --name (cacheSessionTitle) wins over the resumed
   // session's title. REPL.tsx clears before calling, so /resume is unaffected.
   if (meta.customTitle) project.currentSessionTitle ??= meta.customTitle
@@ -3586,6 +3949,10 @@ export function parseSessionMode(value: unknown): LogOption['mode'] {
   return value === 'coordinator' || value === 'normal' ? value : undefined
 }
 
+// Search and preview also load full logs. Only the exact result selected by
+// /resume can seed the released session's cache, including its other leaves.
+const resumeMessageIds = new WeakMap<object, { key: string; path: string; ids: Set<UUID> }>()
+
 /**
  * Loads full messages for a lite log by reading its JSONL file.
  * Returns a new LogOption with populated messages array.
@@ -3603,6 +3970,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     return log
   }
 
+  const releasedKey = project?.releasedSessionKey(log)
   try {
     const {
       messages,
@@ -3640,7 +4008,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     // Leaf's sessionId — forked sessions copy chain[0] from the source, but
     // metadata entries (custom-title etc.) are keyed by the current session.
     const sessionId = mostRecentLeaf.sessionId as UUID | undefined
-    return {
+    const loaded: LogOption = {
       ...log,
       messages: removeExtraFields(transcript),
       firstPrompt: extractFirstPrompt(transcript),
@@ -3687,6 +4055,10 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
           ? contextCollapseSnapshot
           : undefined,
     }
+    if (releasedKey) {
+      resumeMessageIds.set(loaded, { key: releasedKey, path: sessionFile, ids: new Set(messages.keys()) })
+    }
+    return loaded
   } catch {
     // If loading fails, return the original log
     return log
@@ -4511,8 +4883,12 @@ const getSessionMessages = memoize(
     const { messages } = await loadSessionFile(sessionId)
     return new Set(messages.keys())
   },
-  (sessionId: UUID) => sessionId,
+  storageKey,
 )
+// Use an iterable cache so an explicit clear can snapshot the existing keys
+// without evicting shared promises or invalidating sessions opened later.
+const sessionMessageCache = new Map<string, Promise<Set<UUID>>>()
+getSessionMessages.cache = sessionMessageCache
 
 /**
  * Clear the memoized session messages cache.
@@ -4588,6 +4964,7 @@ function resolveSessionTipTie(
 export async function getLastSessionLog(
   sessionId: UUID,
 ): Promise<LogOption | null> {
+  const cacheKey = storageKey(sessionId)
   // Single read: load all session data at once instead of reading the file twice
   const {
     messages,
@@ -4609,9 +4986,9 @@ export async function getLastSessionLog(
   // Guard: only prime if cache is empty. Mid-session callers (e.g. IssueFeedback)
   // may call getLastSessionLog on the current session — overwriting a live cache
   // with a stale disk snapshot would lose unflushed UUIDs and break dedup.
-  if (!getSessionMessages.cache.has(sessionId)) {
+  if (!getSessionMessages.cache.has(cacheKey)) {
     getSessionMessages.cache.set(
-      sessionId,
+      cacheKey,
       Promise.resolve(new Set(messages.keys())),
     )
   }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { randomUUID, type UUID } from 'node:crypto'
 import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createElement, useEffect } from 'react'
 import {
@@ -27,6 +27,7 @@ import {
   createUserMessage,
 } from '../messages.js'
 import {
+  adoptResumedSessionFile,
   clearSessionMessagesCache,
   doesMessageExistInSession,
   enqueueSessionEntryAfterPendingForTesting,
@@ -34,12 +35,15 @@ import {
   getAgentTranscriptPath,
   getLastSessionLog,
   getProjectDir,
+  getSessionFilesLite,
   getTranscriptPathForSession,
+  loadFullLog,
   loadTranscriptFile,
   recordSidechainTranscript,
   recordTranscript,
   resetProjectForTesting,
   resetSessionFilePointer,
+  restoreSessionMetadata,
   setSessionFileForTesting,
 } from '../sessionStorage.js'
 import { resetSettingsCache, setSessionSettingsCache } from '../settings/settingsCache.js'
@@ -221,6 +225,52 @@ describe('concurrent transcript recording', () => {
     expect(await transcriptUuids(path)).toEqual([prompt.uuid, reply.uuid])
     expect((await loadTranscriptFile(path)).messages.get(reply.uuid)?.parentUuid).toBe(prompt.uuid)
     expect(await transcriptUuids(getTranscriptPathForSession(sessionId))).toEqual([prompt.uuid])
+  })
+
+  it.each(['picker', 'ID'])('resumes a completed turn written while the REPL was in a branch (%s)', async source => {
+    const path = getTranscriptPathForSession(sessionId)
+    const original = createUserMessage({ content: 'Original question' })
+    const answer = createAssistantMessage({ content: 'Original answer' })
+    const question = createUserMessage({ content: 'Another turn' })
+    const reply = createAssistantMessage({ content: 'Completed before resume' })
+    const now = Date.now()
+    const next = createUserMessage({ content: 'Back in the original', timestamp: new Date(now + 3).toISOString() })
+    const history = [original, answer, question, reply]
+    await withLogMessages(async show => {
+      await show([original, answer])
+      await flushSessionStorage()
+      switchSession(asSessionId(randomUUID()))
+      await resetSessionFilePointer()
+      await show([original, answer])
+      await flushSessionStorage()
+
+      const lite = (await getSessionFilesLite(dirname(path))).find(row => row.sessionId === sessionId)
+      if (!lite) throw new Error('Missing original session')
+      const preview = await loadFullLog(lite)
+      expect(preview.messages.map(message => message.uuid)).toEqual([original.uuid, answer.uuid])
+
+      // The original session has been released. Its next owner completes
+      // both rows before the first REPL selects the session again.
+      await appendFile(path, [question, reply].map((message, index) => JSON.stringify({
+        ...message, sessionId, parentUuid: history[index + 1]!.uuid, isSidechain: false,
+        timestamp: new Date(now + index + 1).toISOString(), version: '0.7.7',
+      })).join('\r\n') + '\r\n')
+      using reads = spyOn(await import('node:fs/promises'), 'readFile')
+      const log = source === 'ID' ? await getLastSessionLog(sessionId) : await loadFullLog(lite)
+      if (!log) throw new Error('Failed to reload original session')
+      expect(log.messages.map(message => message.uuid)).toEqual(history.map(message => message.uuid))
+      switchSession(asSessionId(sessionId), dirname(path))
+      await resetSessionFilePointer()
+      restoreSessionMetadata(log)
+      adoptResumedSessionFile()
+      await show(log.messages)
+      await flushSessionStorage()
+      await show([...log.messages, next])
+      await flushSessionStorage()
+      expect(reads.mock.calls.filter(([name]) => name === path)).toHaveLength(1)
+    })
+    expect(await transcriptUuids(path)).toEqual([...history, next].map(message => message.uuid))
+    expect((await loadTranscriptFile(path)).messages.get(next.uuid)?.parentUuid).toBe(reply.uuid)
   })
 
   it('uses the compact summary and the rewound prefix as parents during rapid REPL renders', async () => {
