@@ -24,6 +24,7 @@ import { dirname } from 'path'
 import { logForDebugging } from '../../utils/debug.js'
 import { getPromptSnapshotPath } from '../../utils/sessionStorage.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { beginCliCapture } from './traceCapture.js'
 
 export const PROMPT_SNAPSHOT_MAX_BLOB_CHARS = 1024 * 1024
 const MAX_CONSECUTIVE_FAILURES = 3
@@ -244,6 +245,7 @@ function recordWriteFailure(error: unknown, path: string): void {
  */
 function enqueue(
   path: string,
+  canWrite: () => boolean,
   blobs: PendingBlob[],
   marker: Record<string, unknown>,
   onFailure: () => void,
@@ -261,6 +263,7 @@ function enqueue(
         await mkdir(dir, { recursive: true })
         state.createdDirs.add(dir)
       }
+      if (!isEnabled() || !canWrite()) return onFailure()
       await appendFile(path, payload, 'utf8')
       for (const blob of pending) persisted.add(blob.key)
       state.consecutiveFailures = 0
@@ -281,6 +284,8 @@ function enqueue(
 export function recordPromptSnapshot(args: PromptSnapshotArgs): void {
   if (!isEnabled()) return
   try {
+    const canWrite = beginCliCapture()
+    if (!canWrite) return
     const { systemPrompt, tools, model, querySource, agentId } = args
     const path = resolveSnapshotPath()
     const scope = agentId ?? MAIN_SCOPE
@@ -338,7 +343,7 @@ export function recordPromptSnapshot(args: PromptSnapshotArgs): void {
       toolCount: toolList.length,
       sysChars: sysText.length,
     }
-    enqueue(path, blobs, marker, () => {
+    enqueue(path, canWrite, blobs, marker, () => {
       if (state.lastReq.get(scopeKey) === reqIdentity) {
         state.lastReq.delete(scopeKey)
       }
@@ -353,6 +358,8 @@ export function recordPromptSnapshot(args: PromptSnapshotArgs): void {
 export function recordUserContextSnapshot(args: UserContextSnapshotArgs): void {
   if (!isEnabled()) return
   try {
+    const canWrite = beginCliCapture()
+    if (!canWrite) return
     const { userContext, agentId } = args
     const path = resolveSnapshotPath()
     const scope = agentId ?? MAIN_SCOPE
@@ -368,6 +375,7 @@ export function recordUserContextSnapshot(args: UserContextSnapshotArgs): void {
     const ts = new Date().toISOString()
     enqueue(
       path,
+      canWrite,
       [
         {
           key: `ctx:${ctxHash}`,

@@ -123,6 +123,96 @@ async function assertAppendSurvivesCliCleanup(
 }
 
 describe('DiagnosticsService', () => {
+  test.each(['admission', 'queue', 'guard failure'])('a guarded SDK retry stops before log setup on %s', async phase => {
+    const service = new DiagnosticsService()
+    const logDir = spyOn(service, 'getLogDir')
+    let allowed = phase === 'queue'
+    try {
+      const pending = service.recordEvent({
+        type: 'sdk_api_retry', summary: 'private retry',
+        canWrite: () => {
+          if (phase === 'guard failure') throw new Error('private guard detail')
+          return allowed
+        },
+      })
+      // The queue runs in a later microtask. Neither a late grant nor a late denial may publish this event.
+      allowed = !allowed
+      const result = await pending
+      expect(result.ok).toBe(false)
+      expect(JSON.stringify(result)).not.toContain('private')
+      expect(logDir).not.toHaveBeenCalled()
+    } finally {
+      logDir.mockRestore()
+    }
+  })
+
+  test('a guarded SDK retry revoked during log setup leaves the diagnostics file absent', async () => {
+    const service = new DiagnosticsService()
+    const file = service.getDiagnosticsPath()
+    const directory = service.getLogDir()
+    let allowed = true
+    const logDir = spyOn(service, 'getLogDir').mockImplementationOnce(() => {
+      allowed = false
+      return directory
+    })
+    try {
+      const result = await service.recordEvent({
+        type: 'sdk_api_retry', summary: 'revoked during setup', canWrite: () => allowed,
+      })
+      expect(allowed).toBe(false)
+      expect(result.ok).toBe(false)
+      expect(await Bun.file(file).exists()).toBe(false)
+    } finally {
+      logDir.mockRestore()
+    }
+  })
+
+  test.each(['structured', 'runtime'])('a write guard is rechecked after opening the %s log', async target => {
+    const service = new DiagnosticsService()
+    await service.recordEvent({ type: 'previous', severity: 'warn', summary: 'keep existing' })
+    const file = target === 'structured' ? service.getDiagnosticsPath() : service.getRuntimeErrorsPath()
+    const before = await fs.readFile(file, 'utf8')
+    const open = fs.open
+    let allowed = true
+    const opened = spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args)
+      const [name, flags] = args
+      if (name === file && typeof flags === 'number' && (flags & fs.constants.O_APPEND)) allowed = false
+      return handle
+    })
+    try {
+      const result = await service.recordEvent({
+        type: 'sdk_api_retry', severity: target === 'structured' ? 'info' : 'warn',
+        summary: 'late retry', canWrite: () => allowed,
+      })
+      expect(allowed).toBe(false)
+      expect(await fs.readFile(file, 'utf8')).toBe(before)
+      // A revoked mirror cannot undo an already accepted structured event.
+      expect(result.ok).toBe(target === 'runtime')
+      const saved = await service.readRecentEvents()
+      expect(saved.filter(event => event.summary === 'late retry')).toHaveLength(target === 'runtime' ? 1 : 0)
+    } finally {
+      opened.mockRestore()
+    }
+  })
+
+  test('guarded SDK retries keep the callback private and legacy diagnostics still drain in order', async () => {
+    const service = new DiagnosticsService()
+    const first = service.recordEvent({ type: 'sdk_api_retry', summary: 'allowed', canWrite: () => true })
+    let allowed = true
+    const second = service.recordEvent({ type: 'sdk_api_retry', summary: 'cancelled', canWrite: () => allowed })
+    const third = service.recordEvent({ type: 'legacy', summary: 'ordinary', severity: 'error' })
+    allowed = false
+    await service.drainForMigration()
+    const result = await first
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.event).not.toHaveProperty('canWrite')
+    expect((await second).ok).toBe(false)
+    expect((await third).ok).toBe(true)
+    expect((await service.readRecentEvents()).map(event => event.summary)).toEqual(['ordinary', 'allowed'])
+    expect(await fs.readFile(service.getRuntimeErrorsPath(), 'utf8')).toContain('ordinary')
+  })
+
   test('writes sanitized structured events and runtime error summaries', async () => {
     const service = new DiagnosticsService()
     await service.recordEvent({

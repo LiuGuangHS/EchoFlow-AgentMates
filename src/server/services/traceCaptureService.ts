@@ -6,6 +6,7 @@ export {
   createTraceBodySnapshot,
   getTraceCaptureDiagnosticsForTests,
   getTraceStorageDir,
+  getTraceSettingsRevision,
   isTraceCaptureEnabled,
   readTraceCaptureSettings,
   readResponseTraceSnapshot,

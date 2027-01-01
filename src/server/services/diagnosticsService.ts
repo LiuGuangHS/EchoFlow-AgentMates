@@ -24,6 +24,7 @@ export type DiagnosticEventInput = {
   summary: string
   sessionId?: string
   details?: unknown
+  canWrite?: () => boolean
 }
 
 export type DiagnosticEvent = {
@@ -108,6 +109,17 @@ export function getOpenLogDirCommand(platform: NodeJS.Platform, dir: string): st
 
 type DiagnosticIndex = Pick<LocalIndexGateway, 'getPublicStatus' | 'rebuild'>
 
+const recordingDisabled = Object.freeze({ ok: false, error: 'Diagnostic recording is disabled' })
+
+function canWriteDiagnostic(canWrite?: () => boolean): boolean {
+  try {
+    return canWrite === undefined || canWrite() === true
+  } catch {
+    // A failed permission check must not expose its error or interrupt the queue.
+    return false
+  }
+}
+
 export class DiagnosticsService {
   private localIndex?: DiagnosticIndex
   private consoleCaptureInstalled = false
@@ -181,6 +193,9 @@ export class DiagnosticsService {
       return { ok: false, error: 'Diagnostics are disabled without an isolated config directory during tests' }
     }
 
+    const { canWrite } = input
+    if (!canWriteDiagnostic(canWrite)) return recordingDisabled
+
     const event: DiagnosticEvent = {
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
@@ -193,17 +208,20 @@ export class DiagnosticsService {
       ...(input.details !== undefined ? { details: this.sanitizeValue(input.details) } : {}),
     }
 
-    const operation = this.writeQueue.then(() => this.writeEvent(event))
+    const operation = this.writeQueue.then(() => this.writeEvent(event, canWrite))
     this.writeQueue = operation.then(() => undefined, () => undefined)
     return operation
   }
 
-  private async writeEvent(event: DiagnosticEvent): Promise<DiagnosticWriteResult> {
+  private async writeEvent(event: DiagnosticEvent, canWrite?: () => boolean): Promise<DiagnosticWriteResult> {
     try {
+      if (!canWriteDiagnostic(canWrite)) return recordingDisabled
       await this.ensureLogDir()
-      await this.appendPrivateFile(this.getDiagnosticsPath(), JSON.stringify(event) + '\n')
+      const written = await this.appendPrivateFile(this.getDiagnosticsPath(), JSON.stringify(event) + '\n', canWrite)
+      if (!written) return recordingDisabled
       if (event.severity === 'warn' || event.severity === 'error') {
-        await this.appendPrivateFile(this.getRuntimeErrorsPath(), this.formatRuntimeLogEntry(event))
+        // The structured entry is already committed even if permission to mirror it expires.
+        await this.appendPrivateFile(this.getRuntimeErrorsPath(), this.formatRuntimeLogEntry(event), canWrite)
       }
       await this.enforceRetention().catch(() => {})
       return { ok: true, event }
@@ -580,8 +598,9 @@ export class DiagnosticsService {
     }))
   }
 
-  private async appendPrivateFile(filePath: string, content: string): Promise<void> {
+  private async appendPrivateFile(filePath: string, content: string, canWrite?: () => boolean): Promise<boolean> {
     await this.assertManagedRegularFileOrMissing(filePath)
+    if (!canWriteDiagnostic(canWrite)) return false
     const noFollow = process.platform === 'win32' ? 0 : fsConstants.O_NOFOLLOW
     const handle = await fs.open(
       filePath,
@@ -593,7 +612,9 @@ export class DiagnosticsService {
         throw new Error(`Refusing non-regular diagnostics file: ${filePath}`)
       }
       if (process.platform !== 'win32') await handle.chmod(0o600)
+      if (!canWriteDiagnostic(canWrite)) return false
       await handle.writeFile(content, { encoding: 'utf-8' })
+      return true
     } finally {
       await handle.close()
     }

@@ -3,10 +3,13 @@ import { constants, existsSync, readFileSync, statSync } from 'fs'
 import { promises as fs } from 'fs'
 import type { Stats } from 'fs'
 import { dirname, isAbsolute, join, resolve } from 'path'
+import { getSessionId, isSessionPersistenceDisabled } from '../../bootstrap/state.js'
+import type { Message } from '../../types/message.js'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
+import { getSessionRetentionDisabledEpoch, getSessionSettingsCache } from '../../utils/settings/settingsCache.js'
 import { ManagedSettingsService } from '../../server/services/managedSettingsService.js'
 import { normalizeJsonObject } from '../../server/services/recoverableJsonFile.js'
 import {
@@ -182,6 +185,7 @@ export type TraceSessionRevision = {
 export type RecordTraceCallInput = {
   id?: string
   sessionId: string
+  canWrite?: () => boolean
   source: TraceCallRecord['source']
   querySource?: string
   provider?: TraceProviderInfo
@@ -210,6 +214,7 @@ export type RecordTraceCallInput = {
 export type RecordTraceEventInput = {
   id?: string
   sessionId: string
+  canWrite?: () => boolean
   timestamp?: string
   phase: string
   severity?: TraceEventSeverity
@@ -282,17 +287,116 @@ const traceCaptureDiagnostics = {
   shadowMismatches: 0,
 }
 
+const excludedCliSessions = new Set<string>()
+type CliSetting = { revision: string; digest: string; enabled: boolean; generation: number }
+const cliSettings = new Map<string, CliSetting>()
+
+function settingsRevision(path: string): string {
+  const file = statSync(path, { bigint: true, throwIfNoEntry: false })
+  if (!file) return ''
+  if (!file.isFile()) throw new Error('Expected a settings file')
+  return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':')
+}
+
+// The settings watcher is debounced and excludes managed Trace settings.
+// Response readers check file identity on each chunk. Reuse unchanged settings.
+function cliSetting(scope: string, kind: 'history' | 'trace'): CliSetting {
+  const path = kind === 'history' ? join(scope, 'settings.json') : getManagedSettingsPath(scope)
+  const revision = settingsRevision(path)
+  const previous = cliSettings.get(path)
+  if (previous?.revision === revision) return previous
+
+  const bytes = revision ? readFileSync(path) : undefined
+  const settings = bytes ? parseManagedSettings(bytes) : {}
+  const enabled = kind === 'history' ? settings.cleanupPeriodDays !== 0 : managedTraceEnabled(settings)
+  const digest = bytes ? createHash('sha256').update(bytes).digest('hex') : ''
+  // Unrelated settings edits leave permission intact. An identical replacement
+  // during a request can hide a full off/on cycle between two observations.
+  let generation = previous?.generation ?? 0
+  if (!enabled || previous?.digest === digest) generation++
+  const current = { revision, digest, enabled, generation }
+  cliSettings.set(path, current)
+  return current
+}
+
+export function isCliHistoryDisabled(): boolean {
+  try {
+    return !cliSetting(getClaudeConfigHomeDir(), 'history').enabled
+  } catch {
+    return true
+  }
+}
+
+function cliCaptureRevision(scope: string): string | undefined {
+  if (
+    isSessionPersistenceDisabled() ||
+    isEnvTruthy(process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY) ||
+    isEnvDefinedFalsy(readLegacyProductEnv('TRACE_API_CALLS')) ||
+    getSessionSettingsCache()?.settings.cleanupPeriodDays === 0
+  ) return
+
+  return getTraceSettingsRevision(scope)
+}
+
+/** Recheck the original settings root and both opt-outs at the point of publication. */
+export function getTraceSettingsRevision(scope = getClaudeConfigHomeDir()): string | undefined {
+  try {
+    const user = cliSetting(scope, 'history')
+    const trace = cliSetting(scope, 'trace')
+    if (user.enabled && trace.enabled) {
+      return [scope, getSessionRetentionDisabledEpoch(), user.generation, trace.generation].join('\0')
+    }
+  } catch {
+    // An unreadable setting cannot authorize a new capture.
+  }
+}
+
+// The selected chain can belong to another session, or end before a private
+// tail. Never infer its provenance from a file path or the parent's ID.
+export function inheritCliTraceExclusion(messages: readonly Message[]): void {
+  if (messages.some(m => 'traceExcluded' in m && m.traceExcluded === true)) {
+    excludedCliSessions.add(getClaudeConfigHomeDir() + '\0' + getSessionId())
+  }
+}
+
+export function beginCliCapture(sessionId: string = getSessionId()): (() => boolean) | null {
+  const scope = getClaudeConfigHomeDir()
+  const key = scope + '\0' + sessionId
+  if (excludedCliSessions.has(key)) return null
+  const revision = cliCaptureRevision(scope)
+  if (!revision) {
+    excludedCliSessions.add(key)
+    return null
+  }
+  return () => {
+    if (excludedCliSessions.has(key)) return false
+    if (cliCaptureRevision(scope) === revision) return true
+    excludedCliSessions.add(key)
+    return false
+  }
+}
+
+export function beginApiTrace(sessionId: string): (() => boolean) | null {
+  const flag = readLegacyProductEnv('TRACE_API_CALLS')
+  // Standalone CLI capture is opt-in. An explicit off must still exclude
+  // this turn if the host sends a later environment update to turn it on.
+  const desktop = process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
+  if (!desktop && !isEnvTruthy(flag) && !isEnvDefinedFalsy(flag)) return null
+  return beginCliCapture(sessionId)
+}
+
 export function shouldCaptureApiTrace(): boolean {
-  if (isEnvDefinedFalsy(readLegacyProductEnv('TRACE_API_CALLS'))) return false
-  if (isEnvTruthy(readLegacyProductEnv('TRACE_API_CALLS'))) return true
-  return readTraceCaptureSettingsSync().enabled &&
-    process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
+  return beginApiTrace(getSessionId()) !== null
+}
+
+function traceCaptureOverride(): boolean | undefined {
+  const flag = readLegacyProductEnv('TRACE_API_CALLS')
+  if (isEnvDefinedFalsy(flag)) return false
+  if (isEnvTruthy(flag)) return true
 }
 
 export function isTraceCaptureEnabled(): boolean {
-  if (isEnvDefinedFalsy(readLegacyProductEnv('TRACE_API_CALLS'))) return false
-  if (isEnvTruthy(readLegacyProductEnv('TRACE_API_CALLS'))) return true
-  return readTraceCaptureSettingsSync().enabled
+  return traceCaptureOverride() ?? readTraceCaptureSettingsSync().enabled
 }
 
 export function getTraceStorageDir(): string {
@@ -345,9 +449,9 @@ export async function readTraceCaptureSettings(): Promise<TraceCaptureSettings> 
 }
 
 export async function updateTraceCaptureSettings(input: Partial<Pick<TraceCaptureSettings, 'enabled'>>): Promise<TraceCaptureSettings> {
-  const { storageDir } = currentTraceScopeContext()
+  const { storageDir, scope } = currentTraceScopeContext()
   const { enabled } = input
-  return new ManagedSettingsService().updateSettings(current => {
+  const result = await new ManagedSettingsService().updateSettings(current => {
     const settings = {
       ...current,
       [TRACE_SETTINGS_KEY]: {
@@ -357,6 +461,10 @@ export async function updateTraceCaptureSettings(input: Partial<Pick<TraceCaptur
     }
     return { settings, result: normalizeTraceCaptureSettings(settings, storageDir) }
   })
+  // A second save can re-enable capture before a queued writer observes the disabled file.
+  const observed = cliSettings.get(getManagedSettingsPath(scope))
+  if (observed && !result.enabled) observed.generation++
+  return result
 }
 
 export const TRACE_CAPTURE_NODE_LIMIT = 4096
@@ -653,6 +761,8 @@ export async function drainTraceCaptureForTests(): Promise<void> {
   }
 }
 export function clearTraceCaptureStateForTests(): void {
+  excludedCliSessions.clear()
+  cliSettings.clear()
   traceWriteQueues.clear()
   traceReadCache.clear()
   canonicalTraceRevisions.clear()
@@ -702,10 +812,42 @@ export function createTraceCallId(): string {
   return randomUUID()
 }
 
+function managedTraceWriteEnabled(scope: string): boolean {
+  try {
+    return cliSetting(scope, 'trace').enabled
+  } catch {
+    // Keep the managed reader's legacy defaults separate from the stricter CLI policy.
+    return managedTraceEnabled(readManagedSettingsSync(scope))
+  }
+}
+
+function traceWriteGuard(input: RecordTraceCallInput | RecordTraceEventInput): (() => boolean) | null {
+  // Only direct calls share CLI session state. Proxy and SDK retry events
+  // retain their original host permission and managed settings scope.
+  const { canWrite: owner } = input
+  const scope = getClaudeConfigHomeDir()
+  const direct = input.source === 'anthropic'
+  const native = direct
+    ? beginCliCapture(input.sessionId)
+    : () => traceCaptureOverride() ?? managedTraceWriteEnabled(scope)
+  if (!native || (direct && owner === undefined)) return native
+
+  const canWrite = () => {
+    try {
+      return native() && (owner === undefined || owner() === true)
+    } catch {
+      // Fail closed without rejecting the detached write promise.
+      return false
+    }
+  }
+  return canWrite() ? canWrite : null
+}
+
 class TraceCaptureService {
   async recordCall(input: RecordTraceCallInput): Promise<TraceCallRecord | null> {
     if (input.sessionId.length > 512 || !input.sessionId.trim()) return null
-    if (!isTraceCaptureEnabled()) return null
+    const canWrite = traceWriteGuard(input)
+    if (!canWrite) return null
 
     const startedAt = input.startedAt ?? new Date().toISOString()
     const completedAt = input.completedAt
@@ -743,13 +885,14 @@ class TraceCaptureService {
       ...(input.error ? { error: normalizeTraceError(input.error) } : {}),
     }
 
-    const written = await appendTraceEntry(record.sessionId, { type: 'call', record })
+    const written = await appendTraceEntry(record.sessionId, { type: 'call', record }, canWrite)
     return written ? record : null
   }
 
   async recordEvent(input: RecordTraceEventInput): Promise<TraceEventRecord | null> {
     if (input.sessionId.length > 512 || !input.sessionId.trim()) return null
-    if (!isTraceCaptureEnabled()) return null
+    const canWrite = traceWriteGuard(input)
+    if (!canWrite) return null
 
     const event: TraceEventRecord = {
       id: input.id ?? randomUUID(),
@@ -766,7 +909,7 @@ class TraceCaptureService {
       ...(input.metadata ? { metadata: sanitizeMetadata(input.metadata) } : {}),
     }
 
-    const written = await appendTraceEntry(event.sessionId, { type: 'event', event })
+    const written = await appendTraceEntry(event.sessionId, { type: 'event', event }, canWrite)
     return written ? event : null
   }
 
@@ -1162,11 +1305,13 @@ export async function readResponseTraceSnapshot(response: Response): Promise<Tra
  */
 export async function captureResponseTraceSnapshot(
   response: Response,
-  options?: { signal?: AbortSignal; abortGraceMs?: number },
+  options?: { signal?: AbortSignal; abortGraceMs?: number; canWrite?: () => boolean },
 ): Promise<TraceResponseCapture> {
   const signal = options?.signal
   const contentType = response.headers.get('content-type') ?? ''
   const isEventStream = contentType.toLowerCase().includes('text/event-stream')
+  // JSON and mislabeled streams can also span a period with recording disabled.
+  const canWriteChunk = options?.canWrite
   if (!response.body) {
     return { snapshot: createTraceBodySnapshot(null), aborted: false }
   }
@@ -1226,12 +1371,17 @@ export async function captureResponseTraceSnapshot(
     return false
   }
 
-  const readAll = async (): Promise<'done'> => {
+  const readAll = async (): Promise<'done' | 'revoked'> => {
     while (true) {
       const { done, value } = await reader.read()
       if (done) {
         completed = true
         break
+      }
+      if (canWriteChunk && !canWriteChunk()) {
+        completed = true
+        void reader.cancel('Trace capture disabled').catch(() => {})
+        return 'revoked'
       }
       const remaining = TRACE_STREAM_CAPTURE_BYTES - bytes
       const captured = value.subarray(0, Math.max(0, remaining))
@@ -1277,7 +1427,11 @@ export async function captureResponseTraceSnapshot(
   })
 
   try {
-    await Promise.race([readAll(), forcedAbort])
+    const outcome = await Promise.race([readAll(), forcedAbort])
+    if (outcome === 'revoked') {
+      // The session guard also blocks publication. Discard the entire partial body.
+      return { snapshot: createTraceBodySnapshot(null), aborted: false }
+    }
   } catch (err) {
     // Some runtimes reject the pending read() on abort instead of resolving
     // it after cancel(); fold that into the aborted outcome. Genuine read
@@ -2971,7 +3125,12 @@ async function queueTraceWrite(filePath: string, write: () => Promise<boolean>):
   }
 }
 
-async function appendSharedTrace(filePath: string, sessionId: string, line: Buffer): Promise<boolean> {
+async function appendSharedTrace(
+  filePath: string,
+  sessionId: string,
+  line: Buffer,
+  canWrite: () => boolean,
+): Promise<boolean> {
   try {
     // Only a successful exclusive create proves this writer owns a new file.
     await fs.appendFile(filePath, line, { flag: 'ax' })
@@ -2991,6 +3150,7 @@ async function appendSharedTrace(filePath: string, sessionId: string, line: Buff
     const tail = Buffer.alloc(1)
     const read = await handle.read(tail, 0, 1, stat.size - 1).catch(() => null)
     if (!read?.bytesRead || !sameTraceFileSnapshot(stat, await fs.lstat(filePath))) return false
+    if (!canWrite()) return false
     await handle.appendFile(tail[0] === 0x0a ? line : Buffer.concat([Buffer.from('\n'), line]))
     return true
   } finally {
@@ -2998,17 +3158,24 @@ async function appendSharedTrace(filePath: string, sessionId: string, line: Buff
   }
 }
 
-async function appendTraceEntry(sessionId: string, entry: TraceFileEntry): Promise<boolean> {
+async function appendTraceEntry(
+  sessionId: string,
+  entry: TraceFileEntry,
+  canWrite: () => boolean,
+): Promise<boolean> {
   const normalizedSessionId = sanitizeTraceFileName(sessionId)
   const context = currentTraceScopeContext()
   const filePath = getTraceFilePath(normalizedSessionId, context)
   const { target } = context
+  if (!canWrite()) return false
   return queueTraceWrite(filePath, async () => {
     await traceAppendBeforeWriteHookForTests?.()
+    if (!canWrite()) return false
     await fs.mkdir(dirname(filePath), { recursive: true })
     const line = Buffer.from(`${JSON.stringify(boundedTraceEntry(entry))}\n`, 'utf-8')
+    if (!canWrite()) return false
     if (target.customStorage) {
-      if (!await appendSharedTrace(filePath, sessionId, line)) return false
+      if (!await appendSharedTrace(filePath, sessionId, line, canWrite)) return false
     } else {
       await fs.appendFile(filePath, line)
     }
@@ -3455,29 +3622,15 @@ function getManagedSettingsPath(scope = getClaudeConfigHomeDir()): string {
   return join(getEchoFlowInternalDir(scope), 'settings.json')
 }
 
-function defaultTraceCaptureSettings(
-  storageDir: string,
-): TraceCaptureSettings {
-  return {
-    enabled: true,
-    storageDir,
-  }
+function managedTraceEnabled(settings: Record<string, unknown>): boolean {
+  return normalizeJsonObject(settings[TRACE_SETTINGS_KEY])?.enabled !== false
 }
 
 function normalizeTraceCaptureSettings(
   settings: Record<string, unknown>,
   storageDir: string,
 ): TraceCaptureSettings {
-  const defaultSettings = defaultTraceCaptureSettings(storageDir)
-  const traceCapture = settings[TRACE_SETTINGS_KEY]
-  if (!traceCapture || typeof traceCapture !== 'object' || Array.isArray(traceCapture)) {
-    return defaultSettings
-  }
-
-  return {
-    ...defaultSettings,
-    enabled: (traceCapture as Record<string, unknown>).enabled !== false,
-  }
+  return { enabled: managedTraceEnabled(settings), storageDir }
 }
 
 function parseManagedSettings(bytes: Uint8Array): Record<string, unknown> {

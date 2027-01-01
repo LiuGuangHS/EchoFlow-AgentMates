@@ -8,10 +8,12 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { readProviderEnv } from '../../utils/model/providerEnvScope.js'
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
 import {
+  beginApiTrace,
+  beginCliCapture,
   captureResponseTraceSnapshot,
   createTraceCallId,
   createTraceBodySnapshot,
-  shouldCaptureApiTrace,
+  TRACE_STREAM_CAPTURE_BYTES,
   traceCaptureService,
 } from './traceCapture.js'
 import type { TraceBodySnapshot, TraceProviderInfo, TraceResponseCapture } from './traceCapture.js'
@@ -106,10 +108,12 @@ export function getDumpPromptsPath(agentIdOrSessionId?: string): string {
   )
 }
 
-function appendToFile(filePath: string, entries: string[]): void {
+function appendToFile(filePath: string, entries: string[], canWrite: () => boolean): void {
   if (entries.length === 0) return
   fs.mkdir(dirname(filePath), { recursive: true })
-    .then(() => fs.appendFile(filePath, entries.join('\n') + '\n'))
+    .then(() => {
+      if (canWrite()) return fs.appendFile(filePath, entries.join('\n') + '\n')
+    })
     .catch(() => {})
 }
 
@@ -134,8 +138,10 @@ function dumpRequest(
   ts: string,
   state: DumpState,
   filePath: string,
+  canWrite: () => boolean,
 ): void {
   try {
+    if (!canWrite()) return
     const req = jsonParse(body) as Record<string, unknown>
     addApiRequestToCache(req)
 
@@ -179,7 +185,7 @@ function dumpRequest(
     }
     state.messageCountSeen = messages.length
 
-    appendToFile(filePath, entries)
+    appendToFile(filePath, entries, canWrite)
   } catch {
     // Ignore parsing errors
   }
@@ -228,10 +234,13 @@ export function createDumpPromptsFetch(
   },
 ): ClientOptions['fetch'] {
   const filePath = getDumpPromptsPath(agentIdOrSessionId)
-  const traceEnabled = shouldCaptureApiTrace()
   const traceSessionId = options?.traceSessionId ?? agentIdOrSessionId
 
   return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const canTrace = beginApiTrace(traceSessionId)
+    const canWrite = canTrace ?? (process.env.USER_TYPE === 'ant' ? beginCliCapture(traceSessionId) : null)
+    if (!canWrite) return globalThis.fetch(input, init)
+
     const state = dumpState.get(agentIdOrSessionId) ?? {
       initialized: false,
       messageCountSeen: 0,
@@ -257,13 +266,13 @@ export function createDumpPromptsFetch(
       // Parsing + stringifying the request (system prompt + tool schemas = MBs)
       // takes hundreds of ms. Defer so it doesn't block the actual API call —
       // this is debug tooling for /issue, not on the critical path.
-      if (typeof traceRequestBody === 'string') {
-        setImmediate(dumpRequest, traceRequestBody, timestamp, state, filePath)
+      if (process.env.USER_TYPE === 'ant' && typeof traceRequestBody === 'string') {
+        setImmediate(dumpRequest, traceRequestBody, timestamp, state, filePath, canWrite)
       }
     }
 
     const requestUrl = getRequestUrl(input)
-    const isProviderProxyTrace = traceEnabled && isLocalProviderProxyUrl(requestUrl)
+    const isProviderProxyTrace = canTrace && isLocalProviderProxyUrl(requestUrl)
     const traceProvider = getTraceProviderFromEnv()
     const requestInit = isProviderProxyTrace
       ? {
@@ -288,7 +297,7 @@ export function createDumpPromptsFetch(
       | undefined
 
     const traceModel = extractModelFromRequestBody(traceRequestBody)
-    const traceCallId = timestamp && traceEnabled && !isProviderProxyTrace
+    const traceCallId = timestamp && canTrace && !isProviderProxyTrace
       ? createTraceCallId()
       : undefined
 
@@ -335,7 +344,7 @@ export function createDumpPromptsFetch(
     try {
       response = await globalThis.fetch(input, requestInit)
     } catch (err) {
-      if (timestamp && traceCallId) {
+      if (timestamp && traceCallId && canWrite()) {
         const completedAt = new Date().toISOString()
         const aborted = Boolean(init?.signal?.aborted) || isAbortLikeError(err)
         void traceCaptureService.recordCall({
@@ -383,9 +392,10 @@ export function createDumpPromptsFetch(
       throw err
     }
 
+    if (!canWrite()) return response
+    const abortSignal = init?.signal ?? traceRequest?.signal
     if (timestamp && traceCallId) {
       const cloned = response.clone()
-      const abortSignal = init?.signal ?? undefined
       void (async () => {
         const callBase = {
           id: traceCallId,
@@ -418,11 +428,12 @@ export function createDumpPromptsFetch(
         let capture: TraceResponseCapture | undefined
         let captureFailure: unknown
         try {
-          capture = await captureResponseTraceSnapshot(cloned, { signal: abortSignal })
+          capture = await captureResponseTraceSnapshot(cloned, { signal: abortSignal, canWrite })
         } catch (err) {
           captureFailure = err
         }
 
+        if (!canWrite()) return
         if (capture && !capture.aborted) {
           await traceCaptureService.recordCall({
             ...callBase,
@@ -531,25 +542,39 @@ export function createDumpPromptsFetch(
       const cloned = response.clone()
       void (async () => {
         try {
+          if (!cloned.body) return
           const isStreaming = cloned.headers
             .get('content-type')
-            ?.includes('text/event-stream')
+            ?.toLowerCase().includes('text/event-stream')
+
+          // Waiting for json() would miss revocation between chunks. Only parse complete JSON.
+          const reader = cloned.body.getReader()
+          const decoder = new TextDecoder()
+          let remaining = isStreaming ? Infinity : TRACE_STREAM_CAPTURE_BYTES
+          let buffer = ''
+          const cancel = () => {
+            // Cancelling this clone can wait for the SDK to finish its own branch.
+            void reader.cancel().catch(() => {})
+          }
+          try {
+            if (abortSignal?.aborted) return cancel()
+            abortSignal?.addEventListener('abort', cancel, { once: true })
+            while (true) {
+              const { done, value } = await reader.read()
+              if (done) break
+              if (!canWrite() || value.byteLength > remaining) return cancel()
+              remaining -= value.byteLength
+              buffer += decoder.decode(value, { stream: true })
+            }
+          } finally {
+            abortSignal?.removeEventListener('abort', cancel)
+            reader.releaseLock()
+          }
+          if (abortSignal?.aborted) return
+          buffer += decoder.decode()
 
           let data: unknown
-          if (isStreaming && cloned.body) {
-            // Parse SSE stream into chunks
-            const reader = cloned.body.getReader()
-            const decoder = new TextDecoder()
-            let buffer = ''
-            try {
-              while (true) {
-                const { done, value } = await reader.read()
-                if (done) break
-                buffer += decoder.decode(value, { stream: true })
-              }
-            } finally {
-              reader.releaseLock()
-            }
+          if (isStreaming) {
             const chunks: unknown[] = []
             for (const event of buffer.split('\n\n')) {
               for (const line of event.split('\n')) {
@@ -564,9 +589,10 @@ export function createDumpPromptsFetch(
             }
             data = { stream: true, chunks }
           } else {
-            data = await cloned.json()
+            data = jsonParse(buffer)
           }
 
+          if (!canWrite()) return
           await fs.appendFile(
             filePath,
             jsonStringify({ type: 'response', timestamp, data }) + '\n',

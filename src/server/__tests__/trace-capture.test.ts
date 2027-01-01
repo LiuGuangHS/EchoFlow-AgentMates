@@ -18,16 +18,23 @@ import {
   setTraceAppendBeforeWriteHookForTests,
   setTraceFullSnapshotAfterReadHookForTests,
   setTraceProjectionAfterIndexHookForTests,
+  TRACE_STREAM_CAPTURE_BYTES,
   traceCaptureService,
   updateTraceCaptureSettings,
 } from '../services/traceCaptureService.js'
 import { sessionService } from '../services/sessionService.js'
-import { createDumpPromptsFetch } from '../../services/api/dumpPrompts.js'
+import {
+  clearApiRequestCache,
+  clearDumpState,
+  createDumpPromptsFetch,
+  getDumpPromptsPath,
+  getLastApiRequests,
+} from '../../services/api/dumpPrompts.js'
 import { buildOpenAICodexFetch } from '../../services/openaiAuth/fetch.js'
 import { clearOpenAIOAuthTokenCache } from '../../services/openaiAuth/storage.js'
 import { getTraceIndexDatabasePath } from '../services/localIndex/traceDatabase.js'
 import { ECHOFLOW_INTERNAL_DIR } from '../../utils/echoFlowConfigRoot.js'
-import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { deleteEnvWithLegacy, envNamesWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -1186,7 +1193,376 @@ describe('trace capture service', () => {
   })
 })
 
+describe('createDumpPromptsFetch write permission', () => {
+  const agent = 'debug-agent'
+  const session = 'parent-session'
+
+  async function replaceSettings(file: string, settings: Record<string, unknown>) {
+    await fs.writeFile(file + '.tmp', JSON.stringify(settings))
+    await fs.rename(file + '.tmp', file)
+  }
+
+  function debugFetch(options: {
+    standalone?: boolean
+    afterMkdir?: () => Promise<void>
+    signal?: AbortSignal
+  } = {}) {
+    const originalFetch = globalThis.fetch
+    const keys = [
+      'USER_TYPE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SKIP_PROMPT_HISTORY',
+      ...envNamesWithLegacy('TRACE_API_CALLS'), ...envNamesWithLegacy('TRACE_DIR'),
+    ]
+    const saved = keys.map(key => process.env[key])
+    for (const key of keys) delete process.env[key]
+    process.env.USER_TYPE = 'ant'
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'cli'
+    process.env.ECHOFLOW_LOCAL_INDEX = 'off'
+    if (!options.standalone) process.env.ECHOFLOW_TRACE_API_CALLS = '1'
+    const dump = getDumpPromptsPath(agent)
+    const trace = path.join(tmpDir, ECHOFLOW_INTERNAL_DIR, 'traces', session + '.jsonl')
+    const fetcher = createTraceFetch(agent, session)
+
+    // Pause only the dump directory after the real mkdir, before append.
+    const mkdir = new Proxy(mutableFs.mkdir, {
+      async apply(target, receiver: unknown, args: unknown[]) {
+        const result = await Reflect.apply(target, receiver, args)
+        if (args[0] === path.dirname(dump)) await options.afterMkdir?.()
+        return result
+      },
+    })
+    const directories = spyOn(mutableFs, 'mkdir').mockImplementation(mkdir)
+    const appends = spyOn(mutableFs, 'appendFile')
+
+    async function flush() {
+      // The deferred request and its filesystem promises outlive fetch.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      await Promise.all(directories.mock.results.map(result => result.value))
+      await Promise.all(appends.mock.results.map(result => result.value))
+      await drainTraceCaptureForTests()
+      // recordCall resolves before its caller queues the completion event.
+      await new Promise<void>(resolve => setImmediate(resolve))
+      await drainTraceCaptureForTests()
+    }
+
+    return {
+      dump, trace, flush,
+      async files() {
+        await flush()
+        return { dump: await fs.readFile(dump, 'utf8'), trace: await fs.readFile(trace, 'utf8') }
+      },
+      send(...turns: string[]) {
+        const messages = turns.map(content => ({ role: 'user', content }))
+        return fetcher('https://fixture.invalid/v1/messages', {
+          method: 'POST', body: JSON.stringify({ model: 'fixture', messages }), signal: options.signal,
+        })
+      },
+      [Symbol.dispose]() {
+        appends.mockRestore()
+        directories.mockRestore()
+        clearDumpState(agent)
+        clearApiRequestCache()
+        globalThis.fetch = originalFetch
+        keys.forEach((key, i) => {
+          if (saved[i] === undefined) delete process.env[key]
+          else process.env[key] = saved[i]
+        })
+      },
+    }
+  }
+
+  test.each(['managed', 'zero retention', 'explicit off'])('rechecks %s before a reused fetch records a request', async setting => {
+    using capture = debugFetch()
+    globalThis.fetch = offlineFetch(async (_, init) => {
+      const { messages } = JSON.parse(String(init?.body))
+      await capture.flush()
+      return Response.json({ reply: 'answer-' + messages.at(-1).content })
+    })
+    expect(await (await capture.send('allowed')).json()).toEqual({ reply: 'answer-allowed' })
+    const before = await capture.files()
+    const cache = getLastApiRequests()
+    expect(before.dump).toContain('answer-allowed')
+    expect(before.trace).toContain('api_call_completed')
+    expect(cache.at(-1)?.request).toMatchObject({ messages: [{ role: 'user', content: 'allowed' }] })
+
+    const turns = ['allowed']
+    for (const enabled of [false, true]) {
+      if (setting === 'managed') {
+        await updateTraceCaptureSettings({ enabled })
+      } else if (setting === 'zero retention') {
+        await replaceSettings(path.join(tmpDir, 'settings.json'), { cleanupPeriodDays: enabled ? 365 : 0 })
+      } else {
+        process.env.ECHOFLOW_TRACE_API_CALLS = enabled ? '1' : '0'
+      }
+      turns.push(enabled ? 'resumed' : 'private')
+      const response = await capture.send(...turns)
+      expect(await response.json()).toEqual({ reply: 'answer-' + turns.at(-1) })
+      const after = await capture.files()
+      expect(after.dump).toBe(before.dump)
+      expect(after.trace).toBe(before.trace)
+      expect(getLastApiRequests()).toEqual(cache)
+    }
+  })
+
+  test('standalone debug capture rechecks permission before deferred request parsing', async () => {
+    using capture = debugFetch({ standalone: true })
+    const before = getLastApiRequests()
+    globalThis.fetch = offlineFetch(async () => {
+      process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = '1'
+      await capture.flush()
+      return Response.json({ reply: 'private' })
+    })
+    expect(await (await capture.send('deferred')).json()).toEqual({ reply: 'private' })
+    await capture.flush()
+    expect(await Bun.file(capture.dump).exists()).toBe(false)
+    expect(getLastApiRequests()).toEqual(before)
+  })
+
+  test.each(['off', 'off/on', 'zero retention', 'preference'])('checks %s after debug mkdir and before append', async change => {
+    const settings = path.join(tmpDir, 'settings.json')
+    await replaceSettings(settings, { cleanupPeriodDays: 365 })
+    let reached = false
+    using capture = debugFetch({
+      standalone: true,
+      async afterMkdir() {
+        reached = true
+        if (change === 'preference') {
+          await replaceSettings(settings, { cleanupPeriodDays: 365, language: 'fr' })
+        } else if (change === 'zero retention') {
+          await replaceSettings(settings, { cleanupPeriodDays: 0 })
+        } else {
+          await updateTraceCaptureSettings({ enabled: false })
+          if (change === 'off/on') await updateTraceCaptureSettings({ enabled: true })
+        }
+      },
+    })
+    globalThis.fetch = offlineFetch(async () => new Response(null, { status: 503 }))
+    expect((await capture.send('queued request')).status).toBe(503)
+    await capture.flush()
+    expect(reached).toBe(true)
+    expect(await Bun.file(capture.trace).exists()).toBe(false)
+    if (change === 'preference') {
+      const records = (await fs.readFile(capture.dump, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(records).toMatchObject([
+        { type: 'init', data: { model: 'fixture' } },
+        { type: 'message', data: { role: 'user', content: 'queued request' } },
+      ])
+    } else {
+      expect(await Bun.file(capture.dump).exists()).toBe(false)
+    }
+  })
+
+  test.each(['response', 'rejection'])('a late fetch %s after disabling capture leaves only the initial writes', async outcome => {
+    using capture = debugFetch()
+    const headers = Promise.withResolvers<Response>()
+    globalThis.fetch = offlineFetch(() => headers.promise)
+    const pending = capture.send('allowed before headers')
+    const before = await capture.files()
+    expect(before.dump).toContain('allowed before headers')
+    expect(before.trace).toContain('api_call_started')
+    await updateTraceCaptureSettings({ enabled: false })
+    await updateTraceCaptureSettings({ enabled: true })
+    if (outcome === 'response') {
+      const response = Response.json({ reply: 'private reply' })
+      using clone = spyOn(response, 'clone')
+      headers.resolve(response)
+      expect(await (await pending).json()).toEqual({ reply: 'private reply' })
+      expect(await capture.files()).toEqual(before)
+      expect(clone).not.toHaveBeenCalled()
+    } else {
+      const failure = new Error('private failure')
+      headers.reject(failure)
+      await expect(pending).rejects.toBe(failure)
+      expect(await capture.files()).toEqual(before)
+    }
+  })
+
+  async function streamRequest(capture: ReturnType<typeof debugFetch>, contentType = 'text/event-stream') {
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    globalThis.fetch = offlineFetch(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { stream = controller },
+    }), { headers: { 'content-type': contentType } }))
+    const response = await capture.send('stream request')
+    const reader = response.body!.getReader()
+    const json = contentType === 'application/json'
+    async function deliver(text: string) {
+      const event = json ? text : 'data: ' + JSON.stringify({ text }) + '\n\n'
+      stream.enqueue(new TextEncoder().encode(event))
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(event)
+    }
+    await deliver(json ? '{"text":"first' : 'first')
+    return {
+      deliver,
+      async finish() {
+        await deliver(json ? 'last"}' : 'last')
+        stream.close()
+        expect((await reader.read()).done).toBe(true)
+        reader.releaseLock()
+      },
+    }
+  }
+
+  // Each reader must observe revocation on its own, even when the other clone is absent.
+  test.each([
+    ['trace', 'text/event-stream'],
+    ['dump', 'text/event-stream'],
+    ['dump', 'Text/Event-Stream; charset=utf-8'],
+    ['trace', 'application/json'],
+    ['dump', 'application/json'],
+    ['trace', 'application/octet-stream'],
+    ['dump', 'application/octet-stream'],
+  ])('the %s reader alone stops on a disabled response chunk (%s)', async (channel, contentType) => {
+    using capture = debugFetch({ standalone: channel === 'dump' })
+    if (channel === 'trace') delete process.env.USER_TYPE
+    const stream = await streamRequest(capture, contentType)
+    await capture.flush()
+    const file = channel === 'trace' ? capture.trace : capture.dump
+    const before = await fs.readFile(file, 'utf8')
+    const cache = getLastApiRequests()
+    expect(before).toContain('stream request')
+
+    const settings = path.join(tmpDir, 'settings.json')
+    await replaceSettings(settings, { cleanupPeriodDays: 0 })
+    await stream.deliver('during-disable')
+    await capture.flush()
+    await replaceSettings(settings, { cleanupPeriodDays: 365 })
+    await stream.finish()
+    await capture.flush()
+    expect(await fs.readFile(file, 'utf8')).toBe(before)
+    expect(await Bun.file(channel === 'trace' ? capture.dump : capture.trace).exists()).toBe(false)
+
+    globalThis.fetch = offlineFetch(async () => Response.json({ ok: true }))
+    const response = await capture.send('stream request', 'replay during-disable')
+    expect(await response.json()).toEqual({ ok: true })
+    await capture.flush()
+    expect(await fs.readFile(file, 'utf8')).toBe(before)
+    expect(getLastApiRequests()).toEqual(cache)
+  })
+
+  test.each([0, 1])('JSON dump obeys the byte limit with %i extra bytes', async extra => {
+    using capture = debugFetch({ standalone: true })
+    const body = Buffer.alloc(TRACE_STREAM_CAPTURE_BYTES + extra, 0x20)
+    body.write('"字"')
+    globalThis.fetch = offlineFetch(async () => {
+      await capture.flush()
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(body.subarray(0, 2)) // Split the UTF-8 character across chunks.
+          controller.enqueue(body.subarray(2))
+          controller.close()
+        },
+      }), { headers: { 'content-type': 'application/json' } })
+    })
+    expect(await (await capture.send('boundary')).json()).toBe('字')
+    await capture.flush()
+    const records = (await fs.readFile(capture.dump, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const replies = records.filter(row => row.type === 'response').map(row => row.data)
+    expect(replies).toEqual(extra === 0 ? ['字'] : [])
+  })
+
+  test.each(['abort', 'read error'])('a JSON %s discards the pending dump and records a trace error', async failure => {
+    const abort = new AbortController()
+    using capture = debugFetch({ signal: abort.signal })
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    globalThis.fetch = offlineFetch(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller
+        controller.enqueue(new TextEncoder().encode('{"ok":true}'))
+      },
+    }), { headers: { 'content-type': 'application/json' } }))
+    const response = await capture.send('interrupted')
+    const before = await capture.files()
+    if (failure === 'abort') {
+      abort.abort()
+      stream.close()
+      expect(await response.json()).toEqual({ ok: true })
+    } else {
+      stream.error(new Error('broken stream'))
+      await expect(response.json()).rejects.toThrow('broken stream')
+    }
+    const after = await capture.files()
+    expect(after.dump).toBe(before.dump)
+    expect(after.trace).toContain('"status":"error"')
+    expect(after.trace).toContain(failure === 'abort' ? 'api_call_aborted' : 'response_capture_failed')
+  })
+
+  test.each([
+    'off', 'off/on', 'retention off/on', 'user preference', 'managed preference',
+    'external retention from default', 'external managed from default', 'external retention plus language',
+  ])(
+    'checks %s during a streamed response before writing either clone', async change => {
+      const settings = path.join(tmpDir, 'settings.json')
+      if (change !== 'external retention from default') await replaceSettings(settings, { cleanupPeriodDays: 365 })
+      if (change !== 'external managed from default') await updateTraceCaptureSettings({ enabled: true })
+      using capture = debugFetch()
+      const stream = await streamRequest(capture)
+      const before = await capture.files()
+      expect(before.dump).toContain('stream request')
+      expect(before.trace).toContain('api_call_started')
+
+      // Atomic replacement simulates a different writer without sharing its in-memory settings epoch.
+      if (change === 'external managed from default') {
+        const managed = path.join(tmpDir, ECHOFLOW_INTERNAL_DIR, 'settings.json')
+        await replaceSettings(managed, { traceCapture: { enabled: false } })
+        await stream.deliver('during-disable')
+        await replaceSettings(managed, { traceCapture: { enabled: true } })
+      } else if (change === 'retention off/on' || change.startsWith('external retention')) {
+        await replaceSettings(settings, { cleanupPeriodDays: 0 })
+        await stream.deliver('during-disable')
+        await replaceSettings(settings, change === 'external retention plus language'
+          ? { cleanupPeriodDays: 365, language: 'fr' }
+          : { cleanupPeriodDays: 365 })
+      } else if (change.endsWith('preference')) {
+        const file = change === 'user preference' ? settings : path.join(tmpDir, ECHOFLOW_INTERNAL_DIR, 'settings.json')
+        const previous = JSON.parse(await fs.readFile(file, 'utf8'))
+        await replaceSettings(file, { ...previous, language: 'fr' })
+      } else {
+        await updateTraceCaptureSettings({ enabled: false })
+        await stream.deliver('during-disable')
+        if (change === 'off/on') await updateTraceCaptureSettings({ enabled: true })
+      }
+      await stream.finish()
+      const after = await capture.files()
+      if (change.endsWith('preference')) {
+        expect(JSON.parse(after.dump.trim().split('\n').at(-1)!)).toMatchObject({
+          type: 'response', data: { stream: true, chunks: [{ text: 'first' }, { text: 'last' }] },
+        })
+        expect(after.trace).toContain('api_call_completed')
+        expect(after.trace).toContain('last')
+      } else {
+        expect({
+          dumpContainsDisabledChunk: after.dump.includes('during-disable'),
+          traceContainsDisabledChunk: after.trace.includes('during-disable'),
+          addedTraceLines: after.trace.split('\n').length - before.trace.split('\n').length,
+        }).toEqual({ dumpContainsDisabledChunk: false, traceContainsDisabledChunk: false, addedTraceLines: 0 })
+        expect(after.dump).toBe(before.dump)
+        expect(after.trace).toBe(before.trace)
+      }
+    },
+  )
+})
+
 describe('captureResponseTraceSnapshot', () => {
+  test('revocation discards the SSE prefix even when the next chunk is a terminal event', async () => {
+    const encoder = new TextEncoder()
+    let cancelled = false
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"text":"prefix"}\n\n'))
+        controller.enqueue(encoder.encode('event: response.completed\ndata: {"text":"private"}\n\n'))
+      },
+      cancel() { cancelled = true },
+    }), { headers: { 'content-type': 'text/event-stream' } })
+    let checks = 0
+    const capture = await captureResponseTraceSnapshot(response, {
+      canWrite: () => ++checks === 1,
+    })
+    expect(checks).toBe(2)
+    expect(cancelled).toBe(true)
+    expect(response.body!.locked).toBe(false)
+    expect(capture.aborted).toBe(false)
+    expect(capture.snapshot).toMatchObject({ preview: '', bytes: 0 })
+  })
+
   test('returns the full body without abort involvement', async () => {
     const response = new Response(JSON.stringify({ ok: true }), {
       status: 200,
