@@ -2201,6 +2201,56 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
+  it.each(['stream only', 'buffered assistant', 'deferred input', 'directed agent'])('delivers one tool completion per eligible subscriber with %s', mode => {
+    const sessionId = crypto.randomUUID()
+    const sdk = makeSdkSocket(sessionId, 'fixture')
+    const pet = makeClientSocket(sessionId, 'pet')
+    const clients = [makeClientSocket(sessionId), makeClientSocket(sessionId)]
+    const sessions = (conversationService as unknown as { sessions: Map<string, object> }).sessions
+    const directed = mode === 'directed agent'
+    const emit = (frame: object) => {
+      const output = directed ? {
+        type: 'system', subtype: 'agent_run_message', event_kind: 'message', message: frame,
+        run_agent_id: 'agent', stream_id: 'agent-stream', target_agent_id: 'target',
+      } : frame
+      handleWebSocket.message(sdk, JSON.stringify(output))
+    }
+    const stream = (event: object) => emit({ type: 'stream_event', event })
+    const tool = { type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'fixture.txt' } }
+    const message = mode === 'stream only' ? undefined : { id: 'msg-1' }
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    sessions.set(sessionId, {
+      sdkToken: 'fixture', sdkMessages: [], outputCallbacks: [], pendingPermissionRequests: new Map(),
+    })
+    try {
+      // The first listener cannot receive tool data or consume it on behalf of the others.
+      for (const ws of [pet, ...clients]) handleWebSocket.open(ws)
+      stream({ type: 'message_start', message })
+      stream({ type: 'content_block_start', index: 0, content_block: { ...tool, input: {} } })
+      const fragments = mode === 'deferred input' ? ['{"file_path":'] : ['{"file_path":', '"fixture.txt"}']
+      for (const fragment of fragments) {
+        stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: fragment } })
+      }
+      stream({ type: 'content_block_stop', index: 0 })
+      if (message) emit({ type: 'assistant', uuid: 'entry-1', message: { ...message, content: [tool] } })
+
+      for (const ws of clients) {
+        const sent = ws.sent.map(raw => JSON.parse(raw))
+        const frames = directed
+          ? sent.filter(frame => frame.type === 'agent_run_event' && frame.streamId === 'agent-stream').map(frame => frame.event)
+          : sent
+        expect(frames.filter(frame => frame.toolInput).map(frame => frame.toolInput)).toEqual(fragments)
+        expect(frames.filter(frame => frame.type === 'tool_use_complete')).toEqual([
+          expect.objectContaining({ toolName: tool.name, toolUseId: tool.id, input: tool.input }),
+        ])
+      }
+      expect(pet.sent.join('')).not.toContain(tool.id)
+    } finally {
+      sessions.delete(sessionId)
+    }
+  })
+
   it('suppresses an interrupted result for every client bound to the stopped session', () => {
     const sessionId = `stopped-turn-multi-client-${crypto.randomUUID()}`
     const first = makeClientSocket(sessionId)

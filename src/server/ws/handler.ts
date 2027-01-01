@@ -7839,13 +7839,33 @@ function persistThenForwardCliMessage(
     })
 }
 
+// ConversationService passes the same parsed frame to each listener synchronously.
+// Advance shared tool input and deferred assistant blocks once, after each socket's gates.
+const translatedStreamFrames = new WeakMap<object, { sessionId: string; messages: ServerMessage[] }>()
+
+function translateClientOutput(sessionId: string, cliMsg: any): ServerMessage[] {
+  const cached = translatedStreamFrames.get(cliMsg)
+  if (cached?.sessionId === sessionId) return cached.messages
+
+  const messages = translateCliMessage(cliMsg, sessionId)
+  if (
+    (activeSessions.get(sessionId)?.size ?? 0) > 1 &&
+    (cliMsg.type === 'stream_event' || cliMsg.type === 'assistant' || isAgentRunMessageFrame(cliMsg))
+  ) {
+    translatedStreamFrames.set(cliMsg, { sessionId, messages })
+    // Recent SDK diagnostics may retain the frame long after delivery.
+    queueMicrotask(() => translatedStreamFrames.delete(cliMsg))
+  }
+  return messages
+}
+
 function forwardCliMessageToClient(
   sessionId: string,
   ws: SessionConnection,
   cliMsg: any,
 ): void {
   handleCliPermissionModeBroadcast(sessionId, cliMsg)
-  const serverMsgs = translateCliMessage(cliMsg, sessionId)
+  const serverMsgs = translateClientOutput(sessionId, cliMsg)
   for (const msg of serverMsgs) sendMessage(ws, msg)
   // Completing the leader turn clears renderer prompts; independent workers
   // may still be awaiting an answer, so restore them after that boundary.
