@@ -81,6 +81,20 @@ describe('electron desktop host', () => {
     ])
   })
 
+  it('requests the main identity for inline confirmation while preserving legacy login payloads', async () => {
+    const account = { status: 'authenticated', userId: '123', requiresConfirmation: true }
+    const invoke = vi.fn().mockResolvedValueOnce(account).mockResolvedValue('authenticated')
+    const { echoFlow } = createElectronHost({ invoke, subscribe: vi.fn() })
+    const bounds = { x: 12, y: 40, width: 650, height: 420 }
+    expect(await echoFlow.openMainLogin!('inline-1', bounds)).toEqual(account)
+    await expect(echoFlow.openMainLogin!('../other', bounds)).rejects.toThrow('Invalid Electron IPC payload')
+    expect(await echoFlow.openLogin('main', 'inline-2', bounds)).toBe('authenticated')
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, { endpoint: 'main', attemptId: 'inline-1', bounds, returnIdentity: true }],
+      [ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, { endpoint: 'main', attemptId: 'inline-2', bounds }],
+    ])
+  })
+
   it('scopes sign-out to the displayed account over IPC and accepts the previous payload', async () => {
     const invoke = vi.fn().mockResolvedValue(undefined)
     const host = createElectronHost({ invoke, subscribe: vi.fn() })
