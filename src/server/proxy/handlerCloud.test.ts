@@ -111,6 +111,74 @@ describe('cloud requests through the saved-provider proxy', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
+  test.each(['gemini', 'openai_chat', 'openai_responses'])('%s preserves an explicit retry refusal only on that error', async format => {
+    for (const stop of [true, false]) {
+      const headers = new Headers({ 'retry-after': '5', 'retry-after-ms': '125', 'set-cookie': 'private' })
+      if (stop) headers.set('x-should-retry', 'false')
+      respond = () => Response.json({ error: { message: 'fixture error' } }, { status: 503, headers })
+      const response = await request(format, 'https://gw.invalid', { stream: true })
+      expect(response.status).toBe(503)
+      expect(await response.text()).toContain('fixture error')
+      expect(response.headers.get('x-should-retry')).toBe(stop ? 'false' : null)
+      expect(response.headers.get('retry-after')).toBe(stop ? '5' : null)
+      expect(response.headers.get('retry-after-ms')).toBe(stop ? '125' : null)
+      expect(response.headers.has('set-cookie')).toBe(false)
+    }
+  })
+
+  test.each([400, 422])('a terminal Chat %d stops image and reasoning retries', async status => {
+    const error = status === 400 ? { message: 'This model does not support image input' }
+      : { param: 'reasoning_effort' }
+    respond = () => Response.json({ error }, { status, headers: { 'x-should-retry': 'false' } })
+    const result = await request('openai_chat', 'https://gw.invalid', {
+      model: 'fixture', output_config: { effort: 'medium' },
+      messages: [{ role: 'user', content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      ] }],
+    })
+    expect(calls).toHaveLength(1)
+    expect(JSON.stringify(calls[0]?.body)).toContain('image_url')
+    expect(calls[0]?.body.reasoning_effort).toBe('medium')
+    expect(result.status).toBe(status)
+    expect(result.headers.get('x-should-retry')).toBe('false')
+  })
+
+  test.each(['openai_responses', 'openai_chat', 'gemini'])('%s preserves a retry refusal on a missing stream', async format => {
+    respond = () => new Response(null, {
+      status: 204, headers: { 'x-should-retry': 'false', 'retry-after': '60', 'set-cookie': 'private' },
+    })
+    const response = await request(format, 'https://gw.invalid', { stream: true })
+    expect(response.status).toBe(502)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect(response.headers.get('retry-after')).toBe('60')
+    expect(response.headers.has('set-cookie')).toBe(false)
+  })
+
+  test.each([404, 200])('Responses retains a wait before an immediate fallback on HTTP %d', async status => {
+    const headers = { 'retry-after-ms': '60000', 'set-cookie': 'private' }
+    respond = () => {
+      if (status === 404) return Response.json({ error: { message: 'unavailable' } }, { status, headers })
+      const body = sse({ type: 'response.failed', response: { status: 'failed', error: { message: 'busy' } } })
+      for (const [key, value] of Object.entries(headers)) body.headers.set(key, value)
+      return body
+    }
+    const response = await request('openai_responses', 'https://gw.invalid', { stream: true })
+    expect(response.status).toBe(status)
+    expect(response.headers.get('retry-after-ms')).toBe('60000')
+    expect(response.headers.has('set-cookie')).toBe(false)
+    if (status === 200) expect(await response.text()).toContain('busy')
+  })
+
+  test('Responses keeps the retry refusal when conversion of an HTTP 200 body fails', async () => {
+    respond = () => Response.json({
+      status: 'failed', error: { code: 'server_error', message: 'busy' },
+    }, { headers: { 'x-should-retry': 'false', 'set-cookie': 'private' } })
+    const response = await request('openai_responses', 'https://gw.invalid')
+    expect(response.status).toBe(502)
+    expect(response.headers.get('x-should-retry')).toBe('false')
+    expect(response.headers.has('set-cookie')).toBe(false)
+  })
+
   test('retargets Gemini action URLs, drops stale SSE settings and keeps the gateway route', async () => {
     const response = await request('gemini', 'https://gw.invalid/v1beta/models/old:streamGenerateContent?route=test&alt=SSE#fragment', {
       model: 'models/team/new+model',

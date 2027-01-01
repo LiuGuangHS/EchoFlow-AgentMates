@@ -335,6 +335,7 @@ import {
 
 import { StreamDecodeSpan } from "./streamDecodeSpan.js";
 
+import { sleep } from "../../utils/sleep.js";
 import { jsonStringify } from "../../utils/slowOperations.js";
 
 import {
@@ -410,8 +411,10 @@ import {
 
 import {
   type ApiAttemptBudget,
+  BASE_DELAY_MS,
   CannotRetryError,
   FallbackTriggeredError,
+  getCompatibilityRetryAfterMs,
   getStreamRetryKind,
   hasApiAttemptsLeft,
   is529Error,
@@ -1114,6 +1117,7 @@ export async function* executeNonStreamingRequest(
         maxRetries: 0,
         model: clientOptions.model,
         fetchOverride: clientOptions.fetchOverride,
+        apiAttemptBudget: retryOptions.apiAttemptBudget,
         source: clientOptions.source,
         openAITurnState: clientOptions.openAITurnState,
         agentId: clientOptions.agentId,
@@ -2302,7 +2306,11 @@ async function* queryModel(
   try {
     queryCheckpoint("query_client_creation_start");
     const generator = withRetry(
-      () => getAnthropicClient({ ...clientOptions, maxRetries: 0 }),
+      () => getAnthropicClient({
+        ...clientOptions,
+        maxRetries: 0,
+        apiAttemptBudget: retryOptions.apiAttemptBudget,
+      }),
       async (anthropic, attempt, context) => {
         attemptNumber = attempt;
         isFastModeRequest = context.fastMode ?? false;
@@ -2406,6 +2414,9 @@ async function* queryModel(
     stopReason = null;
     stopReasonIsTerminal = false;
     isAdvisorInProgress = false;
+
+    // A watchdog can release streamResponse before the replay decision.
+    const streamHeaders = (streamResponse as Response | undefined)?.headers
 
     // Streaming idle timeout watchdog: abort the stream if no chunks arrive
     // for STREAM_IDLE_TIMEOUT_MS. Unlike the stall detection below (which only
@@ -3267,14 +3278,9 @@ async function* queryModel(
       }
 
       // Process fallback percentage header and quota status if available
-      // streamResponse is set when the stream is created in the withRetry callback above
-      // TypeScript's control flow analysis can't track that streamResponse is set in the callback
-      // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-      const resp = streamResponse as unknown as Response | undefined;
-      if (resp) {
-        extractQuotaStatusFromHeaders(resp.headers);
-        // Store headers for gateway detection
-        responseHeaders = resp.headers;
+      if (streamHeaders) {
+        extractQuotaStatusFromHeaders(streamHeaders)
+        responseHeaders = streamHeaders
       }
     } catch (streamingError) {
       // Clear the idle timeout watchdog on error path too
@@ -3312,6 +3318,8 @@ async function* queryModel(
       // commit buffer holds it until the response completes, and query.ts only
       // executes tools from yielded assistant messages, so it has not run.
       const canReplay =
+        streamHeaders?.get("x-should-retry") !== "false" &&
+        getCompatibilityRetryAfterMs(streamHeaders) === undefined &&
         !assistantCommitBuffer.hasCommitted() &&
         !streamWatchdogState.snapshot().serverToolUseStarted;
       const streamEndedIncomplete =
@@ -3577,7 +3585,16 @@ async function* queryModel(
       streamFailure.headers?.get("x-should-retry") !== "false" &&
       !isNonStreamingFallbackDisabled();
 
-    if (is404StreamCreationError) {
+    // Honor short gateway delays, but never turn a compatibility fallback
+    // into a silent wait longer than the first normal retry interval.
+    const fallbackDelayMs = is404StreamCreationError
+      ? getCompatibilityRetryAfterMs(streamFailure.headers) ?? 0
+      : 0
+    if (is404StreamCreationError && fallbackDelayMs <= BASE_DELAY_MS) {
+      if (fallbackDelayMs) {
+        await sleep(Math.ceil(fallbackDelayMs), signal)
+        if (signal.aborted) return
+      }
       // 404 is thrown at .withResponse() before streamRequestId is assigned,
       // and CannotRetryError means every retry failed — so grab the failed
       // request's ID from the error header instead.

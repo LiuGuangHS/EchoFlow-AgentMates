@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
 import type { SessionStartOptions } from './conversationService.js'
 
 async function within<T>(pending: Promise<T>, ms = 5_000) {
@@ -59,9 +60,12 @@ afterEach(async () => {
   try {
     const { conversationService } = await import('./conversationService.js')
     const { diagnosticsService } = await import('./diagnosticsService.js')
+    const { clearTraceCaptureStateForTests, drainTraceCaptureForTests } = await import('./traceCaptureService.js')
     for (const child of children.splice(0)) child.finish()
     await conversationService.stopAllSessionsAndWait(100)
     await diagnosticsService.drainForMigration()
+    await drainTraceCaptureForTests()
+    clearTraceCaptureStateForTests()
   } finally {
     mock.restore()
     for (const key of Object.keys(process.env)) delete process.env[key]
@@ -82,14 +86,16 @@ async function fixture() {
     timestamp: new Date().toISOString(), message: { role: 'user', content: 'first prompt' },
   }) + '\n')
   const sdk = 'ws://127.0.0.1:1/sdk/' + sessionId + '?token=fixture'
-  const spawn = spyOn(Bun, 'spawn').mockImplementation((() => {
+  const launches: NodeJS.ProcessEnv[] = []
+  const spawn = spyOn(Bun, 'spawn').mockImplementation(((_args: string[], { env }: { env: NodeJS.ProcessEnv }) => {
     const child = cli()
     children.push(child)
-    queueMicrotask(() => service.attachSdkConnection(sessionId, { send: () => 1 }))
+    launches.push(env)
+    queueMicrotask(() => service.attachSdkConnection(env.ECHOFLOW_SESSION_ID!, { send: () => 1 }))
     return child
   }) as unknown as typeof Bun.spawn)
   return {
-    sessionId, service, sessionService, filePath, spawn,
+    sessionId, service, sessionService, filePath, spawn, launches,
     async start(options?: SessionStartOptions) {
       await service.startSession(sessionId, workDir, sdk, options)
       return children.at(-1)!
@@ -104,6 +110,210 @@ async function fixture() {
     },
   }
 }
+
+async function proxyFixture() {
+  const { ProviderService } = await import('./providerService.js')
+  const providers = new ProviderService()
+  const saved = await providers.addProvider({
+    presetId: 'opencode-go', name: 'Local proxy', apiFormat: 'openai_chat',
+    baseUrl: 'https://fixture.invalid/v1', apiKey: 'test-key',
+    models: { main: 'm', haiku: 'm', sonnet: 'm', opus: 'm' },
+  })
+  const routeFor = (env: NodeJS.ProcessEnv) =>
+    providers.getProviderForProxy(new URL(env.ANTHROPIC_BASE_URL!).pathname.split('/').at(-1))
+  return { providerId: saved.id, routeFor }
+}
+
+async function retryEvidence(service: Awaited<ReturnType<typeof fixture>>['service'], sessionId: string) {
+  const { diagnosticsService } = await import('./diagnosticsService.js')
+  const { traceCaptureService, drainTraceCaptureForTests } = await import('./traceCaptureService.js')
+  const message = { type: 'system', subtype: 'api_retry', attempt: 1, error_message: 'retry-' + sessionId }
+  const received = mock(() => {})
+  service.onOutput(sessionId, received)
+  try {
+    service.handleSdkPayload(sessionId, JSON.stringify(message))
+    expect(received).toHaveBeenCalledWith(expect.objectContaining(message))
+  } finally {
+    service.removeOutputCallback(sessionId, received)
+  }
+  await diagnosticsService.drainForMigration()
+  await drainTraceCaptureForTests()
+  const trace = await traceCaptureService.getSessionTrace(sessionId)
+  const diagnostics = await diagnosticsService.readRecentEvents()
+  return {
+    trace: trace.events.some(event => event.phase === 'api_retry' && event.message === message.error_message),
+    diagnostic: diagnostics.some(event => event.type === 'sdk_api_retry' && event.summary === message.error_message),
+  }
+}
+
+async function proxyTurn(env: NodeJS.ProcessEnv, cliSessionId: string) {
+  const { handleProxyRequest } = await import('../proxy/handler.js')
+  const { traceCaptureService, drainTraceCaptureForTests } = await import('./traceCaptureService.js')
+  const gateway = crypto.randomUUID()
+  const url = new URL(env.ANTHROPIC_BASE_URL + '/v1/messages')
+  const request = new Request(url, {
+    method: 'POST', headers: { 'x-claude-code-session-id': cliSessionId },
+    body: JSON.stringify({
+      model: 'gpt-fixture', max_tokens: 100, messages: [{ role: 'user', content: 'probe-question' }],
+      metadata: { session_id: gateway, user_id: JSON.stringify({ session_id: gateway }) },
+    }),
+  })
+  const sent: unknown[] = []
+  const upstream = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_input, init) => {
+    const body = JSON.parse(String(init?.body))
+    sent.push([new Headers(init?.headers).get('x-opencode-session'), body.prompt_cache_key, body.model])
+    return Response.json({ id: 'res', status: 'completed', model: body.model,
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'probe-reply' }] }] })
+  }))
+  try {
+    const response = await handleProxyRequest(request, url)
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain('probe-reply')
+    expect(sent).toEqual([[gateway, gateway, 'gpt-fixture']])
+    await drainTraceCaptureForTests()
+    expect(await traceCaptureService.getSessionTraceFile(gateway)).toBeNull()
+    await drainTraceCaptureForTests()
+    const file = await traceCaptureService.getSessionTraceFile(cliSessionId)
+    if (!file) return null
+    const raw = await readFile(file.path, 'utf8')
+    return { question: raw.includes('probe-question'), reply: raw.includes('probe-reply') }
+  } finally {
+    upstream.mockRestore()
+  }
+}
+
+test.each(['official', 'proxy'])('a temporary side chat disables local recording independently of its parent (%s)', async route => {
+  const { registerSideChat, closeSideChat } = await import('./sideChatRegistry.js')
+  const { start, service, sessionService, sessionId, filePath, launches } = await fixture()
+  const proxy = route === 'proxy' ? await proxyFixture() : null
+  const providerId = proxy?.providerId ?? null
+  process.env.ECHOFLOW_PROMPT_SNAPSHOT = '1'
+  await start({ providerId })
+  const cliSessionId = crypto.randomUUID()
+  const side = {
+    sessionId: 'side-' + cliSessionId, parentSessionId: sessionId, cliSessionId,
+    resumePath: filePath, resumeAt: crypto.randomUUID(),
+    launchInfo: {
+      ...(await sessionService.getSessionLaunchInfo(sessionId))!,
+      filePath: '', transcriptMessageCount: 0, customTitle: 'Side chat',
+    },
+    createdAt: new Date().toISOString(), started: false, closed: false,
+  }
+  registerSideChat(side)
+  try {
+    await service.startSession(side.sessionId, side.launchInfo.workDir,
+      'ws://127.0.0.1:1/sdk/' + side.sessionId + '?token=fixture', { providerId })
+    const [parent, child] = launches
+    expect(child!.ECHOFLOW_SESSION_ID).toBe(side.sessionId)
+    expect(parent!.ECHOFLOW_TRACE_API_CALLS).toBe('1')
+    expect(parent!.ECHOFLOW_PROMPT_SNAPSHOT).toBe('1')
+    if (proxy) {
+      const temporary = await proxy.routeFor(child!)
+      expect(temporary?.id).toBe(proxy.providerId)
+      expect(temporary?.allowLocalRecording).toBe(false)
+      const ordinary = await proxy.routeFor(parent!)
+      expect(ordinary?.id).toBe(proxy.providerId)
+      expect(ordinary?.allowLocalRecording).not.toBe(false)
+      expect(await proxyTurn(child!, cliSessionId)).toBeNull()
+      expect(await proxyTurn(parent!, sessionId)).toEqual({ question: true, reply: true })
+    } else {
+      expect(child!.CLAUDE_CODE_ENTRYPOINT).toBe('claude-desktop')
+    }
+    expect([child!.ECHOFLOW_TRACE_API_CALLS, child!.ECHOFLOW_PROMPT_SNAPSHOT]).toEqual(['0', '0'])
+    expect(await retryEvidence(service, sessionId)).toEqual({ trace: true, diagnostic: true })
+    expect(await retryEvidence(service, side.sessionId)).toEqual({ trace: false, diagnostic: false })
+    const { traceCaptureService } = await import('./traceCaptureService.js')
+    expect(await traceCaptureService.getSessionTraceFile(side.sessionId)).toBeNull()
+  } finally {
+    await closeSideChat(side)
+  }
+})
+
+test.each(['proxy request', 'queued input'])('zero retention opts out new CLIs and existing bindings at %s', async boundary => {
+  const { SettingsService } = await import('./settingsService.js')
+  const settings = new SettingsService()
+  const { start, service, sessionService, sessionId, launches } = await fixture()
+  const { providerId, routeFor } = await proxyFixture()
+  await start({ providerId })
+  const first = launches[0]!
+  expect((await routeFor(first))?.id).toBe(providerId)
+  expect((await routeFor(first))?.allowLocalRecording).not.toBe(false)
+  await settings.updateUserSettings({ cleanupPeriodDays: 0 })
+  try {
+    expect(sessionService.shouldPersistSession()).toBe(false)
+    const other = await sessionService.createSession(home)
+    await service.startSession(other.sessionId, other.workDir,
+      'ws://127.0.0.1:1/sdk/' + other.sessionId + '?token=fixture', { providerId })
+    const child = launches[1]!
+    expect([child.ECHOFLOW_TRACE_API_CALLS, child.ECHOFLOW_PROMPT_SNAPSHOT]).toEqual(['0', '0'])
+    expect((await routeFor(child))?.allowLocalRecording).toBe(false)
+    if (boundary === 'proxy request') {
+      expect((await routeFor(first))?.allowLocalRecording).toBe(false)
+    } else {
+      expect(await service.sendMessage(sessionId, 'private input')).toBe(true)
+    }
+    expect(service.hasSession(sessionId)).toBe(true)
+    await settings.updateUserSettings({ cleanupPeriodDays: 365 })
+    expect((await routeFor(first))?.allowLocalRecording).toBe(false)
+    expect((await routeFor(child))?.allowLocalRecording).toBe(false)
+    expect(await proxyTurn(first, sessionId)).toBeNull()
+    expect(await proxyTurn(child, other.sessionId)).toBeNull()
+    expect(await retryEvidence(service, sessionId)).toEqual({ trace: false, diagnostic: false })
+    expect(await retryEvidence(service, other.sessionId)).toEqual({ trace: false, diagnostic: false })
+  } finally {
+    const { resetSettingsCache } = await import('../../utils/settings/settingsCache.js')
+    resetSettingsCache()
+  }
+})
+
+test('a direct CLI excludes retries for a turn admitted at zero even after retention is restored', async () => {
+  const { SettingsService } = await import('./settingsService.js')
+  const settings = new SettingsService()
+  const { service, sessionId, start } = await fixture()
+  await start({ providerId: null })
+  try {
+    await settings.updateUserSettings({ cleanupPeriodDays: 0 })
+    expect(await service.sendMessage(sessionId, 'private input')).toBe(true)
+    await settings.updateUserSettings({ cleanupPeriodDays: 365 })
+    expect(await retryEvidence(service, sessionId)).toEqual({ trace: false, diagnostic: false })
+  } finally {
+    const { resetSettingsCache } = await import('../../utils/settings/settingsCache.js')
+    resetSettingsCache()
+  }
+})
+
+test('pending and completed proxy writes and SDK retries pass a live guard to each queue', async () => {
+  const { SettingsService } = await import('./settingsService.js')
+  const { traceCaptureService } = await import('./traceCaptureService.js')
+  const { diagnosticsService } = await import('./diagnosticsService.js')
+  const settings = new SettingsService()
+  const { start, service, sessionId, launches } = await fixture()
+  const { providerId } = await proxyFixture()
+  await start({ providerId })
+  const calls = spyOn(traceCaptureService, 'recordCall')
+  const events = spyOn(traceCaptureService, 'recordEvent')
+  const diagnostics = spyOn(diagnosticsService, 'recordEvent')
+  try {
+    expect(await proxyTurn(launches[0]!, sessionId)).toEqual({ question: true, reply: true })
+    expect(await retryEvidence(service, sessionId)).toEqual({ trace: true, diagnostic: true })
+    const retries = diagnostics.mock.calls.filter(([event]) => event.type === 'sdk_api_retry')
+    expect(retries).toHaveLength(1)
+    const writes = [...calls.mock.calls, ...events.mock.calls, ...retries].map(([input]) => input)
+    expect(writes).toHaveLength(6)
+    const guards = writes.map(input => {
+      if (!('canWrite' in input) || typeof input.canWrite !== 'function') throw new Error('Missing write guard')
+      return input.canWrite
+    })
+    expect(guards.every(guard => guard() === true)).toBe(true)
+    await settings.updateUserSettings({ cleanupPeriodDays: 0 })
+    expect(guards.every(guard => guard() === false)).toBe(true)
+    await settings.updateUserSettings({ cleanupPeriodDays: 365 })
+    expect(guards.every(guard => guard() === false)).toBe(true)
+  } finally {
+    const { resetSettingsCache } = await import('../../utils/settings/settingsCache.js')
+    resetSettingsCache()
+  }
+})
 
 test('strict stop waits for all detached writers even after a newer CLI finishes', async () => {
   const { start, strict, service, sessionId } = await fixture()

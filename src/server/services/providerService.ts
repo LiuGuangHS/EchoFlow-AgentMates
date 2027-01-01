@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { stringifyJsonUpdate } from '../../utils/jsonRead.js'
 import { PROVIDER_DERIVED_ENV_KEYS } from '../../utils/managedEnvConstants.js'
 import { isLoopbackHost } from '../h5AccessPolicy.js'
+import { FREE_BUDGET_REFERENCE } from '../proxy/echoFlowMainFreeRetry.js'
 import { isVertexEndpointUrl } from '../proxy/geminiEndpoint.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
@@ -25,6 +26,7 @@ import {
 } from './recoverableJsonFile.js'
 import { assertProviderSettingsReady, commitProviderSettings, recoverProviderSettings } from './providerSettingsCommit.js'
 import { ManagedSettingsService } from './managedSettingsService.js'
+import { getTraceSettingsRevision, isTraceCaptureEnabled } from './traceCaptureService.js'
 import { attributionHeaderEnvForModel } from './attributionHeaderPolicy.js'
 import { anthropicToOpenaiChat } from '../proxy/transform/anthropicToOpenaiChat.js'
 import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenaiResponses.js'
@@ -185,10 +187,29 @@ export function isProcessProxyReference(id?: string): boolean {
 export type ProviderProcessBinding = {
   controller: AbortController
   proxy?: ProviderProxyConfig
+  updateRecordingPermission?: (canRecordInput?: boolean) => boolean
   prepareKeyRefresh: () => Promise<(() => void) | undefined>
   onRevoke?: () => void
 }
-type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke'> & { nativeModelId?: string }
+
+export function beginProviderTrace(sessionId: string | null, canRecord: () => boolean) {
+  const id = sessionId?.trim()
+  if (!id) return null
+  try {
+    if (!canRecord()) return null
+    const revision = getTraceSettingsRevision()
+    if (!revision) return null
+    if (!isTraceCaptureEnabled()) return null
+    return { sessionId: id, canWrite: () => canRecord() && getTraceSettingsRevision() === revision }
+  } catch {
+    // An unavailable trace directory must not prevent forwarding.
+    return null
+  }
+}
+
+type ProcessBinding = Pick<ProviderProcessBinding, 'controller' | 'onRevoke' | 'updateRecordingPermission'> & {
+  nativeModelId?: string
+}
 // Native grants share revocation with CLI bindings, but a symbol can never
 // be resolved by the desktop's /proxy/providers/:id HTTP endpoint.
 const processProxies = new Map<string | symbol, { config: ProxyProvider; binding: ProcessBinding }>()
@@ -1313,7 +1334,7 @@ export class ProviderService {
     if (env.ANTHROPIC_BASE_URL !== origin + proxyPath) return env
     const config = this.toProxyConfig(provider)
     if (!config) throw ApiError.badRequest('Invalid provider proxy configuration')
-    const reference = PROCESS_PROXY_PREFIX + crypto.randomUUID()
+    const reference = (config.echoflowMainFree ? FREE_BUDGET_REFERENCE : PROCESS_PROXY_PREFIX) + crypto.randomUUID()
     const controller = new AbortController()
     // Only the credential can change between user turns. Each proxy request
     // takes its own copy, so a retry inside that request keeps its original key.
@@ -1632,10 +1653,20 @@ export class ProviderService {
     }
   }
 
-  async getProviderForProxy(providerId?: string): Promise<(ProxyProvider & { bindingSignal?: AbortSignal }) | null> {
+  async getProviderForProxy(providerId?: string): Promise<(ProxyProvider & {
+    bindingSignal?: AbortSignal
+    allowLocalRecording?: boolean
+    canRecordLocally?: () => boolean
+  }) | null> {
     if (providerId && isProcessProxyReference(providerId)) {
       const entry = processProxies.get(providerId)
-      return entry ? { ...entry.config, bindingSignal: entry.binding.controller.signal } : null
+      if (!entry) return null
+      return {
+        ...entry.config,
+        bindingSignal: entry.binding.controller.signal,
+        allowLocalRecording: entry.binding.updateRecordingPermission?.(),
+        canRecordLocally: entry.binding.updateRecordingPermission,
+      }
     }
     if (providerId) {
       if (

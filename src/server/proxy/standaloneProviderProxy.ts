@@ -1,3 +1,4 @@
+import { bindStandaloneRetryBudget } from './echoFlowMainFreeRetry.js'
 import { handleProxyRequest } from './handler.js'
 
 let standaloneProviderProxy: ReturnType<typeof Bun.serve> | null = null
@@ -23,6 +24,7 @@ export function ensureStandaloneProviderProxy(): number {
     if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error('The standalone provider proxy requires a TCP port')
     }
+    bindStandaloneRetryBudget(port)
     return port
   } catch (error) {
     stopStandaloneProviderProxy()
@@ -33,6 +35,7 @@ export function ensureStandaloneProviderProxy(): number {
 function stopStandaloneProviderProxy(): void {
   const proxy = standaloneProviderProxy
   standaloneProviderProxy = null
+  bindStandaloneRetryBudget()
   void proxy?.stop(true)
 }
 

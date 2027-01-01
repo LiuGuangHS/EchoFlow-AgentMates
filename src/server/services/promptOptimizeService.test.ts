@@ -10,6 +10,8 @@ import { conversationService, ControlRequestOutcomeUnknownError } from './conver
 import { HahaOAuthService, hahaOAuthService } from './hahaOAuthService.js'
 import { ProviderService } from './providerService.js'
 import { sessionService } from './sessionService.js'
+import { closeSideChat, registerSideChat } from './sideChatRegistry.js'
+import { clearTraceCaptureStateForTests, drainTraceCaptureForTests, traceCaptureService } from './traceCaptureService.js'
 import { optimizeDraftRequest, optimizeNewDraft, optimizeSessionDraft, recentConversation } from './promptOptimizeService.js'
 
 let home: string
@@ -242,6 +244,48 @@ test('saved provider uses its exact model and bounded, visible session context w
   expect(mock.requests.every(request => !request.body.tools?.length)).toBe(true)
 })
 
+test('optimizing a draft before the side chat starts leaves no proxy trace under either identity', async () => {
+  const saved = await new ProviderService().addProvider({
+    presetId: 'opencode-go', name: 'Gateway', apiKey: 'fixture', apiFormat: 'openai_chat',
+    baseUrl: 'https://fixture.invalid/v1',
+    models: { main: 'glm-5.3', haiku: 'glm-5.3', sonnet: 'glm-5.3', opus: 'glm-5.3' },
+  })
+  const cliSessionId = crypto.randomUUID()
+  const side = {
+    sessionId: 'side-' + cliSessionId, cliSessionId, parentSessionId: crypto.randomUUID(),
+    resumePath: '', resumeAt: '', started: false, closed: false, createdAt: new Date().toISOString(),
+    launchInfo: {
+      filePath: '', projectDir: '', workDir: home, transcriptMessageCount: 0, customTitle: null,
+      runtimeProviderId: saved.id, runtimeModelId: 'glm-5.3',
+    },
+  }
+  const requests: Array<{ id: string | null; body: string }> = []
+  const send = spyOn(globalThis, 'fetch').mockImplementation((async (_url, init) => {
+    requests.push({ id: new Headers(init?.headers).get('x-opencode-session'), body: String(init?.body) })
+    return Response.json({ model: 'glm-5.3', choices: [{ message: { role: 'assistant', content: 'revised' }, finish_reason: 'stop' }] })
+  }) as typeof fetch)
+  restores.push(() => send.mockRestore())
+  registerSideChat(side)
+  try {
+    expect(await optimizeSessionDraft(side.sessionId, 'private draft', signal())).toBe('revised')
+    expect(requests).toHaveLength(1)
+    const [{ id, body }] = requests
+    expect(body).toContain('private draft')
+    expect(JSON.parse(body).model).toBe('glm-5.3')
+    expect(id).toBeTruthy()
+    expect(id).not.toBe(side.sessionId)
+    expect(id).not.toBe(cliSessionId)
+    await drainTraceCaptureForTests()
+    for (const owner of [side.sessionId, cliSessionId, id!]) {
+      expect(await traceCaptureService.getSessionTraceFile(owner)).toBeNull()
+    }
+  } finally {
+    await closeSideChat(side)
+    await drainTraceCaptureForTests()
+    clearTraceCaptureStateForTests()
+  }
+})
+
 test('a real SDK socket can optimize during main tool approval, with shared context and a private thinking stream', async () => {
   const sessionId = crypto.randomUUID()
   const requests: MockRequest[] = []
@@ -437,9 +481,10 @@ test('cancelling the one-shot official process releases its private directory an
     "import { rename } from 'node:fs/promises'",
     "const request = await Bun.stdin.text()",
     "const disabled = process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS",
+    "const recording = [process.env.ECHOFLOW_TRACE_API_CALLS, process.env.ECHOFLOW_PROMPT_SNAPSHOT]",
     // The parent treats existence as readiness, so publish only the complete JSON.
     "const marker = process.env.MARKER!",
-    "await Bun.write(marker + '.tmp', JSON.stringify({ cwd: process.cwd(), args: process.argv, request, disabled }))",
+    "await Bun.write(marker + '.tmp', JSON.stringify({ cwd: process.cwd(), args: process.argv, request, disabled, recording }))",
     "await rename(marker + '.tmp', marker)",
     "setInterval(() => {}, 1000)",
   ].join('\n'))
@@ -452,11 +497,12 @@ test('cancelling the one-shot official process releases its private directory an
   const deadline = Date.now() + 3500
   try {
     while (!await Bun.file(marker).exists() && Date.now() < deadline) await Bun.sleep(10)
-    const { cwd, args, request, disabled } = await Bun.file(marker).json()
+    const { cwd, args, request, disabled, recording } = await Bun.file(marker).json()
     expect(request).toContain('private draft')
     expect(args.join(' ')).not.toContain('private draft')
     expect(cwd.startsWith(process.env.CLAUDE_CONFIG_DIR!)).toBe(true)
     expect(disabled).toBe('1')
+    expect(recording).toEqual(['0', '0'])
     controller.abort()
     expect(await pending).toMatchObject({ statusCode: 499 })
     while (Date.now() < deadline) {

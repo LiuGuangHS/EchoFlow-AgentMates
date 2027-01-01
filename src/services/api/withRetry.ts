@@ -1,6 +1,5 @@
 import { feature } from 'bun:bundle'
-import type Anthropic from '@anthropic-ai/sdk'
-import {
+import Anthropic, {
   APIConnectionError,
   APIError,
   APIUserAbortError,
@@ -10,8 +9,16 @@ import type {
   AssistantMessage,
   SystemAPIErrorMessage,
 } from 'src/types/message.js'
+import {
+  echoFlowMainFreeRetryAfterMs as getCompatibilityRetryAfterMs,
+  FREE_BUDGET_REFERENCE,
+  FREE_SINGLE_ATTEMPT_QUERY,
+  standaloneRetryKey,
+} from '../../server/proxy/echoFlowMainFreeRetry.js'
+import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 import { isAwsCredentialsProviderError } from 'src/utils/aws.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import { safeParseJSONWithoutCache } from 'src/utils/json.js'
 import { logError } from 'src/utils/log.js'
 import { createSystemAPIErrorMessage } from 'src/utils/messages.js'
 import { getAPIProviderForStatsig } from 'src/utils/model/providers.js'
@@ -66,6 +73,7 @@ const DEFAULT_MAX_RETRIES = 10
 const FLOOR_OUTPUT_TOKENS = 3000
 const MAX_529_RETRIES = 3
 const LOCAL_SERVICE_REFUSED_MAX_RETRIES = 2
+export { getCompatibilityRetryAfterMs }
 export const BASE_DELAY_MS = 500
 
 // Foreground query sources where the user IS blocking on the result — these
@@ -464,6 +472,63 @@ export function getMaxStreamRetries(kind: StreamRetryKind): number {
 }
 
 type RetryClient = Pick<Anthropic, 'baseURL' | 'authToken' | 'apiKey'>
+type LocalRetryKey = '1' | NonNullable<ReturnType<typeof standaloneRetryKey>>
+
+// Only our own listener or the exact desktop-spawned free binding may
+// delegate retries. A loopback URL or a proxy-managed key alone is insufficient.
+function localRetryKey(client: RetryClient): LocalRetryKey | undefined {
+  if (client.apiKey !== 'proxy-managed' || !isLocalProtocolProxy(client.baseURL)) return
+  const base = new URL(client.baseURL)
+  if (base.username || base.password || base.search || base.hash ||
+      !/^\/proxy(?:\/providers\/[^/]+)?$/.test(base.pathname)) return
+  const standaloneKey = standaloneRetryKey(base.origin)
+  if (standaloneKey) return standaloneKey
+  const prefix = '/proxy/providers/' + FREE_BUDGET_REFERENCE
+  if (base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
+      base.pathname.startsWith(prefix) &&
+      /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(base.pathname.slice(prefix.length)) &&
+      isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) &&
+      client.baseURL === process.env.ANTHROPIC_BASE_URL &&
+      base.origin === readLegacyProductEnv('DESKTOP_SERVER_URL')) return '1'
+}
+
+// Scope the SDK override to one outer attempt. Only its exact local
+// Messages URL gets the private query. Provider URLs are built separately.
+function singleAttemptClient<T extends Anthropic>(
+  client: T, key: LocalRetryKey, budget: ApiAttemptBudget,
+): T {
+  const endpoint = client.baseURL + '/v1/messages'
+  let sent = false
+  return client.withOptions({
+    maxRetries: 0,
+    middleware: [...client.middleware, async (request, next, { options }) => {
+      const url = new URL(request.url)
+      if (request.method !== 'POST' || url.origin + url.pathname !== endpoint ||
+          'unix' in request || 'dispatcher' in request) return next(request)
+      if (sent || key !== localRetryKey(client)) throw new Error('Local provider attempt expired')
+      sent = true
+      const nonce = key === '1' ? key : crypto.randomUUID()
+      url.searchParams.set(FREE_SINGLE_ATTEMPT_QUERY, nonce)
+      if (key !== '1') key.pending.set(nonce, budget)
+      let response: Response
+      try {
+        response = await next({
+          ...request, url: url.href, redirect: 'error', ...(typeof Bun !== 'undefined' && { proxy: false }),
+        })
+      } finally {
+        if (key !== '1') key.pending.delete(nonce)
+      }
+      // Per-call SDK options override client defaults. Surface the first HTTP
+      // error to the budget owner before the SDK schedules its own retry.
+      if (options?.maxRetries && !response.ok) {
+        const text = await response.text()
+        const body = safeParseJSONWithoutCache(text, false)
+        throw APIError.generate(response.status, body instanceof Object ? body : undefined, text, response.headers)
+      }
+      return response
+    }],
+  })
+}
 
 function captureClientOAuthRequest(client: RetryClient, model: string) {
   if (!client.authToken || client.apiKey || getProviderRouteForModel(model)) return null
@@ -487,6 +552,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
     ...(isFastModeEnabled() && { fastMode: options.fastMode }),
   }
   let client: Client | null = null
+  let relayKey: LocalRetryKey | undefined
   const previous = options.authorization?.previous?.()
   let oauthRequest = previous?.oauth ?? null
   let consecutive529Errors = options.initialConsecutive529Errors ?? 0
@@ -570,6 +636,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           if (authFailure && nextRequest.accessToken !== identity.accessToken) break
         }
         client = nextClient
+        relayKey = options.apiAttemptBudget && nextClient instanceof Anthropic ? localRetryKey(nextClient) : undefined
         oauthRequest = nextRequest
         if (options.authorization) options.authorization.previous = () => ({ baseURL, oauth: nextRequest })
       }
@@ -578,13 +645,32 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       // A peer's credentials can change before the config watcher runs.
       if (retrying && oauthRequest && !(await oauthRequest.canRetry())) break
       if (options.signal?.aborted) break
-      return await operation(client, attempt, retryContext)
+      const current = relayKey && options.apiAttemptBudget && client instanceof Anthropic
+        ? singleAttemptClient(client, relayKey, options.apiAttemptBudget)
+        : client
+      return await operation(current, attempt, retryContext)
     } catch (error) {
-      // Policy rejection is final even when a gateway labels it 401/429/5xx.
-      // Stop before auth refresh, fast-mode changes or persistent/model fallback.
-      if (isOpenAIPolicyError(error)) {
+      // Stop before fast-mode changes, request rewrites, auth refresh or model fallback.
+      if (isOpenAIPolicyError(error) || isRetryForbidden(error, client?.baseURL) ||
+          (relayKey && error instanceof APIConnectionError)) {
         throw new CannotRetryError(error, retryContext)
       }
+      const retryWithoutImages =
+        !retryContext.withoutImages && options.shouldRetryWithoutImages?.(error)
+      // Check before fast-mode or generic retries can replay a rejected
+      // request. The stream caller handles short 404 waits before fallback.
+      if (
+        error instanceof APIError &&
+        (error.status === 404 || retryWithoutImages) &&
+        getCompatibilityRetryAfterMs(error.headers) !== undefined
+      ) {
+        throw new CannotRetryError(error, retryContext)
+      }
+      const relayWait = relayKey && error instanceof APIError
+        ? getCompatibilityRetryAfterMs(error.headers)
+        : undefined
+      const overloaded = is529Error(error)
+      if (!overloaded) consecutive529Errors = 0
       lastError = error
       logForDebugging(
         `API error (attempt ${attempt}/${maxRetries + 1}): ${error instanceof APIError ? `${error.status} ${error.message}` : errorMessage(error)}`,
@@ -601,7 +687,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         wasFastModeActive &&
         !isPersistentRetryEnabled() &&
         error instanceof APIError &&
-        (error.status === 429 || is529Error(error))
+        (error.status === 429 || overloaded)
       ) {
         // If the 429 is specifically because extra usage (overage) is not
         // available, permanently disable fast mode with a specific message.
@@ -614,7 +700,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           continue
         }
 
-        const retryAfterMs = getRetryAfterMs(error)
+        const retryAfterMs = relayWait ?? getRetryAfterMs(error)
         if (retryAfterMs !== null && retryAfterMs < SHORT_RETRY_THRESHOLD_MS) {
           // Short retry-after: wait and retry with fast mode still active
           // to preserve prompt cache (same model name on retry).
@@ -627,7 +713,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           retryAfterMs ?? DEFAULT_FAST_MODE_FALLBACK_HOLD_MS,
           MIN_COOLDOWN_MS,
         )
-        const cooldownReason: CooldownReason = is529Error(error)
+        const cooldownReason: CooldownReason = overloaded
           ? 'overloaded'
           : 'rate_limit'
         triggerFastModeCooldown(Date.now() + cooldownMs, cooldownReason)
@@ -646,17 +732,14 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         continue
       }
 
-      if (
-        !retryContext.withoutImages &&
-        options.shouldRetryWithoutImages?.(error)
-      ) {
+      if (retryWithoutImages) {
         retryContext.withoutImages = true
         continue
       }
 
       // Non-foreground sources bail immediately on 529 — no retry amplification
       // during capacity cascades. User never sees these fail.
-      if (is529Error(error) && !shouldRetry529(options.querySource)) {
+      if (overloaded && !shouldRetry529(options.querySource)) {
         logEvent('tengu_api_529_background_dropped', {
           query_source:
             options.querySource as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -666,7 +749,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
 
       // Track consecutive 529 errors
       if (
-        is529Error(error) &&
+        overloaded &&
         // If FALLBACK_FOR_ALL_PRIMARY_MODELS is not set, fall through only if the primary model is a non-custom Opus model.
         // TODO: Revisit if the isNonCustomOpusModel check should still exist, or if isNonCustomOpusModel is a stale artifact of when Claude Code was hardcoded on Opus.
         (process.env.FALLBACK_FOR_ALL_PRIMARY_MODELS ||
@@ -809,7 +892,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           PERSISTENT_RESET_CAP_MS,
         )
       } else {
-        delayMs = getRetryDelay(attempt, retryAfter)
+        delayMs = relayWait ?? getRetryDelay(attempt, retryAfter)
       }
 
       // In persistent mode the for-loop `attempt` is clamped at maxRetries+1;
@@ -1048,13 +1131,7 @@ function handleGcpCredentialError(error: unknown): boolean {
   return false
 }
 
-function shouldRetry(error: APIError): boolean {
-  if (isOpenAIPolicyError(error)) return false
-  // Never retry mock errors - they're from /mock-limits command for testing
-  if (isMockRateLimitError(error)) {
-    return false
-  }
-
+function shouldForceRetry(error: APIError): boolean {
   // Persistent mode: 429/529 always retryable, bypass subscriber gates and
   // x-should-retry header.
   if (isPersistentRetryEnabled() && isTransientCapacityError(error)) {
@@ -1065,12 +1142,37 @@ function shouldRetry(error: APIError): boolean {
   // transient blip (auth service flap, network hiccup) rather than bad
   // credentials. Bypass x-should-retry:false — the server assumes we'd retry
   // the same bad key, but our key is fine.
-  if (
+  return (
     isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
     (error.status === 401 || error.status === 403)
-  ) {
-    return true
-  }
+  )
+}
+
+function isQuotaRejection(body: unknown, baseURL?: string): boolean {
+  const detail = body && typeof body === 'object' && 'error' in body ? body.error : body
+  if (!detail || typeof detail !== 'object') return detail === 'insufficient_quota'
+  const { code, type, message } = detail as Record<string, unknown>
+  if (code === 'insufficient_quota' || type === 'insufficient_quota' || message === 'insufficient_quota') return true
+
+  // Older local proxies wrapped the upstream JSON once in the error message.
+  const prefix = 'Upstream returned HTTP 429: '
+  if (typeof message !== 'string' || !message.startsWith(prefix) || !isLocalProtocolProxy(baseURL)) return false
+  return isQuotaRejection(safeParseJSONWithoutCache(message.slice(prefix.length), false))
+}
+
+function isRetryForbidden(error: unknown, baseURL?: string): boolean {
+  if (!(error instanceof APIError)) return false
+  const stop = error.headers?.get?.('x-should-retry') === 'false' ||
+    (error.status === 429 && isQuotaRejection(error.error, baseURL))
+  if (!stop) return false
+  // Ants can ignore a negative directive for 5xx errors only.
+  if (process.env.USER_TYPE === 'ant' && error.status !== undefined && error.status >= 500) return false
+  return !shouldForceRetry(error)
+}
+
+function shouldRetry(error: APIError): boolean {
+  if (isOpenAIPolicyError(error) || isMockRateLimitError(error)) return false
+  if (shouldForceRetry(error)) return true
 
   // Check for overloaded errors first by examining the message content
   // The SDK sometimes fails to properly pass the 529 status code during streaming,
@@ -1094,7 +1196,7 @@ function shouldRetry(error: APIError): boolean {
   // Note this is not a standard header.
   const shouldRetryHeader = error.headers?.get('x-should-retry')
 
-  // If the server explicitly says whether or not to retry, obey.
+  // The negative directive was checked before the fast-mode and fallback paths.
   // For Max and Pro users, should-retry is true, but in several hours, so we shouldn't.
   // Enterprise users can retry because they typically use PAYG instead of rate limits.
   if (
@@ -1102,15 +1204,6 @@ function shouldRetry(error: APIError): boolean {
     (!isClaudeAISubscriber() || isEnterpriseSubscriber())
   ) {
     return true
-  }
-
-  // Ants can ignore x-should-retry: false for 5xx server errors only.
-  // For other status codes (401, 403, 400, 429, etc.), respect the header.
-  if (shouldRetryHeader === 'false') {
-    const is5xxError = error.status !== undefined && error.status >= 500
-    if (!(process.env.USER_TYPE === 'ant' && is5xxError)) {
-      return false
-    }
   }
 
   if (error instanceof APIConnectionError) {

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { echoFlowMainFreeRetryAfterMs } from '../../../server/proxy/echoFlowMainFreeRetry.js'
+import type { ApiAttemptBudget } from '../withRetry.js'
 import { resolveProviderMediaEndpoint } from './providers.js'
 import type { InlineImage, MediaEndpointResolver } from './types.js'
 
@@ -105,6 +107,8 @@ export function buildProviderMediaFetch(
     resolveEndpoint?: MediaEndpointResolver
     cache?: MediaFileCache
     now?: () => number
+    /** Shared with the caller. File uploads are separate from inference attempts. */
+    retryBudget?: ApiAttemptBudget
   } = {},
 ): MediaFetch {
   const resolveEndpoint = options.resolveEndpoint ?? resolveProviderMediaEndpoint
@@ -242,8 +246,16 @@ export function buildProviderMediaFetch(
       used.clear()
     }
     if ((uploadFailed && !stale) || (response.status !== 413 && !stale)) return response
+    if (response.headers.get('x-should-retry') === 'false' || echoFlowMainFreeRetryAfterMs(response.headers)) return response
+    const { retryBudget } = options
+    if (retryBudget && retryBudget.remaining <= 0) return response
     const retry = await prepare(true, !uploadFailed)
     if (retry === prepared) return response
+    // Uploading a replacement can yield to another consumer of the same budget.
+    if (retryBudget) {
+      if (retryBudget.remaining <= 0) return response
+      retryBudget.remaining--
+    }
     void response.body?.cancel().catch(() => {})
     // Exactly one recovery attempt. The SDK owns any remaining error handling.
     return send(retry)

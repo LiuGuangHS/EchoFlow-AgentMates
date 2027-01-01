@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { OUTPUT_BUDGET_SOURCE_HEADER } from '../../services/api/outputBudget.js'
+import { LEGACY_INTERNAL_HEADERS } from '../../shared/brandCompatibility.js'
 import { offlineFetch } from './helpers/offlineFetch.js'
 import * as fs from 'fs/promises'
 import * as os from 'os'
@@ -259,6 +261,8 @@ describe('proxy anthropic-compatible path', () => {
             'x-client-app': 'sdk-client',
             'User-Agent': 'claude-cli/2.1.220.693 (external, sdk, client-app/example/1.0)',
             connection: 'x-internal-hop',
+            [OUTPUT_BUDGET_SOURCE_HEADER]: 'default',
+            [LEGACY_INTERNAL_HEADERS.outputBudgetSource]: 'explicit',
             'x-internal-hop': 'secret',
           },
           body: JSON.stringify({
@@ -287,6 +291,8 @@ describe('proxy anthropic-compatible path', () => {
       expect(headers['x-api-key']).toBeUndefined()
       expect(headers.Authorization).toBeUndefined()
       expect(headers.connection).toBeUndefined()
+      expect(headers[OUTPUT_BUDGET_SOURCE_HEADER]).toBeUndefined()
+      expect(headers[LEGACY_INTERNAL_HEADERS.outputBudgetSource]).toBeUndefined()
       expect(headers['x-internal-hop']).toBeUndefined()
     } finally {
       globalThis.fetch = originalFetch

@@ -100,6 +100,12 @@ describe('main free-tier failure classification', () => {
   test('reads the relay wait from either header', () => {
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': '3' }))).toBe(3_000)
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '1500' }))).toBe(1_500)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '1invalid', 'retry-after': '60' }))).toBe(60_000)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '0.5' }))).toBe(0.5)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': '0.5' }))).toBe(500)
+    for (const delay of ['60000ms', '-1', '0', 'invalid', 'Wed, 21 Oct 2015 07:28:00 GMT']) {
+      expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': delay }))).toBeUndefined()
+    }
     expect(echoFlowMainFreeRetryAfterMs(new Headers())).toBeUndefined()
     expect(echoFlowMainFreeRetryAfterMs(undefined)).toBeUndefined()
   })

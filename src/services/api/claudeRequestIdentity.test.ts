@@ -7,16 +7,22 @@ import {
   getLastAPIRequest,
   getLastAPIRequestMessages,
   getSessionId,
+  getSessionProjectDir,
   getTotalOutputTokens,
   setLastAPIRequest,
   setLastAPIRequestMessages,
+  switchSession,
 } from '../../bootstrap/state.js'
 import { CLI_SYSPROMPT_PREFIXES, getCLISyspromptPrefix } from '../../constants/system.js'
+import { resetOpenAIChatImageSupportForTests } from '../../server/proxy/openaiChatImageSupport.js'
+import { resetOpenAIChatReasoningFieldSupportForTests } from '../../server/proxy/openaiChatReasoningFieldSupport.js'
 import { resolvePromptCacheKey } from '../../server/proxy/promptCacheKey.js'
+import { stopStandaloneProviderProxyForTests } from '../../server/proxy/standaloneProviderProxy.js'
 import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
 import { buildProviderManagedEnv } from '../../server/services/providerRuntimeEnv.js'
+import { ProviderService } from '../../server/services/providerService.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
-import { asAgentId } from '../../types/ids.js'
+import { asAgentId, asSessionId } from '../../types/ids.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import { runWithAgentContext } from '../../utils/agentContext.js'
 import { clearOAuthTokenCache } from '../../utils/auth.js'
@@ -25,6 +31,7 @@ import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
 import { PROVIDER_CLIENT_IDENTITY_ENV_KEY } from '../../utils/managedEnvConstants.js'
 import { createUserMessage } from '../../utils/messages.js'
+import { resolveAgentProviderRoute } from '../../utils/model/agentProviderRoute.js'
 import { runWithAgentProviderRoute, withRequestProviderRoute } from '../../utils/model/providerEnvScope.js'
 import { getQuerySourceForAgent } from '../../utils/promptCategory.js'
 import { sideQuery } from '../../utils/sideQuery.js'
@@ -35,8 +42,9 @@ import { writeDeepSeekOAuthTokenFile } from '../deepseekAuth/storage.js'
 import { saveGrokOAuthTokens } from '../grokAuth/storage.js'
 import { GROK_OAUTH_DUMMY_KEY } from '../grokAuth/fetch.js'
 import { clearOpenAIOAuthTokenCache, deleteOpenAIOAuthTokens, saveOpenAIOAuthTokens } from '../openaiAuth/storage.js'
-import { getAPIMetadata, getAPIRequestIdentity, queryModelWithStreaming } from './claude.js'
+import { getAPIMetadata, getAPIRequestIdentity, queryModelWithoutStreaming, queryModelWithStreaming } from './claude.js'
 import { getAnthropicClient } from './client.js'
+import { type ApiAttemptBudget, withRetry } from './withRetry.js'
 import { flushPromptSnapshotWritesForTests, resetPromptSnapshotStateForTests } from './promptSnapshot.js'
 import {
   clearTraceCaptureStateForTests,
@@ -314,6 +322,88 @@ function accountFixture(provider: 'OPENAI' | 'GROK' | 'DEEPSEEK') {
     },
   }
 }
+
+test.each([
+  ['direct', 1, ['base64'], 0],
+  ['direct', 2, ['base64', 'upload', 'file'], 0],
+  ['agent', 1, ['base64'], 0],
+  ['agent', 2, ['base64', 'upload', 'file'], 0],
+  ['account', 1, ['base64'], 0],
+  ['account', 2, ['base64', 'upload', 'file'], 0],
+  ['fallback', 2, ['404', 'base64'], 0],
+  ['fallback', 3, ['404', 'base64', 'upload', 'file'], 0],
+  ['stop', 2, ['base64'], 1],
+  ['wait', 2, ['base64'], 1],
+  ['upload-failure', 2, ['base64', 'upload'], 1],
+  ['direct', undefined, ['base64', 'upload', 'file'], undefined],
+] as const)('SDK 413 recovery on %s with budget %p', async (scenario, limit, expected, remaining) => {
+  const requestModel = 'deepseek-flash'
+  // Give each request its own media cache scope.
+  const key = 'fixture-413-' + crypto.randomUUID()
+  const env = { ANTHROPIC_BASE_URL: DEEPSEEK_ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY: key }
+  const route = scenario === 'agent'
+    ? { providerId: 'agent', providerName: 'Agent', model: requestModel, env }
+    : undefined
+  using account = scenario === 'account' ? accountFixture('DEEPSEEK') : undefined
+  const previous = {
+    ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+  }
+  const apiAttemptBudget: ApiAttemptBudget | undefined = limit === undefined ? undefined : { remaining: limit }
+  const calls: string[] = []
+  const fetchOverride: RequestOptions['fetchOverride'] = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    if (url.pathname === '/files') {
+      calls.push('upload')
+      if (scenario === 'upload-failure') return new Response(null, { status: 503 })
+      return Response.json({ id: 'file-413' })
+    }
+    const headers = new Headers(init?.headers)
+    expect(headers.get(account ? 'x-dsh-auth-token' : 'x-api-key')).toBe(key)
+    const body = JSON.parse(String(init?.body)) as AnthropicRequest
+    if (scenario === 'fallback' && body.stream) {
+      calls.push('404')
+      return new Response('no stream', { status: 404 })
+    }
+    expect(!!body.stream).toBe(scenario !== 'fallback')
+    const content = body.messages[0]?.content
+    const image = Array.isArray(content) && content.find(block => block.type === 'image')
+    calls.push(image ? image.source.type : 'missing')
+    if (image && image.source.type === 'file') {
+      return server.fetch(new Request(server.url, { method: 'POST', body: String(init?.body) }))
+    }
+    const refusal = new Headers()
+    if (scenario === 'stop') refusal.set('x-should-retry', 'false')
+    if (scenario === 'wait') refusal.set('retry-after', '60')
+    return Response.json({ error: { message: 'original 413' } }, { status: 413, headers: refusal })
+  }
+  try {
+    if (account) expect(account.signIn(key)).toBe(true)
+    else if (!route) Object.assign(process.env, env)
+    // The SDK starts with a stream even when the caller collects the final message.
+    const result = await runWithAgentProviderRoute(route, () => queryModelWithoutStreaming({
+      messages: [createUserMessage({ content: [{
+        type: 'image', source: {
+          type: 'base64', media_type: 'image/png',
+          data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        },
+      }] })],
+      systemPrompt: asSystemPrompt([]), thinkingConfig: { type: 'disabled' },
+      tools: [], signal: new AbortController().signal,
+      options: {
+        model: requestModel, querySource: 'compact', apiAttemptBudget, fetchOverride,
+        agents: [], mcpTools: [], isNonInteractiveSession: true, hasAppendSystemPrompt: false,
+        getToolPermissionContext: async () => getEmptyToolPermissionContext(),
+      },
+    }))
+    expect(calls).toEqual([...expected])
+    expect(apiAttemptBudget?.remaining).toBe(remaining)
+    if (expected.at(-1) === 'file') expect(result.message.content[0]).toMatchObject({ text: 'fixture' })
+    else expect(result.errorDetails).toContain('original 413')
+  } finally {
+    Object.assign(process.env, previous)
+  }
+})
 
 for (const provider of ['OPENAI', 'GROK', 'DEEPSEEK'] as const) {
   test.each([404, 503])(`${provider} can retry HTTP %d with the same login`, async status => {
@@ -612,6 +702,165 @@ test('a named built-in agent stops on 529 even with another attempt available', 
   expect(apiAttemptBudget.remaining).toBe(1)
 })
 
+async function withStandaloneChat(
+  respond: (body: Record<string, unknown>) => Response,
+  run: () => Promise<void>,
+) {
+  const upstream = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch(request) {
+      return respond(await request.json() as Record<string, unknown>)
+    },
+  })
+  const service = new ProviderService()
+  const priorSession = getSessionId()
+  const priorDirectory = getSessionProjectDir()
+  let providerId: string | undefined
+  try {
+    // The proxy records real traces. Keep this chat's attempts in its own session.
+    switchSession(asSessionId(crypto.randomUUID()))
+    const provider = await service.addProvider({
+      presetId: 'custom', name: 'Chat fixture', apiKey: 'fixture-only',
+      baseUrl: upstream.url.origin, apiFormat: 'openai_chat',
+      models: { main: model, haiku: model, sonnet: model, opus: model },
+    })
+    providerId = provider.id
+    const route = await resolveAgentProviderRoute({ providerId, agentType: 'fixture', model })
+    await runWithAgentProviderRoute(route, run)
+  } finally {
+    switchSession(priorSession, priorDirectory)
+    stopStandaloneProviderProxyForTests()
+    await upstream.stop(true)
+    resetOpenAIChatImageSupportForTests()
+    resetOpenAIChatReasoningFieldSupportForTests()
+    if (providerId) await service.deleteProvider(providerId)
+  }
+}
+
+test.each([
+  ['permitted', 2, 'true', null, [true, false], 0],
+  ['last attempt', 1, 'true', null, [true], 0],
+  ['refused', 2, 'false', null, [true], 1],
+  ['delayed', 2, 'true', '60', [true], 1],
+  ['policy refusal', 2, 'true', null, [true], 1],
+] as const)('standalone Chat charges only an actual reasoning fallback (%s)', async (
+  scenario, remaining, directive, delay, expectedEfforts, expectedRemaining,
+) => {
+  const sentEffort: boolean[] = []
+  const apiAttemptBudget: ApiAttemptBudget = { remaining }
+  await withStandaloneChat(body => {
+    const hasEffort = Object.hasOwn(body, 'reasoning_effort')
+    sentEffort.push(hasEffort)
+    if (hasEffort) {
+      const headers = new Headers({ 'x-should-retry': directive })
+      if (delay) headers.set('retry-after', delay)
+      // The rejected parameter can occur beyond the public error excerpt.
+      const code = scenario === 'policy refusal' ? 'content_policy_violation' : 'unsupported_parameter'
+      return Response.json({ error: { message: 'x'.repeat(600), param: 'reasoning_effort', code } }, { status: 422, headers })
+    }
+    const chunk = { id: '1', model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }
+    return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: [DONE]\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+  }, async () => {
+    const responses: Headers[] = []
+    const result = await conversation(model, 'fixture', {
+      querySource: 'compact', apiAttemptBudget,
+      fetchOverride: async (input, init) => {
+        const response = await fetch(input, init)
+        responses.push(response.headers)
+        return response
+      },
+    })
+    expect(sentEffort).toEqual([...expectedEfforts])
+    expect(result).toEqual({ failed: scenario !== 'permitted', fallbacks: [] })
+    expect(apiAttemptBudget.remaining).toBe(expectedRemaining)
+    expect(responses).toHaveLength(1)
+    expect(responses[0]?.get('retry-after')).toBe(delay)
+    if (delay || directive === 'false') expect(responses[0]?.get('x-should-retry')).toBe('false')
+  })
+})
+
+test.each([2, 3])('standalone Chat shares %i attempts across image and field rejections', async remaining => {
+  const apiAttemptBudget: ApiAttemptBudget = { remaining }
+  const sent: string[] = []
+  await withStandaloneChat(body => {
+    if (JSON.stringify(body.messages).includes('image_url')) {
+      sent.push('image')
+      return Response.json({ error: { message: 'This model does not support image input' } }, { status: 400 })
+    }
+    if (body.reasoning_effort) {
+      sent.push('effort')
+      return Response.json({ error: { param: 'reasoning_effort' } }, { status: 422 })
+    }
+    sent.push('text')
+    return Response.json({ id: 'ok', choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+  }, async () => {
+    const run = withRetry(
+      () => getAnthropicClient({ model, maxRetries: 0 }),
+      client => client.beta.messages.create({
+        model, max_tokens: 2048, thinking: { type: 'enabled', budget_tokens: 1024 },
+        messages: [{ role: 'user', content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } },
+          { type: 'text', text: 'fixture' },
+        ] }],
+      }),
+      { model, thinkingConfig: { type: 'disabled' }, apiAttemptBudget },
+    )
+    if (remaining === 2) {
+      await expect(run.next()).rejects.toMatchObject({ originalError: { status: 422 } })
+      expect(sent).toEqual(['image', 'effort'])
+    } else {
+      expect(await run.next()).toMatchObject({ done: true, value: { content: [{ type: 'text', text: 'ok' }] } })
+      expect(sent).toEqual(['image', 'effort', 'text'])
+    }
+    expect(apiAttemptBudget.remaining).toBe(0)
+  })
+})
+
+test.each(['shared', 'ordinary'])('standalone Chat forwards a long rate-limit delay (%s)', async mode => {
+  const apiAttemptBudget = mode === 'shared' ? { remaining: 2 } : undefined
+  let sends = 0
+  await withStandaloneChat(() => {
+    sends++
+    return Response.json({ error: { message: 'busy' } }, {
+      status: 429, headers: { 'retry-after': '60', 'x-should-retry': 'true' },
+    })
+  }, async () => {
+    const run = withRetry(
+      () => getAnthropicClient({ model, maxRetries: 0 }),
+      async client => { await client.beta.messages.create({ model, messages, max_tokens: 32 }) },
+      { model, thinkingConfig: { type: 'disabled' }, apiAttemptBudget },
+    )
+    try {
+      expect(await run.next()).toMatchObject({ done: false, value: { retryInMs: 60_000 } })
+      expect(sends).toBe(1)
+      if (apiAttemptBudget) expect(apiAttemptBudget.remaining).toBe(1)
+    } finally {
+      await run.return(undefined)
+    }
+  })
+})
+
+test.each(['shared', 'ordinary'])('standalone Chat keeps a stream retry refusal after the first delta (%s)', async mode => {
+  const apiAttemptBudget = mode === 'shared' ? { remaining: 2 } : undefined
+  let sends = 0
+  await withStandaloneChat(() => {
+    sends++
+    if (sends > 1) return Response.json({ error: { message: 'unexpected replay' } }, { status: 400 })
+    const chunk = { id: '1', model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] }
+    const error = { error: { message: 'connection lost' } }
+    return new Response([chunk, error].map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''), {
+      headers: { 'content-type': 'text/event-stream', 'x-should-retry': 'false' },
+    })
+  }, async () => {
+    const result = await conversation(model, 'fixture', { apiAttemptBudget })
+    expect(sends).toBe(1)
+    expect(result).toEqual({ failed: true, fallbacks: [] })
+    if (apiAttemptBudget) expect(apiAttemptBudget.remaining).toBe(1)
+  })
+})
+
 test('a background query stops on 529 before spending the remaining budget', async () => {
   failures.push(529)
   const apiAttemptBudget = { remaining: 2 }
@@ -642,6 +891,87 @@ async function expectNo404Fallback() {
   expect(notified).toBe(false)
   expect(apiAttemptBudget.remaining).toBe(1)
 }
+
+test('a budgeted local stream stops after the relay commits its first output', async () => {
+  const previous = process.env.ANTHROPIC_BASE_URL
+  const apiAttemptBudget = { remaining: 2 }
+  const chunks = [
+    { type: 'message_start', message: { id: 'msg_fixture', model, role: 'assistant', content: [], usage: { input_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } },
+    { type: 'error', error: { type: 'api_error', message: 'connection lost' } },
+  ]
+  try {
+    process.env.ANTHROPIC_BASE_URL = server.url.origin + '/proxy'
+    let sends = 0
+    const result = await conversation(model, undefined, {
+      apiAttemptBudget,
+      fetchOverride: async () => {
+        sends++
+        return new Response(chunks.map(chunk => 'event: ' + chunk.type + '\ndata: ' + JSON.stringify(chunk) + '\n\n').join(''), {
+          headers: { 'content-type': 'text/event-stream', 'x-should-retry': 'false' },
+        })
+      },
+    })
+    expect(sends).toBe(1)
+    expect(result).toEqual({ failed: true, fallbacks: [] })
+    expect(apiAttemptBudget.remaining).toBe(1)
+  } finally {
+    if (previous === undefined) delete process.env.ANTHROPIC_BASE_URL
+    else process.env.ANTHROPIC_BASE_URL = previous
+  }
+})
+
+test.each(['/', '/proxy'])('a stream retry refusal also applies without a shared budget on %s', async path => {
+  const previous = process.env.ANTHROPIC_BASE_URL
+  try {
+    process.env.ANTHROPIC_BASE_URL = server.url.origin + path
+    let sends = 0
+    const result = await conversation(model, undefined, {
+      fetchOverride: async () => {
+        sends++
+        if (sends > 1) return Response.json({}, { status: 400 })
+        return new Response('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"busy"}}\n\n', {
+          headers: { 'content-type': 'text/event-stream', 'x-should-retry': 'false' },
+        })
+      },
+    })
+    expect(sends).toBe(1)
+    expect(result).toEqual({ failed: true, fallbacks: [] })
+  } finally {
+    if (previous === undefined) delete process.env.ANTHROPIC_BASE_URL
+    else process.env.ANTHROPIC_BASE_URL = previous
+  }
+})
+
+test.each([
+  ['404', { 'retry-after': '60', 'retry-after-ms': '1invalid' }, []],
+  ['404', { 'retry-after-ms': '60000', 'x-should-retry': 'true' }, []],
+  ['error', { 'retry-after-ms': '60000' }, []],
+  ['empty', { 'retry-after': 'Wed, 21 Oct 2037 07:28:00 GMT' }, []],
+  ['404', { 'retry-after': 'invalid' }, ['404_stream_creation']],
+  ['error', { 'retry-after-ms': '0' }, ['stream_retry']],
+  ['empty', { 'retry-after-ms': '60000ms' }, ['stream_error']],
+] as const)('stream replay after %s with %j', async (failure, directives, expected) => {
+  const apiAttemptBudget = { remaining: 2 }
+  const streams: boolean[] = []
+  const result = await conversation(model, undefined, {
+    apiAttemptBudget,
+    fetchOverride: async (_input, init) => {
+      const body = String(init?.body)
+      streams.push(!!JSON.parse(body).stream)
+      if (streams.length > 1) return server.fetch(new Request(server.url, { method: 'POST', body }))
+      const headers = new Headers(directives)
+      if (failure === '404') return Response.json({}, { status: 404, headers })
+      headers.set('content-type', 'text/event-stream')
+      const error = 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"busy"}}\n\n'
+      return new Response(failure === 'empty' ? '' : error, { headers })
+    },
+  })
+  expect(streams).toEqual(expected.length ? [true, failure === 'error'] : [true])
+  expect(result).toEqual({ failed: !expected.length, fallbacks: [...expected] })
+  expect(apiAttemptBudget.remaining).toBe(1 - expected.length)
+})
 
 test('a stream creation 404 respects x-should-retry: false', async () => {
   failures.push('404-no-retry')

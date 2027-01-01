@@ -17,7 +17,7 @@ const resolveSmall: MediaEndpointResolver = url => {
 }
 
 type Seen = { url: string; init: BunFetchRequestInit | undefined }
-function harness(options: { resolveEndpoint?: MediaEndpointResolver; now?: () => number; upload?: (index: number, init: RequestInit) => Response | Promise<Response>; message?: (index: number, init: RequestInit) => Response } = {}) {
+function harness(options: { retryBudget?: { remaining: number }; resolveEndpoint?: MediaEndpointResolver; now?: () => number; upload?: (index: number, init: RequestInit) => Response | Promise<Response>; message?: (index: number, init: RequestInit) => Response } = {}) {
   const seen: Seen[] = []
   let uploads = 0
   let messages = 0
@@ -32,7 +32,12 @@ function harness(options: { resolveEndpoint?: MediaEndpointResolver; now?: () =>
     messages++
     return options.message?.(messages, request ?? {}) ?? Response.json({ ok: true })
   })
-  const wrapped = buildProviderMediaFetch(inner, { resolveEndpoint: options.resolveEndpoint ?? resolveSmall, cache: new MediaFileCache(), now: options.now })
+  const wrapped = buildProviderMediaFetch(inner, {
+    resolveEndpoint: options.resolveEndpoint ?? resolveSmall,
+    cache: new MediaFileCache(),
+    now: options.now,
+    retryBudget: options.retryBudget,
+  })
   return { wrapped, seen, uploads: () => uploads, messages: () => messages }
 }
 
@@ -129,6 +134,52 @@ describe('provider media fetch', () => {
     time += 24 * 60 * 60 * 1000
     await h.wrapped(url, init(raw))
     expect(h.uploads()).toBe(3)
+  })
+
+  test.each(['retry-after', 'retry-after-ms'])('suspended media recovery respects %s before uploading', async header => {
+    const h = harness({
+      resolveEndpoint: resolveDeepSeekMediaEndpoint,
+      message: () => new Response('wait', { status: 413, headers: { [header]: '60' } }),
+    })
+    const response = await h.wrapped(url, init())
+    expect(response.status).toBe(413)
+    expect(await response.text()).toBe('wait')
+    expect(h.messages()).toBe(1)
+    expect(h.uploads()).toBe(0)
+  })
+
+  test.each(['spent', 'ok', 'failed upload', 'spent during upload'])(
+    'recovery budget counts only a second inference after a 413 (%s)',
+    async scenario => {
+      const retryBudget = { remaining: scenario === 'spent' ? 0 : 1 }
+      const h = harness({
+        resolveEndpoint: resolveDeepSeekMediaEndpoint,
+        retryBudget,
+        message: n => n === 1 ? new Response('too large', { status: 413 }) : Response.json({ ok: true }),
+        upload: () => {
+          if (scenario === 'spent during upload') retryBudget.remaining = 0
+          if (scenario === 'failed upload') return new Response('upload unavailable', { status: 503 })
+          return Response.json({ id: 'file-fixture' })
+        },
+      })
+      const response = await h.wrapped(url, init())
+      expect(response.status).toBe(scenario === 'ok' ? 200 : 413)
+      expect(h.messages()).toBe(scenario === 'ok' ? 2 : 1)
+      expect(h.uploads()).toBe(scenario === 'spent' ? 0 : 1)
+      expect(retryBudget.remaining).toBe(scenario === 'failed upload' ? 1 : 0)
+    },
+  )
+
+  test('a terminal 413 prevents a recovery upload and inference replay', async () => {
+    const h = harness({
+      resolveEndpoint: resolveDeepSeekMediaEndpoint,
+      message: () => new Response('too large', { status: 413, headers: { 'x-should-retry': 'false' } }),
+    })
+    const response = await h.wrapped(url, init())
+    expect(response.status).toBe(413)
+    expect(await response.text()).toBe('too large')
+    expect(h.messages()).toBe(1)
+    expect(h.uploads()).toBe(0)
   })
 
   test('413 below the preflight threshold triggers one recovery and does not loop', async () => {

@@ -40,6 +40,7 @@ import { DEEPSEEK_OAUTH_DUMMY_KEY } from '../deepseekAuth/client.js'
 import { buildDeepSeekFetch } from '../deepseekAuth/fetch.js'
 import { buildProviderMediaFetch } from './providerMedia/fetch.js'
 import { bindProvider, type RequestAuthorization } from './requestAuthorization.js'
+import type { ApiAttemptBudget } from './withRetry.js'
 import {
   getProviderRouteForModel,
   getRequestProviderRoute,
@@ -286,6 +287,7 @@ export async function getAnthropicClient({
   maxRetries,
   model,
   fetchOverride,
+  apiAttemptBudget,
   source,
   openAITurnState,
   agentId,
@@ -295,6 +297,7 @@ export async function getAnthropicClient({
   maxRetries: number
   model?: string
   fetchOverride?: ClientOptions['fetch']
+  apiAttemptBudget?: ApiAttemptBudget
   source?: string
   openAITurnState?: OpenAICodexTurnState
   agentId?: string
@@ -343,6 +346,7 @@ export async function getAnthropicClient({
       defaultHeaders,
       maxRetries,
       fetchOverride,
+      apiAttemptBudget,
       source,
     })
   }
@@ -375,7 +379,7 @@ export async function getAnthropicClient({
   if (usingDeepSeek) {
     bindProvider(authorization, 'deepseek')
     transportKey = DEEPSEEK_OAUTH_DUMMY_KEY
-    resolvedFetch = buildDeepSeekFetch(fetchOverride, undefined, authorization)
+    resolvedFetch = buildDeepSeekFetch(fetchOverride, undefined, authorization, apiAttemptBudget)
   } else if (usingGrok) {
     bindProvider(authorization, 'grok')
     transportKey = GROK_OAUTH_DUMMY_KEY
@@ -386,7 +390,7 @@ export async function getAnthropicClient({
     resolvedFetch = buildOpenAICodexFetch(fetchOverride, source, openAITurnState, agentId, authorization)
   } else {
     bindProvider(authorization, 'default')
-    resolvedFetch = buildFetch(fetchOverride, source)
+    resolvedFetch = buildFetch(fetchOverride, source, undefined, apiAttemptBudget)
   }
   if (!isClaudeSubscriber && !transportKey) {
     await configureApiKeyHeaders(defaultHeaders, getIsNonInteractiveSession())
@@ -575,11 +579,13 @@ function createProviderRouteClient(
     defaultHeaders,
     maxRetries,
     fetchOverride,
+    apiAttemptBudget,
     source,
   }: {
     defaultHeaders: Record<string, string>
     maxRetries: number
     fetchOverride?: ClientOptions['fetch']
+    apiAttemptBudget?: ApiAttemptBudget
     source?: string
   },
 ): Anthropic {
@@ -611,7 +617,7 @@ function createProviderRouteClient(
       targetUrl: baseURL,
       proxyUrl: route.proxyUrl,
     }),
-    fetch: buildFetch(fetchOverride, source, route),
+    fetch: buildFetch(fetchOverride, source, route, apiAttemptBudget),
     ...(isDebugToStdErr() && { logger: createStderrLogger() }),
   })
 }
@@ -659,9 +665,10 @@ function buildFetch(
   fetchOverride: ClientOptions['fetch'],
   source: string | undefined,
   route?: ProviderRoute,
+  retryBudget?: ApiAttemptBudget,
 ): ClientOptions['fetch'] {
   // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-  const inner = buildProviderMediaFetch(fetchOverride ?? globalThis.fetch)
+  const inner = buildProviderMediaFetch(fetchOverride ?? globalThis.fetch, { retryBudget })
   // Only send to the first-party API — Bedrock/Vertex/Foundry don't log it
   // and unknown headers risk rejection by strict proxies (inc-4029 class).
   // Agent routes only reach saved third-party providers.

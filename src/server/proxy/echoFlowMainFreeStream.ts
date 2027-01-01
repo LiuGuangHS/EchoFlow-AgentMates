@@ -79,6 +79,10 @@ function frameFailure(frame: Frame): EchoFlowMainFreeFailure | null {
     const payload = JSON.parse(frame.data) as Record<string, unknown>
     const error = payload.error as Record<string, unknown> | undefined
     if (typeof error?.message === 'string' && error.message) message = error.message
+    // The Chat converter already classified the upstream code before dropping it.
+    if (error?.type === 'invalid_request_error' || error?.type === 'permission_error') {
+      return { code: 'INVALID_REQUEST', message: message.slice(0, 500) }
+    }
   } catch {
     // An unparsable error frame keeps its raw text for classification.
   }

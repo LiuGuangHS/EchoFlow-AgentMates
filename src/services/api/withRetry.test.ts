@@ -9,6 +9,7 @@ import {
   BASE_DELAY_MS,
   getRetryDelay,
   CannotRetryError,
+  FallbackTriggeredError,
   getMaxStreamRetries,
   getMaxStreamTransientRetries,
   getStreamRetryKind,
@@ -771,6 +772,93 @@ describe('RetriableStreamError', () => {
     expect(wrapped.kind).toBe('transient')
     expect(new RetriableStreamError(original, [], 'transport').kind).toBe('transport')
   })
+})
+
+test.each([
+  [400, 'retry-after', '60'],
+  [422, 'retry-after-ms', '60000'],
+] as const)('a provider wait on HTTP %d blocks the image-free resend', async (status, header, value) => {
+  const error = new APIError(status, {}, 'image input not supported', new Headers({ [header]: value }))
+  const budget = { remaining: 2 }
+  const run = withRetry(retryClient, async () => { throw error }, {
+    model: 'fixture', thinkingConfig: { type: 'disabled' }, apiAttemptBudget: budget,
+    shouldRetryWithoutImages: () => true,
+  })
+  await expect(run.next()).rejects.toMatchObject({ originalError: error })
+  expect(budget.remaining).toBe(1)
+})
+
+test.each([400, 429, 503, 529])('an explicit retry refusal on HTTP %d precedes request and model fallback', async status => {
+  const error = new APIError(status, {
+    error: { type: status >= 500 ? 'overloaded_error' : 'api_error', message: 'fixture refusal' },
+  }, undefined, new Headers({ 'x-should-retry': 'false', 'retry-after': '0' }))
+  const budget = { remaining: 3 }
+  const run = withRetry(retryClient, async () => { throw error }, {
+    model: 'claude-opus-4-8', querySource: 'sdk', thinkingConfig: { type: 'disabled' },
+    fallbackModel: 'fixture-backup', initialConsecutive529Errors: 2, fastMode: status === 429,
+    shouldRetryWithoutImages: () => status === 400, apiAttemptBudget: budget,
+  })
+  await expect(run.next()).rejects.toMatchObject({ originalError: error })
+  expect(budget.remaining).toBe(2)
+})
+
+describe('consecutive overload fallback', () => {
+  test.each([
+    [[529, 503, 529, 503, 529, 503], 0, false],
+    [[529, 503, 529, 529, 529], 0, true],
+    [[529, 529, 529], 0, true],
+    [[503, 529, 503], 2, false],
+    [[400, 529, 503], 2, false],
+  ] as const)('counts only consecutive overloads in %j', async (statuses, seed, fallback) => {
+    const nativeTimeout = globalThis.setTimeout
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void, ms: number, ...args: unknown[]
+    ) => nativeTimeout(fn, args.length === 3 ? 0 : ms, ...args)) as typeof setTimeout)
+    const errors = statuses.map(status => new APIError(status, {}, 'fixture', new Headers()))
+    const send = mock(async (_client: unknown, attempt: number) => { throw errors[attempt - 1] })
+    const run = withRetry(retryClient, send, {
+      model: 'claude-opus-4-8', fallbackModel: 'fixture-backup', querySource: 'sdk',
+      thinkingConfig: { type: 'disabled' }, initialConsecutive529Errors: seed,
+      maxRetries: errors.length - 1, shouldRetryWithoutImages: error => error === errors[0] && statuses[0] === 400,
+    })
+    let result: unknown
+    try {
+      for await (const _ of run) { /* consume retry notifications */ }
+    } catch (error) {
+      result = error
+    } finally {
+      timer.mockRestore()
+    }
+    expect(send).toHaveBeenCalledTimes(errors.length)
+    if (fallback) expect(result).toBeInstanceOf(FallbackTriggeredError)
+    else expect(result).toMatchObject({ originalError: errors.at(-1) })
+  })
+})
+
+describe('explicit 429 quota boundary', () => {
+  test.each([
+    { code: 'insufficient_quota', message: 'exhausted' },
+    { type: 'insufficient_quota' },
+    { message: 'insufficient_quota' },
+    { message: 'Upstream returned HTTP 429: {"error":{"code":"insufficient_quota"}}' },
+  ])('preserves the original quota error for %j', async detail => {
+    const error = new APIError(429, { error: detail }, undefined, new Headers())
+    const run = withRetry(async () => ({ ...await retryClient(), baseURL: 'http://127.0.0.1:3456/proxy' }),
+      async () => { throw error },
+      { model: 'fixture', thinkingConfig: { type: 'disabled' }, maxRetries: 1 })
+    await expect(run.next()).rejects.toMatchObject({ originalError: error })
+  })
+
+  test.each(['too many requests', 'not insufficient_quota', 'Upstream returned HTTP 429: {"error":'])(
+    'keeps independent rate limits retryable for %s', async message => {
+      const error = new APIError(429, { error: { message } }, undefined, new Headers())
+      const run = withRetry(async () => ({ ...await retryClient(), baseURL: 'http://127.0.0.1:3456/proxy' }),
+        async (): Promise<void> => { throw error },
+        { model: 'fixture', thinkingConfig: { type: 'disabled' }, maxRetries: 1 })
+      expect((await run.next()).done).toBe(false)
+      await run.return(undefined)
+    },
+  )
 })
 
 describe('policy rejection retry boundaries', () => {

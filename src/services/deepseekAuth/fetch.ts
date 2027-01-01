@@ -1,6 +1,7 @@
 import type { ClientOptions } from '@anthropic-ai/sdk'
 import { createHash } from 'node:crypto'
 import type { RequestAuthorization } from '../api/requestAuthorization.js'
+import type { ApiAttemptBudget } from '../api/withRetry.js'
 import {
   DEEPSEEK_AUTH_HEADER,
   DEEPSEEK_INFERENCE_ORIGIN,
@@ -44,8 +45,9 @@ export function buildDeepSeekFetch(
   fetchOverride: DeepSeekFetch | undefined,
   inferenceOrigin: string = DEEPSEEK_INFERENCE_ORIGIN,
   authorization?: RequestAuthorization,
+  retryBudget?: ApiAttemptBudget,
 ): DeepSeekFetch {
-  const inner = buildProviderMediaFetch(fetchOverride ?? globalThis.fetch)
+  const inner = buildProviderMediaFetch(fetchOverride ?? globalThis.fetch, { retryBudget })
   if (authorization && authorization.generation === undefined) {
     const initial = getDeepSeekOAuthTokens()
     authorization.generation = initial && isInferenceEligibleGrant(initial) ? loginGeneration(initial.token) : null

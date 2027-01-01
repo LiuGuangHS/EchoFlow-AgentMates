@@ -15,6 +15,7 @@
 
 import { supportsEnvironmentAuth, type SavedProvider, type ProviderAuthStrategy } from '../types/provider.js'
 import { ProviderService, type ProviderProcessBinding } from './providerService.js'
+import { sessionService } from './sessionService.js'
 import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.js'
 import { readLocalRedactionState } from '../../services/localRedactionGuard.js'
 import { normalizeModelStringForAPI } from '../../utils/model/model.js'
@@ -27,6 +28,7 @@ import {
   savedProviderNeedsProxy,
 } from './providerRuntimeEnv.js'
 import { handleProxyRequest } from '../proxy/handler.js'
+import { echoFlowMainFreeRetryAfterMs } from '../proxy/echoFlowMainFreeRetry.js'
 import {
   getNetworkProxyFetchOptions,
   loadNetworkSettings,
@@ -85,8 +87,10 @@ export type ProviderTextCompletionRequest = {
   timeoutMs?: number
   /** Overrides the per-attempt limit on direct and OpenAI calls. */
   attemptTimeoutMs?: number
-  /** Local trace owner used for trace capture and proxy routing. */
+  /** Local owner, independent of the identity sent to the upstream gateway. */
   sessionId?: string
+  /** An explicit opt-out applies to all attempts, including a shape retry. */
+  allowLocalRecording?: boolean
   /** Reuse the owning session ID in upstream gateway headers for routed auxiliary calls. */
   forwardSessionId?: boolean
   /** Loaded from the user's settings when omitted. */
@@ -140,7 +144,9 @@ export function classifyProviderStatus(status: number): ProviderTextCompletionFa
  * Flash then spends the whole budget reasoning and answers with no text.
  */
 function rejectedRequestShape(response: Response): boolean {
-  return response.status === 400 || response.status === 422
+  return (response.status === 400 || response.status === 422) &&
+    response.headers.get('x-should-retry') !== 'false' &&
+    echoFlowMainFreeRetryAfterMs(response.headers) === undefined
 }
 
 const REJECTION_DETAIL_MAX_CHARS = 200
@@ -282,6 +288,8 @@ export async function providerTextCompletion(
     const outboundId = request.forwardSessionId && request.sessionId
       ? request.sessionId
       : crypto.randomUUID()
+    const traceSessionId = usesLocalProxy && request.sessionId && request.allowLocalRecording !== false &&
+      sessionService.shouldPersistSession() ? request.sessionId : null
     if (redactionState.enabled && !usesLocalProxy) {
       return failure('upstream', 'Local redaction is enabled; direct provider transport is unavailable')
     }
@@ -320,7 +328,7 @@ export async function providerTextCompletion(
       ...(usesLocalProxy && request.reasoningEffort ? { output_config: { effort: request.reasoningEffort } } : {}),
     }
     const { response, firstAttemptRejected } = usesLocalProxy
-      ? await sendThroughProxy(provider.id, request.sessionId, outboundId, capture, requestBody, firstAttempt, overall)
+      ? await sendThroughProxy(provider.id, traceSessionId, outboundId, capture, requestBody, firstAttempt, overall)
       : await sendAnthropicDirect(
         `${normalizeAnthropicBaseUrl(provider.baseUrl.replace(/\/+$/, ''))}/v1/messages`,
         {
@@ -423,7 +431,7 @@ async function completeWithOfficialResponses(
  */
 async function sendThroughProxy(
   providerId: string,
-  sessionId: string | undefined,
+  traceSessionId: string | null,
   outboundId: string,
   capture: { binding?: ProviderProcessBinding },
   requestBody: Record<string, unknown>,
@@ -434,6 +442,10 @@ async function sendThroughProxy(
   const { env } = await new ProviderService().resolveProcessProvider(providerId, capture)
   if (!capture.binding) throw new Error('The provider proxy binding is unavailable')
   const url = env.ANTHROPIC_BASE_URL + '/v1/messages'
+  const traceOwner = () => {
+    if (traceSessionId && !sessionService.shouldPersistSession()) traceSessionId = null
+    return traceSessionId
+  }
   const send = (body: Record<string, unknown>) => raceAbort(handleProxyRequest(
     new Request(url, {
       method: 'POST',
@@ -445,7 +457,7 @@ async function sendThroughProxy(
       signal: overall,
     }),
     new URL(url),
-    sessionId ?? null,
+    traceOwner(),
   ), overall)
 
   return sendWithThinkingRetry(send, requestBody, firstAttempt, overall)

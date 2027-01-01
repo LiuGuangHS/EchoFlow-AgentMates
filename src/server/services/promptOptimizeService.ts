@@ -19,6 +19,7 @@ import { hahaOAuthService } from './hahaOAuthService.js'
 import { ProviderService } from './providerService.js'
 import { providerTextCompletion } from './providerTextCompletion.js'
 import { sessionService, type MessageEntry } from './sessionService.js'
+import { isSideChatId } from './sideChatRegistry.js'
 
 const providers = new ProviderService()
 const identifier = z.string().trim().min(1).max(512).regex(/^[^\u0000-\u001f\u007f]+$/)
@@ -100,6 +101,7 @@ export function buildDraftPromptOptimizeSystemPrompt(workDir?: string): string {
 
 type DraftTarget = Selection & {
   sessionId?: string
+  allowLocalRecording?: boolean
   workDir?: string
   cliRuntimeId?: ClaudeCodeRuntimeId
   context?: string
@@ -148,6 +150,7 @@ async function runOfficial(
         CLAUDE_CODE_MAX_RETRIES: '0', CLAUDE_STREAM_TRANSIENT_RETRY_MAX: '0',
         CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: '1', DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1',
         ...env,
+        ECHOFLOW_TRACE_API_CALLS: '0', ECHOFLOW_PROMPT_SNAPSHOT: '0',
       },
       stdin: Buffer.from(user), stdout: 'pipe', stderr: 'ignore', windowsHide: true,
     })
@@ -204,6 +207,7 @@ async function completeDraft(prompt: string, signal: AbortSignal, target: DraftT
   if (!model?.trim()) throw ApiError.conflict('No model configured for this provider')
   const result = await providerTextCompletion({
     provider, modelId: model, sessionId, system, user, signal, maxTokens: 4096,
+    allowLocalRecording: target.allowLocalRecording,
     timeoutMs: PROMPT_OPTIMIZE_TIMEOUT_MS, attemptTimeoutMs: PROMPT_OPTIMIZE_TIMEOUT_MS,
     reasoningEffort: 'low',
   })
@@ -221,6 +225,7 @@ export async function optimizeSessionDraft(sessionId: string, text: string, sign
       // A control frame may have reached the model even if its response was lost.
       return conversationService.requestPromptOptimization(sessionId, prompt, request)
     }
+    const allowLocalRecording = !isSideChatId(sessionId) && sessionService.shouldPersistSession()
     const launch = await sessionService.getSessionLaunchInfo(sessionId)
     request.throwIfAborted()
     if (!launch) throw ApiError.notFound('Session not found')
@@ -234,7 +239,7 @@ export async function optimizeSessionDraft(sessionId: string, text: string, sign
     request.throwIfAborted()
     checkInactiveSession(sessionId)
     return completeDraft(prompt, request, {
-      sessionId, workDir: launch.workDir, cliRuntimeId: launch.cliRuntimeId, context: recentConversation(messages),
+      sessionId, allowLocalRecording, workDir: launch.workDir, cliRuntimeId: launch.cliRuntimeId, context: recentConversation(messages),
       providerId: launch.runtimeProviderId, modelId: launch.runtimeModelId,
     })
   })

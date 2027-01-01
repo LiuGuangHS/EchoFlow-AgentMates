@@ -29,7 +29,7 @@ import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { RuntimeAttachment, RuntimeReference } from '../runtime/contract.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { ProviderService, type ProviderProcessBinding } from './providerService.js'
+import { beginProviderTrace, ProviderService, type ProviderProcessBinding } from './providerService.js'
 import { hahaOAuthService } from './hahaOAuthService.js'
 import { SettingsService } from './settingsService.js'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
@@ -113,7 +113,7 @@ import {
   createImageMetadataText,
   maybeResizeAndDownsampleImageBuffer,
 } from '../../utils/imageResizer.js'
-import { deleteEnvWithLegacy, envNamesWithLegacy, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
+import { deleteEnvWithLegacy, envNamesWithLegacy, readEnvWithLegacy, setEnvWithLegacyCleanup } from '../../shared/brandCompatibility.js'
 import { PRODUCT_IDENTITY, PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 
 
@@ -398,6 +398,7 @@ type SessionProcess = {
   browser?: { sessions: BrowserSessions; lifetime: AbortController }
   lean?: boolean
   providerBinding?: ProviderProcessBinding
+  updateRecordingPermission?: ProviderProcessBinding['updateRecordingPermission']
   providerTurnPending?: boolean
   providerRunActive?: boolean
   cliRuntime: ResolvedCliRuntime
@@ -943,6 +944,13 @@ export class ConversationService {
     if (isSideChatId(sessionId) && (!side || side.closed || side.started || !admission)) {
       throw new ConversationStartupError('This temporary side chat has expired. Open a new side chat.', 'SESSION_DELETED')
     }
+    // The proxy receives the CLI UUID, which carries no indication of a side chat.
+    // Later requests on this binding can include previously unrecorded turns.
+    let allowLocalRecording = !side && sessionService.shouldPersistSession()
+    const updateRecordingPermission = (canRecordInput = true) => {
+      allowLocalRecording &&= canRecordInput && sessionService.shouldPersistSession()
+      return allowLocalRecording
+    }
     // Re-read so an edit made outside the settings API applies to new CLIs.
     this.promptSuggestionsSettingEnabled = await new SettingsService().getNextPromptSuggestionsEnabled()
     const parentSessionId = options?.teamWorker?.parentSessionId
@@ -1126,6 +1134,11 @@ export class ConversationService {
       if (revoked) delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
       migrationMaintenance.assertAvailable()
       signal?.throwIfAborted()
+      if (providerCapture.binding) providerCapture.binding.updateRecordingPermission = updateRecordingPermission
+      if (!updateRecordingPermission()) {
+        setEnvWithLegacyCleanup(childEnv, 'TRACE_API_CALLS', '0')
+        setEnvWithLegacyCleanup(childEnv, 'PROMPT_SNAPSHOT', '0')
+      }
     } catch (error) {
       providerCapture.binding?.controller.abort()
       throw error
@@ -1142,7 +1155,6 @@ export class ConversationService {
     }
     if (side) {
       delete childEnv.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
-      deleteEnvWithLegacy(childEnv, 'TRACE_API_CALLS')
       delete childEnv.CLAUDE_CODE_DIAGNOSTICS_FILE
     }
     const usesOfficialOAuth = childEnv.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop'
@@ -1210,6 +1222,7 @@ export class ConversationService {
       } : undefined,
       providerConfigFingerprint: providerCapture.fingerprint,
       providerBinding: providerCapture.binding,
+      updateRecordingPermission,
       ...(typeof options?.providerId === 'string' && {
         providerAuth: {
           baseUrl: childEnv.ANTHROPIC_BASE_URL ?? '',
@@ -1464,6 +1477,7 @@ export class ConversationService {
     const session = this.sessions.get(sessionId)
     if (!session || migrationMaintenance.isActive) return false
     const ownsChannel = this.trackInputChannel(sessionId, session)
+    const canRecordInput = sessionService.shouldPersistSession()
     const expertise = parseExpertiseSelection(options?.expertise)
     if (options?.expertise !== undefined && (!expertise || options.synthetic || !this.supportsExpertise(sessionId))) {
       throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
@@ -1509,6 +1523,9 @@ export class ConversationService {
     if (!ownsChannel() || session.providerBinding?.controller.signal.aborted) return false
     if (options?.requireConnected && !session.sdkSocket) return false
     if (this.syncOfficialOAuth(sessionId, session) !== 'ready') return false
+    // A queued input can reach the proxy or generate an SDK retry after retention is restored.
+    const updateRecordingPermission = session.updateRecordingPermission ?? session.providerBinding?.updateRecordingPermission
+    updateRecordingPermission?.(canRecordInput)
     if (session.providerBinding) {
       // A queued input can join an existing run. Commit the key only at an idle
       // boundary, and assume consumption even if the socket throws after writing.
@@ -2544,9 +2561,14 @@ export class ConversationService {
         }
         this.retainSdkMessage(session, msg, Buffer.byteLength(line, 'utf-8'))
         const sdkError = this.extractSdkErrorEvent(msg)
-        if (sdkError) {
+        const canRecordRetry = sdkError?.type === 'sdk_api_retry'
+          ? session.updateRecordingPermission ?? session.providerBinding?.updateRecordingPermission ??
+            (() => !isSideChatId(sessionId) && sessionService.shouldPersistSession())
+          : undefined
+        if (sdkError && (!canRecordRetry || canRecordRetry())) {
           void diagnosticsService.recordEvent({
             type: sdkError.type,
+            ...(canRecordRetry && { canWrite: canRecordRetry }),
             // A retry the CLI is still attempting is a recoverable state, not an error; the
             // exhausted request is recorded separately as an error.
             severity: sdkError.type === 'sdk_api_retry' ? 'info' : 'error',
@@ -2554,9 +2576,10 @@ export class ConversationService {
             summary: sdkError.summary,
             details: sdkError.details,
           })
-          if (sdkError.type === 'sdk_api_retry') {
+          const trace = canRecordRetry && beginProviderTrace(sessionId, canRecordRetry)
+          if (trace) {
             void traceCaptureService.recordEvent({
-              sessionId,
+              ...trace,
               phase: 'api_retry',
               severity: 'warning',
               title: 'API request retry',

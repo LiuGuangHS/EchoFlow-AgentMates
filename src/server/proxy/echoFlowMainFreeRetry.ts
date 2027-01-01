@@ -13,6 +13,37 @@
  * loop refuses to retry once it has.
  */
 
+import type { ApiAttemptBudget } from '../../services/api/withRetry.js'
+
+// A desktop binding advertises support in its opaque reference. Older
+// references remain unmarked. A standalone listener is known only in-process.
+export const FREE_BUDGET_REFERENCE = '~process-b1-'
+export const FREE_SINGLE_ATTEMPT_QUERY = '_am_once'
+
+// Only an in-flight attempt exposes a nonce. The target lives as long as
+// the caller's budget, without putting a provider ID on the wire.
+type StandaloneRetryKey = {
+  origin: string
+  pending: Map<string, ApiAttemptBudget>
+  providerByBudget: WeakMap<ApiAttemptBudget, string>
+}
+let standalone: StandaloneRetryKey | undefined
+
+export function bindStandaloneRetryBudget(port?: number): void {
+  if (port === undefined) {
+    standalone = undefined
+    return
+  }
+  const origin = 'http://127.0.0.1:' + port
+  if (standalone?.origin !== origin) {
+    standalone = { origin, pending: new Map(), providerByBudget: new WeakMap() }
+  }
+}
+
+export function standaloneRetryKey(origin: string): StandaloneRetryKey | undefined {
+  return standalone?.origin === origin ? standalone : undefined
+}
+
 export const ECHOFLOW_MAIN_FREE_MAX_RETRIES = 5
 export const ECHOFLOW_MAIN_FREE_INITIAL_DELAY_MS = 2_000
 export const ECHOFLOW_MAIN_FREE_MAX_DELAY_MS = 20_000
@@ -35,6 +66,7 @@ export type EchoFlowMainFreeFailureCode =
 
 export type EchoFlowMainFreeFailure = {
   code: EchoFlowMainFreeFailureCode
+  retryForbidden?: boolean
   /** Upstream-requested wait, when the relay sent one. */
   retryAfterMs?: number
   /** Upstream HTTP status, when the failure came from a response. */
@@ -99,7 +131,7 @@ export function echoFlowMainFreeRetryDelayMs(
   policy: EchoFlowMainFreeRetryPolicy = ECHOFLOW_MAIN_FREE_RETRY_POLICY,
   random: () => number = Math.random,
 ): number | undefined {
-  if (!RETRYABLE_CODES.has(failure.code)) return undefined
+  if (failure.retryForbidden || !RETRYABLE_CODES.has(failure.code)) return undefined
   if (retry < 1 || retry > policy.maxRetries) return undefined
   const requested = failure.retryAfterMs
   if (requested !== undefined && Number.isFinite(requested) && requested > 0) {
@@ -241,15 +273,22 @@ export function classifyEchoFlowMainFreeFailure(message: string): EchoFlowMainFr
 /** `Retry-After` in seconds, or `retry-after-ms` when the relay sends it. */
 export function echoFlowMainFreeRetryAfterMs(headers: Headers | undefined): number | undefined {
   if (!headers) return undefined
+  // A malformed millisecond value must not mask a valid Retry-After.
+  const numeric = /^(?:\d+|\d*\.\d+)$/
   const millis = headers.get('retry-after-ms')
-  if (millis) {
-    const value = Number.parseFloat(millis)
+  if (millis && numeric.test(millis)) {
+    const value = Number(millis)
     if (Number.isFinite(value) && value > 0) return value
   }
   const seconds = headers.get('retry-after')
   if (!seconds) return undefined
-  const numeric = Number.parseFloat(seconds)
-  const delayMs = Number.isNaN(numeric) ? Date.parse(seconds) - Date.now() : numeric * 1000
+  if (numeric.test(seconds)) {
+    const delayMs = Number(seconds) * 1000
+    return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
+  }
+  // Date.parse also accepts plain numbers as dates on some engines.
+  if (!/^[a-z]+[, ].*\d\d:\d\d:\d\d/i.test(seconds)) return undefined
+  const delayMs = Date.parse(seconds) - Date.now()
   return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
 }
 

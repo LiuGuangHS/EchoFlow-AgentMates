@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ProviderService } from '../services/providerService.js'
-import { traceCaptureService, type RecordTraceCallInput } from '../services/traceCaptureService.js'
+import { beginProviderTrace, ProviderService, type ProviderProcessBinding } from '../services/providerService.js'
+import { SettingsService } from '../services/settingsService.js'
+import {
+  clearTraceCaptureStateForTests, drainTraceCaptureForTests, traceCaptureService, updateTraceCaptureSettings,
+  type RecordTraceCallInput,
+} from '../services/traceCaptureService.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { OUTPUT_BUDGET_SOURCE_HEADER } from '../../services/api/outputBudget.js'
 import { handleProxyRequest } from './handler.js'
@@ -19,11 +23,87 @@ describe('proxy protocol trace summaries', () => {
     resetSettingsCache()
   })
   afterEach(async () => {
+    await drainTraceCaptureForTests()
+    clearTraceCaptureStateForTests()
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = previous
     resetSettingsCache()
     await rm(fixture, { recursive: true, force: true })
   })
+
+  test('an unrelated preference edit preserves the current trace through publication', async () => {
+    const settings = new SettingsService()
+    await settings.updateUserSettings({ cleanupPeriodDays: 365 })
+    const trace = beginProviderTrace(crypto.randomUUID(), () => true)
+    expect(trace?.canWrite()).toBe(true)
+    await settings.updateUserSettings({ alwaysThinkingEnabled: true })
+    expect(trace?.canWrite()).toBe(true)
+    await settings.updateUserSettings({ cleanupPeriodDays: 0 })
+    await settings.updateUserSettings({ cleanupPeriodDays: 365, alwaysThinkingEnabled: false })
+    expect(trace?.canWrite()).toBe(false)
+    expect(beginProviderTrace(crypto.randomUUID(), () => true)?.canWrite()).toBe(true)
+  })
+
+  test.each([
+    { change: '365 to 0', initial: 365, during: [0] },
+    { change: '0 to 365', initial: 0, during: [365] },
+    { change: '365 to 0 to 365', initial: 365, during: [0, 365] },
+    { change: 'trace off to on', initial: false, during: [true] },
+    { change: 'trace on to off to on', initial: true, during: [false, true] },
+    { change: 'binding opt-out', initial: true, during: ['opt-out'] },
+  ] as const)(
+    'a response in flight cannot publish new trace data after $change', async ({ initial, during }) => {
+      const providers = new ProviderService()
+      const provider = await providers.addProvider({
+        presetId: 'custom', name: 'Fixture', baseUrl: 'https://fixture.invalid', apiKey: 'fake-key', apiFormat: 'openai_chat',
+        models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
+      })
+      const settings = new SettingsService()
+      if (typeof initial === 'number') await settings.updateUserSettings({ cleanupPeriodDays: initial })
+      else await updateTraceCaptureSettings({ enabled: initial })
+      const sessionId = crypto.randomUUID()
+      const capture: { binding?: ProviderProcessBinding } = {}
+      const env = providers.buildProviderRuntimeEnv(provider, capture)
+      let allowed = true
+      capture.binding!.updateRecordingPermission = () => allowed
+      const url = new URL(env.ANTHROPIC_BASE_URL + '/v1/messages')
+      const request = new Request(url, {
+        method: 'POST', headers: { 'x-claude-code-session-id': sessionId },
+        body: JSON.stringify({ model: 'fixture', max_tokens: 12, messages: [{ role: 'user', content: 'private input' }] }),
+      })
+      const raw = async () => {
+        await drainTraceCaptureForTests()
+        const file = await traceCaptureService.getSessionTraceFile(sessionId)
+        await drainTraceCaptureForTests()
+        return file ? await readFile(file.path, 'utf8') : ''
+      }
+      let before: string | undefined
+      const originalFetch = globalThis.fetch
+      globalThis.fetch = offlineFetch(async () => {
+        before = await raw()
+        for (const value of during) {
+          if (value === 'opt-out') allowed = false
+          else if (typeof value === 'boolean') await updateTraceCaptureSettings({ enabled: value })
+          else await settings.updateUserSettings({ cleanupPeriodDays: value })
+        }
+        return Response.json({ id: 'res', choices: [{ message: { content: 'private reply' }, finish_reason: 'stop' }] })
+      })
+      try {
+        const response = await handleProxyRequest(request, url)
+        expect(response.status).toBe(200)
+        expect(await response.text()).toContain('private reply')
+        if (initial === 0 || initial === false) expect(before).toBe('')
+        else expect(before).toContain('upstream_fetch_started')
+        const after = await raw()
+        expect(after).not.toContain('private input')
+        expect(after).not.toContain('private reply')
+        expect(before).toEqual(after)
+      } finally {
+        globalThis.fetch = originalFetch
+        capture.binding!.controller.abort()
+      }
+    },
+  )
 
   for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
     for (const stream of [true, false]) {

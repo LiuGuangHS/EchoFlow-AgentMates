@@ -11,7 +11,7 @@ import {
   providerTextCompletion,
   stripThinkBlocks,
 } from './providerTextCompletion.js'
-import { drainTraceCaptureForTests } from './traceCaptureService.js'
+import { drainTraceCaptureForTests, traceCaptureService } from './traceCaptureService.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -183,6 +183,25 @@ describe('providerTextCompletion', () => {
     expect(server.bodies.map(body => body.thinking)).toEqual([{ type: 'disabled' }, undefined])
   })
 
+  test.each([
+    ['anthropic', 400, 'x-should-retry', 'false'],
+    ['openai_chat', 422, 'x-should-retry', 'false'],
+    ['anthropic', 422, 'retry-after', '60'],
+    ['openai_chat', 400, 'retry-after-ms', '450'],
+    ['openai_responses', 422, 'retry-after', '60'],
+  ] as const)('%s HTTP %i with %s blocks the thinking rewrite', async (apiFormat, status, header, value) => {
+    const server = upstream(() => Response.json({ error: 'rejected' }, {
+      status, headers: { [header]: value },
+    }))
+    const target = apiFormat === 'anthropic' ? provider(server.url) : await new ProviderService().addProvider({
+      presetId: 'custom', name: 'Chat', apiKey: 'fixture-only',
+      baseUrl: server.url, apiFormat, models: provider('').models,
+    })
+    const result = await request(target)
+    expect(server.bodies).toHaveLength(1)
+    expect(result).toMatchObject({ ok: false, status })
+  })
+
   test('keeps why the first attempt was rejected short and on one line', async () => {
     const reason = `invalid request:\n  ${'x'.repeat(400)}`
     const server = upstream((body) => body.thinking ? new Response(reason, { status: 400 }) : reply('ok'))
@@ -306,6 +325,45 @@ describe('providerTextCompletion', () => {
     expect(pair.every(item => item.ok)).toBe(true)
     expect(calls[2]?.url).toContain('second.invalid')
     expect(new Set(calls.map(call => call.id)).size).toBe(3)
+  })
+
+  test.each(['explicit', 'zero retention'])('a local recording opt-out keeps the gateway session and ordinary proxy trace intact (%s)', async mode => {
+    const saved = await new ProviderService().addProvider({
+      baseUrl: 'https://fixture.invalid/v1', presetId: 'opencode-go', apiFormat: 'openai_chat',
+      models: provider('').models, name: 'Gateway', apiKey: 'fake-key',
+    })
+    const sessions: Array<string | null> = []
+    globalThis.fetch = (async (_url, init) => {
+      sessions.push(new Headers(init?.headers).get('x-opencode-session'))
+      if (sessions.length === 2) return Response.json({ error: { message: 'shape' } }, { status: 422 })
+      return Response.json({ model: 'glm-5.3', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
+    }) as typeof fetch
+    const sessionId = crypto.randomUUID()
+    const options = { sessionId, forwardSessionId: true, modelId: 'glm-5.3' }
+    expect(await request(saved, { ...options, user: 'public turn' })).toMatchObject({ ok: true, text: 'ok' })
+    await drainTraceCaptureForTests()
+    const file = await traceCaptureService.getSessionTraceFile(sessionId)
+    // The proxy starts its completion event after the completed call finishes writing.
+    await drainTraceCaptureForTests()
+    const before = await fs.readFile(file!.path, 'utf8')
+    expect(before).toContain('public turn')
+    expect(before).toContain('upstream_fetch_completed')
+
+    const { SettingsService } = await import('./settingsService.js')
+    const settings = new SettingsService()
+    if (mode === 'zero retention') await settings.updateUserSettings({ cleanupPeriodDays: 0 })
+    try {
+      const allowLocalRecording = mode === 'explicit' ? false : undefined
+      expect(await request(saved, { ...options, user: 'private turn', allowLocalRecording }))
+        .toMatchObject({ ok: true, text: 'ok', firstAttemptRejected: { status: 422 } })
+      expect(sessions).toEqual([sessionId, sessionId, sessionId])
+      await drainTraceCaptureForTests()
+      const after = await fs.readFile(file!.path, 'utf8')
+      expect(after).not.toContain('private turn')
+      expect(after).toBe(before)
+    } finally {
+      if (mode === 'zero retention') await settings.updateUserSettings({ cleanupPeriodDays: 365 })
+    }
   })
 
   test('direct message retries keep their own outbound session id', async () => {
