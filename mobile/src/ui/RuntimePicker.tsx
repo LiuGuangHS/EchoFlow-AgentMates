@@ -7,8 +7,12 @@ import {
   loadRuntimeDirectory,
   loadRuntimeModels,
   modelDetail,
-  runtimeProviderIdentity,
+  preserveRuntimeProvider,
+  runtimeDefaultSelection,
+  runtimeMainModelId,
   runtimeModelSelection,
+  runtimeProviderIdentity,
+  runtimeSourceRoute,
   type Model,
   type RuntimeDirectory,
 } from '../core/runtimeCatalog'
@@ -28,32 +32,56 @@ import { ChoiceRow } from './newtask/ChoiceRow'
 
 export type { Provider, Model } from '../core/runtimeCatalog'
 
-/**
- * 来源与模型的选择状态，保留独立的思考强度。打开即从电脑重新读取来源与授权，
- * 读完后回到 initial；`epoch` 变化表示重新打开，丢弃上次未保存的选择。
- */
+type RuntimeChoiceOptions = {
+  client?: ApiClient | null
+  initial?: RuntimeConfig
+  editRevision?: string
+  refreshKey?: number
+  defaultScope?: boolean
+}
+
+/** 重新打开时从 initial 开始。重连或手动刷新时保留当前草稿，用新目录核验选择。 */
 export function useRuntimeChoice({
   client,
   initial,
+  editRevision,
+  refreshKey,
   defaultScope = false,
   active = true,
   epoch = 0,
-}: {
-  client?: ApiClient | null
-  initial?: RuntimeConfig
-  defaultScope?: boolean
-  active?: boolean
-  epoch?: number
-}) {
-  const [providerId, setProviderId] = useState<string | null>(
-    runtimeProviderIdentity(initial?.providerId ?? null)
+}: RuntimeChoiceOptions & { active?: boolean; epoch?: number }) {
+  const [revision, setRevision] = useState(0)
+  const [refresh, setRefresh] = useState(0)
+  const initialProvider = initial?.providerId
+  const initialModel = initial?.modelId
+  const initialEffort = initial?.effortLevel
+  const editingDefaults = defaultScope && initialProvider === undefined
+  const scope = useMemo(
+    () => ({ client, initialProvider, initialModel, initialEffort, editRevision, editingDefaults, epoch, revision }),
+    [client, initialProvider, initialModel, initialEffort, editRevision, editingDefaults, epoch, revision]
   )
-  const [modelId, setModelId] = useState(initial?.modelId ?? '')
-  const [effort, setEffort] = useState(initial?.effortLevel)
+  const request = useMemo(() => ({ scope, active, refreshKey, refresh }), [scope, active, refreshKey, refresh])
+  const [draft, setDraft] = useState<{
+    scope?: typeof scope
+    providerId: string | null
+    modelId: string
+    editRevision?: string
+    route?: ReturnType<typeof runtimeSourceRoute>
+    effort?: string
+    editedModel?: boolean
+    editedEffort?: boolean
+    invalid?: boolean
+  }>({
+    providerId: runtimeProviderIdentity(initialProvider ?? null),
+    modelId: initialModel ?? '',
+    effort: initialEffort,
+  })
+  const { providerId, modelId, effort } = draft
   const [catalog, setCatalog] = useState<{
     directory: RuntimeDirectory
     id: string | null
     models: Model[]
+    signal: AbortSignal
   } | null>(null)
   const [modelError, setModelError] = useState<{
     directory: RuntimeDirectory
@@ -61,76 +89,94 @@ export function useRuntimeChoice({
     message: string
   } | null>(null)
   const [catalogRevision, setCatalogRevision] = useState(0)
-  const initialProvider = initial?.providerId
-  const initialModel = initial?.modelId
-  const initialEffort = initial?.effortLevel
-  const scope = useMemo(
-    () => ({ client, initialProvider, initialModel, initialEffort, epoch }),
-    [client, initialProvider, initialModel, initialEffort, epoch]
-  )
-  const [revision, setRevision] = useState<{ preserve?: typeof scope }>({})
-  const request = useMemo(
-    () => ({ ...scope, keepSelection: revision.preserve === scope }),
-    [scope, revision]
-  )
   const [loaded, setLoaded] = useState<{
     request: typeof request
     directory?: RuntimeDirectory
     error?: string
   } | null>(null)
   useEffect(() => {
-    const target = request.client
-    if (!active || !target) return
+    const { scope } = request
+    if (!request.active || !scope.client) return
     const controller = new AbortController()
-    loadRuntimeDirectory(target, controller.signal, defaultScope && request.initialProvider === undefined)
+    loadRuntimeDirectory(scope.client, controller.signal, scope.editingDefaults)
       .then((directory) => {
         if (controller.signal.aborted) return
         setLoaded({ request, directory })
-        if (request.keepSelection) return
-        setProviderId(
-          request.initialProvider === undefined
-            ? directory.activeId
-            : runtimeProviderIdentity(request.initialProvider)
-        )
-        setModelId(request.initialModel ?? directory.current?.modelId ?? '')
-        setEffort(request.initialEffort ?? directory.current?.effortLevel)
+        const initialId = scope.initialProvider === undefined
+          ? directory.activeId
+          : runtimeProviderIdentity(scope.initialProvider)
+        setDraft(previous => {
+          const keep = previous.scope === scope
+          const id = keep ? previous.providerId : initialId
+          const source = directory.sources.find(row => row.id === id)
+          const provider = directory.providers.find(row => row.id === id)
+          const route = runtimeSourceRoute(provider)
+          const protectedChoice = preserveRuntimeProvider(id, source?.ordinaryProvider)
+          const next: typeof previous = keep ? previous : {
+            scope,
+            providerId: id,
+            route,
+            modelId: scope.initialModel || directory.current?.modelId || runtimeMainModelId(provider),
+            effort: scope.initialEffort ?? directory.current?.effortLevel,
+            editRevision: scope.editRevision ?? (scope.initialModel && protectedChoice ? undefined : source?.editRevision),
+          }
+          // A refresh must never stamp a previous selection with the new version.
+          if (next.modelId && (!source || next.route !== route || next.editRevision !== source.editRevision))
+            return { ...next, modelId: '', invalid: true }
+          return next
+        })
       })
       .catch((e) => {
         if (!controller.signal.aborted)
           setLoaded({ request, error: errorText(e) })
       })
     return () => controller.abort()
-  }, [request, active, defaultScope])
-  const loading = Boolean(client) && loaded?.request !== request
-  const directory = !loading ? (loaded?.directory ?? null) : null
+  }, [request])
+  const loading = Boolean(active && client) && loaded?.request !== request
+  const directory = active && client && loaded?.request === request ? loaded.directory ?? null : null
   const error =
     (!loading && loaded?.error) ||
     (directory &&
     modelError?.directory === directory &&
     modelError.id === providerId
       ? modelError.message
-      : '')
+      : '') ||
+    (directory && draft.invalid ? '服务商或模型已变更，请重新选择模型。' : '')
   const source = directory?.sources.find((value) => value.id === providerId)
   useEffect(() => {
     if (!directory || !client) return
     const controller = new AbortController()
     loadRuntimeModels(client, directory, providerId, controller.signal)
       .then((models) => {
-        if (!controller.signal.aborted)
-          setCatalog({ directory, id: providerId, models })
+        if (controller.signal.aborted) return
+        setCatalog({ directory, id: providerId, models, signal: controller.signal })
+        if (source?.auth === 'ready') {
+          setDraft(previous => previous.modelId && !models.some(row => row.id === previous.modelId)
+            ? { ...previous, modelId: '', invalid: true }
+            : previous)
+        }
       })
       .catch((e) => {
         if (!controller.signal.aborted)
           setModelError({ directory, id: providerId, message: errorText(e) })
       })
     return () => controller.abort()
-  }, [client, directory, providerId, catalogRevision])
+  }, [client, directory, providerId, source, catalogRevision])
   const catalogReady = Boolean(
     directory && catalog?.directory === directory && catalog.id === providerId
   )
   const models = catalogReady ? catalog!.models : []
   const model = models.find((value) => value.id === modelId)
   const canSetEffort = canSetRuntimeEffort(providerId, defaultScope)
+  const selectConfig = (next: Model) =>
+    runtimeModelSelection(providerId, next, { ...initial, effortLevel: effort } as RuntimeConfig, defaultScope)
+  const recheck = () => setRefresh(value => value + 1)
+  let selection: RuntimeConfig | null = null
+  if (directory && model && source?.auth === 'ready') {
+    selection = editingDefaults
+      ? runtimeDefaultSelection(directory, source, model, !!draft.editedModel, draft.editedEffort ? effort : undefined)
+      : selectConfig(model)
+  }
   return {
     loading,
     directory,
@@ -141,8 +187,10 @@ export function useRuntimeChoice({
       // Retrying this source must not reload the directory and reset to initial.
       if (id === providerId && modelError?.directory === directory && modelError.id === id)
         setCatalogRevision((value) => value + 1)
-      setProviderId(id)
-      if (id !== providerId) setModelId('')
+      if (id !== providerId) {
+        setCatalog(null)
+        setDraft({ scope, providerId: id, modelId: '', effort, editedEffort: draft.editedEffort })
+      }
       setModelError(null)
     },
     catalogReady,
@@ -150,19 +198,23 @@ export function useRuntimeChoice({
     modelId,
     model,
     selectModel(id: string) {
-      setModelId(id)
+      // A native row can deliver its tap after a refresh has retired the catalog.
+      if (!catalogReady || catalog?.signal.aborted || !models.some(row => row.id === id)) return false
+      setDraft(previous => ({
+        ...previous, modelId: id, editRevision: source?.editRevision, editedModel: true, invalid: false,
+        route: runtimeSourceRoute(directory?.providers.find(row => row.id === providerId)),
+      }))
+      return true
     },
     effort,
-    setEffort,
+    setEffort(value: string | undefined) {
+      setDraft(previous => ({ ...previous, effort: value, editedEffort: true }))
+    },
     canSetEffort,
-    selectConfig: (next: Model) => runtimeModelSelection(providerId, next, { ...initial, effortLevel: effort } as RuntimeConfig, defaultScope),
-    reload: () => setRevision({}),
-    recheck: () => setRevision({ preserve: scope }),
-    /** 可以应用的选择；来源未授权或还没选模型时为 null。 */
-    selection:
-      model && source?.auth === 'ready'
-        ? runtimeModelSelection(providerId, model, { ...initial, effortLevel: effort } as RuntimeConfig, defaultScope)
-        : null,
+    selectConfig,
+    reload: directory ? () => setRevision(value => value + 1) : recheck,
+    recheck,
+    selection,
   }
 }
 export type RuntimeChoice = ReturnType<typeof useRuntimeChoice>
@@ -177,7 +229,7 @@ export function RuntimeChoiceView({
   choice: RuntimeChoice
   busy?: boolean
   warning?: string
-  onApply?(value: RuntimeConfig, model: Model): void
+  onApply?(value: RuntimeConfig, model: Model, ordinaryProvider?: boolean, editRevision?: string): void
 }) {
   const colors = useColors()
   const { height } = useWindowDimensions()
@@ -244,8 +296,9 @@ export function RuntimeChoiceView({
               selected={item.id === choice.modelId}
               disabled={busy}
               onPress={() => {
-                choice.selectModel(item.id)
-                onApply?.(choice.selectConfig(item), item)
+                const source = choice.source
+                if (!source || source.id !== choice.providerId || !choice.selectModel(item.id)) return
+                onApply?.(choice.selectConfig(item), item, source.ordinaryProvider, source.editRevision)
               }}
             />
           )}
@@ -262,19 +315,19 @@ export function RuntimeChoiceView({
 export function RuntimePicker({
   client,
   initial,
+  editRevision,
+  refreshKey,
   onApply,
   applyLabel = '应用选择',
   busy = false,
   defaultScope = false,
-}: {
+}: RuntimeChoiceOptions & {
   client: ApiClient
-  initial?: RuntimeConfig
-  onApply(value: RuntimeConfig, model?: Model): void
+  onApply(value: RuntimeConfig, model?: Model, ordinaryProvider?: boolean, editRevision?: string): void
   applyLabel?: string
   busy?: boolean
-  defaultScope?: boolean
 }) {
-  const choice = useRuntimeChoice({ client, initial, defaultScope })
+  const choice = useRuntimeChoice({ client, initial, editRevision, refreshKey, defaultScope })
   return (
     <View style={{ gap: 12 }}>
       <RuntimeChoiceView choice={choice} busy={busy} />
@@ -284,7 +337,8 @@ export function RuntimePicker({
         disabled={!choice.selection || busy}
         busy={busy}
         onPress={() => {
-          if (choice.selection) onApply(choice.selection, choice.model)
+          if (choice.selection)
+            onApply(choice.selection, choice.model, choice.source?.ordinaryProvider, choice.source?.editRevision)
         }}
       />
     </View>
@@ -301,19 +355,18 @@ export function RuntimeSheet({
   title = '模型',
   client,
   initial,
+  editRevision,
+  refreshKey,
   onApply,
   busy,
   defaultScope,
   warning,
-}: {
+}: RuntimeChoiceOptions & {
   visible: boolean
   onClose(): void
   title?: string
-  client?: ApiClient | null
-  initial?: RuntimeConfig
-  onApply(value: RuntimeConfig, model?: Model): void
+  onApply(value: RuntimeConfig, model?: Model, ordinaryProvider?: boolean, editRevision?: string): void
   busy?: boolean
-  defaultScope?: boolean
   warning?: string
 }) {
   // Each opening re-reads sources and starts from `initial`; closing discards the draft.
@@ -326,6 +379,8 @@ export function RuntimeSheet({
   const choice = useRuntimeChoice({
     client,
     initial,
+    editRevision,
+    refreshKey,
     defaultScope,
     active: visible,
     epoch,
@@ -344,7 +399,13 @@ export function RuntimeSheet({
     >
       <View style={{ flexShrink: 1, minHeight: 0 }}>
         {client ? (
-          <RuntimeChoiceView key={epoch} choice={choice} busy={busy} warning={warning} onApply={onApply} />
+          <RuntimeChoiceView
+            key={epoch}
+            choice={choice}
+            busy={busy}
+            warning={warning}
+            onApply={onApply}
+          />
         ) : warning ? (
           <Callout>{warning}</Callout>
         ) : null}

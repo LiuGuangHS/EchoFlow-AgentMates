@@ -4,6 +4,9 @@ import type {
   TokenUsage,
 } from '../../../src/server/ws/events'
 import type { PromptCommandMaterials, PromptCommandSelection } from '../../../src/shared/promptCommand'
+import type { RuntimeConfig, RuntimeModes } from '../../../src/shared/runtimeModes'
+
+export type { RuntimeConfig }
 /** Wire types are imported as types only: no desktop/server runtime is bundled. */
 export type {
   ClientMessage,
@@ -40,13 +43,7 @@ export type Host = Readonly<{
    */
   page?: true
 }>
-export type RuntimeConfig = {
-  providerId: string | null
-  modelId: string
-  effortLevel?: string
-  openAIFastMode?: boolean
-}
-export type Session = {
+export type Session = RuntimeModes & {
   id: string
   title: string
   archived?: boolean
@@ -220,6 +217,14 @@ export type ChatState = {
   /** 子 Agent 实时轨迹，键见 core/subagentLive.ts；没有事件时不存在。 */
   subagents?: Record<string, SubagentLive>
   runtime?: RuntimeConfig
+  /** The user's selection stays visible until this connection confirms the actual route. */
+  requestedRuntime?: RuntimeConfig
+  /** A server snapshot alone cannot supersede the restored session's provider. */
+  runtimeSelected?: boolean
+  /** In memory only. A new connection verifies the same account revision before rebinding. */
+  runtimeEditRevision?: string
+  runtimeOrdinaryProvider?: boolean
+  recheckRuntime?: boolean
   permissionMode?: PermissionMode
   usage?: TokenUsage
   /** 每次回合结束都刷新上下文，即使引擎连续多轮没有提供单轮用量。 */

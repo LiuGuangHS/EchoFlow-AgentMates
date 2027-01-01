@@ -1,10 +1,13 @@
+import { readRuntimeModes } from '../../../src/shared/runtimeModes'
 import { ApiError, type ApiClient } from './client'
 import { ApprovalHandoff, approvalKey, selectToolApproval, type ApprovalSubmission } from './approvalHandoff'
 import { buildSocketOptions } from './connection'
 import { validateEncodedMessageSize } from './chatComposer'
 import { displayedSessionReferences } from './commandHistory'
 import { resumeAction } from './resume'
+import { runtimeMatches } from './chatActions'
 import { runtimeAllows, runtimeTarget } from './chatRuntime'
+import { preserveRuntimeProvider } from './runtimeCatalog'
 import {
   CommandOutbox,
   MAX_COMMAND_RESENDS,
@@ -34,6 +37,7 @@ import type {
   ChatItem,
   ClientMessage,
   HistoryPage,
+  RuntimeConfig,
   ServerEvent,
 } from './types'
 
@@ -88,6 +92,7 @@ export type SessionTransportOptions = {
   socketFactory: SocketFactory
   onState(state: ChatState): void
   onConnection(state: ConnectionState): void
+  onStreamMoved?(): void
   onError(error: Error): void
   timers?: TransportTimers
   history?: HistoryStore
@@ -153,6 +158,8 @@ export class SessionTransport {
   #computerUsePermissionSnapshotSeen = false
   readonly #approvals: ApprovalHandoff
   #buffer: ServerEvent[] = []
+  // Keep the chosen route through delayed corrections. Confirmation belongs to one socket.
+  #runtimeSelection?: { config: RuntimeConfig; requestId?: string; configVersion?: number; confirmed: boolean }
   #pendingConfig?: Extract<
     ClientMessage,
     { type: 'set_runtime_config' | 'set_permission_mode' | 'set_antigravity_config' }
@@ -242,6 +249,10 @@ export class SessionTransport {
     this.#setConnection('offline')
   }
 
+  get requiresRuntimeRequestId() {
+    return !!this.#runtimeSelection?.requestId
+  }
+
   /** 完成真正对齐（读过历史）的次数；续传、换路接回不算。依赖会话内容的周边数据据此重读。 */
   get syncEpoch() {
     return this.#syncEpoch
@@ -319,7 +330,39 @@ export class SessionTransport {
     this.#publish({ ...this.state, title: title.trim() })
   }
 
-  send(message: ClientMessage, options?: { firstTask?: boolean; manualFirst?: boolean; onRejected?(): void }): boolean {
+  invalidateRuntime(config: RuntimeConfig) {
+    if (this.#disposed) return
+    if (this.#pendingConfig?.type === 'set_runtime_config') this.#clearConfigPending()
+    if (this.#runtimeSelection) this.#runtimeSelection.confirmed = false
+    const error = new ApiError('所选服务商或模型已变更，请重新选择后再发送。', 409, 'RUNTIME_CONFIG_INVALID')
+    this.#publish({
+      ...this.state, requestedRuntime: config, recheckRuntime: false,
+      error: { message: error.message, code: error.code! },
+    })
+    this.#options.onError(error)
+  }
+
+  #unconfirmedAccountInput() {
+    if (!this.requiresRuntimeRequestId) return
+    const last = this.state.items.findLast(item => item.type === 'user')
+    return last?.delivery === 'uncertain' ? last : undefined
+  }
+
+  #canSendInput(automatic = false) {
+    if (this.state.requestedRuntime) return false
+    if (automatic && this.#unconfirmedAccountInput()) return false
+    const selection = this.#runtimeSelection
+    return !selection || selection.confirmed || (!automatic && !selection.requestId)
+  }
+
+  send(message: ClientMessage, options?: {
+    firstTask?: boolean
+    manualFirst?: boolean
+    automatic?: boolean
+    ordinaryProvider?: boolean
+    editRevision?: string
+    onRejected?(): void
+  }): boolean {
     if (
       this.#disposed ||
       this.connection !== 'ready' ||
@@ -343,7 +386,8 @@ export class SessionTransport {
       this.state.items.some((item) => item.type === 'user' && item.pending)
     if (
       message.type === 'set_runtime_config' &&
-      (this.state.turnActive || pending || this.state.configPending)
+      (this.state.turnActive || pending || this.state.configPending ||
+        (message.providerId !== null && (typeof message.providerId !== 'string' || !message.providerId.trim())))
     )
       return false
     if (!runtimeAllows(this.state.antigravity, message)) return false
@@ -355,6 +399,7 @@ export class SessionTransport {
         this.state.turnActive ||
         pending ||
         this.state.configPending ||
+        !this.#canSendInput(options?.firstTask || options?.automatic) ||
         (!message.content.trim() && !message.attachments?.length))
     )
       return false
@@ -365,22 +410,44 @@ export class SessionTransport {
       (message.type === 'permission_response' || message.type === 'computer_use_permission_response')
       ? { ...message, inputAttemptId: this.#newInputId() }
       : input || message
-    const encoded = this.#encode(identified)
+    const config = message.type === 'set_runtime_config' ? {
+      providerId: message.providerId,
+      modelId: message.modelId,
+      ...(message.effortLevel !== undefined && { effortLevel: message.effortLevel }),
+      ...readRuntimeModes(message),
+    } : undefined
+    const runtimeRequestId = config && preserveRuntimeProvider(config.providerId, options?.ordinaryProvider)
+      ? this.#newInputId() : undefined
+    const frame: ClientMessage = config ? {
+      type: 'set_runtime_config',
+      ...config,
+      ...(runtimeRequestId && { preserveProvider: true, runtimeRequestId, editRevision: options?.editRevision }),
+    } : identified
+    const encoded = this.#encode(frame)
     if (!encoded) return false
     const submission = this.#approvals.submitted(identified, encoded.cseq)
     try {
       this.#socket.send(encoded.text)
       // A replay could stop a replacement turn or override a later model selection.
       if (encoded.cseq !== undefined &&
-          (message.type === 'stop_generation' || (options?.firstTask && message.type === 'set_runtime_config')))
+          (message.type === 'stop_generation' || message.type === 'set_runtime_config'))
         this.#outbox.drop(encoded.cseq)
       if (
         message.type === 'set_runtime_config' ||
         message.type === 'set_antigravity_config' ||
         message.type === 'set_permission_mode'
       ) {
-        this.#pendingConfig = message
-        this.#publish({ ...this.state, configPending: true })
+        this.#pendingConfig = frame.type === 'set_runtime_config' ? frame : message
+        if (config) this.#runtimeSelection = { config, requestId: runtimeRequestId, confirmed: false }
+        this.#publish({
+          ...this.state,
+          configPending: true,
+          ...(config && {
+            requestedRuntime: config, recheckRuntime: false,
+            runtimeEditRevision: options?.editRevision,
+            runtimeOrdinaryProvider: runtimeRequestId ? false : options?.ordinaryProvider,
+          }),
+        })
         this.#configTimer = this.#timers.set(() => {
           this.#pendingConfig = undefined
           const error = new ApiError(
@@ -397,6 +464,7 @@ export class SessionTransport {
         }, 10000)
       }
       if (message.type === 'user_message') {
+        if (!this.#runtimeSelection?.requestId) this.#runtimeSelection = undefined
         this.#captureTurnBaseline()
         this.#initialOverlap = undefined
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
@@ -456,6 +524,7 @@ export class SessionTransport {
       pendingUser ||
       waitingForDecision ||
       this.state.configPending ||
+      !this.#canSendInput() ||
       (!message.content.trim() && !message.attachments?.length)
     )
       return false
@@ -464,6 +533,7 @@ export class SessionTransport {
     if (!encoded) return false
     try {
       this.#socket.send(encoded.text)
+      if (!this.#runtimeSelection?.requestId) this.#runtimeSelection = undefined
       this.#guide = guide
       this.#pendingBaseIds = new Set(this.state.items.map(item => item.id))
       // 先显示在消息流里；服务端回放同一段文字时会按 pending 匹配并确认，
@@ -671,6 +741,14 @@ export class SessionTransport {
 
   /** 把一条连接设为会话正在用的那条。 */
   #bind(socket: SocketLike, generation: number) {
+    const selection = this.#runtimeSelection
+    if (selection) {
+      const recheckRuntime = selection.confirmed
+      selection.confirmed = false
+      if (selection.requestId && !this.state.requestedRuntime) {
+        this.#publish({ ...this.state, requestedRuntime: selection.config, recheckRuntime })
+      }
+    }
     // 换路沿用同一代连接，旧路已排队的回调仍可能到达。
     const current = () => this.#socket === socket && this.#valid(generation)
     socket.onopen = () => {
@@ -815,6 +893,8 @@ export class SessionTransport {
         activeThinkingId: undefined,
         activeToolId: undefined,
       })
+      // 新流收不到原连接的准入结果。先保留草稿，别让另一回合的完成帧确认它。
+      if (this.requiresRuntimeRequestId) this.#markUndelivered()
       this.#historyReady = true
       const buffer = this.#buffer
       this.#buffer = []
@@ -889,18 +969,61 @@ export class SessionTransport {
     }
     if (event.type === 'user_message_replay' && event.guideId === guide?.guideId) this.#guide = undefined
     const pending = this.#pendingConfig
-    const runtimeAck =
-      pending?.type === 'set_runtime_config' &&
-      event.type === 'runtime_config_applied' &&
-      (!event.requestedConfig ||
-        (event.requestedConfig.modelId === pending.modelId &&
-          event.requestedConfig.providerId === pending.providerId))
+    const runtimeAck = pending?.type === 'set_runtime_config' && event.type === 'runtime_config_applied'
+    if (event.type === 'runtime_config_applied') {
+      const requested = this.state.requestedRuntime
+      const selection = this.#runtimeSelection
+      // An untagged snapshot may be a v0.7.7 fallback or another client's change.
+      if (requested && !runtimeAck) return
+      if (selection) {
+        const protectedRoute = !!selection.requestId
+        // 换号可以保留同一模型。只用本连接自己的回执建立版本基线。
+        const version = event.configVersion
+        const versioned = version !== undefined && Number.isSafeInteger(version) && version >= 0
+        if (versioned && selection.configVersion !== undefined) {
+          if (version < selection.configVersion) return
+          if (version > selection.configVersion && event.runtimeRequestId !== selection.requestId)
+            return this.invalidateRuntime(selection.config)
+        }
+        const matches = runtimeMatches(event, selection.config, protectedRoute)
+        const requestedMatches = runtimeMatches(event.requestedConfig ?? event, selection.config, protectedRoute)
+        if (runtimeAck && protectedRoute && event.runtimeRequestId !== selection.requestId) {
+          // Legacy corrections may reject this choice, never confirm it.
+          if (event.runtimeRequestId !== undefined || matches || !requestedMatches) return
+        }
+        if (runtimeAck && !protectedRoute && !requestedMatches) return
+        const staleCorrection = !!event.requestedConfig && !requestedMatches
+        if (protectedRoute ? !matches || staleCorrection : !matches && staleCorrection) {
+          this.invalidateRuntime(selection.config)
+          return
+        }
+        // An unsolicited change can invalidate a receipt but cannot grant a new one.
+        selection.confirmed = matches && !staleCorrection && (runtimeAck || selection.confirmed)
+        if (protectedRoute && versioned && event.runtimeRequestId === selection.requestId)
+          selection.configVersion = version
+      }
+    }
     const modeAck =
       pending?.type === 'set_permission_mode' &&
       event.type === 'permission_mode_changed' &&
       event.mode === pending.mode
     const wasActive = this.state.turnActive
     let next = chatReducer(this.state, event)
+    if (event.type === 'antigravity_session' && next !== this.state && next.antigravity) {
+      this.#runtimeSelection = undefined
+      next = {
+        ...next, requestedRuntime: undefined, runtimeSelected: undefined,
+        runtimeEditRevision: undefined, runtimeOrdinaryProvider: undefined, recheckRuntime: false,
+      }
+    }
+    if (runtimeAck) next = {
+      ...next, requestedRuntime: undefined, runtimeSelected: true,
+      ...(next.error && ['RUNTIME_CONFIG_INVALID', 'CONFIG_TIMEOUT'].includes(next.error.code) && { error: undefined }),
+    }
+    if (event.type === 'error' && event.code === 'RUNTIME_CONFIG_INVALID' && this.#runtimeSelection?.requestId) {
+      this.#runtimeSelection.confirmed = false
+      next = { ...next, requestedRuntime: this.#runtimeSelection.config, recheckRuntime: false }
+    }
     if (input && event.type === 'status' && event.clientMessageId === input.clientMessageId && event.state === 'thinking') {
       // The server announces this turn before admission. A refusal may still follow.
       input.announced = true
@@ -1178,6 +1301,13 @@ export class SessionTransport {
   }
 
   #sendPing() {
+    // 旧流可能在准入结束前关闭。只向电脑核对仍悬而未决的回合，不能靠超时置空闲。
+    const { turnActive, requestedRuntime, stopTurnId } = this.state
+    if (turnActive && requestedRuntime) {
+      const input = this.#unconfirmedAccountInput()
+      if (input && (!input.expectedReplayUuid || !stopTurnId || input.expectedReplayUuid === stopTurnId))
+        this.#requestSync()
+    }
     this.#socket!.send(this.#pingText())
     this.#pingsInFlight++
   }
@@ -1520,6 +1650,10 @@ export class SessionTransport {
   }
 
   #encode(message: ClientMessage): { text: string; cseq?: number } | undefined {
+    // Both ordinary sends and steering must spend this socket's confirmed receipt.
+    if (message.type === 'user_message') {
+      message = { ...message, runtimeRequestId: this.#runtimeSelection?.requestId }
+    }
     const frame: { text: string; cseq?: number } = this.#streamActive()
       ? this.#outbox.encode(message, runtimeTarget(this.state)) : { text: JSON.stringify(message) }
     try {
@@ -1687,7 +1821,8 @@ export class SessionTransport {
         if (this.#guide?.guideId === item.message.guideId) undelivered = true
         continue
       }
-      if (item.target !== runtimeTarget(this.state) || !runtimeAllows(this.state.antigravity, item.message)) {
+      if (item.target !== runtimeTarget(this.state) || !runtimeAllows(this.state.antigravity, item.message) ||
+          (item.message.type === 'user_message' && !this.#canSendInput(true))) {
         this.#outbox.drop(item.cseq)
         if (item.message.type === 'user_message') undelivered = true
         continue
@@ -1722,6 +1857,8 @@ export class SessionTransport {
     this.#timers.clear(this.#syncTimer)
     this.#syncTimer = undefined
     if (this.connection !== 'resuming') {
+      // A live migration replaces the socket without changing the connection state.
+      this.#options.onStreamMoved?.()
       this.#afterReady()
       return
     }
@@ -1799,6 +1936,11 @@ export class SessionTransport {
     // 电脑已用 4000 关掉旧连接；旧路上还没送到的帧，新连接的补发里都有。
     if (this.#socket) retire(this.#socket)
     this.#socket = socket
+    if (this.#pendingConfig?.type === 'set_runtime_config') {
+      this.#clearConfigPending()
+      this.#publish(this.state)
+      this.#options.onError(new ApiError('连接已更换，请重新选择模型后再发送。', 0, 'CONFIG_TIMEOUT'))
+    }
     // 旧连接上的 ping 不会在新连接上回 pong；这次接上本身就是刚收到的一帧。
     this.#pingsInFlight = 0
     this.#awaitingPong = false

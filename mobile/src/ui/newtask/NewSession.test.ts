@@ -24,6 +24,7 @@ const fixture = `
   const connection = () => ({
     host, get(path, options) {
       requests.push(path)
+      if (path === '/api/providers' && route.providers) return Promise.resolve(route.providers)
       if (path === '/api/models/current' && route.readModel) return route.readModel(options.signal)
       if (path === '/api/models' && route.catalog) return Promise.resolve(route.catalog)
       if (path.startsWith('/api/sessions/recent-projects')) return Promise.resolve({ projects: route.projects ?? [] })
@@ -481,6 +482,272 @@ const nativeChat = mounted + materials + `
   client.sameConnection = other => other.host === host
   Object.assign(file, { type: 'image', name: '原图.png', mimeType: 'image/png' })
 `
+
+const accountRoutes = ['main-free', 'main-key', 'dedicated-oauth', 'dedicated-key', 'dedicated-legacy']
+
+test.each([
+  { source: 'free', provider: { credentialSource: { kind: 'echoflow-main-free', freeModels: ['model'] } } },
+  { source: 'SiHub', provider: { credentialSource: {
+    kind: 'echoflowsihub-app-oauth', models: [{ id: 'model', protocol: 'anthropic_messages' }],
+  } } },
+  { source: 'projected', provider: { hasModelCatalog: true } },
+  ...accountRoutes.map(accountRoute => ({ source: accountRoute, provider: { accountRoute, hasModelCatalog: false } })),
+  { source: 'ordinary', provider: { hasModelCatalog: false } },
+])('first runtime keeps the original billing source through creation ($source)', ({ source, provider }) => {
+  phoneScreen(nativeChat + `
+    route.legacy = true
+    configured = true
+    const get = client.get
+    const row = { id: 'mine', hasApiKey: true, ...${JSON.stringify(provider)} }
+    client.get = (path, options) => path === '/api/providers'
+      ? Promise.resolve({ activeId: 'mine', providers: [row] }) : get(path, options)
+    box().onDraft('first draft')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    configured = false
+    creates[0].resolve({ sessionId: 'created' })
+    await tick()
+    page.dispose()
+  ` + connectedChat + `
+    const selected = { providerId: 'mine', modelId: 'model', effortLevel: 'high' }
+    const ordinary = ${source === 'ordinary'}
+    const configs = () => wire.filter(frame => frame.type === 'set_runtime_config')
+    const runtimeRequestId = configs()[0]?.runtimeRequestId
+    if (!ordinary) assert.match(runtimeRequestId, /^[A-Za-z0-9._:-]{1,128}$/)
+    assert.deepEqual(configs(), [{ cseq: 1, type: 'set_runtime_config', ...selected, ...(!ordinary && { preserveProvider: true, runtimeRequestId }) }])
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected, providerId: 'paid', requestedConfig: selected })
+    await settle()
+    assert.equal(messages().length, 0)
+    check('first draft', [file])
+    assert.equal(box().runtime.providerId, ordinary ? 'paid' : 'mine')
+    if (!ordinary) {
+      socket.receive({ seq: 5, type: 'runtime_config_applied', ...selected })
+      await settle()
+      assert.equal(box().onSend(), false)
+      assert.equal(messages().length, 0)
+      check('first draft', [file])
+      socket.receive({ seq: 6, type: 'runtime_config_applied', ...selected, providerId: 'paid',
+        requestedConfig: selected, runtimeRequestId })
+      await settle()
+      assert.equal(box().onSend(), false)
+      assert.equal(messages().length, 0)
+      check('first draft', [file])
+      view(RunSheet).onRuntime({ providerId: null, modelId: 'other' })
+      socket.receive({ seq: 7, type: 'runtime_config_applied', providerId: null, modelId: 'other' })
+      await settle()
+      assert.equal(messages().length, 0)
+    }
+    assert.equal(box().onSend(), true)
+    assert.equal(messages().length, 1)
+    assert.equal(messages()[0].content, 'first draft')
+    assert.equal(messages()[0].attachments.length, 1)
+    assert.ok(!('editRevision' in messages()[0]))
+    page.dispose()
+  `)
+})
+
+test.each(['projected', ...accountRoutes])('a matching account snapshot before the first send still requires an explicit binding on this socket (%s)', source => {
+  phoneScreen(nativeChat + `
+    configured = true
+    const source = ${JSON.stringify(source)}
+    const row = source === 'projected' ? { id: 'mine', hasModelCatalog: true } : {
+      id: 'mine', accountRoute: source, hasApiKey: true, hasModelCatalog: false, editRevision: 'before-create',
+    }
+    route.providers = { activeId: 'mine', providers: [row] }
+    box().onDraft('confirm first')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    if (row.editRevision) row.editRevision = 'after-create'
+    creates[0].resolve({ sessionId: 'created' })
+    await tick()
+    const task = peekPendingTask(host.id, 'created')
+    assert.equal(task.runtime.providerId, 'mine')
+    assert.ok(!('editRevision' in task.runtime))
+    assert.equal(task.target.ordinaryProvider, false)
+    const revision = source === 'projected' ? {} : { editRevision: 'before-create' }
+    assert.equal(task.target.editRevision, revision.editRevision)
+    page.dispose()
+  ` + commandChat + `
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: false, next: 1, last: 0 })
+    socket.receive({ seq: 1, type: 'connected', sessionId: route.id, stopTurnId: null, inputAttemptIds: true,
+      ...(source === 'projected' && { runtimeRequestIds: true }) })
+    socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+    socket.receive({ seq: 3, type: 'runtime_config_applied', ...task.runtime })
+    socket.receive({ seq: 4, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+    await settle()
+    assert.equal(messages().length, 0)
+    check('confirm first', [file])
+    const configs = wire.filter(frame => frame.type === 'set_runtime_config')
+    const runtimeRequestId = configs[0]?.runtimeRequestId
+    assert.match(runtimeRequestId, /^[A-Za-z0-9._:-]{1,128}$/)
+    assert.deepEqual(configs, [
+      { cseq: 1, type: 'set_runtime_config', ...task.runtime, preserveProvider: true, runtimeRequestId, ...revision },
+    ])
+    socket.receive({ seq: 5, type: 'runtime_config_applied', ...task.runtime })
+    await settle()
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    check('confirm first', [file])
+    socket.receive({ seq: 6, type: 'runtime_config_applied', ...task.runtime, runtimeRequestId: 'stale' })
+    await settle()
+    check('confirm first', [file])
+    assert.equal(messages().length, 0)
+    socket.receive({ seq: 7, type: 'runtime_config_applied', ...task.runtime, runtimeRequestId })
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(messages()[0].content, 'confirm first')
+    assert.equal(messages()[0].attachments.length, 1)
+    assert.equal(messages()[0].runtimeRequestId, runtimeRequestId)
+    assert.ok(!('editRevision' in messages()[0]))
+    assert.ok(!('preserveProvider' in messages()[0]))
+    check('')
+
+    // The server can invalidate a confirmed binding between the receipt and admission.
+    const { clientMessageId } = messages()[0]
+    assert.ok(clientMessageId)
+    socket.receive({ seq: 8, type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'select again' })
+    socket.receive({ seq: 9, type: 'error', code: 'USER_TURN_FAILED', message: 'select again', retryable: true, clientMessageId })
+    socket.receive({ seq: 10, type: 'status', state: 'idle' })
+    await settle()
+    check('confirm first', [file])
+    socket.receive({ seq: 11, type: 'runtime_config_applied', ...task.runtime, runtimeRequestId })
+    await settle()
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 1)
+    check('confirm first', [file])
+    page.dispose()
+  `)
+})
+
+test('a restored selection keeps its provider and draft when an older host applies a paid default', () => {
+  phoneScreen(nativeChat + `
+    navigation.push({ params: { id: 'restored', host: host.id } })
+    page.dispose()
+  ` + commandChat + `
+    const get = client.get
+    client.get = async (path, options) => ({
+      ...await get(path, options), runtimeProviderId: 'old', runtimeModelId: 'shared', openAIFastMode: false,
+    })
+  ` + connectSocket + `
+    box().onDraft('keep this')
+    const selected = { providerId: 'old', modelId: 'shared', openAIFastMode: false, effortLevel: 'low' }
+    const sheet = view(RunSheet)
+    sheet.onRuntime({ ...sheet.runtime, effortLevel: 'low' })
+    const runtimeRequestId = wire.at(-1).runtimeRequestId
+    assert.match(runtimeRequestId, /^[A-Za-z0-9._:-]{1,128}$/)
+    assert.deepEqual(wire.at(-1), { cseq: 1, type: 'set_runtime_config', ...selected, preserveProvider: true, runtimeRequestId })
+    socket.receive({ seq: 4, type: 'runtime_config_applied', providerId: 'paid', modelId: 'other', requestedConfig: selected })
+    await settle()
+    assert.equal(box().runtime.providerId, 'old')
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    check('keep this')
+    page.dispose()
+  `)
+})
+
+test.each([
+  'unknown', 'missing', 'corrected', 'snapshot', 'account', 'main-free', 'dedicated-oauth',
+  'delisted', 'ordinary', 'ordinary-lan', 'ordinary-corrected', 'official',
+])('legacy summary checks the provider before sending (%s)', source => {
+  phoneScreen(nativeChat + `
+    navigation.push({ params: { id: 'legacy', host: host.id } })
+    page.dispose()
+  ` + commandChat + `
+    const source = ${JSON.stringify(source)}
+    const providerId = source === 'unknown' ? undefined : source === 'official' ? null : 'saved'
+    const ordinary = source.startsWith('ordinary')
+    const account = ['account', 'main-free', 'dedicated-oauth'].includes(source)
+    const ready = ordinary || source === 'official' || account
+    client.get = async path => {
+      if (path === '/api/providers') {
+        const providers = source === 'ordinary-lan' ? [{ id: 'saved', apiKey: 'fixture' }]
+          : ordinary ? [{ id: 'saved', hasApiKey: true }]
+          : account || ['corrected', 'delisted'].includes(source) ? [{ id: 'saved', hasModelCatalog: true,
+              ...(account && source !== 'account' && { accountRoute: source }) }] : []
+        return { activeId: 'paid', providers }
+      }
+      if (path === '/api/models/catalog?provider=saved') return { hasAuth: true, models: source === 'delisted' ? [] : [{ id: 'shared' }] }
+      return { id: route.id, runtimeModelId: 'shared', runtimeProviderId: providerId }
+    }
+  ` + connectSocket + `
+    box().onDraft('legacy')
+    if (source.endsWith('corrected') || source === 'snapshot' || source === 'unknown') {
+      const send = box().onSend
+      socket.receive({ seq: 4, type: 'runtime_config_applied', providerId: source === 'unknown' ? null : 'paid', modelId: 'shared',
+        ...(source.endsWith('corrected') && { requestedConfig: { providerId: 'saved', modelId: 'shared' } }) })
+      if (source === 'corrected') assert.equal(send(), false)
+      await settle()
+    }
+    if (account) {
+      const config = wire.find(frame => frame.type === 'set_runtime_config')
+      assert.equal(config?.preserveProvider, true)
+      assert.match(config.runtimeRequestId, /^[A-Za-z0-9._:-]{1,128}$/)
+      assert.equal(box().onSend(), false)
+      check('legacy')
+      socket.receive({ seq: 4, type: 'runtime_config_applied', providerId, modelId: 'shared' })
+      await settle()
+      assert.equal(box().onSend(), false)
+      assert.equal(messages().length, 0)
+      check('legacy')
+      socket.receive({ seq: 5, type: 'runtime_config_applied', providerId, modelId: 'shared',
+        runtimeRequestId: config.runtimeRequestId })
+      await settle()
+      assert.equal(messages().length, 0)
+      check('legacy')
+    }
+    assert.equal(view(RunSheet).runtime?.providerId, source === 'ordinary-corrected' ? 'paid' : providerId)
+    assert.equal(box().onSend(), ready)
+    if (!ready) {
+      check('legacy')
+      view(RunSheet).onRuntime({ providerId: null, modelId: 'shared' })
+      socket.receive({ seq: 5, type: 'runtime_config_applied', providerId: null, modelId: 'shared' })
+      await settle()
+      assert.equal(messages().length, 0)
+      assert.equal(box().onSend(), true)
+    }
+    assert.equal(messages().length, 1)
+    assert.equal(messages()[0].content, 'legacy')
+    if (account) {
+      assert.equal(messages()[0].runtimeRequestId, wire.find(frame => frame.type === 'set_runtime_config').runtimeRequestId)
+      assert.ok(!('editRevision' in messages()[0]))
+    }
+    check('')
+    page.dispose()
+  `)
+})
+
+test('a restored selection keeps the draft across a client change and ignores the previous send callback', () => {
+  phoneScreen(nativeChat + `
+    navigation.push({ params: { id: 'restored', host: host.id } })
+    page.dispose()
+  ` + connectedChat + `
+    box().onDraft('original')
+    const send = box().onSend
+    const sheet = view(RunSheet)
+    const selection = { providerId: 'saved', modelId: 'shared' }
+    const late = socket.onmessage
+    sheet.onRuntime(selection)
+    client = { ...client, host: { ...host, url: 'http://127.0.0.1:1234' } }
+  ` + connectSocket + `
+    late({ data: JSON.stringify({ seq: 4, type: 'runtime_config_applied', ...selection }) })
+    sheet.onRuntime(selection)
+    await settle()
+    assert.equal(send(), false)
+    assert.equal(wire.filter(frame => frame.type === 'set_runtime_config').length, 1)
+    assert.equal(messages().length, 0)
+    check('original')
+    page.dispose()
+  `)
+})
 
 const sendFirstText = nativeChat + `
   box().onDraft('继续')
@@ -2581,6 +2848,215 @@ test.each([
   `)
 })
 
+const protectedTask = `
+  const row = { id: 'mine', accountRoute: 'main-key', hasModelCatalog: false,
+    hasApiKey: true, editRevision: ' selected:v1 ', models: { main: 'model' } }
+  route.providers = { activeId: row.id, providers: [{ id: 'other', editRevision: 'wrong' }, row] }
+  route.catalog = { provider: { id: row.id }, hasAuth: true, models: [{ id: 'model', name: '主模型' }] }
+`
+
+test.each(['account', 'ordinary'])('the first %s message reserves the selected route before creating a session', source => {
+  phoneScreen(protectedTask + setup + `
+    const ordinary = ${source === 'ordinary'}
+    if (ordinary) view(RunSheet).onRuntime({ providerId: 'custom', modelId: 'model' }, route.catalog.models[0], true)
+    assert.equal(view(RunSheet).ordinaryProvider, ordinary)
+    const { MESSAGE_LIMIT_BYTES, buildComposerMessage } = require('./src/core/chatComposer')
+    const id = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
+    const frame = { cseq: Number.MAX_SAFE_INTEGER, ...buildComposerMessage('文', [], false), clientMessageId: id, runtimeRequestId: id }
+    const used = new TextEncoder().encode(JSON.stringify(frame)).length
+    const content = '文' + 'x'.repeat(MESSAGE_LIMIT_BYTES.remote - used)
+    box().onDraft(content)
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(reads.length, ordinary ? 1 : 0)
+    if (!ordinary) {
+      assert.equal(box().draft, content)
+      assert.match(view('InlineError').text, /1 MB/)
+      box().onDraft(content.slice(0, -1))
+      box().onSend()
+      assert.equal(reads.length, 1)
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['default', 'picked', 'ordinary'])('new task keeps the selected provider revision through creation (%s)', source => {
+  coldScreens(protectedTask + nativeChat + `
+    const source = ${JSON.stringify(source)}
+    const ordinary = source === 'ordinary'
+    if (ordinary) delete row.accountRoute
+    box().onDraft('保留原文')
+    box().onAttachments([file])
+    await tick()
+    const expected = source === 'picked' ? ' picked:v2 ' : row.editRevision
+    const config = { providerId: 'mine', modelId: 'model' }
+    if (source === 'picked') view(RunSheet).onRuntime(config, route.catalog.models[0], false, expected)
+    const sheet = view(RunSheet)
+    assert.equal(sheet.ordinaryProvider, ordinary)
+    assert.equal(sheet.editRevision, expected)
+    assert.deepEqual(sheet.runtime, config)
+    row.editRevision = 'rotated before creation'
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.ok(!('editRevision' in creates[0].input))
+    assert.ok(!read(host.id).includes('editRevision'))
+    row.editRevision = 'rotated while posting'
+    creates[0].resolve({ sessionId: 'created' })
+    await tick()
+    const task = peekPendingTask(host.id, 'created')
+    assert.equal(task.target.editRevision, expected)
+    assert.equal(task.target.ordinaryProvider, ordinary)
+    assert.deepEqual(task.runtime, config)
+    assert.equal(task.content, '保留原文')
+    assert.deepEqual(task.attachments, [file])
+    assert.equal(await drafts.native(host.id).flush(), true)
+    assert.ok(!read(host.id).includes('editRevision'))
+    assert.ok(!read(host.id).includes(expected))
+    page.dispose()
+  `)
+})
+
+test('a first protected task can use the catalog main model when no model was chosen', () => {
+  phoneScreen(protectedTask + `
+    route.readModel = async () => ({ providerId: row.id, model: { id: '' } })
+    route.catalog.models.unshift({ id: 'other', name: '其他模型' })
+  ` + setup + `
+    assert.deepEqual(box().runtime, { providerId: 'mine', modelId: 'model' })
+    assert.equal(view(RunSheet).editRevision, row.editRevision)
+    page.dispose()
+  `)
+})
+
+test('a delisted protected model requires an explicit choice and keeps the draft and attachments', () => {
+  phoneScreen(protectedTask + `
+    route.readModel = async () => ({ providerId: row.id, model: { id: 'model' }, selectedModelId: 'gone' })
+  ` + setup + materials + `
+    box().onAttachments([file])
+    box().onSend()
+    assert.equal(reads.length, 0)
+    assert.equal(creates.length, 0)
+    assert.match(view('InlineError').text, /重新选择/)
+    assert.equal(view(RunSheet).visible, true)
+    check('start', [file])
+    view(RunSheet).onRuntime({ providerId: 'mine', modelId: 'model' }, route.catalog.models[0], false, row.editRevision)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'fresh' })
+    await tick()
+    const task = peekPendingTask(host.id, 'fresh')
+    assert.equal(task.runtime.modelId, 'model')
+    assert.equal(task.target.editRevision, row.editRevision)
+    assert.equal(task.content, 'start')
+    assert.deepEqual(task.attachments, [file])
+    page.dispose()
+  `)
+})
+
+test.each(['refocus', 'reconnect', 'delisted', 'ordinary revision'])('new task rechecks the old selection without adopting a changed catalog (%s)', change => {
+  phoneScreen(protectedTask + twoPages + `
+    const change = ${JSON.stringify(change)}
+    const ordinary = change === 'ordinary revision'
+    if (ordinary) delete row.accountRoute
+    configured = true
+    client.sameConnection = other => other.host === host
+    const selected = { providerId: 'mine', modelId: 'model' }
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], ordinary, row.editRevision)
+    box().onDraft('keep this')
+    box().onAttachments([file])
+    const old = view(RunSheet)
+    requests.length = 0
+    if (change === 'delisted') route.catalog.models = [{ id: 'replacement', name: '替代' }]
+    else row.editRevision = 'rotated'
+    if (change === 'reconnect') {
+      client = null
+      page.render()
+      client = connection()
+    } else {
+      focused = false
+      page.render()
+      focused = true
+    }
+    page.render()
+    await tick()
+    assert.ok(requests.includes('/api/providers') && requests.includes('/api/models'))
+    old.onRuntime(selected, route.catalog.models[0], ordinary, row.editRevision)
+    assert.equal(view(RunSheet).editRevision, ' selected:v1 ')
+    assert.match(view('InlineError').text, /重新选择/)
+    box().onSend()
+    assert.equal(reads.length, 0)
+    assert.equal(creates.length, 0)
+    check('keep this', [file])
+    const model = route.catalog.models[0]
+    view(RunSheet).onRuntime({ ...selected, modelId: model.id }, model, ordinary, row.editRevision)
+    assert.equal(view('InlineError').text, '')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'confirmed' })
+    await tick()
+    const task = peekPendingTask(host.id, 'confirmed')
+    assert.equal(task.target.editRevision, row.editRevision)
+    assert.equal(task.target.ordinaryProvider, ordinary)
+    assert.equal(task.runtime.modelId, model.id)
+    assert.equal(task.content, 'keep this')
+    assert.deepEqual(task.attachments, [file])
+    page.dispose()
+  `)
+})
+
+test('new task keeps the chosen row on an effort edit and requires a new pick after invalidation', () => {
+  phoneScreen(protectedTask + setup + `
+    const selected = { ...box().runtime, effortLevel: 'high' }
+    const old = view(RunSheet)
+    old.onRuntime(selected, undefined, true, 'newer')
+    old.onRuntimeInvalid()
+    const sheet = view(RunSheet)
+    assert.equal(sheet.editRevision, row.editRevision)
+    assert.equal(sheet.ordinaryProvider, false)
+    assert.equal(view('InlineError').text, '')
+    sheet.onRuntimeInvalid()
+    view(RunSheet).onRuntime(selected, undefined, false, 'newer')
+    box().onSend()
+    assert.equal(reads.length, 0)
+    assert.equal(box().draft, 'start')
+    assert.match(view('InlineError').text, /重新选择/)
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], false, 'newer')
+    assert.equal(view(RunSheet).editRevision, 'newer')
+    assert.equal(view('InlineError').text, '')
+    page.dispose()
+  `)
+})
+
+test('retrying an interrupted catalog check keeps the original selection and effort', () => {
+  phoneScreen(protectedTask + twoPages + `
+    configured = true
+    const selected = { providerId: 'mine', modelId: 'model', effortLevel: 'low' }
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], false, row.editRevision)
+    box().onDraft('keep this')
+    focused = false
+    page.render()
+    const get = client.get
+    client.get = (path, options) => path === '/api/providers' ? Promise.reject(new Error('offline')) : get(path, options)
+    focused = true
+    page.render()
+    await tick()
+    assert.match(view('InlineError').text, /offline/)
+    client.get = get
+    route.readModel = async () => ({ providerId: 'paid', model: { id: 'other' } })
+    find(page.render(), 'TextButton', '重新读取所选模型').props.onPress()
+    await tick()
+    assert.equal(view('InlineError').text, '')
+    assert.deepEqual(box().runtime, selected)
+    assert.equal(view(RunSheet).editRevision, row.editRevision)
+    check('keep this')
+    page.dispose()
+  `)
+})
+
 test('new task scopes an explicit model and delayed defaults to the current connection', () => {
   phoneScreen(`
     route.host = '@phone'
@@ -2607,6 +3083,31 @@ test('new task scopes an explicit model and delayed defaults to the current conn
     creates[0].resolve({ sessionId: 'fresh' })
     await tick()
     assert.deepEqual(peekPendingTask('@phone', 'fresh').runtime, { providerId: 'mine', modelId: 'current' })
+    page.dispose()
+  `)
+})
+
+test('refocusing a draft cannot replace its account catalog with a changed default', () => {
+  phoneScreen(twoPages + `
+    const get = client.get
+    configured = true
+    client.get = (path, options) => path === '/api/providers' && configured
+      ? Promise.resolve({ activeId: 'mine', providers: [{ id: 'mine', hasModelCatalog: true }] }) : get(path, options)
+    focused = false
+    page.render()
+    focused = true
+    page.render()
+    await tick()
+    assert.equal(box().runtime.providerId, 'mine')
+    box().onDraft('keep me')
+    focused = false
+    page.render()
+    configured = false
+    focused = true
+    page.render()
+    await tick()
+    assert.equal(box().runtime.providerId, 'mine')
+    check('keep me')
     page.dispose()
   `)
 })
@@ -3072,6 +3573,31 @@ test('failed or stale credential checks keep the task and never prompt for a new
     await tick()
     assert.equal(alerts.length, 0)
     assert.equal(creates.length, 0)
+    assert.equal(box().draft, 'start')
+    page.dispose()
+  `)
+})
+
+test.each([
+  { kind: 'echoflow-main-free', freeModels: ['other'] },
+  { kind: 'echoflowsihub-app-oauth', models: [{ id: 'other', protocol: 'anthropic_messages' }] },
+  { kind: 'echoflow-main-free' },
+  { kind: 'echoflowsihub-app-oauth' },
+])('a legacy LAN model missing from the inline $kind list cannot launch a new task', source => {
+  phoneScreen(`
+    route.providers = { activeId: 'mine', providers: [{ id: 'mine', models: { main: 'model' },
+      credentialSource: ${JSON.stringify(source)} }] }
+    route.catalog = { provider: { id: 'mine' }, models: [{ id: 'model', name: 'stale' }] }
+  ` + mounted + `
+    host.auth = 'lan'
+    box().onDraft('start')
+    await tick()
+    box().onSend()
+    reads[0]?.resolve(repo)
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(reads.length, 0)
+    assert.match(view('InlineError').text, /重新选择/)
     assert.equal(box().draft, 'start')
     page.dispose()
   `)

@@ -1,7 +1,9 @@
 import { stripAgentTeamRequest } from '../../../../src/shared/agentTeamRequest'
 import { matchPromptCommand } from '../../../../src/shared/promptCommand'
+import { readRuntimeModes } from '../../../../src/shared/runtimeModes'
 import { runtimeCatalog, serializeComposer, sessionTargets, validSessionTarget } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
+import { preserveRuntimeProvider, restoredProviderKind } from '../../core/runtimeCatalog'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AppState, FlatList, Platform, Pressable, View, type NativeScrollEvent } from 'react-native'
@@ -162,6 +164,7 @@ type EditPreview = RewindPreview & {
   client: ApiClient
   epoch: number
   runtime?: ChatState['runtime']
+  editRevision?: string
   team: boolean
   expectedContent: string
   text: string
@@ -276,7 +279,8 @@ function hasUnconfirmedInput(state: ChatState) {
 
 function matchesEditRuntime(edit: EditPreview, live: ChatState, fallback: ChatState['runtime']) {
   const current = live.runtime ?? fallback
-  return !live.antigravity && (edit.runtime ? runtimeMatches(current, edit.runtime) : !current)
+  return !live.antigravity && edit.editRevision === live.runtimeEditRevision &&
+    (edit.runtime ? runtimeMatches(current, edit.runtime, !!edit.editRevision) : !current)
 }
 
 const firstDeliveryNotice = '连接已更换，首条消息暂未确认。请先核对会话记录，再决定是否发送。'
@@ -391,6 +395,7 @@ function ChatSession({
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
+  const [runtimeRefresh, setRuntimeRefresh] = useState(0)
   const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
   const connectionEpoch = useRef(0)
   // 连着失败的建连次数：两次就不再等满十秒才提示。
@@ -918,6 +923,13 @@ function ChatSession({
     let pendingRequest: string | undefined
     let wasRunning = false
     let previousState: ChatState | undefined
+    const refreshConnection = () => {
+      if (!alive) return
+      // 续传和换路会复用同一个 channel，旧确认与选模回调只属于原连接。
+      registered.reconnect()
+      connectionEpoch.current++
+      setWorkbench({ client, epoch: connectionEpoch.current })
+    }
     const channel = new SessionTransport({
       client,
       credential,
@@ -944,6 +956,8 @@ function ChatSession({
                 completedReplies.add(row)
             }
           }
+          if (value.error?.code === 'RUNTIME_CONFIG_INVALID' && previousState?.error !== value.error)
+            setRuntimeRefresh(current => current + 1)
           previousState = value
           if (local) {
             // 后台计时器可能暂停。通知跟随服务端活动列表的队首，即使卡片已切到下一条。
@@ -970,6 +984,7 @@ function ChatSession({
           trackTurn(value)
         }
       },
+      onStreamMoved: refreshConnection,
       onConnection: (value) => {
         if (alive) {
           connectionRef.current = value
@@ -980,10 +995,7 @@ function ChatSession({
           // 重新连上后，之前因为断线没翻成的可以再自动翻。
           if (value === 'ready') {
             refreshApproval()
-            // 续传会复用同一个 channel。同步更换登记，旧确认不能跨过重连。
-            registered.reconnect()
-            connectionEpoch.current++
-            setWorkbench({ client, epoch: connectionEpoch.current })
+            refreshConnection()
             olderFailedRef.current = false
             setOlderFailed(false)
           }
@@ -1110,6 +1122,45 @@ function ChatSession({
   const browserAvailable = !!workbenchClient && state.browserTabs !== undefined && (!local || state.browserTabs.length > 0)
   const agy = state.antigravity
   const target = runtimeTarget(state)
+  const restoring = !agy && !state.runtimeSelected && !state.requestedRuntime
+  const pendingRuntime = state.configPending ? undefined : state.requestedRuntime
+  const savedId = pendingRuntime ? pendingRuntime.providerId : session?.runtimeProviderId
+  const restoredModel = pendingRuntime?.modelId ?? session?.runtimeModelId
+  const restoredId = (restoring || pendingRuntime) && savedId != null && preserveRuntimeProvider(savedId)
+    ? savedId : undefined
+  const [providerCheck, setProviderCheck] = useState<{
+    epoch: number
+    id: string
+    model?: string
+    request?: ChatState['runtime']
+    provider: Awaited<ReturnType<typeof restoredProviderKind>>
+  }>()
+  useEffect(() => {
+    if (!workbenchClient || !restoredId) return
+    const controller = new AbortController()
+    void restoredProviderKind(workbenchClient, restoredId, restoredModel, controller.signal)
+      .catch(() => undefined)
+      .then(provider => {
+        if (!controller.signal.aborted) setProviderCheck({
+          epoch: workbenchEpoch, id: restoredId, model: restoredModel, request: pendingRuntime, provider,
+        })
+      })
+    return () => controller.abort()
+  }, [workbenchClient, workbenchEpoch, restoredId, restoredModel, pendingRuntime])
+  const checkingProvider = !!restoredId && (providerCheck?.epoch !== workbenchEpoch ||
+    providerCheck.id !== restoredId || providerCheck.model !== restoredModel || providerCheck.request !== pendingRuntime)
+  const restoredProvider = restoredId && !checkingProvider ? providerCheck?.provider : undefined
+  const revisionChanged = state.recheckRuntime && !checkingProvider &&
+    (restoredProvider?.kind !== 'account' || restoredProvider.editRevision !== state.runtimeEditRevision)
+  const changedRuntime = !!state.runtime && (state.runtime.providerId !== savedId || state.runtime.modelId !== restoredModel)
+  const unverifiedProvider = (restoring && !!restoredModel && savedId === undefined) ||
+    (restoredId !== undefined && (!restoredId || restoredProvider?.kind !== 'ordinary'))
+  // A queued microtask or an old send button can run before the next render.
+  function inputRouteChanged() {
+    const live = transport.current?.state
+    return workbenchEpoch !== connectionEpoch.current || state.runtime !== live?.runtime ||
+      state.requestedRuntime !== live?.requestedRuntime || state.runtimeEditRevision !== live?.runtimeEditRevision
+  }
   const [discovery, setDiscovery] = useState<{
     client: ApiClient
     epoch: number
@@ -1166,7 +1217,7 @@ function ChatSession({
     turnActive: state.turnActive,
     waitingForDecision,
     pendingUser,
-    configPending: state.configPending,
+    configPending: state.configPending || unverifiedProvider || !!state.requestedRuntime,
     workspaceMissing,
     lastTurnFailed: !!state.error,
     deliveryUncertain: lastUser?.delivery === 'uncertain',
@@ -1180,7 +1231,11 @@ function ChatSession({
     changeDraft({ queue: leaving.current.queue.filter(item => item.id !== itemId) })
   }
   /** 发出一条指令；失败原因写到调用处给的位置，同一个错误只显示一次。 */
-  function dispatch(message: ClientMessage, report: (message: string) => void = setError, onRejected?: () => void, manualFirst = false) {
+  function dispatch(
+    message: ClientMessage,
+    report: (message: string) => void = setError,
+    options?: Parameters<SessionTransport['send']>[1],
+  ) {
     report('')
     try {
       const live = transport.current?.state
@@ -1188,7 +1243,7 @@ function ChatSession({
         report('会话运行环境已变化，请核对后重试。')
         return false
       }
-      const sent = transport.current?.send(message, onRejected ? { onRejected, manualFirst } : undefined) ?? false
+      const sent = transport.current?.send(message, options) ?? false
       if (!sent) report('操作还没发出。等会话同步完成，或核对当前任务状态。')
       return sent
     } catch (e) {
@@ -1233,11 +1288,11 @@ function ChatSession({
       showNotice('这条消息未送达，已退回输入框。')
     }
   }
-  function dispatchQueued(item: QueuedMessage, report: (message: string) => void, steer = false) {
+  function dispatchQueued(item: QueuedMessage, report: (message: string) => void, action: 'auto' | 'send' | 'steer') {
     const channel = transport.current
-    if (!channel) return false
+    if (!channel || unverifiedProvider || inputRouteChanged()) return false
     const deliver = (onRejected: () => void) => {
-      if (steer) {
+      if (action === 'steer') {
         const runId = state.runtimeUsage?.runId
         if (agy && (!runId || agy.state !== 'active')) return false
         const guide = agy && runId ? {
@@ -1248,7 +1303,7 @@ function ChatSession({
         if (channel.steer(item.message, guide, onRejected, !!item.firstDraft)) return true
         if (guide || state.turnActive) return false
       }
-      return dispatch(item.message, report, onRejected, !!item.firstDraft)
+      return dispatch(item.message, report, { onRejected, manualFirst: !!item.firstDraft, automatic: action === 'auto' })
     }
     if (item.firstDraft) return sendFirst((_, onRejected) => deliver(onRejected), item)
     if (!deliver(restoreRejected(item))) return false
@@ -1278,7 +1333,7 @@ function ChatSession({
     // A withdrawal or manual send can consume the head before this microtask runs.
     if (!next || next.pausedFor || mutating.current || deleted.current || leaving.current.queue[0] !== next ||
         queueTargetChanged || !canFlushQueue(queueGate, focused.current)) return
-    if (dispatchQueued(next, () => {})) showLatest()
+    if (dispatchQueued(next, () => {}, 'auto')) showLatest()
   })
   useEffect(() => {
     let active = true
@@ -1296,7 +1351,7 @@ function ChatSession({
     state.turnActive,
     waitingForDecision,
     pendingUser,
-    state.configPending,
+    queueGate.configPending,
     workspaceMissing,
     state.error,
     lastUser?.delivery,
@@ -1346,7 +1401,7 @@ function ChatSession({
         return
       }
     }
-    if (dispatchQueued(item, setError)) showLatest()
+    if (dispatchQueued(item, setError, 'send')) showLatest()
   }
   /** 立即把排队消息插进正在运行的一轮；这一轮刚好结束时退回普通发送。 */
   function guideQueued(itemId: string) {
@@ -1354,7 +1409,7 @@ function ChatSession({
     const channel = transport.current
     if (!focused.current || !item || item.pausedFor || mutating.current || queueTargetChanged || item.target !== target || !channel ||
         runtimeTarget(channel.state) !== target || draftOwner.aborted || deleted.current) return
-    if (dispatchQueued(item, setError, true)) showLatest()
+    if (dispatchQueued(item, setError, 'steer')) showLatest()
     else showNotice('现在还不能引导，等上一条确认或当前决定处理完再试。', true)
   }
   function withdrawQueued(ids?: string[]) {
@@ -1363,14 +1418,35 @@ function ChatSession({
   }
   const runtime = agy
     ? { providerId: null, modelId: state.runtimeModelId ?? 'Antigravity', effortLevel: agy.configuration?.effort?.current }
-    : state.runtime ??
-    (session?.runtimeModelId
+    : state.requestedRuntime ?? (unverifiedProvider ? undefined : state.runtime) ??
+    (session?.runtimeModelId && session.runtimeProviderId !== undefined
       ? {
-          providerId: session.runtimeProviderId ?? null,
+          providerId: session.runtimeProviderId,
           modelId: session.runtimeModelId,
           effortLevel: session.effortLevel,
+          ...readRuntimeModes(session),
         }
       : undefined)
+  // A saved account's directory proves availability. The socket must still
+  // confirm its binding before the composer or queued input can use it.
+  useEffect(() => {
+    if (!ready || !restoredId || !restoredModel || checkingProvider || (pendingRuntime && !state.recheckRuntime) ||
+        changedRuntime || state.configPending || state.turnActive || pendingUser || waitingForDecision ||
+        !session || session.archived || workspaceMissing || workbenchEpoch !== connectionEpoch.current) return
+    const channel = transport.current
+    if (!channel || channel.state.requestedRuntime !== pendingRuntime || channel.state.runtime !== state.runtime) return
+    const { task, edit, phase } = handoff.current
+    if (task && phase !== 'done' && phase !== 'failed') return
+    if (restoredProvider?.kind !== 'account' || revisionChanged ||
+        (edit && edit.editRevision !== restoredProvider.editRevision)) return
+    const config = pendingRuntime ?? {
+      providerId: restoredId, modelId: restoredModel,
+      effortLevel: session.effortLevel, ...readRuntimeModes(session),
+    }
+    channel.send({ type: 'set_runtime_config', ...config }, { editRevision: restoredProvider.editRevision })
+  }, [ready, restoredId, restoredModel, checkingProvider, restoredProvider, pendingRuntime, changedRuntime,
+    state.configPending, state.turnActive, state.runtime, state.recheckRuntime, revisionChanged,
+    pendingUser, waitingForDecision, session, workspaceMissing, workbenchEpoch])
   const knownModel = !agy && chosenModel && chosenModel.id === runtime?.modelId ? chosenModel : null
   const modelLabel = runtime ? agy?.configuration?.model?.options.find(option => option.value === runtime.modelId)?.name ||
     knownModel?.name || runtime.modelId : '选择模型'
@@ -1550,10 +1626,11 @@ function ChatSession({
       !ready ||
       !session ||
       state.configPending ||
-      (edit?.team && editTeams === 'unknown')
+      (edit && (checkingProvider || (edit.team && editTeams === 'unknown')))
     )
       return
     const live = transport.current?.state
+    if (edit && live?.configPending) return
     const staleEdit = edit && (
       !focused.current || client !== edit.client || session.id !== id || !live || live.sessionId !== id ||
       edit.owner !== editOwner || session.workDir !== edit.workDir || session.agentProfile !== edit.profile ||
@@ -1561,12 +1638,12 @@ function ChatSession({
         hasUnconfirmedInput(live) || !!transport.current?.historyPage?.page?.contentTruncated ||
         !!transport.current?.historyPage?.page?.omittedOversizedEntries)) ||
       connectionRef.current !== 'ready' || live.error || live.configPending || chatBusy(live) || live.backgroundTaskIds.length ||
-      teamEditBlocked || !matchesEditRuntime(edit, live, runtime) ||
+      unverifiedProvider || live.requestedRuntime || teamEditBlocked || !matchesEditRuntime(edit, live, runtime) ||
       state.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId) ||
       live.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
     if (busy || workspaceMissing || staleEdit ||
-        (!edit && (agy || session.id !== id || client?.host.id !== hostId || lastUser ||
+        (!edit && (agy || live?.antigravity || session.id !== id || client?.host.id !== hostId || lastUser ||
           !task || !matchesPendingTarget(task, client, session, live?.permissionMode ?? state.permissionMode)))) {
       value.phase = 'failed'
       if (edit) setSheetError('会话或回退目标已变化，修改内容未发送。请核对会话。')
@@ -1575,14 +1652,19 @@ function ChatSession({
     }
     try {
       const desired = task?.runtime
-      if (desired && !runtimeMatches(state.runtime, desired)) {
+      // A matching snapshot can predate this connection's account binding.
+      const needsBinding = desired && value.phase !== 'config' &&
+        preserveRuntimeProvider(desired.providerId, task?.target?.ordinaryProvider)
+      if (desired && (needsBinding || !runtimeMatches(live?.runtime ?? state.runtime, desired))) {
         if (value.phase === 'config') {
           value.phase = 'failed'
           setError('未能切换到所选模型，首条任务已保留在输入框里。')
           return
         }
         value.phase = 'config'
-        if (!transport.current?.send({ type: 'set_runtime_config', ...desired }, { firstTask: true })) {
+        if (!transport.current?.send({ type: 'set_runtime_config', ...desired }, {
+          firstTask: true, ordinaryProvider: task?.target?.ordinaryProvider, editRevision: task?.target?.editRevision,
+        })) {
           value.phase = 'failed'
           setError('模型还没准备好，首条任务留在输入框里了。')
         }
@@ -1592,7 +1674,7 @@ function ChatSession({
         ? buildComposerMessage(edit.text, editAttachments(edit), edit.team, edit.sessionReferences)
         : task && buildComposerMessage(task.content, task.attachments, false, sessionTargets(task.references, hostId, id), selectedCommand)
       if (!message) return
-      validateCliInputSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
+      validateCliInputSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan', transport.current?.requiresRuntimeRequestId)
       value.phase = 'done'
       if (edit) {
         sendEditedMessage(edit, message)
@@ -1616,7 +1698,7 @@ function ChatSession({
     return () => {
       active = false
     }
-  }, [ready, session, busy, workspaceMissing, state.configPending, state.runtime, target, editTeams])
+  }, [ready, session, busy, workspaceMissing, state.configPending, state.runtime, target, editTeams, checkingProvider, unverifiedProvider])
 
   const respondToNotification = useEffectEvent(() => {
     const tap = notification.current
@@ -1799,12 +1881,16 @@ function ChatSession({
   /** Returns true when the draft was sent or queued (and is being cleared). */
   function submit(): boolean {
     if (!mounted.current || workspaceMissing || draftOwner.aborted || deleted.current || mutating.current || leaving.current !== composer) return false
+    if (unverifiedProvider || state.requestedRuntime || inputRouteChanged()) {
+      setError('原会话的服务商或模型尚未确认，请重新选择后再发送。')
+      return false
+    }
     const original = firstEditor.current === composer ? firstRecord.current : undefined
     if (original && (original !== first || !ownsFirst(original))) {
       setError('请先核对原会话和工作目录，首条消息尚未发送。')
       return false
     }
-    if (selectedCommand && (workbench?.client !== client || workbenchEpoch !== connectionEpoch.current)) return false
+    if (selectedCommand && workbench?.client !== client) return false
     cancelFirstTask(handoff.current)
     try {
       if (agy && (references.length || team)) throw new Error('请移除引用和团队选项，再发送给 Antigravity。')
@@ -1814,7 +1900,7 @@ function ChatSession({
       const blocked = runtimeInputError(agy, message)
       if (blocked) throw new Error(blocked)
       if (agy) validateMessageSize(message, host?.auth ?? 'lan')
-      else validateCliInputSize(message, host?.auth ?? 'lan')
+      else validateCliInputSize(message, host?.auth ?? 'lan', transport.current?.requiresRuntimeRequestId)
       const firstDraft = !agy && canIdentifyCliInput(message) ? original : undefined
       const item = {
         id: `queued-${++queueSeq}`, target, text: draft.trim(), attachments, team, references, message,
@@ -1828,9 +1914,9 @@ function ChatSession({
         return true
       }
       if (firstDraft) {
-        if (!sendFirst((_, onRejected) => dispatch(message, setError, onRejected, true))) return false
+        if (!sendFirst((_, onRejected) => dispatch(message, setError, { onRejected, manualFirst: true }))) return false
       } else {
-        if (!dispatch(message, setError, restoreRejected(item))) return false
+        if (!dispatch(message, setError, { onRejected: restoreRejected(item) })) return false
         clearDraft()
       }
       showLatest()
@@ -2044,7 +2130,7 @@ function ChatSession({
       const preview = await previewRewind(client, id, targetUserMessageId, expectedContent, promptIds, menu.request.signal)
       if (current()) {
         const edit = {
-          ...preview, expectedContent, client, runtime, epoch: workbenchEpoch,
+          ...preview, expectedContent, client, runtime, editRevision: state.runtimeEditRevision, epoch: workbenchEpoch,
           team, sessionReferences: item.sessionReferences?.map(ref => ({ ...ref })),
           text: original, materials, promptIds, queueTarget: target, owner: editOwner,
           workDir: session.workDir, profile: session.agentProfile,
@@ -2065,6 +2151,8 @@ function ChatSession({
   function editBlockedReason(current: ChatState, reviewing = false) {
     if (!rewindPreview || rewindPreview.submitted) return
     if (!ready || !client || !session) return '连接后才能回退。'
+    if (checkingProvider) return '正在核对原会话的服务商和模型。'
+    if (unverifiedProvider || current.requestedRuntime) return '原会话的服务商或模型尚未确认，请重新选择后再回退。'
     if (rewindPreview.owner !== editOwner || (!reviewing && workbenchEpoch !== rewindPreview.epoch))
       return '连接已变化，请重新选择消息。'
     if (chatBusy(current) || current.configPending || current.backgroundTaskIds.length) return '请等待当前操作完成后再回退。'
@@ -2166,7 +2254,7 @@ function ChatSession({
       if (blocked) throw new Error(blocked)
       message = buildComposerMessage(editText, editAttachments(rewindPreview), rewindPreview.team, rewindPreview.sessionReferences)
       if (rewindPreview.materials && !canIdentifyCliInput(message)) throw new Error('带材料的命令无法确认送达，请改为普通消息。')
-      validateCliInputSize(message, client.host.auth)
+      validateCliInputSize(message, client.host.auth, channel.requiresRuntimeRequestId)
       if (rewindPreview.materials && message.sessionReferences?.length) {
         const request = beginEditRequest()
         const { signal } = request.controller
@@ -2187,7 +2275,7 @@ function ChatSession({
             connectionRef.current !== 'ready' || mutating.current || draftOwner.aborted || deleted.current) return
         const changed = editBlockedReason(channel.state)
         if (changed) throw new Error(changed)
-        validateCliInputSize(message, client.host.auth)
+        validateCliInputSize(message, client.host.auth, channel.requiresRuntimeRequestId)
       }
       if (rewindPreview.retryOnly) {
         sendEditedMessage(rewindPreview, message)
@@ -2431,7 +2519,9 @@ function ChatSession({
         这段会话的工作目录已经不可用。请恢复目录后继续。
       </Callout>
     ) : null,
-    error ? <InlineError key="error" text={error} /> : null,
+    error || revisionChanged ? (
+      <InlineError key="error" text={error || '服务商或模型已变化，请重新选择后再发送。'} />
+    ) : null,
     approval && !runtimeCard && approvalWaiting ? (
       <Callout key="approval-feedback" tone="info">{approvalWaiting}</Callout>
     ) : null,
@@ -3107,9 +3197,18 @@ function ChatSession({
           dispatch({ type: 'set_permission_mode', mode }, setSheetError)
         }}
         runtime={runtime}
-        onRuntime={(value, model) => {
+        ordinaryProvider={state.runtimeOrdinaryProvider ?? (restoredProvider && restoredProvider.kind === 'ordinary')}
+        editRevision={restoring ? restoredProvider?.editRevision : state.runtimeEditRevision}
+        refreshEpoch={workbenchEpoch + runtimeRefresh}
+        onRuntimeInvalid={() => {
+          if (!runtime || state.requestedRuntime || state.configPending || unverifiedProvider || inputRouteChanged()) return
           cancelFirstTask(handoff.current)
-          if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError))
+          transport.current?.invalidateRuntime(runtime)
+        }}
+        onRuntime={(value, model, ordinaryProvider, editRevision) => {
+          if (workbenchClient !== client || inputRouteChanged()) return
+          cancelFirstTask(handoff.current)
+          if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError, { ordinaryProvider, editRevision }))
             setChosenModel(
               nextChosenModel({ picked: model, appliedModelId: value.modelId, currentModelId: runtime?.modelId, chosen: chosenModel })
             )

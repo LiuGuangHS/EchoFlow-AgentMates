@@ -25,6 +25,7 @@ import {
   readCommandHistory,
   replayCommandFields,
 } from './commandHistory'
+import { readRuntimeModes } from '../../../src/shared/runtimeModes'
 import { validSessionTarget } from './composerReferences'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
@@ -845,9 +846,13 @@ export function canIdentifyCliInput(message: UserInput) {
 }
 
 /** Check the complete frame before creating a session or rewinding the original turn. */
-export function validateCliInputSize(message: UserInput, auth: Host['auth']) {
+export function validateCliInputSize(message: UserInput, auth: Host['auth'], requiresRuntimeRequestId = false) {
   const reserved = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
-  validateMessageSize(canIdentifyCliInput(message) ? { ...message, clientMessageId: reserved } : message, auth)
+  validateMessageSize({
+    ...message,
+    ...(canIdentifyCliInput(message) && { clientMessageId: reserved }),
+    ...(requiresRuntimeRequestId && { runtimeRequestId: reserved }),
+  }, auth)
 }
 
 // Mirror the server's pre-dispatch failures. Other errors can follow a consumed input.
@@ -1357,7 +1362,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           providerId: event.providerId,
           modelId: event.modelId,
           effortLevel: event.effortLevel,
-          openAIFastMode: event.openAIFastMode,
+          ...readRuntimeModes(event),
         },
       }
     case 'permission_mode_changed':

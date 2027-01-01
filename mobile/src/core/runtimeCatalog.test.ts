@@ -8,9 +8,12 @@ import {
   contextLabel,
   currentModelEfforts,
   effortUnavailableReason,
+  isOrdinaryRuntimeProvider,
   loadRuntimeDirectory,
   loadRuntimeModels,
   modelDetail,
+  preserveRuntimeProvider,
+  restoredProviderKind,
   runtimeSelection,
   runtimeModelSelection,
   runtimeSourceName,
@@ -573,6 +576,92 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(models[0].supportedReasoningEfforts).toContain('xhigh')
   })
 
+  test('public account routes and old LAN tokens stay protected even with a saved key', async () => {
+    const keyed = { ...provider('key'), hasApiKey: true, hasModelCatalog: false }
+    const routes = ['main-free', 'main-key', 'dedicated-oauth', 'dedicated-key', 'dedicated-legacy'] as const
+    const accounts = routes.map(accountRoute => ({ ...keyed, id: accountRoute, accountRoute }))
+    const legacy = [
+      { kind: 'echoflow-token', endpoint: 'main' },
+      { kind: 'echoflow-token', personal: true },
+      { kind: 'echoflow-token' },
+    ].map((credentialSource, i) => ({ ...keyed, id: 'old-' + i, credentialSource }))
+    const { client } = clientFixture({ providers: [keyed, ...accounts, ...legacy] })
+    const directory = await loadRuntimeDirectory(client, signal())
+    for (const account of [...accounts, ...legacy]) {
+      expect(isOrdinaryRuntimeProvider(account)).toBe(false)
+      const source = directory.sources.find(row => row.id === account.id)!
+      expect(preserveRuntimeProvider(source.id, source.ordinaryProvider)).toBe(true)
+    }
+    expect(isOrdinaryRuntimeProvider(keyed)).toBe(true)
+    expect(preserveRuntimeProvider(keyed.id, true)).toBe(false)
+    for (const builtin of OFFICIAL_RUNTIME_SOURCES) {
+      expect(preserveRuntimeProvider(builtin.id)).toBe(false)
+      expect(preserveRuntimeProvider(builtin.authId)).toBe(false)
+    }
+  })
+
+  test('runtime sources and restored identities carry only the public revision from the list', async () => {
+    const editRevision = ' opaque/+== '
+    const bound = {
+      ...provider('bound'), accountRoute: 'main-key' as const, hasModelCatalog: false,
+      hasApiKey: true, editRevision, bindingId: 'fake-private', tokenId: 'fake-private',
+    }
+    const ordinary = { ...provider('custom'), hasApiKey: true, editRevision: 'other' }
+    const old = { ...provider('old'), hasApiKey: true }
+    const { client, requests } = clientFixture({ providers: [bound, ordinary, old] })
+    const directory = await loadRuntimeDirectory(client, signal())
+    expect(directory.sources.find(row => row.id === bound.id)).toEqual({
+      id: bound.id, name: bound.name, builtin: false, auth: 'ready', ordinaryProvider: false, editRevision,
+    })
+    expect(directory.sources.find(row => row.id === ordinary.id)?.editRevision).toBe('other')
+    expect(directory.sources.filter(row => row.builtin).every(row => row.editRevision === undefined)).toBe(true)
+    const restore = (id: string, model?: string) => restoredProviderKind(client, id, model, signal())
+    expect(await restore(bound.id, bound.models.main)).toEqual({ kind: 'account', editRevision })
+    expect(await restore(bound.id, 'removed')).toBeUndefined()
+    expect(await restore(bound.id)).toBeUndefined()
+    expect(await restore('deleted', bound.models.main)).toBeUndefined()
+    expect(await restore(ordinary.id, 'custom-id')).toEqual({ kind: 'ordinary', editRevision: 'other' })
+    expect(await restore(old.id)).toEqual({ kind: 'ordinary' })
+    expect(requests.some(path => path.includes('/models/catalog'))).toBe(false)
+  })
+
+  test('protected keys restore only the authorized exact model and owner, including legacy main keys', async () => {
+    const active = {
+      ...provider('custom-active'), accountRoute: 'dedicated-key' as const, hasApiKey: true, hasModelCatalog: false,
+    }
+    const old = {
+      ...provider('old'), credentialSource: { kind: 'echoflow-token', endpoint: 'main' }, hasApiKey: true,
+      models: { main: 'long' }, model1mSupport: { main: true },
+    }
+    const providers = [active, old]
+    const { client } = clientFixture({ providers })
+    expect(await restoredProviderKind(client, active.id, 'active-model', signal())).toEqual({ kind: 'account' })
+    expect(await restoredProviderKind(client, active.id, active.models.main, signal())).toBeUndefined()
+    expect(await restoredProviderKind(client, old.id, 'long[1m]', signal())).toEqual({ kind: 'account' })
+    expect(await restoredProviderKind(client, old.id, 'long', signal())).toBeUndefined()
+    for (const options of [{ missing: [active.id] }, { catalogProviderId: 'other' }]) {
+      const fixture = clientFixture({ providers, ...options })
+      expect(await restoredProviderKind(fixture.client, active.id, 'active-model', signal())).toBeUndefined()
+    }
+  })
+
+  test('protected key defaults reject a removed model before activation', async () => {
+    const account = { ...provider('line'), accountRoute: 'dedicated-key', hasModelCatalog: false }
+    const writes: string[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async input => {
+        const path = new URL(input).pathname
+        if (path === '/api/providers') return Response.json({ activeId: 'other', providers: [account] })
+        if (path === '/api/providers/auth-status') return Response.json({ hasAuth: true })
+        writes.push(path)
+        return Response.json({})
+      },
+    })
+    await expect(saveRuntimeDefaults(client, { providerId: account.id, modelId: 'gone' }))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' })
+    expect(writes).toEqual([])
+  })
+
   test('older LAN account sources keep authorized extra models and drop stale slots without requesting the new catalog', async () => {
     const free = {
       ...provider('free', 'echoflowai', 'stale'),
@@ -594,11 +683,23 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(await ids('expired')).toEqual([])
     expect(fixture.requests).toContain('/api/providers/auth-status?providerId=expired')
     expect(fixture.requests.some(path => path.startsWith('/api/models/catalog'))).toBe(false)
+
+    const active = { ...free, id: 'custom-active' }
+    const lan = clientFixture({ auth: 'lan', providers: [active] })
+    const listed = await loadRuntimeDirectory(lan.client, signal())
+    const visible = await loadRuntimeModels(lan.client, listed, active.id, signal())
+    expect(visible).toEqual([])
+    expect(await restoredProviderKind(lan.client, active.id, 'active-model', signal())).toBeUndefined()
+    expect(await restoredProviderKind(lan.client, active.id, 'one', signal())).toBeUndefined()
+    active.credentialSource.freeModels.push('active-model')
+    const refreshed = await loadRuntimeDirectory(lan.client, signal())
+    expect((await loadRuntimeModels(lan.client, refreshed, active.id, signal())).map(model => model.id))
+      .toEqual(['active-model'])
   })
 
   test('uses only the projected catalog, reuses the active result and normalizes duplicate rows and efforts', async () => {
     const active = { ...provider('active'), hasModelCatalog: true, hasApiKey: false }
-    const inactive = { ...active, id: 'other' }
+    const inactive = { ...active, id: 'other', editRevision: 'catalog-version' }
     const reads: string[] = []
     const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
       fetch: async input => {
@@ -623,6 +724,9 @@ describe('runtime choices use desktop provider identities and capability contrac
       { id: 'extra', name: 'Extra', supportedReasoningEfforts: ['low', 'xhigh'] },
     ])
     expect(reads.filter(path => path.startsWith('/api/models'))).toEqual(['/api/models', '/api/models/catalog?provider=other'])
+    expect(await restoredProviderKind(client, inactive.id, 'extra', signal()))
+      .toEqual({ kind: 'account', editRevision: 'catalog-version' })
+    expect(await restoredProviderKind(client, inactive.id, inactive.models.main, signal())).toBeUndefined()
   })
 
   test('an unavailable or unconfirmed saved catalog cannot fall back to mapped models', async () => {

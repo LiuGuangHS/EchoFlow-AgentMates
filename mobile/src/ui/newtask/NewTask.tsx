@@ -15,7 +15,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { router, useFocusEffect } from 'expo-router'
 import { getRandomValues, randomUUID } from 'expo-crypto'
-import { hasPhoneProviderKey } from '../../../../src/shared/pairedProviderCatalog'
+import { canUsePairedModel, hasPhoneProviderKey, isProtectedProvider } from '../../../../src/shared/pairedProviderCatalog'
+import { resolveProviderSlotModelId } from '../../../../src/shared/providerModelSlots'
 import { ConfirmSheet } from '../activity/ConfirmSheet'
 import { Text } from '../Text'
 import { openDeviceSettings, openNativeSession } from '../navigation'
@@ -39,6 +40,10 @@ import { buildComposerMessage, editComposerCommand, matchesCommandTarget } from 
 import { validateCliInputSize } from '../../core/chat'
 import {
   checkRuntimeProvider,
+  isOrdinaryRuntimeProvider,
+  loadRuntimeDirectory,
+  loadRuntimeModels,
+  preserveRuntimeProvider,
   readDefaultModel,
   type ProviderList,
   runtimeSelection,
@@ -66,12 +71,20 @@ async function checkRepository(client: ApiClient, path: string, signal: AbortSig
 }
 
 const unconfirmed = '任务创建结果尚未确认，请先核对当前设备的最近会话。'
+const reselectModel = '服务商或模型已变更，请重新选择模型。'
+
+type TaskRuntime = {
+  config: RuntimeConfig
+  name: string
+  ordinaryProvider?: boolean
+  editRevision?: string
+}
 
 type TaskModel = {
   client: ApiClient
   signal: AbortSignal
-  source: 'loading' | 'default' | 'selected' | 'failed'
-  runtime?: { config: RuntimeConfig; name: string }
+  source: 'loading' | 'default' | 'selected' | 'failed' | 'invalid'
+  runtime?: TaskRuntime
   error?: string
 }
 
@@ -79,20 +92,44 @@ async function defaultTaskRuntime(client: ApiClient, signal: AbortSignal) {
   const [provider, defaults, catalog] = await Promise.all([
     client.get<ProviderList>('/api/providers', { signal }),
     readDefaultModel(client, signal),
-    client.get<{ models: Model[]; provider?: { id: string } | null }>('/api/models', { signal }),
+    client.get<{ models: Model[]; provider?: { id: string } | null; hasAuth?: boolean }>('/api/models', { signal }),
   ])
   if (client.host.id === phoneId &&
       !provider.providers.some(item => item.id === provider.activeId && hasPhoneProviderKey(item)))
     return
   const catalogOwner = catalog.provider === null ? null : catalog.provider?.id
   const providerId = checkRuntimeProvider(provider.activeId, defaults.providerId, catalogOwner)
-  if (!defaults.modelId?.trim()) throw new Error('请重新读取或选择模型。')
-  const current = catalog.models.find(value => value.id === defaults.modelId)
-    ?? { id: defaults.modelId, name: defaults.modelId }
+  const row = provider.providers?.find(item => item.id === providerId)
+  const protectedProvider = !!row && isProtectedProvider(row)
+  const modelId = defaults.modelId?.trim() ? defaults.modelId
+    : protectedProvider && row.models?.main ? resolveProviderSlotModelId(row, 'main') : ''
+  const listed = catalog.models.find(value => value.id === modelId)
+  if (protectedProvider && (!listed || !canUsePairedModel(row, {
+    auth: catalog.hasAuth === false ? 'missing' : 'ready',
+    models: catalog.models,
+  }, modelId)))
+    throw new ApiError(reselectModel, 409, 'RUNTIME_CONFIG_INVALID')
+  if (!modelId) throw new Error('请重新读取或选择模型。')
+  const current = listed ?? { id: modelId, name: modelId }
   return {
     config: runtimeSelection(providerId, current, defaults.effortLevel, true),
+    ordinaryProvider: !protectedProvider && isOrdinaryRuntimeProvider(row),
+    editRevision: row?.editRevision,
     name: current.name,
   }
+}
+
+async function recheckTaskRuntime(client: ApiClient, signal: AbortSignal, selected: TaskRuntime) {
+  const { providerId, modelId } = selected.config
+  const directory = await loadRuntimeDirectory(client, signal)
+  const row = directory.providers.find(item => item.id === providerId)
+  if (!row || row.editRevision !== selected.editRevision ||
+      isProtectedProvider(row) !== preserveRuntimeProvider(providerId, selected.ordinaryProvider))
+    throw new ApiError(reselectModel, 409, 'RUNTIME_CONFIG_INVALID')
+  if (selected.ordinaryProvider) return selected
+  const models = await loadRuntimeModels(client, directory, providerId, signal)
+  if (!models.some(model => model.id === modelId)) throw new ApiError(reselectModel, 409, 'RUNTIME_CONFIG_INVALID')
+  return selected
 }
 
 // 重选已有引用时，输入框会返回包含相同条目的新数组。
@@ -149,19 +186,21 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   useLayoutEffect(() => { currentMode.current = mode }, [mode])
   const [model, setModel] = useState<TaskModel>()
   const currentModel = useRef<TaskModel | undefined>(undefined)
-  const publishModel = useCallback((next?: TaskModel) => {
+  const publishModel = useCallback((next: TaskModel) => {
     currentModel.current = next
     setModel(next)
   }, [])
-  const readModel = useCallback((client: ApiClient, signal: AbortSignal) => {
-    const read: TaskModel = { client, signal, source: 'loading' }
+  const readModel = useCallback((client: ApiClient, signal: AbortSignal, selected?: TaskRuntime) => {
+    const read: TaskModel = { client, signal, source: 'loading', runtime: selected }
     publishModel(read)
-    defaultTaskRuntime(client, signal).then(runtime => {
+    const result = selected ? recheckTaskRuntime(client, signal, selected) : defaultTaskRuntime(client, signal)
+    result.then(runtime => {
       if (!signal.aborted && currentModel.current === read)
-        publishModel({ client, signal, source: 'default', runtime })
+        publishModel({ client, signal, source: selected ? 'selected' : 'default', runtime })
     }).catch(e => {
-      if (!signal.aborted && currentModel.current === read)
-        publishModel({ client, signal, source: 'failed', error: errorText(e) })
+      if (signal.aborted || currentModel.current !== read) return
+      const invalid = e instanceof ApiError && e.code === 'RUNTIME_CONFIG_INVALID'
+      publishModel({ ...read, source: invalid ? 'invalid' : 'failed', error: invalid ? reselectModel : errorText(e) })
     })
   }, [publishModel])
   const binding = model?.client === client ? model : undefined
@@ -239,14 +278,21 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     }, [creation, destination, ensureCurrent])
   )
   useFocusEffect(useCallback(() => {
-    if (!client) {
-      publishModel()
-      return
-    }
+    if (!client) return
     const controller = new AbortController()
     const signal = controller.signal
     const previous = currentModel.current
-    if (previous?.client === client && previous.source === 'selected') {
+    const draft = currentDraft.current
+    const selected = previous?.runtime
+    const hasDraft = !!(draft.draft || draft.attachments.length || draft.references.length)
+    const keepSelection = selected && (previous.source !== 'default' || hasDraft) &&
+      ((!local && selected.editRevision !== undefined) || preserveRuntimeProvider(selected.config.providerId, selected.ordinaryProvider))
+    if (previous?.source === 'invalid') {
+      publishModel({ ...previous, client, signal })
+    } else if (!local && keepSelection && (selected.editRevision !== undefined || selected.ordinaryProvider === false)) {
+      if (previous.client === client || previous.client.sameConnection(client)) readModel(client, signal, selected)
+      else publishModel({ client, signal, runtime: selected, source: 'invalid', error: reselectModel })
+    } else if (previous?.client === client && (previous.source === 'selected' || keepSelection)) {
       publishModel({ ...previous, signal })
     } else readModel(client, signal)
     client
@@ -347,7 +393,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
 
   function retryModel() {
     if (binding?.source === 'failed' && binding === currentModel.current && !binding.signal.aborted)
-      readModel(binding.client, binding.signal)
+      readModel(binding.client, binding.signal, binding.runtime)
   }
 
   function openCreatedSession(id: string, creator: ApiClient) {
@@ -380,7 +426,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     const message = buildComposerMessage(
       serializeComposer(content, references), attachments, teamOn, sessionTargets(references, hostId), selectedCommand
     )
-    validateCliInputSize(message, client.host.auth)
+    const requiresRuntimeRequestId = !!runtime && preserveRuntimeProvider(runtime.config.providerId, runtime.ordinaryProvider)
+    validateCliInputSize(message, client.host.auth, requiresRuntimeRequestId)
     if (local) {
       const provider = runtime?.config.providerId
       const query = provider ? '?providerId=' + encodeURIComponent(provider) : ''
@@ -418,7 +465,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     ) return
     if (!original) {
       if (!binding || binding !== currentModel.current || binding.signal.aborted || binding.source === 'loading') return
-      if (binding.source === 'failed') {
+      if (binding.source === 'failed' || binding.source === 'invalid') {
         setRunOpen(true)
         return
       }
@@ -513,7 +560,10 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       const { message, runtime } = prepared
       // The team block travels inside the content; the chat page sends it unchanged.
       const pending = putPendingTask(hostId, result.sessionId, {
-        target: { client, workDir: sessionDir, permissionMode: mode, agentProfile: profile },
+        target: {
+          client, workDir: sessionDir, permissionMode: mode, agentProfile: profile,
+          ordinaryProvider: runtime.ordinaryProvider, editRevision: runtime.editRevision,
+        },
         content: message.content,
         selectedCommand: message.selectedCommand,
         displayText: content,
@@ -528,7 +578,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         const key = `${hostId}:${result.sessionId}`
         saveComposerDraft(key, {
           draft: content, attachments, references, team: teamOn, firstDraft: store.native?.get(key),
-          selectedCommand: pending.selectedCommand, commandTarget: pending.target,
+          selectedCommand: pending.selectedCommand, commandTarget: { client, workDir: sessionDir },
         }, drafts)
       }
     } catch (e) {
@@ -645,7 +695,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
             }} />
           )}
           {binding?.source === 'loading' && <Footnote>正在读取默认模型，读取完成后请再发送。</Footnote>}
-          {binding?.source === 'failed' && <TextButton title="重新读取默认模型" onPress={retryModel} />}
+          {binding?.source === 'failed' && <TextButton title={runtime ? '重新读取所选模型' : '重新读取默认模型'} onPress={retryModel} />}
           {unopened && unopened.client === client && (
             <TextButton title="打开已创建的会话" onPress={() => openCreatedSession(unopened.id, unopened.client)} />
           )}
@@ -714,12 +764,23 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         mode={mode}
         onMode={changeMode}
         runtime={runtime?.config}
-        onRuntime={(value, selected) => {
-          if (!binding || binding.signal.aborted || !ownsEditor() || creating.current) return
+        ordinaryProvider={runtime?.ordinaryProvider}
+        editRevision={runtime?.editRevision}
+        onRuntimeInvalid={() => {
+          if (!binding || binding !== currentModel.current || binding.signal.aborted || !ownsEditor() ||
+              binding.source === 'invalid' || creating.current) return
+          publishModel({ ...binding, source: 'invalid', error: reselectModel })
+        }}
+        onRuntime={(value, selected, ordinaryProvider, editRevision) => {
+          if (!binding || binding !== currentModel.current || binding.signal.aborted || !ownsEditor() || creating.current) return
+          const effortOnly = !selected && runtime?.config.providerId === value.providerId && runtime.config.modelId === value.modelId
+          if (effortOnly && binding.source !== 'selected' && binding.source !== 'default') return
           publishModel({
             client: binding.client, signal: binding.signal, source: 'selected',
             runtime: {
               config: value,
+              ordinaryProvider: effortOnly ? runtime.ordinaryProvider : ordinaryProvider,
+              editRevision: effortOnly ? runtime.editRevision : editRevision,
               name: selected?.name ?? (runtime?.config.modelId === value.modelId ? runtime.name : value.modelId),
             },
           })

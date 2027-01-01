@@ -1,3 +1,4 @@
+import { sameRuntimeModes } from '../../../src/shared/runtimeModes'
 import type { ChatState } from './chat'
 import type { ClientMessage, PermissionRequest, RuntimeConfig } from './types'
 
@@ -36,16 +37,18 @@ export function acceptsRuntimeResponse(
 
 export function runtimeMatches(
   actual: RuntimeConfig | undefined,
-  desired: RuntimeConfig
+  desired: RuntimeConfig,
+  exact = false,
 ) {
+  if (!actual || actual.providerId !== desired.providerId || actual.modelId !== desired.modelId) return false
+  if (exact) return actual.effortLevel === desired.effortLevel && sameRuntimeModes(actual, desired)
   return (
-    !!actual &&
-    actual.providerId === desired.providerId &&
-    actual.modelId === desired.modelId &&
     (desired.effortLevel === undefined ||
       actual.effortLevel === desired.effortLevel) &&
     (desired.openAIFastMode === undefined ||
-      actual.openAIFastMode === desired.openAIFastMode)
+      actual.openAIFastMode === desired.openAIFastMode ||
+      // Legacy summaries store false for every account. Only OpenAI echoes this flag.
+      (desired.providerId !== 'openai-official' && desired.openAIFastMode === false && actual.openAIFastMode === undefined))
   )
 }
 

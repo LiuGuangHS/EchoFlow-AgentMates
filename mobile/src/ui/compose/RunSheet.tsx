@@ -12,7 +12,7 @@ import { phoneId } from '../../core/localRuntime'
 import { projectKey } from '../../core/newTask'
 import type { ClientMessage, PermissionMode, RuntimeConfig } from '../../core/types'
 import type { AntigravityView } from '../../core/chatRuntime'
-import { currentModelEfforts, effortUnavailableReason } from '../../core/runtimeCatalog'
+import { currentModelEfforts, effortUnavailableReason, preserveRuntimeProvider } from '../../core/runtimeCatalog'
 import { modes, profileDescription, profileName } from '../modes'
 import { RuntimeSheet, useRuntimeChoice, type Model } from '../RuntimePicker'
 import {
@@ -257,6 +257,10 @@ export function RunSheet({
   mode,
   onMode,
   runtime,
+  ordinaryProvider,
+  editRevision,
+  refreshEpoch,
+  onRuntimeInvalid,
   onRuntime,
   lean,
   disabled,
@@ -271,7 +275,11 @@ export function RunSheet({
   mode?: PermissionMode
   onMode(mode: PermissionMode): void
   runtime?: RuntimeConfig
-  onRuntime(value: RuntimeConfig, model?: Model): void
+  ordinaryProvider?: boolean
+  editRevision?: string
+  refreshEpoch?: number
+  onRuntimeInvalid?(): void
+  onRuntime(value: RuntimeConfig, model?: Model, ordinaryProvider?: boolean, editRevision?: string): void
   lean: boolean
   /** 各项现在不能改的原因；有值就置灰并显示这段文字。 */
   disabled?: { mode?: string; runtime?: string }
@@ -287,20 +295,26 @@ export function RunSheet({
   const local = client?.host?.id === phoneId
   const reasons = runSheetReasons({ lean, teams: 'on', disabled })
   // 每次打开都重读电脑上的来源和设置，丢掉上一次没保存的选择。
-  const [shown, setShown] = useState(visible)
+  const opening = useMemo(() => ({ visible, client, refreshEpoch }), [visible, client, refreshEpoch])
+  const [shown, setShown] = useState(opening)
   const [epoch, setEpoch] = useState(0)
-  const opening = useMemo(() => ({ visible, client }), [visible, client])
   // 旧手势不能把一次选择交给换过的连接、模型或重新解锁的底单。
   const source = useMemo(
-    () => ({ opening, providerId: runtime?.providerId, modelId: runtime?.modelId, blocked: reasons.runtime }),
-    [opening, runtime?.providerId, runtime?.modelId, reasons.runtime]
+    () => ({ opening, providerId: runtime?.providerId, modelId: runtime?.modelId, ordinaryProvider, editRevision, blocked: reasons.runtime }),
+    [opening, runtime?.providerId, runtime?.modelId, ordinaryProvider, editRevision, reasons.runtime]
   )
-  const [modelSource, setModelSource] = useState<typeof source>()
-  const openSheet = useRef<{ opening: typeof opening; source?: typeof source; submitEffort?: () => void } | null>(null)
+  const [picker, setPicker] = useState<{ source: typeof source }>()
+  const openSheet = useRef<{
+    opening: typeof opening
+    source?: typeof source
+    invalid?: typeof source
+    picker?: typeof picker
+    submitEffort?: () => void
+  } | null>(null)
   // 滑动中的思考强度只记在这里，关掉底单时才提交（见 effortToCommit）。
   const [draft, setEffortDraft] = useState<{ source: typeof source; value: string }>()
-  if (shown !== visible) {
-    setShown(visible)
+  if (shown !== opening) {
+    setShown(opening)
     if (visible) {
       setEpoch(epoch + 1)
       setEffortDraft(undefined)
@@ -310,6 +324,25 @@ export function RunSheet({
     owner: client, visible, mode, workDir, blocked: reasons.mode, local, onMode,
   })
   const effortDraft = draft?.source === source ? draft.value : undefined
+  // 这里只用它查当前供应商和模型的能力；不带强度，改强度时不会重读整个目录、让滑块闪成转圈。
+  const choice = useRuntimeChoice({
+    client,
+    initial: runtime ? { providerId: runtime.providerId, modelId: runtime.modelId } : undefined,
+    editRevision,
+    active: visible,
+    epoch,
+  })
+  // 重读目录只核对旧选择，只有点选模型才能换用新的修订号。
+  const listed = choice.source?.id === runtime?.providerId ? choice.source : undefined
+  const selectedOrdinary = ordinaryProvider ?? listed?.ordinaryProvider
+  const protectedSelection = runtime && preserveRuntimeProvider(runtime.providerId, selectedOrdinary)
+  const changedKind = ordinaryProvider !== undefined && listed?.ordinaryProvider !== undefined &&
+    ordinaryProvider !== listed.ordinaryProvider
+  const changedRevision = (protectedSelection || editRevision !== undefined) && listed?.editRevision !== editRevision
+  const unavailable = protectedSelection && (!listed || listed.auth === 'missing' ||
+    (choice.catalogReady && !choice.models.some(model => model.id === runtime.modelId)))
+  const stale = !!(runtime && choice.directory && (changedKind || changedRevision || unavailable))
+  const blockEffort = stale || (protectedSelection && (!choice.catalogReady || choice.source?.auth !== 'ready'))
   useLayoutEffect(() => {
     if (!opening.visible) return
     openSheet.current = { opening }
@@ -320,9 +353,22 @@ export function RunSheet({
     if (!current) return
     current.source = source
     // 抓手可能仍持有上一帧的关闭回调。提交时只取最新可用的配置。
-    const next = effortToCommit({ runtime, draft: effortDraft, blocked: source.blocked })
-    current.submitEffort = next ? () => onRuntime(next) : undefined
+    const next = !blockEffort && effortToCommit({ runtime, draft: effortDraft, blocked: source.blocked })
+    current.submitEffort = next ? () => onRuntime(next, undefined, selectedOrdinary, editRevision) : undefined
+    if (stale && current.invalid !== source && onRuntimeInvalid) {
+      current.invalid = source
+      onRuntimeInvalid()
+    }
   })
+  function closePicker() {
+    const current = openSheet.current
+    if (current?.source !== source || picker?.source !== source || current.picker !== picker) return false
+    current.picker = undefined
+    current.submitEffort = undefined
+    setPicker(undefined)
+    setEpoch(value => value + 1)
+    return true
+  }
   function close() {
     // 完成按钮和系统返回可能先后触发，只消费本次打开的草稿一次。
     const current = openSheet.current
@@ -332,19 +378,12 @@ export function RunSheet({
     current.submitEffort?.()
     onClose()
   }
-  // 这里只用它查当前供应商和模型的能力；不带强度，改强度时不会重读整个目录、让滑块闪成转圈。
-  const choice = useRuntimeChoice({
-    client,
-    initial: runtime ? { providerId: runtime.providerId, modelId: runtime.modelId } : undefined,
-    active: visible,
-    epoch,
-  })
-  // 模型已经选定：强度档位跟着它走，读不到模型列表时也给通用档位，不让用户先去重选模型。
+  // 旧主机的普通来源仍可使用通用强度档位。
   const current =
     runtime && (choice.catalogReady || choice.error) ? currentModelEfforts(choice.models, runtime.modelId) : undefined
   const efforts = effortSegments({
     canSetEffort: choice.canSetEffort,
-    authReady: choice.source?.auth === 'ready',
+    authReady: !blockEffort && choice.source?.auth === 'ready',
     efforts: current?.efforts,
   })
   const effortWaiting =
@@ -396,7 +435,11 @@ export function RunSheet({
             if (needsProvider) {
               onClose()
               openDeviceSettings(phoneId, 'providers')
-            } else setModelSource(source)
+            } else {
+              const next = { source }
+              openSheet.current.picker = next
+              setPicker(next)
+            }
           }}
           style={({ pressed }) => ({
             height: 52,
@@ -420,7 +463,9 @@ export function RunSheet({
       </Section>
 
       <Section title="思考强度">
-        {efforts.length ? (
+        {stale ? (
+          <Footnote>服务商或模型已变更，请重新选择模型。</Footnote>
+        ) : efforts.length ? (
           <EffortSlider
             label="思考强度"
             disabled={!!reasons.runtime}
@@ -462,17 +507,18 @@ export function RunSheet({
       <InlineError text={error} />
 
       <RuntimeSheet
-        visible={modelSource === source}
-        onClose={() => setModelSource((current) => current === source ? undefined : current)}
+        visible={picker?.source === source}
+        onClose={closePicker}
         client={client}
         initial={runtime}
+        editRevision={editRevision}
+        refreshKey={refreshEpoch}
         warning={warning}
-        onApply={(value, model) => {
-          if (openSheet.current?.source !== source || modelSource !== source) return
-          setModelSource(undefined)
+        onApply={(value, model, ordinary, revision?: string) => {
+          if (!closePicker()) return
           // 换了模型就以新模型的强度为准，之前滑的草稿作废。
           setEffortDraft(undefined)
-          onRuntime(value, model)
+          onRuntime(value, model, ordinary, revision)
         }}
       />
     </DetentSheet>

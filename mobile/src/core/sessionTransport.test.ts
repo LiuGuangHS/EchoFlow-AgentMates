@@ -239,6 +239,16 @@ function harness(
   }
 }
 
+function protectedRequestId(socket: FakeSocket) {
+  const frame = socket.sent.at(-1)
+  if (frame?.type !== 'set_runtime_config' || typeof frame.runtimeRequestId !== 'string') {
+    throw new Error('expected a protected configuration with a request ID')
+  }
+  expect(frame.preserveProvider).toBe(true)
+  expect(frame.runtimeRequestId).toMatch(/^[A-Za-z0-9._:-]{1,128}$/)
+  return frame.runtimeRequestId
+}
+
 function lastApprovalAttempt(socket: FakeSocket) {
   const frame = socket.sent.findLast(item =>
     item.type === 'permission_response' || item.type === 'computer_use_permission_response')
@@ -1850,6 +1860,286 @@ describe('transport lifecycle and outbound commands', () => {
     h.transport.dispose()
   })
 
+  test('runtime selection waits for the actual provider, model and explicit fast mode on this socket', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const choice = { providerId: 'openai-official', modelId: 'chosen', openAIFastMode: false }
+      const message = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send({ type: 'set_runtime_config', ...choice })).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ type: 'set_runtime_config', ...choice })
+      for (const other of [{ providerId: null }, { modelId: 'other' }, { openAIFastMode: true }, { openAIFastMode: undefined }]) {
+        socket.receive({ type: 'runtime_config_applied', ...choice, ...other })
+        expect(h.transport.state.configPending).toBe(true)
+        expect(h.transport.send(message, { firstTask: true })).toBe(false)
+      }
+      socket.receive({ type: 'runtime_config_applied', ...choice })
+      expect(h.transport.send(message, { firstTask: true })).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a protected selection on a current host requires the receipt for this request, even for the same model', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ type: 'connected', sessionId: 'session', runtimeRequestIds: true })
+      const selected = { providerId: 'account', modelId: 'model' }
+      const config = { type: 'set_runtime_config', ...selected } as const
+      const applied = { type: 'runtime_config_applied', ...selected } as const
+      const message = { type: 'user_message', content: 'draft' } as const
+      const choose = () => {
+        expect(h.transport.send(config)).toBe(true)
+        return protectedRequestId(socket)
+      }
+      const previous = choose()
+      socket.receive({ ...applied, runtimeRequestId: previous })
+      expect(h.transport.state.configPending).toBe(false)
+      const current = choose()
+      expect(current).not.toBe(previous)
+      for (const stale of [applied, { ...applied, runtimeRequestId: previous }]) {
+        socket.receive(stale)
+        expect(h.transport.state.configPending).toBe(true)
+        expect(h.transport.send(message, { firstTask: true })).toBe(false)
+      }
+      socket.receive({ ...applied, runtimeRequestId: current })
+      expect(h.transport.send(message, { firstTask: true })).toBe(true)
+      expect(socket.sent.filter(frame => frame.type === 'user_message')).toHaveLength(1)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a newer same-model snapshot retires the protected receipt before any input leaves', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const choice = { providerId: 'dedicated', modelId: 'same', effortLevel: 'high' }
+      const config = { type: 'set_runtime_config', ...choice } as const
+      const applied = { type: 'runtime_config_applied', ...choice } as const
+      const draft = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send(config)).toBe(true)
+      const old = protectedRequestId(socket)
+      socket.receive({ ...applied, configVersion: 0, runtimeRequestId: old })
+      socket.receive({ ...applied, configVersion: 1 })
+      expect(h.transport.send(draft, { automatic: true })).toBe(false)
+      socket.receive({ ...applied, configVersion: 0, runtimeRequestId: old })
+      expect(h.transport.state.requestedRuntime).toEqual(choice)
+      expect(h.transport.state.recheckRuntime).toBe(false)
+      expect(h.transport.send(draft)).toBe(false)
+      socket.receive({ type: 'status', state: 'thinking' })
+      expect(h.transport.steer(draft)).toBe(false)
+      socket.receive({ type: 'status', state: 'idle' })
+      expect(h.transport.send(config)).toBe(true)
+      const current = protectedRequestId(socket)
+      expect(current).not.toBe(old)
+      socket.receive({ ...applied, configVersion: 1, runtimeRequestId: current })
+      expect(h.transport.send(draft)).toBe(true)
+      expect(socket.sent.filter(frame => frame.type === 'user_message')).toEqual([{ ...draft, runtimeRequestId: current }])
+    } finally { h.transport.dispose() }
+  })
+
+  test('older snapshots and repeated confirmations leave the current protected receipt usable', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const choice = { providerId: 'dedicated', modelId: 'same' }
+      const applied = { type: 'runtime_config_applied', ...choice, configVersion: 2 } as const
+      expect(h.transport.send({ type: 'set_runtime_config', ...choice })).toBe(true)
+      const runtimeRequestId = protectedRequestId(socket)
+      socket.receive({ ...applied, runtimeRequestId })
+      socket.receive({ ...applied, modelId: 'previous', configVersion: 1 })
+      socket.receive(applied)
+      socket.receive({ ...applied, runtimeRequestId })
+      socket.receive({ ...applied, runtimeRequestId, configVersion: 3 })
+      socket.receive({ ...applied, configVersion: 3 })
+      expect(h.errors).toEqual([])
+      const draft = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send(draft, { automatic: true })).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ ...draft, runtimeRequestId })
+    } finally { h.transport.dispose() }
+  })
+
+  test('a late receipt for the same account after timeout cannot settle a retry', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const selected = { providerId: 'account', modelId: 'model' }
+      const config = { type: 'set_runtime_config', ...selected } as const
+      const applied = { type: 'runtime_config_applied', ...selected } as const
+      const draft = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send(config)).toBe(true)
+      const first = protectedRequestId(socket)
+      h.timers.advance(10000)
+      expect(h.transport.state.configPending).toBe(false)
+      expect(h.transport.send(draft)).toBe(false)
+      expect(h.transport.send(config)).toBe(true)
+      const second = protectedRequestId(socket)
+      expect(second).not.toBe(first)
+      for (const stale of [applied, { ...applied, runtimeRequestId: first }]) {
+        socket.receive(stale)
+        expect(h.transport.state.configPending).toBe(true)
+        expect(h.transport.send(draft, { automatic: true })).toBe(false)
+      }
+      socket.receive({ ...applied, runtimeRequestId: second })
+      expect(h.transport.send(draft)).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a protected selection cannot use the old socket or a paid correction with the right request ID', async () => {
+    const h = harness()
+    try {
+      const old = await h.ready()
+      const choice = { providerId: 'free', modelId: 'shared' }
+      const config = { type: 'set_runtime_config', ...choice } as const
+      const applied = { type: 'runtime_config_applied', ...choice } as const
+      const draft = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send(config)).toBe(true)
+      const late = old.onmessage
+      old.drop()
+      h.timers.advance(500)
+      const current = await h.ready()
+      current.receive({ type: 'connected', sessionId: 'session', runtimeRequestIds: true })
+      expect(h.transport.send(draft)).toBe(false)
+      expect(h.transport.send(config)).toBe(true)
+      const runtimeRequestId = protectedRequestId(current)
+      late?.({ data: JSON.stringify({ ...applied, runtimeRequestId }) })
+      expect(h.transport.state.configPending).toBe(true)
+      current.receive({ ...applied, providerId: 'paid', requestedConfig: choice, runtimeRequestId })
+      expect(h.transport.state.configPending).toBe(false)
+      expect(h.transport.state.requestedRuntime).toEqual(choice)
+      expect(h.transport.send(draft)).toBe(false)
+      expect(current.sent.some(frame => frame.type === 'user_message')).toBe(false)
+    } finally { h.transport.dispose() }
+  })
+
+  test('an untagged legacy snapshot never authorizes a protected selection', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const selected = { providerId: 'main-key', modelId: 'same' }
+      expect(h.transport.send({ type: 'set_runtime_config', ...selected })).toBe(true)
+      socket.receive({ type: 'runtime_config_applied', ...selected })
+      expect(h.transport.send({ type: 'user_message', content: 'draft' })).toBe(false)
+      h.timers.advance(10000)
+      expect(h.transport.send({ type: 'user_message', content: 'draft' }, { automatic: true })).toBe(false)
+      expect(h.transport.state.requestedRuntime).toMatchObject(selected)
+      expect(socket.sent.some(frame => frame.type === 'user_message')).toBe(false)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a protected selection forwards only its revision to configuration and its receipt to input and steering', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const selected = { providerId: 'dedicated', modelId: 'same', effortLevel: 'high', ultracode: true }
+      const row = { ...selected, bindingId: 'local-only', grantId: 'local-only', subject: 'local-only' }
+      const config = { type: 'set_runtime_config' as const, ...row }
+      expect(h.transport.send(config, { editRevision: 'selected-revision' })).toBe(true)
+      const runtimeRequestId = protectedRequestId(socket)
+      expect(socket.sent.at(-1)).toEqual({
+        type: 'set_runtime_config', ...selected, preserveProvider: true, runtimeRequestId, editRevision: 'selected-revision',
+      })
+      socket.receive({ type: 'runtime_config_applied', ...selected, requestedConfig: selected, runtimeRequestId })
+      expect(h.transport.state.runtime).toEqual(selected)
+      const first = { type: 'user_message', content: 'first' } as const
+      expect(h.transport.send(first)).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ ...first, runtimeRequestId })
+      socket.receive({ type: 'user_message_replay', content: 'first' })
+      socket.receive({ type: 'status', state: 'thinking' })
+      const next = { type: 'user_message', content: 'steer' } as const
+      expect(h.transport.steer(next)).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ ...next, runtimeRequestId })
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['effortLevel', 'openAIFastMode', 'claudeFastMode', 'ultracode', 'requestedConfig', 'requestedMode'])(
+    'a protected selection must match the confirmed and requested %s',
+    async field => {
+      const h = harness()
+      try {
+        const socket = await h.ready()
+        const selected = { providerId: 'dedicated', modelId: 'same' }
+        const correction = field === 'requestedConfig' ? { requestedConfig: { ...selected, providerId: 'other' } }
+          : field === 'requestedMode' ? { requestedConfig: { ...selected, ultracode: true } }
+          : { [field]: field === 'effortLevel' ? 'high' : true }
+        h.transport.send({ type: 'set_runtime_config', ...selected })
+        const runtimeRequestId = protectedRequestId(socket)
+        socket.receive({ type: 'runtime_config_applied', ...selected, runtimeRequestId, ...correction })
+        expect(h.transport.state.configPending).toBe(false)
+        expect(h.transport.state.requestedRuntime).toMatchObject(selected)
+        expect(h.transport.send({ type: 'user_message', content: 'draft' }, { firstTask: true })).toBe(false)
+        expect(h.errors.at(-1)).toMatchObject({ code: 'RUNTIME_CONFIG_INVALID' })
+      } finally { h.transport.dispose() }
+    }
+  )
+
+  test('an account rejection retires an existing receipt until an explicit selection', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const selected = { providerId: 'main', modelId: 'shared' }
+      h.transport.send({ type: 'set_runtime_config', ...selected }, { editRevision: 'r1' })
+      const runtimeRequestId = protectedRequestId(socket)
+      socket.receive({ type: 'runtime_config_applied', ...selected, runtimeRequestId })
+      socket.receive({ type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'changed' })
+      socket.receive({ type: 'runtime_config_applied', ...selected, runtimeRequestId })
+      expect(h.transport.send({ type: 'user_message', content: 'draft' })).toBe(false)
+      expect(h.transport.state.requestedRuntime).toMatchObject(selected)
+    } finally { h.transport.dispose() }
+  })
+
+  test('an ordinary correction requires a fresh send and a legacy Claude receipt can omit disabled OpenAI fast mode', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const requestedConfig = { providerId: 'ordinary', modelId: 'old' }
+      const official = { providerId: null, modelId: 'new' }
+      const draft = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send({ type: 'set_runtime_config', ...requestedConfig }, { ordinaryProvider: true })).toBe(true)
+      socket.receive({ type: 'runtime_config_applied', ...official, requestedConfig })
+      expect(h.transport.state.runtime).toMatchObject(official)
+      expect(h.transport.send(draft, { firstTask: true })).toBe(false)
+      expect(h.transport.send({ type: 'set_runtime_config', ...official, openAIFastMode: false })).toBe(true)
+      socket.receive({ type: 'runtime_config_applied', ...official })
+      expect(h.transport.send(draft, { firstTask: true })).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a late legacy provider correction cannot release input after a matching snapshot', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const choice = { providerId: 'saved', modelId: 'shared' }
+      expect(h.transport.send({ type: 'set_runtime_config', ...choice })).toBe(true)
+      socket.receive({ type: 'runtime_config_applied', ...choice, runtimeRequestId: protectedRequestId(socket) })
+      socket.receive({ type: 'runtime_config_applied', providerId: 'paid', modelId: 'shared', requestedConfig: choice })
+      expect(h.transport.send({ type: 'user_message', content: 'draft' })).toBe(false)
+      expect(socket.sent.at(-1)).toEqual({
+        type: 'set_runtime_config', ...choice, preserveProvider: true, runtimeRequestId: expect.any(String),
+      })
+      const official = { providerId: null, modelId: 'shared' }
+      expect(h.transport.send({ type: 'set_runtime_config', ...official })).toBe(true)
+      expect(socket.sent.at(-1)).toEqual({ type: 'set_runtime_config', ...official })
+      socket.receive({ type: 'runtime_config_applied', ...official })
+      socket.receive({ type: 'runtime_config_applied', providerId: 'paid', modelId: 'shared', requestedConfig: choice })
+      expect(h.transport.state.runtime?.providerId).toBeNull()
+      expect(h.transport.send({ type: 'user_message', content: 'draft' }, { firstTask: true })).toBe(false)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['saved', 'paid'])('a legacy correction after the first send cannot flush a queued follow-up (%s)', async providerId => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const selected = { providerId: 'saved', modelId: 'shared' }
+      h.transport.send({ type: 'set_runtime_config', ...selected })
+      socket.receive({ type: 'runtime_config_applied', ...selected, runtimeRequestId: protectedRequestId(socket) })
+      expect(h.transport.send({ type: 'user_message', content: 'first' }, { firstTask: true })).toBe(true)
+      socket.receive({ type: 'user_message_replay', content: 'first' })
+      socket.receive({ type: 'status', state: 'idle' })
+      socket.receive({ type: 'runtime_config_applied', providerId, modelId: 'other', requestedConfig: selected })
+      expect(h.transport.send({ type: 'user_message', content: 'next' }, { automatic: true })).toBe(false)
+    } finally { h.transport.dispose() }
+  })
+
   test('running, optimistic sends and permission requests prevent model switches', async () => {
     const h = harness()
     const socket = await h.ready()
@@ -3134,6 +3424,122 @@ describe('resumable streams', () => {
       retry.frame(seq + 1, { type: 'user_message_replay', content: message.content, messageUuid: 'retry' })
       expect(mine()?.delivery).toBe('uncertain')
       expect(h.transport.state.items.at(-1)).toMatchObject({ sourceMessageId: 'retry', delivery: 'confirmed' })
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['idle', 'running'] as const)('a fresh stream rechecks an unresolved protected turn without replaying it (%s)', async turnState => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const choice = { providerId: 'dedicated', modelId: 'same' }
+      const config = { type: 'set_runtime_config', ...choice } as const
+      const applied = { type: 'runtime_config_applied', ...choice } as const
+      const draft = { type: 'user_message', content: 'only once' } as const
+      expect(h.transport.send(config)).toBe(true)
+      socket.frame(next, { ...applied, configVersion: 2, runtimeRequestId: protectedRequestId(socket) })
+      const onRejected = () => { throw new Error('unknown delivery is not a refusal') }
+      expect(h.transport.send(draft, { firstTask: true, onRejected })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      socket.frame(next + 1, { type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'phone' })
+      const id = h.transport.state.items[0]!.id
+      const late = socket.onmessage!
+      h.transport.reconnect()
+      await flush()
+      const fresh = h.sockets.at(-1)!
+      fresh.open()
+      fresh.attach({ resumed: false, next: 1, last: 0 })
+      fresh.frame(1, { type: 'connected', sessionId: 'session', stopTurnId: 'phone' })
+      fresh.frame(2, { ...emptyApprovals, turnActive: true })
+      fresh.frame(3, { type: 'session_state', turnState: 'running', stopTurnId: 'phone' })
+      await flush()
+      expect(h.transport.connection).toBe('ready')
+      expect(h.transport.state.items[0]).toMatchObject({
+        id, text: draft.content, pending: false, delivery: 'uncertain', expectedReplayUuid: 'phone',
+      })
+      expect(h.transport.state.error?.code).toBe('DELIVERY_UNCONFIRMED')
+      h.timers.advance(15_000)
+      expect(fresh.sent).toEqual([{ type: 'sync_state' }, { type: 'sync_state' }, { type: 'ping', ack: 3 }])
+      fresh.frame(4, { type: 'session_state', turnState: 'running', stopTurnId: 'phone' })
+      fresh.receive({ type: 'pong' })
+      h.transport.resume(undefined, true)
+      expect(fresh.sent.slice(-2)).toEqual([{ type: 'sync_state' }, { type: 'ping', ack: 4 }])
+      expect(h.transport.state.turnActive).toBe(true)
+      fresh.frame(5, { type: 'session_state', turnState, stopTurnId: turnState === 'running' ? 'desktop' : undefined })
+      fresh.receive({ type: 'pong' })
+      late({ data: JSON.stringify({ type: 'status', state: 'idle', seq: next + 2 }) })
+      expect(h.transport.state.turnActive).toBe(turnState === 'running')
+      expect(h.transport.state.stopTurnId).toBe(turnState === 'running' ? 'desktop' : null)
+      h.timers.advance(15_000)
+      expect(fresh.sent.filter(frame => frame.type === 'sync_state')).toHaveLength(3)
+      expect(h.transport.send(config)).toBe(turnState === 'idle')
+      if (turnState === 'idle') {
+        fresh.frame(6, { ...applied, configVersion: 1, runtimeRequestId: protectedRequestId(fresh) })
+        expect(h.transport.state.requestedRuntime).toBeUndefined()
+        expect(h.transport.send(draft, { firstTask: true })).toBe(false)
+        expect(h.transport.send(draft, { automatic: true })).toBe(false)
+      }
+      expect(fresh.sent.some(frame => frame.type === 'user_message')).toBe(false)
+      expect(h.transport.state.items[0]?.delivery).toBe('uncertain')
+      if (turnState === 'idle') expect(h.transport.send(draft, { manualFirst: true, onRejected })).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['resume', 'migration'])('a runtime selection cannot be replayed or confirmed across %s', async path => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const choice = { providerId: 'removed', modelId: 'shared' }
+      const config = { type: 'set_runtime_config', ...choice } as const
+      expect(h.transport.send(config)).toBe(true)
+      const stale = socket.onmessage!
+      if (path === 'migration') h.transport.migrate()
+      else {
+        socket.drop(1001)
+        h.timers.advance(500)
+        await flush()
+      }
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next, last: next })
+      const applied = { type: 'runtime_config_applied', ...choice } as const
+      stale({ data: JSON.stringify(applied) })
+      resumed.frame(next, applied)
+      expect(h.transport.connection).toBe('ready')
+      expect(resumed.sent).toEqual([])
+      expect(h.transport.send({ type: 'user_message', content: 'draft' }, { firstTask: true })).toBe(false)
+      expect(h.transport.send(config)).toBe(true)
+      resumed.frame(next + 1, { ...applied, runtimeRequestId: protectedRequestId(resumed) })
+      expect(h.transport.send({ type: 'user_message', content: 'draft' }, { firstTask: true })).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['first', 'queued'])('migrating between acknowledgement and delivery invalidates the old socket receipt (%s)', async kind => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      const selection = { providerId: 'account', modelId: 'selected' }
+      expect(h.transport.send({ type: 'set_runtime_config', ...selection }, { firstTask: true })).toBe(true)
+      socket.frame(next, { type: 'runtime_config_applied', ...selection, runtimeRequestId: protectedRequestId(socket) })
+      const firstTask = kind === 'first'
+      if (!firstTask) {
+        expect(h.transport.send({ type: 'user_message', content: 'first' }, { firstTask: true })).toBe(true)
+        socket.frame(next + 1, { type: 'user_message_replay', content: 'first' })
+        socket.frame(next + 2, { type: 'status', state: 'idle' })
+      }
+      h.transport.migrate()
+      const moved = h.sockets.at(-1)!
+      moved.open()
+      const last = firstTask ? next : next + 2
+      moved.attach({ resumed: true, next: last + 1, last: last + 1, cack: firstTask ? 1 : 2 })
+      moved.frame(last + 1, { type: 'runtime_config_applied', ...selection })
+      const message = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.state.requestedRuntime).toEqual(selection)
+      expect(h.transport.send(message)).toBe(false)
+      expect(h.transport.send(message, { firstTask, automatic: true })).toBe(false)
+      expect(moved.sent).toEqual([])
+      expect(h.transport.send({ type: 'set_runtime_config', ...selection })).toBe(true)
+      moved.frame(last + 2, { type: 'runtime_config_applied', ...selection, runtimeRequestId: protectedRequestId(moved) })
+      expect(h.transport.send(message, { firstTask, automatic: true })).toBe(true)
     } finally { h.transport.dispose() }
   })
 

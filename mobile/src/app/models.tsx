@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState } from 'react'
+import { Fragment, useLayoutEffect, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { useLocalSearchParams } from 'expo-router'
 import { useApp, useConnection } from '../state/AppContext'
@@ -12,6 +12,8 @@ import {
   saveRuntimeDefaults,
   type LocalModel,
   type Provider,
+  type RuntimeDefaultTarget,
+  type RuntimeDirectory,
   type RuntimeSource,
 } from '../core/runtimeCatalog'
 import { KeyboardViewport } from '../ui/KeyboardViewport'
@@ -77,44 +79,96 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   const local = client.host.id === phoneId
   const [editing, setEditing] = useState<'new' | Provider>()
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const [status, setStatus] = useState('')
-  const saving = useRef(false)
+  const [saving, setSaving] = useState<RuntimeDirectory>()
+  const busy = !!saving && saving === choice.directory
+  const [feedback, setFeedback] = useState<{
+    client: ApiClient
+    status?: string
+    savedModel?: RuntimeDefaultTarget
+    error?: string
+    beforeConflict?: RuntimeDefaultTarget
+  }>()
+  // A replacement connection can reuse the host ID and the mounted page.
+  const notice = feedback?.client === client ? feedback : undefined
+  const { error = '', savedModel, beforeConflict } = notice ?? {}
+  const modelStatus = '已保存' + client.host.name + '的默认模型。'
+  const saveTarget = useRef<{
+    directory: RuntimeDirectory
+    controller: AbortController
+    submitted: boolean
+  } | null>(null)
   const selected = choice.directory?.providers.find(item => item.id === choice.providerId)
   const first = local && choice.directory?.providers.length === 0
   const [providerOpen, setProviderOpen] = useState(false)
 
+  // A refreshed directory recomputes which parts of a default edit still need saving.
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    saveTarget.current = choice.directory && { directory: choice.directory, controller, submitted: false }
+    return () => {
+      saveTarget.current = null
+      controller.abort()
+    }
+  }, [client, choice.directory])
+
   function edit(provider?: Provider) {
-    setStatus('')
-    setError('')
+    setFeedback(undefined)
     setEditing(provider ?? 'new')
   }
 
-  async function save(write: () => Promise<void>, action: 'model' | 'rename' | 'delete' = 'model') {
-    if (saving.current) return
-    saving.current = true
-    setBusy(true)
-    setError('')
-    setStatus('')
+  async function save(
+    write: (signal: AbortSignal, onCommit: (target: RuntimeDefaultTarget) => void) => Promise<void>,
+    action: 'model' | 'rename' | 'delete' = 'model',
+  ) {
+    const target = saveTarget.current
+    if (!target || target.directory !== choice.directory || target.submitted) return
+    target.submitted = true
+    setSaving(target.directory)
+    setFeedback(undefined)
+    let committed: RuntimeDefaultTarget | undefined
     try {
-      await write()
-      if (action === 'delete') setStatus('已删除服务商。')
-      else if (action === 'rename') setStatus('已更新服务商名称。')
-      else setStatus('已保存' + client.host.name + '的默认模型。')
+      await write(target.controller.signal, value => { committed = value })
+      if (saveTarget.current !== target) return
+      const status = action === 'delete' ? '已删除服务商。'
+        : action === 'rename' ? '已更新服务商名称。'
+        : local ? modelStatus
+        : choice.selection?.effortLevel ? '全局思考强度已保存。' : undefined
+      setFeedback({ client, status, savedModel: committed })
     } catch (e) {
+      if (saveTarget.current !== target) return
       if (!(e instanceof ApiError)) {
-        setError(errorText(e))
+        target.submitted = false
+        setFeedback({ client, error: errorText(e) })
         return
       }
-      if (action !== 'delete') setError(errorText(e) + '。请核对已保存的设置。')
-      else if (e.status === 409) setError('这是当前默认服务商，请先选择其他服务商和模型并保存。')
-      else if (e.status === 404) setError('服务商已不存在，请核对列表。')
-      else setError('未能确认删除结果，请核对服务商列表。')
+      let message = errorText(e) + '。请核对已保存的设置。'
+      if (action === 'delete') {
+        if (e.status === 409) message = '这是当前默认服务商，请先选择其他服务商和模型并保存。'
+        else if (e.status === 404) message = '服务商已不存在，请核对列表。'
+        else message = '未能确认删除结果，请核对服务商列表。'
+      }
+      const conflict = e.status === 409 && (e.code === 'CONFLICT' || e.code === 'grant_changed')
+      const { activeId, current } = target.directory
+      // A dedicated catalog can lose a model without changing the provider revision.
+      const rejectedModel = e.status === 400 && e.code === 'BAD_REQUEST' && !committed &&
+        selected?.accountRoute === 'dedicated-oauth' &&
+        (choice.providerId !== activeId || choice.modelId !== current?.modelId)
+      if (!local && (e.code === 'PROVIDER_UNAVAILABLE' || conflict || rejectedModel)) {
+        if (e.status === 409 && committed?.modelId && choice.selection?.effortLevel)
+          message = errorText(e) + '。电脑已记录模型选择，全局思考强度未保存。'
+        const previous = e.status === 409 && choice.selection?.effortLevel
+          ? { providerId: activeId, modelId: current?.modelId }
+          : undefined
+        setFeedback({ client, error: message, beforeConflict: committed ?? previous })
+        choice.recheck()
+        return
+      }
+      setFeedback({ client, error: message })
     } finally {
-      saving.current = false
-      setBusy(false)
-      setConfirmDelete(false)
+      if (saveTarget.current === target) {
+        setSaving(undefined)
+        setConfirmDelete(false)
+      }
     }
     // A lost response can follow a successful write. Reload before another attempt.
     setEditing(undefined)
@@ -123,6 +177,21 @@ function DefaultPicker({ client }: { client: ApiClient }) {
 
   // Settings also lists incomplete phone configurations so they can be repaired or removed.
   const sources = (local ? choice.directory?.providers : choice.directory?.sources) ?? []
+  // Compare against the last confirmed write even if the host restored the original default.
+  const activeId = choice.directory?.activeId
+  const currentModel = choice.directory?.current?.modelId
+  const reselect = !!beforeConflict && !!choice.model &&
+    (beforeConflict.providerId !== activeId ||
+      (beforeConflict.modelId !== undefined && beforeConflict.modelId !== currentModel)) &&
+    (choice.providerId !== activeId || choice.modelId !== currentModel)
+  // A model can leave the catalog after its receipt, even when the global effort write succeeds.
+  const confirmedDefault = savedModel?.modelId && savedModel.providerId === activeId &&
+    savedModel.modelId === currentModel && choice.providerId === activeId && choice.model?.id === currentModel
+  const status = confirmedDefault ? modelStatus : notice?.status
+  const savedPart = notice?.status ?? (savedModel?.modelId ? '电脑已记录模型选择。' : '')
+  const catalogError = !local && choice.error ? savedPart + choice.error : choice.error
+  const showStatus = local || (choice.catalogReady && !choice.error)
+  const selection = reselect ? null : choice.selection
   const provider = providerSummary(sources, choice.providerId)
   const authReady = choice.source?.auth === 'ready'
   const supported = choice.model?.supportedReasoningEfforts ?? []
@@ -137,9 +206,9 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   )
   const banner = (
     <>
-      <ErrorCallout text={error} style={{ marginTop: 8 }} />
-      <ErrorCallout text={choice.error} onRetry={choice.directory ? choice.recheck : choice.reload} style={{ marginTop: 8 }} />
-      {status ? <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>{status}</Callout> : null}
+      <ErrorCallout text={reselect ? '电脑的默认模型已变更，请重新选择模型。' : error} style={{ marginTop: 8 }} />
+      <ErrorCallout text={catalogError} onRetry={choice.directory ? choice.recheck : choice.reload} style={{ marginTop: 8 }} />
+      {status && showStatus ? <Callout tone="info" icon="circle-check" style={{ marginTop: 8 }}>{status}</Callout> : null}
     </>
   )
   if (!choice.directory) return choice.loading ? <Loading /> : banner
@@ -154,11 +223,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
           <ProviderFields
             selected={existing}
             busy={busy}
-            onSave={(form, rename) => void save(() => savePhoneModel(client, form, existing), rename ? 'rename' : 'model')}
+            onSave={(form, rename) => void save(signal => savePhoneModel(client, form, existing, signal), rename ? 'rename' : 'model')}
           />
           {!first && <Button title="取消" variant="plain" disabled={busy} onPress={() => {
             setEditing(undefined)
-            setError('')
+            setFeedback(undefined)
           }} />}
           {existing && <>
             <Button title="删除服务商" variant="danger" disabled={busy || isDefault} onPress={() => setConfirmDelete(true)} />
@@ -234,7 +303,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
             <View accessibilityRole="radiogroup" accessibilityLabel="模型">
               {choice.models.map((model, index) => {
                 const row = modelRow(model, modelDetail(model))
-                const selected = model.id === choice.modelId
+                const selected = !reselect && model.id === choice.modelId
                 return (
                   <Fragment key={model.id}>
                     {index > 0 && <Separator inset={48} />}
@@ -247,7 +316,9 @@ function DefaultPicker({ client }: { client: ApiClient }) {
                       label={[row.title, row.detail, selected ? '已选中' : '']
                         .filter(Boolean)
                         .join('，')}
-                      onPress={() => choice.selectModel(model.id)}
+                      onPress={() => {
+                        if (choice.selectModel(model.id)) setFeedback(undefined)
+                      }}
                     />
                   </Fragment>
                 )
@@ -259,7 +330,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         ) : null}
 
         <SectionHeader title="思考强度" style={{ paddingTop: 20 }} />
-        {!choice.model ? (
+        {!choice.model || reselect ? (
           <Text style={{ paddingHorizontal: 4, ...type.sub, color: colors.ink3 }}>
             选好模型后可以调整。
           </Text>
@@ -282,10 +353,9 @@ function DefaultPicker({ client }: { client: ApiClient }) {
           title="保存"
           size="lg"
           busy={busy}
-          disabled={!choice.selection}
+          disabled={!selection}
           onPress={() => {
-            const config = choice.selection
-            if (config) void save(() => saveRuntimeDefaults(client, config))
+            if (selection) void save((signal, onCommit) => saveRuntimeDefaults(client, selection, signal, onCommit))
           }}
         />
       </BottomBar>

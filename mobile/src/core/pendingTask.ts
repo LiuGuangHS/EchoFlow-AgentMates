@@ -10,6 +10,9 @@ export type PendingTask = {
     workDir?: string
     permissionMode: PermissionMode
     agentProfile: 'standard' | 'lean'
+    ordinaryProvider?: boolean
+    /** Revision of the selected provider row, kept only for this in-memory handoff. */
+    editRevision?: string
   }
   content: string
   selectedCommand?: PromptCommandSelection

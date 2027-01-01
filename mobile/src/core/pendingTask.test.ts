@@ -82,6 +82,26 @@ test('handoff snapshots the submitted draft instead of following later form edit
   clearPendingTask('host', 'session')
 })
 
+test('a provider revision belongs only to the in-memory target of that first task', () => {
+  const target = {
+    client: new ApiClient({ id: 'h', name: 'fixture', auth: 'lan', url: 'http://127.0.0.1:3456' }, 'fixture'),
+    permissionMode: 'default' as const, agentProfile: 'standard' as const,
+    ordinaryProvider: false, editRevision: ' opaque:v1 ',
+  }
+  const runtime = { providerId: 'saved', modelId: 'model' }
+  const first = putPendingTask('h', 'one', { target, runtime, content: 'first', attachments: [] })
+  target.editRevision = 'replacement'
+  target.ordinaryProvider = true
+  expect(first.target?.editRevision).toBe(' opaque:v1 ')
+  expect(first.target?.ordinaryProvider).toBe(false)
+  expect(first.runtime).toEqual({ providerId: 'saved', modelId: 'model' })
+  expect(pendingTaskDraft(first)).toEqual({ text: 'first', team: false })
+  const replacement = putPendingTask('h', 'one', { content: 'other', runtime, attachments: [] })
+  expect(replacement.target).toBeUndefined()
+  expect(takePendingTask('h', 'one', first)).toBe(false)
+  expect(takePendingTask('h', 'one', replacement)).toBe(true)
+})
+
 test('the first message snapshots its explicit command without inferring a choice from text', () => {
   const content = '/agent reviewer 检查代码'
   const selectedCommand = { kind: 'agent' as const, name: 'reviewer' }

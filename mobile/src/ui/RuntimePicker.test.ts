@@ -35,12 +35,17 @@ test('provider and model popup searches large lists, drills down, and applies wi
       models: [{ id: 'fast', name: 'Fast', supportedReasoningEfforts: ['low', 'high'] }, { id: 'deep', name: 'Deep' }],
       catalogReady: true, error: '', loading: false,
       selectProvider(id) { choice.providerId = id; choice.source = choice.directory.sources.find(s => s.id === id) },
-      selectModel(id) { choice.modelId = id },
+      selectModel(id) { choice.modelId = id; return true },
       selectConfig(model) { return runtimeModelSelection(choice.providerId, model, { effortLevel: 'high' }) },
       reload() {},
     }
-    let applied
-    function render() { cursor = 0; return RuntimeChoiceView({ choice, onApply: (value) => { applied = value } }) }
+    const editRevision = ' picker/+== '
+    Object.assign(choice.directory.sources[99], { ordinaryProvider: false, editRevision, grantId: 'fake-private' })
+    let applied, metadata
+    function render() {
+      cursor = 0
+      return RuntimeChoiceView({ choice, onApply: (value, model, ...rest) => { applied = value; metadata = rest } })
+    }
     function find(root, type) {
       if (!root || typeof root !== 'object') return
       if (root.type === type) return root
@@ -61,9 +66,14 @@ test('provider and model popup searches large lists, drills down, and applies wi
     assert.equal(models.props.data.length, 2)
     models.props.renderItem({ item: models.props.data[0] }).props.onPress()
     assert.deepEqual(applied, { providerId: 'p99', modelId: 'fast', effortLevel: 'high' })
+    assert.deepEqual(metadata, [false, editRevision], 'selection metadata travels alongside the pure runtime config')
     assert.ok(!JSON.stringify(root).includes('思考强度'))
     find(root, 'SearchField').props.onChangeText('missing')
     assert.equal(find(render(), 'FlatList').props.data.length, 0)
+    choice.selectModel = () => false
+    applied = undefined
+    models.props.renderItem({ item: models.props.data[0] }).props.onPress()
+    assert.equal(applied, undefined, 'an obsolete row cannot apply its selection')
     // Missing auth shows its explanation and no selectable models.
     choice.source.auth = 'missing'
     assert.equal(find(render(), 'FlatList'), undefined)

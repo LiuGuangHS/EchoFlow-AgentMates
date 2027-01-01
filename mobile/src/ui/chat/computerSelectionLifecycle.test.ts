@@ -3530,6 +3530,167 @@ test('native material edit requires a new dry run after a system picker backgrou
   `, 'android')
 })
 
+const accountSession = mutationSetup + `
+  let available = true
+  let revision = 'selected'
+  let reads = 0
+  const get = client.get
+  client.get = async path => {
+    if (path === '/api/providers') {
+      reads++
+      const row = { id: 'account', hasModelCatalog: true, accountRoute: 'dedicated-oauth', editRevision: revision }
+      return { activeId: 'paid', providers: available ? [row] : [] }
+    }
+    if (path === '/api/models/catalog?provider=account') return { hasAuth: true, models: [{ id: 'model' }] }
+    return { ...await get(path), runtimeProviderId: 'account', runtimeModelId: 'model', effortLevel: 'high' }
+  }
+  const configs = () => sends.filter(frame => frame.type === 'set_runtime_config')
+  const confirm = runtimeRequestId => socket.receive({
+    type: 'runtime_config_applied', providerId: 'account', modelId: 'model', effortLevel: 'high', runtimeRequestId,
+  })
+  function request(index) {
+    const frame = configs()[index]
+    assert.equal(frame?.providerId, 'account')
+    assert.equal(frame.modelId, 'model')
+    assert.equal(frame.effortLevel, 'high')
+    assert.equal(frame.preserveProvider, true)
+    assert.equal(frame.editRevision, 'selected')
+    assert.ok(frame.runtimeRequestId)
+    return frame.runtimeRequestId
+  }
+`
+
+test('an account edit reserves both request IDs before rewinding the conversation', () => {
+  runChat(accountSession + mountMutationSession + `
+    await flushEffects()
+    confirm(request(0))
+    await enterChat()
+    const list = view('FlatList')
+    const original = channel.state.items[0]
+    list.renderItem({ item: list.data.find(row => row.item === original) }).props.onLongPress(original, {})
+    view('MessageMenu').onAction('edit')
+    await Bun.sleep(0)
+    const { MESSAGE_LIMIT_BYTES } = require('./src/core/chatComposer')
+    const id = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
+    const frame = { cseq: Number.MAX_SAFE_INTEGER, ...buildComposerMessage('文', [], false), clientMessageId: id, runtimeRequestId: id }
+    const used = new TextEncoder().encode(JSON.stringify(frame)).length
+    const content = '文' + 'x'.repeat(MESSAGE_LIMIT_BYTES[host.auth] - used)
+    editor().onChange(content)
+    editor().onConfirm()
+    assert.equal(writes.length, 0)
+    assert.match(editor().error, /8 MB/)
+    assert.equal(editor().value, content)
+    editor().onChange(content.slice(0, -1))
+    editor().onConfirm()
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['missing', 'removed', 'replaced', 'available'])('an account edit checks the original provider before rewind and after reload (%s)', outcome => {
+  runChat(accountSession + `
+    const outcome = ${JSON.stringify(outcome)}
+    available = outcome !== 'missing'
+  ` + mountMutationSession + `
+    await flushEffects()
+    if (available) {
+      confirm(request(0))
+      await enterChat()
+    }
+    const list = view('FlatList')
+    const original = channel.state.items[0]
+    list.renderItem({ item: list.data.find(row => row.item === original) }).props.onLongPress(original, {})
+    view('MessageMenu').onAction('edit')
+    await Bun.sleep(0)
+    editor().onChange('keep my correction')
+    editor().onConfirm()
+    assert.equal(writes.length, available ? 1 : 0)
+    if (available) {
+      available = outcome !== 'removed'
+      if (outcome === 'replaced') revision = 'other-account'
+      history = []
+      pending.resolve(receipt)
+      await Bun.sleep(0)
+      await sync()
+      await enterChat()
+      assert.ok(reads >= 2)
+      assert.deepEqual(messages(), [])
+      if (outcome === 'available') {
+        const current = request(1)
+        assert.notEqual(current, request(0))
+        confirm(request(0))
+        confirm(undefined)
+        await enterChat()
+        assert.deepEqual(messages(), [])
+        confirm(current)
+        await enterChat()
+        assert.equal(messages()[0]?.runtimeRequestId, current)
+        assert.ok(!('editRevision' in messages()[0]))
+      } else {
+        assert.equal(configs().length, 1)
+      }
+    }
+    assert.deepEqual(messages().map(message => message.content), outcome === 'available' ? ['keep my correction'] : [])
+    if (outcome !== 'available') {
+      assert.equal(editor().value, 'keep my correction')
+      assert.ok(editor().error || editor().disabledReason)
+    }
+    blur()
+  `, 'android')
+})
+
+test.each(['same', 'changed', 'removed', 'invalid', 'picker'])('a protected account rechecks the selected revision before more input (%s)', outcome => {
+  runChat(accountSession + mountMutationSession + `
+    const outcome = ${JSON.stringify(outcome)}
+    await enterChat()
+    const previous = request(0)
+    confirm(previous)
+    await enterChat()
+    composer().onDraft('keep this')
+    const old = composer().onSend
+    if (outcome === 'changed') revision = 'changed'
+    if (outcome === 'removed') available = false
+    const sheet = view('RunSheet')
+    assert.equal(sheet.editRevision, 'selected')
+    assert.equal(sheet.ordinaryProvider, false)
+    if (outcome === 'picker') {
+      revision = 'changed'
+      sheet.onRuntimeInvalid()
+    } else if (outcome === 'invalid') {
+      socket.receive({ type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'please reselect' })
+    } else {
+      channel.migrate()
+      const attached = socket.attach()
+      assert.equal(attached.resumed, true)
+      socket.receive(attached)
+      for (const frame of socket.frames.splice(0)) socket.receive(frame)
+    }
+    await enterChat()
+    await enterChat()
+    assert.ok(reads >= 2)
+    assert.notEqual(view('RunSheet').refreshEpoch, sheet.refreshEpoch)
+    confirm(previous)
+    old()
+    composer().onSend()
+    assert.deepEqual(messages(), [])
+    assert.equal(composer().draft, 'keep this')
+    if (outcome === 'same') {
+      const current = request(1)
+      assert.notEqual(current, previous)
+      confirm(current)
+      await enterChat()
+      old()
+      assert.deepEqual(messages(), [])
+      composer().onSend()
+      assert.deepEqual(messages().map(message => message.content), ['keep this'])
+      assert.equal(messages()[0].runtimeRequestId, current)
+    } else {
+      assert.equal(configs().length, 1)
+    }
+    blur()
+  `, 'android')
+})
+
 test('a late native rewind preview cannot reopen an editor in a later visit', () => {
   runChat(mutationChat + `
     const preview = Promise.withResolvers()

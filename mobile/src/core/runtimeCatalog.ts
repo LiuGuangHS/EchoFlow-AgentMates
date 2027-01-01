@@ -7,7 +7,10 @@ import {
   catalogEfforts,
   hasPhoneProviderKey,
   hasProjectedCatalog,
+  isAccountCatalog,
+  isProtectedProvider,
   normalizeCatalogModels,
+  providerAccountRoute,
   readPairedProviderAccess,
   suppressesModelEffort,
   type PairedProvider,
@@ -62,6 +65,8 @@ export type RuntimeSource = {
   name: string
   auth: 'ready' | 'missing' | 'error'
   builtin: boolean
+  ordinaryProvider?: boolean
+  editRevision?: string
   models?: Model[]
 }
 type ModelCatalog = { models: Model[]; hasAuth?: boolean | null }
@@ -93,6 +98,67 @@ export function runtimeSourceName(
 }
 export const runtimeProviderIdentity = (id: string | null) =>
   id === 'claude-official' ? null : id
+
+/** Older LAN lists can have inline account credentials even when a key is present. */
+export function isOrdinaryRuntimeProvider(provider?: PairedProvider) {
+  if (!provider || isProtectedProvider(provider) || provider.credentialSource) return false
+  return provider.hasModelCatalog === false || provider.hasApiKey === true ||
+    (provider.hasApiKey === undefined && 'apiKey' in provider && typeof provider.apiKey === 'string' && !!provider.apiKey)
+}
+
+export function preserveRuntimeProvider(providerId: string | null, ordinaryProvider?: boolean) {
+  return !ordinaryProvider && !OFFICIAL_RUNTIME_SOURCES.some(source => source.id === providerId || source.authId === providerId)
+}
+
+// Older LAN providers can change between a bound key and a custom key without a revision.
+export function runtimeSourceRoute(provider?: Provider) {
+  if (!provider) return
+  return providerAccountRoute(provider) ?? (isOrdinaryRuntimeProvider(provider) ? 'ordinary' : 'account')
+}
+
+function providerRevision(provider: Provider) {
+  return typeof provider.editRevision === 'string' ? { editRevision: provider.editRevision } : {}
+}
+
+export function runtimeMainModelId(provider?: Provider) {
+  return provider?.models && isProtectedProvider(provider) ? resolveProviderSlotModelId(provider, 'main') : ''
+}
+
+/** v0.7.7 can silently use the default when reopening a deleted provider. */
+export async function restoredProviderKind(
+  client: ApiClient,
+  id: string,
+  modelId: string | undefined,
+  signal: AbortSignal
+): Promise<{ kind: 'ordinary' | 'account'; editRevision?: string } | undefined> {
+  const saved = await client.get<ProviderList>('/api/providers', { signal })
+  const provider = saved.providers.find(row => row.id === id)
+  if (!provider) return
+  if (isOrdinaryRuntimeProvider(provider)) return { kind: 'ordinary', ...providerRevision(provider) }
+  if (!modelId || !isProtectedProvider(provider)) return
+  if (await canSelectRuntimeModel(client, provider, saved.activeId, modelId, signal))
+    return { kind: 'account', ...providerRevision(provider) }
+}
+
+async function canSelectRuntimeModel(
+  client: ApiClient,
+  provider: Provider | PairedProvider,
+  activeId: string | null,
+  modelId: string,
+  signal?: AbortSignal
+) {
+  const access = await sourceAccess(client, signal, provider)
+  if (!canUsePairedModel(provider, access, modelId)) return false
+  if (!isProtectedProvider(provider) || hasProjectedCatalog(provider)) return true
+  // Older active accounts also have to match the current host catalog.
+  if (provider.id === activeId) {
+    const current = await client.get<RuntimeDirectory['defaults']>('/api/models', { signal })
+    return current.provider?.id === provider.id && current.models?.some(model => model.id === modelId) === true
+  }
+  if (isAccountCatalog(provider)) return true
+  return 'models' in provider && !!provider.models &&
+    MODEL_SLOTS.some(slot => resolveProviderSlotModelId(provider, slot) === modelId)
+}
 
 export type CurrentModel = { model: Model; providerId?: string | null; selectedModelId?: string }
 
@@ -170,7 +236,12 @@ function missingSelectionReceipt() {
   return new ApiError('未能确认模型选择，请刷新后核对当前服务商和模型。', 0, 'INVALID_RESPONSE')
 }
 
-export async function savePhoneModel(client: ApiClient, value: LocalModel, existing?: Provider) {
+export async function savePhoneModel(
+  client: ApiClient,
+  value: LocalModel,
+  existing?: Provider,
+  signal?: AbortSignal
+) {
   if (client.host.id !== phoneId) throw new Error('请先切换到此手机。')
   let result: { provider: Provider } & ModelSelectionReceipt
   if (existing) {
@@ -200,46 +271,120 @@ export async function savePhoneModel(client: ApiClient, value: LocalModel, exist
     throw new ApiError('本机返回的服务商或模型无效', 0, 'INVALID_RESPONSE')
   if (confirmsModelSelection(result, modelId)) return
   // Older hosts save the record first and require a separate activation.
-  const saved = await client.get<ProviderList>('/api/providers')
+  const saved = await client.get<ProviderList>('/api/providers', { signal })
   if (saved.selectModelOnActivation === true) throw missingSelectionReceipt()
-  await applyRuntimeDefaults(client, { providerId, modelId }, saved)
+  await applyRuntimeDefaults(client, { providerId, modelId }, saved, signal)
 }
 
 function hasPhoneProvider(list: ProviderList, id = list.activeId) {
   return list.providers.some(provider => provider.id === id && hasPhoneProviderKey(provider))
 }
 
-export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
-  if (client.host.id === phoneId && !runtimeProviderIdentity(config.providerId))
-    throw new Error('请选择本机模型服务。')
-  const saved = await client.get<ProviderList>('/api/providers')
-  await applyRuntimeDefaults(client, config, saved)
+// The settings page passes the selected config directly to saveRuntimeDefaults.
+// Keep the edit intent local to that object, outside runtime and persisted data.
+const defaultEdits = new WeakMap<RuntimeConfig, {
+  editRevision?: string
+  route: ReturnType<typeof runtimeSourceRoute>
+  modelChanged: boolean
+}>()
+
+export function runtimeDefaultSelection(
+  directory: RuntimeDirectory,
+  source: RuntimeSource,
+  model: Model,
+  editedModel: boolean,
+  editedEffort?: string
+) {
+  const modelChanged = source.id !== directory.activeId || model.id !== directory.current?.modelId
+  if (modelChanged && !editedModel) return null
+  const effort = editedEffort !== directory.current?.effortLevel ? editedEffort : undefined
+  const config = runtimeSelection(source.id, model, effort, true)
+  if (!modelChanged && !config.effortLevel) return null
+  const route = runtimeSourceRoute(directory.providers.find(row => row.id === source.id))
+  defaultEdits.set(config, { editRevision: source.editRevision, route, modelChanged })
+  return config
 }
 
-async function applyRuntimeDefaults(client: ApiClient, config: RuntimeConfig, saved: ProviderList) {
+// Older hosts can confirm the provider before they accept the model.
+export type RuntimeDefaultTarget = { providerId: string | null; modelId?: string }
+
+export async function saveRuntimeDefaults(
+  client: ApiClient,
+  config: RuntimeConfig,
+  signal?: AbortSignal,
+  onCommit?: (target: RuntimeDefaultTarget) => void,
+) {
+  if (client.host.id === phoneId && !runtimeProviderIdentity(config.providerId))
+    throw new Error('请选择本机模型服务。')
+  const saved = await client.get<ProviderList>('/api/providers', { signal })
+  await applyRuntimeDefaults(client, config, saved, signal, onCommit)
+}
+
+// Let the host finish a submitted write. Each subsequent write still belongs
+// to the connection and model directory that started the edit.
+function checkDefaultEdit(signal?: AbortSignal) {
+  if (signal?.aborted) throw new ApiError('请求已取消', 0, 'ABORTED')
+}
+
+async function applyRuntimeDefaults(
+  client: ApiClient,
+  config: RuntimeConfig,
+  saved: ProviderList,
+  signal?: AbortSignal,
+  onCommit?: (target: RuntimeDefaultTarget) => void,
+) {
   const { modelId, effortLevel } = config
   const providerId = runtimeProviderIdentity(config.providerId)
+  const activeId = runtimeProviderIdentity(saved.activeId)
+  const edit = defaultEdits.get(config)
+  const saveModel = edit?.modelChanged ?? true
+  const version = edit?.editRevision === undefined ? {} : { expectedRevision: edit.editRevision }
   const local = client.host.id === phoneId
-  if (local && !hasPhoneProvider(saved, providerId))
-    throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
+  function checkSelection(list: ProviderList, expectedActive: string | null) {
+    if (local && !hasPhoneProvider(list, providerId))
+      throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
+    if (!edit) return
+    const provider = list.providers?.find(row => row.id === providerId)
+    if (edit.editRevision !== provider?.editRevision || edit.route !== runtimeSourceRoute(provider) ||
+        runtimeProviderIdentity(list.activeId) !== expectedActive)
+      throw new ApiError('服务商设置已变更，请重新选择模型。', 409, 'PROVIDER_UNAVAILABLE')
+  }
+  checkSelection(saved, saveModel ? activeId : providerId)
   if (!local && Array.isArray(saved.providers)) {
     const official = OFFICIAL_RUNTIME_SOURCES.find(source => source.id === providerId)
     const provider = official ? { id: official.authId } : saved.providers.find(entry => entry.id === providerId)
-    if (!provider || !canUsePairedModel(provider, await sourceAccess(client, undefined, provider), modelId))
+    if (!provider || !(await canSelectRuntimeModel(client, provider, saved.activeId, modelId, signal)))
       throw new ApiError('电脑上的服务商授权或模型已变更，请重新读取。', 0, 'PROVIDER_UNAVAILABLE')
   }
+  // Auth, catalog and earlier writes can all finish after the selected account has changed.
+  const recheck = edit?.route !== undefined && (!local || edit.editRevision !== undefined)
   let modelCommitted = false
-  if (runtimeProviderIdentity(saved.activeId) !== providerId) {
+  if (activeId !== providerId) {
+    if (recheck) checkSelection(await client.get<ProviderList>('/api/providers', { signal }), activeId)
     const path = providerId === null
       ? '/api/providers/official'
       : '/api/providers/' + encodeURIComponent(providerId) + '/activate'
     const select = saved.selectModelOnActivation === true
-    const activation = await client.post<ModelSelectionReceipt>(path, select ? { selectModelId: modelId } : {})
+    checkDefaultEdit(signal)
+    const activation = await client.post<ModelSelectionReceipt>(path, {
+      ...(select && { selectModelId: modelId }),
+      ...version,
+    })
     modelCommitted = confirmsModelSelection(activation, modelId)
     if (select && !modelCommitted) throw missingSelectionReceipt()
+    onCommit?.({ providerId, modelId: modelCommitted ? modelId : undefined })
   }
-  if (!modelCommitted) await client.put('/api/models/current', { modelId, expectedProviderId: providerId })
-  if (effortLevel) await client.put('/api/effort', { level: effortLevel, expectedProviderId: providerId })
+  if (saveModel && !modelCommitted) {
+    if (recheck) checkSelection(await client.get<ProviderList>('/api/providers', { signal }), providerId)
+    checkDefaultEdit(signal)
+    await client.put('/api/models/current', { modelId, expectedProviderId: providerId, ...version })
+    onCommit?.({ providerId, modelId })
+  }
+  if (effortLevel) {
+    if (recheck) checkSelection(await client.get<ProviderList>('/api/providers', { signal }), providerId)
+    checkDefaultEdit(signal)
+    await client.put('/api/effort', { level: effortLevel, expectedProviderId: providerId, ...version })
+  }
 }
 
 export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {
@@ -310,6 +455,8 @@ export async function loadRuntimeDirectory(
         id: provider.id,
         name: provider.name,
         builtin: false,
+        ordinaryProvider: isOrdinaryRuntimeProvider(provider),
+        ...providerRevision(provider),
         ...await sourceAccess(client, signal, provider, defaults),
       }))
   )
@@ -328,7 +475,7 @@ export function savedProviderModels(
   provider: Provider,
   presets: ProviderPreset[]
 ): Model[] {
-  if (hasProjectedCatalog(provider)) return []
+  if (hasProjectedCatalog(provider) || !provider.models) return []
   const preset = presets.find((value) => value.id === provider.presetId)
   const { mapping, byId } = mappedProviderModels(provider, slot => slot)
   applyAccountCatalog(provider, byId)
@@ -375,8 +522,14 @@ export async function loadRuntimeModels(
   if (
     providerId ===
     runtimeProviderIdentity(directory.defaults.provider?.id ?? null)
-  )
-    return normalizeCatalogModels(directory.defaults.models, saved)
+  ) {
+    const models = normalizeCatalogModels(directory.defaults.models, saved)
+    if (!saved || !isAccountCatalog(saved)) return models
+    // Older LAN hosts publish allowed IDs inline. Only show models still listed by both reads.
+    const allowed = new Map<string, { id: string; labels: string[] }>()
+    applyAccountCatalog(saved, allowed)
+    return models.filter(model => allowed.has(model.id))
+  }
   if (saved) return savedProviderModels(saved, directory.presets)
   const result = await client.get<ModelCatalog>(
     `/api/models/catalog?provider=${encodeURIComponent(providerId ?? 'claude-official')}`,

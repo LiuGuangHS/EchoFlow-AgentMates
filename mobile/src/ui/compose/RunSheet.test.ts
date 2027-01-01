@@ -6,7 +6,9 @@ const effortSheet = `
   stub('./src/ui/compose/EffortSlider', 'EffortSlider')
   const choice = { source: { auth: 'ready' }, canSetEffort: true, catalogReady: true,
     models: [{ id: 'model', supportedReasoningEfforts: ['low', 'medium', 'high'] }] }
-  mock.module('./src/ui/RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet', useRuntimeChoice: () => choice }))
+  const epochs = []
+  mock.module('./src/ui/RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet',
+    useRuntimeChoice: ({ epoch }) => { epochs.push(epoch); return choice } }))
   const page = screen(require('./src/ui/compose/RunSheet').RunSheet)
   const sent = []
   let closed = 0
@@ -16,6 +18,161 @@ const effortSheet = `
   const sheet = () => page.render(props).props
   const slider = () => find(page.render(props), 'EffortSlider').props
 `
+
+const selectionSheet = effortSheet + `
+  Object.assign(choice.source, { id: 'source', ordinaryProvider: false, editRevision: ' original ' })
+  choice.directory = { sources: [choice.source] }
+  Object.assign(props, { ordinaryProvider: false, editRevision: ' original ', onRuntime: (...args) => sent.push(args) })
+  const picker = () => find(page.render(props), 'RuntimeSheet').props
+  const choose = () => find(page.render(props), 'Pressable').props.onPress()
+`
+
+test('the model picker hands off its own list revision exactly once, even for the same model', () => {
+  phoneScreen(selectionSheet + `
+    slider().onChange('high')
+    choose()
+    const cancelled = picker()
+    cancelled.onClose()
+    choose()
+    const current = picker()
+    const row = { id: runtime.modelId, name: '重新选择' }
+    cancelled.onApply(runtime, row, false, 'cancelled')
+    current.onApply(runtime, row, false, ' picked ')
+    current.onApply(runtime, row, false, 'late')
+    sheet().onClose()
+    assert.deepEqual(sent, [[runtime, row, false, ' picked ']])
+    page.dispose()
+  `)
+})
+
+test('effort keeps the chosen revision outside runtime and never borrows a new one', () => {
+  phoneScreen(selectionSheet + `
+    slider().onChange('high')
+    sheet().onClose()
+    assert.deepEqual(sent, [[{ ...runtime, effortLevel: 'high' }, undefined, false, ' original ']])
+    props.visible = false
+    sheet()
+    props.visible = true
+    props.ordinaryProvider = true
+    props.editRevision = undefined
+    Object.assign(choice.source, { ordinaryProvider: true, editRevision: 'later' })
+    choice.models = []
+    slider().onChange('low')
+    sheet().onClose()
+    assert.deepEqual(sent[1], [{ ...runtime, effortLevel: 'low' }, undefined, true, undefined])
+    page.dispose()
+  `)
+})
+
+test.each(['revision', 'missing revision', 'removed model', 'replaced source', 'ordinary revision', 'new binding'])('an effort draft requires reselection after %s', change => {
+  phoneScreen(selectionSheet + `
+    const change = ${JSON.stringify(change)}
+    let invalid = 0
+    props.onRuntimeInvalid = () => invalid++
+    if (change === 'ordinary revision' || change === 'new binding') {
+      props.ordinaryProvider = true
+      choice.source.ordinaryProvider = true
+    }
+    slider().onChange('high')
+    const close = sheet().onClose
+    if (change === 'revision' || change === 'ordinary revision') choice.source.editRevision = 'new'
+    if (change === 'missing revision') delete choice.source.editRevision
+    if (change === 'removed model') choice.models = [{ id: 'paid' }]
+    if (change === 'replaced source') choice.source.ordinaryProvider = true
+    if (change === 'new binding') choice.source.ordinaryProvider = false
+    const tree = page.render(props)
+    props.onRuntimeInvalid = () => invalid++
+    page.render(props)
+    assert.equal(invalid, 1)
+    assert.match(find(tree, 'Footnote').props.children, /重新选择/)
+    assert.equal(find(tree, 'EffortSlider'), undefined)
+    close()
+    assert.deepEqual(sent, [])
+    page.dispose()
+  `)
+})
+
+test('a refresh invalidates open model and effort callbacks and reloads the directory', () => {
+  phoneScreen(selectionSheet + `
+    const change = slider().onChange
+    change('high')
+    choose()
+    const before = picker()
+    const close = sheet().onClose
+    const epoch = epochs.at(-1)
+    props.refreshEpoch = 1
+    assert.equal(picker().visible, false)
+    assert.equal(slider().value, 'medium')
+    assert.notEqual(epochs.at(-1), epoch)
+    before.onApply(runtime, choice.models[0], false, 'old')
+    change('high')
+    close()
+    assert.equal(closed, 0)
+    sheet().onClose()
+    assert.deepEqual(sent, [])
+    page.dispose()
+  `)
+})
+
+test('opening the picker and refreshing the visible sheet both reread providers and the model catalog', () => {
+  phoneScreen(`
+    mock.module('react-native', () => ({
+      Platform: { OS: 'ios' }, Alert: {}, View: 'View', Pressable: 'Pressable',
+      FlatList: 'FlatList', useWindowDimensions: () => ({ height: 800 }),
+    }))
+    mock.module('./src/ui/kit', () => ({
+      useColors: () => ({}), Button: 'Button', Callout: 'Callout', Footnote: 'Footnote', Group: 'Group',
+      Icon: 'Icon', InlineError: 'InlineError', Segmented: 'Segmented', Spinner: 'Spinner', Sheet: 'Sheet',
+      Loading: 'Loading', SearchField: 'SearchField', TextButton: 'TextButton',
+    }))
+    stub('./src/ui/newtask/ChoiceRow', 'ChoiceRow')
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    stub('./src/ui/compose/EffortSlider', 'EffortSlider')
+    const { RuntimeSheet } = require('./src/ui/RuntimePicker')
+    const page = screen(require('./src/ui/compose/RunSheet').RunSheet)
+    const picker = screen(RuntimeSheet)
+    const reads = []
+    let available = true
+    const client = { host: { id: 'paired' }, async get(path) {
+      reads.push(path)
+      if (path === '/api/providers') return { activeId: 'p', providers: [{ id: 'p', hasModelCatalog: true }] }
+      if (path === '/api/models') return { provider: { id: 'p' }, hasAuth: true, models: available ? [{ id: 'm' }] : [] }
+      if (path === '/api/providers/presets') return { presets: [] }
+      return { hasAuth: false }
+    } }
+    let invalid = 0
+    const props = { visible: true, client, lean: false, runtime: { providerId: 'p', modelId: 'm' },
+      ordinaryProvider: false, onRuntimeInvalid() { invalid++ } }
+    const render = () => {
+      const tree = page.render(props)
+      picker.render(find(tree, RuntimeSheet).props)
+      return tree
+    }
+    async function settle() {
+      render()
+      await tick()
+      render()
+      await tick()
+      render()
+      assert.ok(reads.includes('/api/providers') && reads.includes('/api/models'))
+      reads.length = 0
+    }
+    await settle()
+    assert.ok(find(render(), 'EffortSlider'))
+    find(render(), 'Pressable').props.onPress()
+    await settle()
+    assert.equal(find(render(), RuntimeSheet).props.visible, true)
+    available = false
+    props.refreshEpoch = 1
+    await settle()
+    await tick()
+    assert.equal(find(render(), RuntimeSheet).props.visible, false)
+    assert.equal(invalid, 1)
+    assert.equal(find(render(), 'EffortSlider'), undefined)
+    picker.dispose()
+    page.dispose()
+  `)
+})
 
 test('effort draft commits once across the footer and system close, then resets on reopen', () => {
   phoneScreen(effortSheet + `
