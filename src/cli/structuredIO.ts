@@ -30,6 +30,7 @@ import type { Tool, ToolUseContext } from 'src/Tool.js'
 import type { HookCallback, PermissionRequestResult } from 'src/types/hooks.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
+import { ECHOFLOW_DATA_ENV } from 'src/utils/echoFlowConfigRoot.js'
 import { AbortError } from 'src/utils/errors.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import {
@@ -437,6 +438,11 @@ export class StructuredIO {
         // by the REPL process itself, not just child Bash commands.
         const { variables } = message
         const keys = Object.keys(variables)
+        // The writer lease and any resumed transcript belong to the startup
+        // root. Reject the entire update before applying another root's settings.
+        if (keys.some(key => key.toUpperCase() === ECHOFLOW_DATA_ENV && variables[key] !== process.env[ECHOFLOW_DATA_ENV])) {
+          return undefined
+        }
         const grantId = process.env.ECHOFLOW_CLAUDE_OAUTH_GRANT_ID
         const updatesToken = Object.hasOwn(variables, 'CLAUDE_CODE_OAUTH_TOKEN')
         // A bound desktop login rotates as one unit. A token-only update

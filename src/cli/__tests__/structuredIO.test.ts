@@ -442,6 +442,7 @@ describe('StructuredIO environment updates', () => {
   const originalOAuthToken = process.env.CLAUDE_CODE_OAUTH_TOKEN
   const originalEnv = Object.fromEntries(
     [
+      'CLAUDE_CONFIG_DIR',
       'CLAUDE_CODE_ENTRYPOINT',
       'CLAUDE_CODE_ACCOUNT_UUID',
       'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID',
@@ -469,6 +470,26 @@ describe('StructuredIO environment updates', () => {
     clearProxyCache()
     configureGlobalAgents()
     clearOAuthTokenCache()
+  })
+
+  test('keeps the storage root and its environment together until restart', async () => {
+    const root = process.env.CLAUDE_CONFIG_DIR ?? '/fixture/root'
+    process.env.CLAUDE_CONFIG_DIR = root
+    process.env.CLAUDE_CODE_ENTRYPOINT = 'original'
+    async function* input(directory: string) {
+      yield JSON.stringify({
+        type: 'update_environment_variables',
+        variables: { CLAUDE_CODE_ENTRYPOINT: 'updated', CLAUDE_CONFIG_DIR: directory },
+      }) + '\n'
+    }
+
+    for (const directory of [root + '-other', '']) {
+      await Array.fromAsync(new StructuredIO(input(directory)).structuredInput)
+      expect(process.env.CLAUDE_CONFIG_DIR).toBe(root)
+      expect(process.env.CLAUDE_CODE_ENTRYPOINT).toBe('original')
+    }
+    await Array.fromAsync(new StructuredIO(input(root)).structuredInput)
+    expect(process.env.CLAUDE_CODE_ENTRYPOINT).toBe('updated')
   })
 
   test('a bound desktop OAuth token cannot inherit the previous identity from an incomplete update', async () => {
