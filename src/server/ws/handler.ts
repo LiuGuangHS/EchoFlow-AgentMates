@@ -3644,6 +3644,7 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
   const connected = () => ws.data.clientRegistration === clientRegistration && activeSessions.get(sessionId)?.has(ws)
   const selection = runtimeOverrides.get(sessionId)
   const version = runtimeOverrideVersions.get(sessionId)
+  const changePending = hasRuntimeChange(sessionId) || deferredCliRuntimeRestarts.has(sessionId)
   try {
     const running = conversationService.hasSession(sessionId)
     const launchInfo = running ? null : await sessionService.getSessionLaunchInfo(sessionId)
@@ -3671,9 +3672,14 @@ async function syncCliRuntime(ws: SessionConnection, nativeExit = false): Promis
       sendMessage(ws, { type: 'antigravity_session', state: 'failed', repositoryLaunch: true })
       return
     }
-    const cliRuntimeId = conversationService.hasSession(sessionId)
-      ? conversationService.getSessionCliRuntimeId(sessionId) : launchInfo?.cliRuntimeId
-    if (cliRuntimeId) sendMessage(ws, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
+    const live = conversationService.hasSession(sessionId)
+    const cliRuntimeId = live ? conversationService.getSessionCliRuntimeId(sessionId) : launchInfo?.cliRuntimeId
+    // A switch can bump the version before the read starts. A model-only change also bumps it,
+    // so discard a saved pin only when it conflicts with the selected CLI.
+    const selectedCli = cliRuntimeOverrides.get(sessionId)
+    const stalePin = !live && selectedCli !== undefined && selectedCli !== cliRuntimeId &&
+      (changePending || version !== runtimeOverrideVersions.get(sessionId))
+    if (cliRuntimeId && !stalePin) sendMessage(ws, { type: CLI_RUNTIME_APPLIED_EVENT, cliRuntimeId })
     if (hasRuntimeChange(sessionId) && launchInfo?.executionBinding?.driverId !== 'antigravity-acp') return
     if (!binding || binding.driverId === 'legacy-echoflow-runtime') {
       if (rejectedRuntimeConfigs.get(sessionId) === RUNTIME_PROVIDER_UNAVAILABLE) {

@@ -578,6 +578,52 @@ describe('runtime requests during session cleanup', () => {
     return { running, stop, start }
   }
 
+  test.each(['before selection', 'during commit'] as const)('sync_state started %s cannot replay a superseded CLI pin', async phase => {
+    const { ws, frames } = client()
+    info.cliRuntimeId = 'installed'
+    const stale = { ...info }
+    const read = gate<SessionLaunchInfo>()
+    const write = gate()
+    if (phase === 'during commit') {
+      // The switch already advanced the version, but the saved pin is still old.
+      spyOn(sessionService, 'getSessionWorkDir').mockImplementationOnce(async () => {
+        await write.pause()
+        return info.workDir
+      })
+      selectBundled(ws)
+      await write.entered
+    }
+    spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(read.pause)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    await read.entered
+    if (phase === 'before selection') selectBundled(ws)
+    write.release()
+    await migrationMaintenance.drain()
+    expect(info).toMatchObject({ cliRuntimeId: 'bundled' })
+    read.release(stale)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(frames.filter(frame => frame.type === 'cli_runtime_applied')).toEqual([
+      { type: 'cli_runtime_applied', cliRuntimeId: 'bundled' },
+    ])
+  })
+
+  test('a model-only change preserves the saved CLI pin on connect', async () => {
+    info.cliRuntimeId = 'installed'
+    const stale = { ...info }
+    const read = gate<SessionLaunchInfo>()
+    spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(read.pause)
+    const { select, frames } = client()
+    await read.entered
+    select('model')
+    await migrationMaintenance.drain()
+    expect(frames).toContainEqual(expect.objectContaining({ type: 'runtime_config_applied', configVersion: 1 }))
+    read.release(stale)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(frames.filter(frame => frame.type === 'cli_runtime_applied')).toEqual([
+      { type: 'cli_runtime_applied', cliRuntimeId: 'installed' },
+    ])
+  })
+
   test('a CLI-only switch cannot overwrite a different saved pin after forced cleanup', async () => {
     const storage = new SessionService()
     const created = await storage.createSession(sandbox.home)
