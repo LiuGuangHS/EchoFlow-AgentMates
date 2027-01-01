@@ -12,7 +12,7 @@ import { AbortController as GrammyController, type AbortSignal as GrammySignal }
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
-import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -27,10 +27,10 @@ import {
   parsePermitCallbackData,
   type PermissionDecision,
 } from '../common/permission.js'
-import { SessionStore } from '../common/session-store.js'
+import { SessionStore, type SessionEntry } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -301,35 +301,20 @@ async function ensureSession(chatId: string): Promise<SessionBinding | false> {
   return false
 }
 
-async function createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<SessionBinding | false> {
-  const numericChatId = Number(chatId)
-  try {
-    const previous = checkSessionBinding(chatId, sessionStore, null)
-    // Always tear down any stale WS connection before creating a new session.
-    // Without this, bridge.connectSession() below would short-circuit when an
-    // old OPEN connection still exists, leaving messages routed to the old session.
-    bridge.resetSession(chatId)
-    rebuild?.expectBinding(null)
-    const sessionId = await httpClient.createSession(workDir)
-    if (rebuild && !rebuild.isCurrent()) return false
-    const target = connectCreatedSession(
-      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
-    )
-    rebuild?.expectBinding(target.session)
-    const opened = await bridge.waitForOpen(chatId)
-    if (rebuild && !rebuild.isCurrent()) return false
-    if (!opened) {
-      await bot.api.sendMessage(numericChatId, '⚠️ 连接服务器超时，请重试。')
-      return false
-    }
-    target.assertReady()
-    return target
-  } catch (err) {
-    if (rebuild && !rebuild.isCurrent()) return false
-    await bot.api.sendMessage(numericChatId,
-      `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
-    return false
-  }
+function createSessionForChat(
+  chatId: string,
+  workDir: string,
+  rebuild?: SessionRebuild,
+  expected: SessionEntry | null = null,
+): Promise<SessionBinding | false> {
+  return createBoundSession({
+    bridge, sessionStore, httpClient, onServerMessage: handleServerMessage,
+    clearTransientState: id => {
+      clearTransientChatState(id)
+      if (!rebuild) runtimeStates.delete(id)
+    },
+    notify: (text, warning) => bot.api.sendMessage(Number(chatId), `${warning ? '⚠️' : '❌'} ${text}`),
+  }, chatId, workDir, expected, rebuild)
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
@@ -527,28 +512,24 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 registerTelegramExtendedCommands(bot, commandController)
 registerTelegramSessionCommands(bot, (ctx, text) => routeUserMessage(ctx as Context, text, []))
 
-/** Reset session state and start a new session for chatId.
+/** Start a new session for chatId.
  *  If `query` is provided, match a project by index or name;
  *  otherwise use the configured/default work directory. */
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   const numericChatId = Number(chatId)
-  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
+  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, bridge, runtimeStates.get(chatId))
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => bot.api.sendMessage(numericChatId, text))
     : null
   if (query && !project) return
 
-  sessionStore.delete(chatId, expected())
-  bridge.resetSession(chatId)
-  clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
   sessionSelection.clear(chatId)
   commandController.clearPendingSelections(chatId)
-  runtimeStates.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
-  if (await createSessionForChat(chatId, workDir)) {
+  if (await createSessionForChat(chatId, workDir, undefined, expected())) {
     const message = project
       ? `✅ 已新建会话：${project.projectName}${project.branch ? ` (${project.branch})` : ''}`
       : '✅ 已新建会话，可以开始对话了。'

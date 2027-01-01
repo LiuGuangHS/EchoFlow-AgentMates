@@ -305,14 +305,15 @@ describe('Telegram entrypoint session routing', () => {
     }
   })
 
-  it('protects a selection published between deletion and creation', async () => {
+  it('protects a selection published after reading the /new binding and before creation', async () => {
     const chatId = nextId++
     store.set(String(chatId), 'old', project)
     const before = requests.filter(request => request === 'POST /api/sessions').length
-    const remove = SessionStore.prototype.delete
-    const deleting = spyOn(SessionStore.prototype, 'delete').mockImplementationOnce(function (this: SessionStore, id, expected) {
-      remove.call(this, id, expected)
+    const read = SessionStore.prototype.get
+    const reading = spyOn(SessionStore.prototype, 'get').mockImplementationOnce(function (this: SessionStore, id) {
+      const previous = read.call(this, id)
       store.set(id, 'history', worktree)
+      return previous
     })
     try {
       await text(chatId, '/new')
@@ -320,7 +321,31 @@ describe('Telegram entrypoint session routing', () => {
       expect(requests.filter(request => request === 'POST /api/sessions')).toHaveLength(before)
       expect(texts(chatId).at(-1)).toContain('绑定已变更')
     } finally {
-      deleting.mockRestore()
+      reading.mockRestore()
+    }
+  })
+
+  it.each(['lost receipt', 'timeout'])('keeps the Telegram binding after /new %s', async stage => {
+    const chatId = nextId++
+    store.set(String(chatId), 'old', project)
+    const previous = store.get(String(chatId))
+    expect(previous?.sessionId).toBe('old')
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+    if (stage === 'lost receipt') create.mockRejectedValueOnce(Error('response lost'))
+    const wait = spyOn(WsBridge.prototype, 'waitForOpen').mockResolvedValueOnce(false)
+    const remove = spyOn(SessionStore.prototype, 'delete')
+    const before = messages.length
+    try {
+      await text(chatId, '/new repo')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(remove).not.toHaveBeenCalled()
+      expect(store.get(String(chatId))).toEqual(previous)
+      expect(texts(chatId).at(-1)).not.toContain('已新建会话')
+      expect(messages).toHaveLength(before)
+    } finally {
+      remove.mockRestore()
+      wait.mockRestore()
+      create.mockRestore()
     }
   })
 

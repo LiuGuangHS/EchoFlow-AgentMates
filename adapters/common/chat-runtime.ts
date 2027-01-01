@@ -36,18 +36,18 @@ import {
   type PermissionDecision,
 } from './permission.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, checkSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from './session-recovery.js'
-import { SessionSelectionController } from './session-selection.js'
+import { connectAndPublishSession, SessionSelectionController } from './session-selection.js'
 import {
   captureImPermissionCommands,
   formatImPermissionSubmissionNotice,
   submitImPermissionDecision,
   syncImPermissionState,
 } from './permission-sync.js'
-import { sameSessionBinding, SessionStoreError, type SessionEntry, type SessionStore } from './session-store.js'
+import { BINDING_CHANGED_NOTICE, sameSessionBinding, SessionStoreError, type SessionEntry, type SessionStore } from './session-store.js'
 import { isRuntimeGuideRejection, type AttachmentRef, type ServerMessage, type WsBridge } from './ws-bridge.js'
 import { ImageBlockWatcher } from './attachment/image-block-watcher.js'
 import { loadSafeOutboundImage } from './attachment/outbound-image.js'
@@ -58,6 +58,7 @@ import type { PendingUpload } from './attachment/attachment-types.js'
 export class SessionRebuild {
   private static readonly byChat = new WeakMap<object, SessionRebuild>()
   private owner: AbortSignal | undefined
+  private opening?: AbortSignal
   private binding: SessionEntry | null
 
   constructor(
@@ -74,11 +75,25 @@ export class SessionRebuild {
 
   /** A project lookup may span this chat's own rebuild. Only that operation's
    * verified successor can take the place of the original expected binding. */
-  static beforeSelection(store: SessionStore, chatId: string, chat?: object) {
+  static beforeSelection(store: SessionStore, chatId: string, bridge: WsBridge, chat?: object) {
     const previous = store.get(chatId)
-    const rebuild = chat && SessionRebuild.byChat.get(chat)
-    if (!rebuild || !sameSessionBinding(previous, rebuild.binding)) return () => previous
-    return () => rebuild.isCurrent() ? rebuild.binding : previous
+    const socket = bridge.getSessionSignal(chatId)
+    const active = chat && SessionRebuild.byChat.get(chat)
+    const tracked = active && sameSessionBinding(previous, active.binding) ? active : undefined
+    return () => {
+      const current = bridge.getSessionSignal(chatId)
+      const rebuild = chat && SessionRebuild.byChat.get(chat) === tracked ? tracked : undefined
+      const successor = rebuild?.isCurrent() ? rebuild : undefined
+      // A manual choice can supersede this chat's own pending rebuild.
+      if (current && current === rebuild?.opening) bridge.resetSession(chatId)
+      else if (!successor && current !== socket) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
+      if (chat && rebuild) SessionRebuild.byChat.delete(chat)
+      return successor ? successor.binding : previous
+    }
+  }
+
+  trackOpening = (owner: AbortSignal): void => {
+    this.opening = owner
   }
 
   get workDir(): string | undefined {
@@ -92,6 +107,7 @@ export class SessionRebuild {
   }
 
   expectBinding(binding: SessionEntry | null): void {
+    this.opening = undefined
     this.binding = binding
     this.owner = this.bridge.getSessionSignal(this.chatId)
   }
@@ -103,6 +119,51 @@ export class SessionRebuild {
       matchesSocketBinding(this.owner, this.binding) &&
       this.bridge.getSessionId(this.chatId) === (this.binding?.sessionId ?? null) &&
       sameSessionBinding(this.store.get(this.chatId), this.binding)
+  }
+}
+
+type SessionCreationDeps = {
+  bridge: WsBridge
+  sessionStore: SessionStore
+  httpClient: AdapterHttpClient
+  onServerMessage: (chatId: string, message: ServerMessage) => Promise<void>
+  clearTransientState: (chatId: string) => void
+  notify: (text: string, warning?: boolean) => Promise<unknown>
+}
+
+/** Issue one POST. Nothing on the old socket is disturbed by an uncertain response. */
+export async function createBoundSession(
+  deps: SessionCreationDeps,
+  chatId: string,
+  workDir: string,
+  expected: SessionEntry | null | undefined,
+  rebuild?: SessionRebuild,
+): Promise<SessionBinding | false> {
+  const { bridge, sessionStore } = deps
+  try {
+    const previous = checkSessionBinding(chatId, sessionStore, expected)
+    const before = bridge.getSessionSignal(chatId)
+    rebuild?.expectBinding(null)
+    const id = await deps.httpClient.createSession(workDir)
+    if (rebuild && !rebuild.isCurrent()) return false
+    if (bridge.getSessionSignal(chatId) !== before) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
+    checkSessionBinding(chatId, sessionStore, previous)
+    const result = await connectAndPublishSession(deps, chatId, { id, workDir }, previous, 'create', rebuild?.trackOpening)
+    if (!result.ok) {
+      if (result.message === BINDING_CHANGED_NOTICE) throw new SessionStoreError(result.message)
+      if (!rebuild || rebuild.isCurrent()) await deps.notify(result.message, true)
+      return false
+    }
+    const session = result.published
+    if (!session || session.sessionId !== id || session.workDir !== workDir) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
+    const target = captureSessionBinding(chatId, bridge, sessionStore, { session, owner: result.owner })
+    target.assertReady()
+    rebuild?.expectBinding(session)
+    return target
+  } catch (err) {
+    if (rebuild && !rebuild.isCurrent()) return false
+    await deps.notify(`无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
+    return false
   }
 }
 
@@ -821,36 +882,16 @@ export class ImChatRuntime {
     return false
   }
 
-  private async createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild): Promise<SessionBinding | false> {
-    try {
-      checkSessionBinding(chatId, this.sessionStore, null)
-      // Always tear the old socket down first: connectSession() short-circuits
-      // on an OPEN connection, which would leave messages on the stale session.
-      this.bridge.resetSession(chatId)
-      this.clearTransientChatState(chatId)
-      rebuild?.expectBinding(null)
-      const sessionId = await this.httpClient.createSession(workDir)
-      if (rebuild && !rebuild.isCurrent()) return false
-      const target = connectCreatedSession(
-        chatId, this.bridge, this.sessionStore, null, { sessionId, workDir }, msg => this.handleServerMessage(chatId, msg),
-      )
-      rebuild?.expectBinding(target.session)
-      const opened = await this.bridge.waitForOpen(chatId)
-      if (rebuild && !rebuild.isCurrent()) return false
-      if (!opened) {
-        await this.port.sendNotice(chatId, '连接服务器超时，请重试。')
-        return false
-      }
-      target.assertReady()
-      return target
-    } catch (err) {
-      if (rebuild && !rebuild.isCurrent()) return false
-      await this.port.sendNotice(
-        chatId,
-        `无法创建会话: ${err instanceof Error ? err.message : String(err)}`,
-      )
-      return false
-    }
+  private createSessionForChat(chatId: string, workDir: string, rebuild?: SessionRebuild, expected: SessionEntry | null = null) {
+    return createBoundSession({
+      bridge: this.bridge, sessionStore: this.sessionStore, httpClient: this.httpClient,
+      onServerMessage: (id, message) => this.handleServerMessage(id, message),
+      clearTransientState: id => {
+        this.clearTransientChatState(id)
+        if (!rebuild) this.runtimeStates.delete(id)
+      },
+      notify: text => this.port.sendNotice(chatId, text),
+    }, chatId, workDir, expected, rebuild)
   }
 
   async showProjectPicker(chatId: string): Promise<void> {
@@ -868,22 +909,17 @@ export class ImChatRuntime {
 
   async startNewSession(chatId: string, query?: string): Promise<void> {
     this.sessionSelection.clear(chatId)
-    const expected = SessionRebuild.beforeSelection(this.sessionStore, chatId, this.runtimeStates.get(chatId))
+    const expected = SessionRebuild.beforeSelection(this.sessionStore, chatId, this.bridge, this.runtimeStates.get(chatId))
     const project = query
       ? await this.pendingProjectSelection.select(chatId, query, text => this.port.sendNotice(chatId, text))
       : null
     if (query && !project) return
 
-    this.sessionStore.delete(chatId, expected())
-    this.bridge.resetSession(chatId)
-    this.clearTransientChatState(chatId)
-    // Invalidate a pending rebuild even when both creations have no socket yet.
-    this.runtimeStates.delete(chatId)
     this.pendingProjectSelection.delete(chatId)
 
     const workDir = project?.realPath ?? this.defaultWorkDir
     if (!workDir) return this.showProjectPicker(chatId)
-    if (await this.createSessionForChat(chatId, workDir)) {
+    if (await this.createSessionForChat(chatId, workDir, undefined, expected())) {
       const message = project
         ? `已新建会话：${project.projectName}${project.branch ? ` (${project.branch})` : ''}`
         : '已新建会话，可以开始对话了。'

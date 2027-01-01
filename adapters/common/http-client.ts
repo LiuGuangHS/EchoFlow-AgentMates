@@ -175,18 +175,25 @@ export class AdapterHttpClient {
     try {
       const res = await this.request('/api/sessions', {
         method: 'POST',
+        // A redirect could repeat a creation the first server already accepted.
+        redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
         // Omit permissionMode on purpose: the server falls back to the user's
         // global default mode at launch (ws/handler.ts). Hardcoding a mode here
         // would pin every IM-created session regardless of the user's setting.
         body: JSON.stringify({ workDir: allowedWorkDir }),
         signal: controller.signal,
+      }).catch(cause => {
+        throw new Error('创建结果未确认，请先通过 /sessions 核对。', { cause })
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({ message: res.statusText }))
         throw new Error(`Failed to create session: ${(err as any).message}`)
       }
-      const data = (await res.json()) as { sessionId: string }
+      const data = await res.json().catch(() => null) as { sessionId?: unknown } | null
+      if (typeof data?.sessionId !== 'string' || !data.sessionId.trim() || data.sessionId.includes('\0')) {
+        throw new Error('创建结果未确认，请先通过 /sessions 核对。')
+      }
       return data.sessionId
     } finally {
       clearTimeout(timer)

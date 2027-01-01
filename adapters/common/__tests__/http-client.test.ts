@@ -51,6 +51,30 @@ describe('AdapterHttpClient', () => {
     }
   })
 
+  it.each(['redirect', 'missing ID', 'truncated'])('does not replay a session POST after an uncertain %s', async response => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'im-create-'))
+    const requests: string[] = []
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch(request) {
+        const route = new URL(request.url).pathname
+        requests.push(request.method + ' ' + route)
+        if (route === '/again') return Response.json({ sessionId: 'duplicate' })
+        if (response === 'redirect') return new Response(null, { status: 307, headers: { Location: '/again' } })
+        if (response === 'truncated') return new Response('{"sessionId":', { status: 201 })
+        return Response.json({ ok: true }, { status: 201 })
+      },
+    })
+    try {
+      const local = new AdapterHttpClient('ws://127.0.0.1:' + server.port, { allowedProjectRoots: [root] })
+      await expect(local.createSession(root)).rejects.toThrow('/sessions')
+      expect(requests).toEqual(['POST /api/sessions'])
+    } finally {
+      server.stop(true)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('authenticates requests with the desktop local access token', async () => {
     client = new AdapterHttpClient('ws://127.0.0.1:3456', {
       localAccessToken: 'adapter-secret',

@@ -29,14 +29,14 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
-import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import {
   captureImPermissionCommands, formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState,
 } from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -288,29 +288,14 @@ async function openSessionForChat(
   rebuild?: SessionRebuild,
 ): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
-  try {
-    const previous = checkSessionBinding(chatId, sessionStore, expected)
-    bridge.resetSession(chatId)
-    rebuild?.expectBinding(null)
-    const sessionId = await httpClient.createSession(workDir)
-    if (rebuild && !rebuild.isCurrent()) return false
-    const target = connectCreatedSession(
-      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
-    )
-    rebuild?.expectBinding(target.session)
-    const opened = await bridge.waitForOpen(chatId)
-    if (rebuild && !rebuild.isCurrent()) return false
-    if (!opened) {
-      await sendWhatsAppText(chatId, '连接服务器超时，请重试。')
-      return false
-    }
-    target.assertReady()
-    return target
-  } catch (err) {
-    if (rebuild && !rebuild.isCurrent()) return false
-    await sendWhatsAppText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
-    return false
-  }
+  return createBoundSession({
+    bridge, sessionStore, httpClient, onServerMessage: handleServerMessage,
+    clearTransientState: id => {
+      clearTransientChatState(id)
+      if (!rebuild) runtimeStates.delete(id)
+    },
+    notify: text => sendWhatsAppText(chatId, text),
+  }, chatId, workDir, expected, rebuild)
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
@@ -466,24 +451,17 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   sessionSelectionController.clear(chatId)
-  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
+  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, bridge, runtimeStates.get(chatId))
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => sendWhatsAppText(chatId, text))
     : null
   if (query && !project) return
 
-  sessionStore.delete(chatId, expected())
-  bridge.resetSession(chatId)
-  clearReplyState(chatId)
   pendingProjectSelection.delete(chatId)
-  pendingPermissions.delete(chatId)
-  promptedPermissions.delete(chatId)
-  submittingPermissions.delete(chatId)
-  runtimeStates.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
-  if (await openSessionForChat(chatId, workDir, null)) {
+  if (await openSessionForChat(chatId, workDir, expected())) {
     const message = project
       ? `已新建会话：${project.projectName}${project.branch ? ` (${project.branch})` : ''}`
       : '已新建会话，可以开始对话了。'

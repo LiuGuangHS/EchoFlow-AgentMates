@@ -462,15 +462,16 @@ for (const platform of platforms) {
       }
     })
 
-    it('protects a selection published between deletion and creation', async () => {
+    it('protects a selection published after reading the /new binding and before creation', async () => {
       const adapter = adapterFor(platform)
       const chatId = chatFor(platform)
       adapter.sessionStore.set(chatId, 'before', temporaryRoot)
       const before = newSessionCount
-      const remove = adapter.sessionStore.delete.bind(adapter.sessionStore)
-      const deleting = spyOn(adapter.sessionStore, 'delete').mockImplementationOnce((chat, expected) => {
-        remove(chat, expected)
+      const read = adapter.sessionStore.get.bind(adapter.sessionStore)
+      const reading = spyOn(adapter.sessionStore, 'get').mockImplementationOnce(chat => {
+        const previous = read(chat)
         adapter.sessionStore.set(chat, 'selected', temporaryRoot)
+        return previous
       })
       try {
         await send(platform, '/new')
@@ -478,8 +479,73 @@ for (const platform of platforms) {
         expect(newSessionCount).toBe(before)
         expect(notices.at(-1)).toContain('绑定已变更')
       } finally {
-        deleting.mockRestore()
+        reading.mockRestore()
         adapter.bridge.resetSession(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
+    })
+
+    if (platform === 'feishu' || platform === 'dingtalk') {
+      it('offers a cancellable picker when /new has no directory', async () => {
+        const adapter = adapterFor(platform)
+        const chatId = chatFor(platform)
+        await send(platform, '/help')
+        adapter.sessionStore.set(chatId, 'old', temporaryRoot)
+        const previous = adapter.sessionStore.get(chatId)
+        expect(previous?.sessionId).toBe('old')
+        const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+        const reset = spyOn(adapter.bridge, 'resetSession')
+        try {
+          expect(await adapter.createSessionForChat(chatId, '')).toBe(false)
+          expect(notices.at(-1)).toContain('Fixture')
+          await send(platform, '/cancel')
+          expect(notices.at(-1)).toContain('已取消选择')
+          expect(create).not.toHaveBeenCalled()
+          expect(reset).not.toHaveBeenCalled()
+          expect(adapter.sessionStore.get(chatId)).toEqual(previous)
+        } finally {
+          reset.mockRestore()
+          create.mockRestore()
+          adapter.sessionStore.delete(chatId)
+        }
+      })
+    }
+
+    it.each(['lost receipt', 'timeout', 'success'])('keeps /new conditional through %s', async stage => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      adapter.sessionStore.set(chatId, 'old', temporaryRoot)
+      const original = adapter.sessionStore.get(chatId)
+      expect(original?.sessionId).toBe('old')
+      const remove = spyOn(adapter.sessionStore, 'delete')
+      const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+      const wait = adapter.bridge.waitForOpen.bind(adapter.bridge)
+      let pending: ReturnType<SessionStore['get']> | undefined
+      const open = spyOn(adapter.bridge, 'waitForOpen').mockImplementationOnce(async id => {
+        pending = adapter.sessionStore.get(id)
+        return stage === 'timeout' ? false : wait(id)
+      })
+      const before = sentPrompts.length
+      if (stage === 'lost receipt') create.mockRejectedValueOnce(Error('response lost'))
+      try {
+        await send(platform, '/new Fixture')
+        expect(create).toHaveBeenCalledTimes(1)
+        expect(remove).not.toHaveBeenCalled()
+        if (stage !== 'lost receipt') expect(pending).toEqual(original)
+        if (stage === 'success') {
+          expect(adapter.sessionStore.get(chatId)?.sessionId).toStartWith('new-')
+          expect(notices.at(-1)).toContain('已新建会话')
+        } else {
+          expect(adapter.sessionStore.get(chatId)).toEqual(original)
+          expect(notices.at(-1)).not.toContain('已新建会话')
+        }
+        expect(sentPrompts).toHaveLength(before)
+      } finally {
+        open.mockRestore()
+        create.mockRestore()
+        remove.mockRestore()
+        adapter.bridge.resetSession(chatId)
+        adapter.clearTransientChatState(chatId)
         adapter.sessionStore.delete(chatId)
       }
     })
@@ -1036,6 +1102,35 @@ it('keeps simultaneous DingTalk approval instances independent across direct cha
   } finally {
     for (const user of users) dingtalk.clearTransientChatState('dingtalk:dm:' + user)
     response.mockRestore()
+  }
+})
+
+it.each(['lost receipt', 'timeout'])('preserves the original binding on a Feishu project card %s', async stage => {
+  const chatId = chatFor('feishu')
+  feishu.bridge.resetSession(chatId)
+  feishu.sessionStore.set(chatId, 'original', temporaryRoot)
+  const previous = feishu.sessionStore.get(chatId)
+  expect(previous?.sessionId).toBe('original')
+  const create = spyOn(AdapterHttpClient.prototype, 'createSession')
+  if (stage === 'lost receipt') create.mockRejectedValueOnce(Error('response lost'))
+  const wait = spyOn(feishu.bridge, 'waitForOpen').mockResolvedValueOnce(false)
+  const before = sentPrompts.length
+  try {
+    const result = await feishu.handleCardAction({
+      operator: { open_id: 'fixture-user' }, context: { open_chat_id: chatId },
+      action: { value: { action: 'pick_project', realPath: temporaryRoot } },
+    })
+    expect(result.toast.type).toBe('warning')
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(feishu.sessionStore.get(chatId)).toEqual(previous)
+    expect(sentPrompts).toHaveLength(before)
+    expect(notices.at(-1)).not.toContain('已新建会话')
+  } finally {
+    wait.mockRestore()
+    create.mockRestore()
+    feishu.bridge.resetSession(chatId)
+    feishu.clearTransientChatState(chatId)
+    feishu.sessionStore.delete(chatId)
   }
 })
 

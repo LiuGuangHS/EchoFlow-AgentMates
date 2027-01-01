@@ -5,7 +5,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
-import { prepareStop } from '../common/chat-runtime.js'
+import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -25,7 +25,7 @@ import {
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -806,25 +806,11 @@ async function openSessionForChat(
   expected: SessionEntry | null | undefined,
 ): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
-  try {
-    const previous = checkSessionBinding(chatId, sessionStore, expected)
-    bridge.resetSession(chatId)
-    clearTransientChatState(chatId)
-    const sessionId = await httpClient.createSession(workDir)
-    const target = connectCreatedSession(
-      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
-    )
-    const opened = await bridge.waitForOpen(chatId)
-    if (!opened) {
-      await sendText(chatId, '连接服务器超时，请重试。')
-      return false
-    }
-    target.assertReady()
-    return target
-  } catch (err) {
-    await sendText(chatId, `无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
-    return false
-  }
+  return createBoundSession({
+    bridge, sessionStore, httpClient, onServerMessage: handleServerMessage,
+    clearTransientState: clearTransientChatState,
+    notify: text => sendText(chatId, text),
+  }, chatId, workDir, expected)
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
@@ -839,20 +825,17 @@ async function showProjectPicker(chatId: string): Promise<void> {
 
 async function startNewSession(chatId: string, query?: string): Promise<void> {
   sessionSelectionController.clear(chatId)
-  const previous = sessionStore.get(chatId)
+  const expected = SessionRebuild.beforeSelection(sessionStore, chatId, bridge)
   const project = query
     ? await pendingProjectSelection.select(chatId, query, text => sendText(chatId, text))
     : null
   if (query && !project) return
 
-  sessionStore.delete(chatId, previous)
-  bridge.resetSession(chatId)
-  clearTransientChatState(chatId)
   pendingProjectSelection.delete(chatId)
 
   const workDir = project?.realPath ?? defaultWorkDir
   if (!workDir) return showProjectPicker(chatId)
-  if (await createSessionForChat(chatId, workDir, null)) {
+  if (await createSessionForChat(chatId, workDir, expected())) {
     const message = project
       ? `已新建会话：${project.projectName}${project.branch ? ` (${project.branch})` : ''}`
       : '已新建会话，可以开始对话了。'

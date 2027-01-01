@@ -119,8 +119,8 @@ type ProjectSelectionControllerDeps = {
   picker?: ProjectPicker
   defaultWorkDir: string
   beforeSelection?: (chatId: string) => () => SessionEntry | null
-  prepareNewSession: (chatId: string, expected?: SessionEntry | null) => void | Promise<void>
-  createSession: (chatId: string, workDir: string) => Promise<boolean>
+  prepareNewSession?: (chatId: string, expected?: SessionEntry | null) => void | Promise<void>
+  createSession: (chatId: string, workDir: string, expected?: SessionEntry | null) => Promise<boolean>
 }
 
 const NON_PROJECT_COMMANDS = new Set([
@@ -213,24 +213,26 @@ export class ProjectSelectionController {
     if (!route) return null
 
     if (!route.query) {
-      await this.deps.prepareNewSession(chatId)
+      const previous = this.deps.beforeSelection?.(chatId)()
+      if (this.deps.prepareNewSession) await this.deps.prepareNewSession(chatId, previous)
       this.clear(chatId)
-      const created = await this.deps.createSession(chatId, this.deps.defaultWorkDir)
+      const created = await this.deps.createSession(chatId, this.deps.defaultWorkDir, previous)
       return created ? { kind: 'created' } : { kind: 'creation_failed' }
     }
 
     try {
       const picker = this.deps.picker
       const expected = this.deps.beforeSelection?.(chatId)
-      if (!picker) await this.deps.prepareNewSession(chatId)
+      if (!picker) await this.deps.prepareNewSession?.(chatId)
       const match = picker
         ? await picker.match(chatId, route.query)
         : await matchScopedProject(this.deps.httpClient, route.query)
       const { project, ambiguous } = match
       if (project) {
-        if (picker) await this.deps.prepareNewSession(chatId, expected?.())
+        const previous = expected?.()
+        if (picker && this.deps.prepareNewSession) await this.deps.prepareNewSession(chatId, previous)
         this.clear(chatId)
-        const created = await this.deps.createSession(chatId, project.realPath)
+        const created = await this.deps.createSession(chatId, project.realPath, previous)
         return created ? { kind: 'created', project } : { kind: 'creation_failed' }
       }
       if (ambiguous) return { kind: 'ambiguous', projects: ambiguous }

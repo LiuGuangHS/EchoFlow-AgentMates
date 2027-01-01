@@ -528,20 +528,25 @@ describe('ImChatRuntime inbound power activity', () => {
 
   it('protects both a downloading message and a FIFO waiting message before handoff', async () => {
     const { runtime, bridge, httpClient } = createRuntime()
-    let finishDownload!: (value: AttachmentRef[]) => void
-    let downloading = false
+    const downloading = Promise.withResolvers<void>()
+    const download = Promise.withResolvers<AttachmentRef[]>()
     const first = inbound(runtime, 'first', {
       hasAttachments: true,
-      loadAttachments: () => { downloading = true; return new Promise(resolve => { finishDownload = resolve }) },
+      loadAttachments: () => {
+        downloading.resolve()
+        return download.promise
+      },
     })
-    await waitFor(() => downloading)
-    const second = inbound(runtime, 'second')
+    let second: Promise<void> | undefined
     try {
+      // A legacy socket can still be waiting for its initial snapshot.
+      await Promise.race([downloading.promise, first])
+      second = inbound(runtime, 'second')
       await waitFor(() => httpClient.acquiredLeases.length === 2)
       expect(httpClient.releasedLeases).toEqual([])
       expect(bridge.sent).toEqual([])
     } finally {
-      finishDownload([])
+      download.resolve([])
       await Promise.all([first, second])
     }
     expect(bridge.sent.map(message => message.content)).toEqual(['first', 'second'])
@@ -745,15 +750,24 @@ describe('ImChatRuntime session lifecycle', () => {
     expect(notices.at(-1)).toContain('绑定已变更')
   })
 
-  it.each(['missing', '/new'])('protects a selection published between deletion and creation: %s', async mode => {
+  it.each(['missing', '/new'])('protects a selection published before creation: %s', async mode => {
     const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
     sessionStore.set(CHAT_ID, 'deleted-session', tmpDir)
     const other = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
-    const remove = sessionStore.delete.bind(sessionStore)
-    spyOn(sessionStore, 'delete').mockImplementationOnce((chat, expected) => {
-      remove(chat, expected)
-      other.set(chat, 'selected', tmpDir)
-    })
+    if (mode === '/new') {
+      const read = sessionStore.get.bind(sessionStore)
+      spyOn(sessionStore, 'get').mockImplementationOnce(chat => {
+        const previous = read(chat)
+        other.set(chat, 'selected', tmpDir)
+        return previous
+      })
+    } else {
+      const remove = sessionStore.delete.bind(sessionStore)
+      spyOn(sessionStore, 'delete').mockImplementationOnce((chat, expected) => {
+        remove(chat, expected)
+        other.set(chat, 'selected', tmpDir)
+      })
+    }
     await inbound(runtime, mode === '/new' ? mode : 'hold')
     expect(other.get(CHAT_ID)?.sessionId).toBe('selected')
     expect(httpClient.createdSessions).toEqual([])
@@ -1019,6 +1033,225 @@ describe('ImChatRuntime session lifecycle', () => {
     expect(httpClient.createdSessions).toHaveLength(2)
     expect(secondSessionId).not.toBe(firstSessionId)
     expect(bridge.resets).toContain(CHAT_ID)
+  })
+
+  it.each(['rejected', 'lost receipt', 'timeout', 'connect error', 'write error'])(
+    'keeps the original binding and approval on /new after %s', async failure => {
+      const { runtime, httpClient, bridge, sessionStore, notices } = createRuntime()
+      await inbound(runtime, 'original')
+      const previous = sessionStore.get(CHAT_ID)!
+      const owner = bridge.getSessionSignal(CHAT_ID)
+      await runtime.handleServerMessage(CHAT_ID, { type: 'permission_request', requestId: 'keep', toolName: 'Read', input: {} })
+      const create = spyOn(httpClient, 'createSession')
+      if (failure === 'rejected') create.mockRejectedValueOnce(Error('create refused'))
+      if (failure === 'lost receipt') create.mockImplementationOnce(async () => {
+        httpClient.existingSessions.add('accepted')
+        throw Error('response lost')
+      })
+      if (failure === 'timeout') spyOn(bridge, 'waitForOpen').mockResolvedValueOnce(false)
+      if (failure === 'connect error') spyOn(bridge, 'connectSession').mockImplementationOnce(() => { throw Error('offline') })
+      if (failure === 'write error') spyOn(sessionStore, 'set').mockImplementationOnce(() => { throw Error('disk full') })
+      const remove = spyOn(sessionStore, 'delete')
+      await inbound(runtime, '/new')
+      expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+      expect(remove).not.toHaveBeenCalled()
+      expect(bridge.getSessionId(CHAT_ID)).toBe(previous.sessionId)
+      if (failure === 'rejected' || failure === 'lost receipt') expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+      expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(1)
+      expect(notices.at(-1)).not.toContain('已新建会话')
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(bridge.sent.map(item => item.content)).toEqual(['original'])
+      await inbound(runtime, '/allow keep')
+      expect(bridge.permissionResponses.map(item => item.requestId)).toEqual(['keep'])
+    },
+  )
+
+  it('keeps the old socket and sends one /new POST if an accepted response loses its body', async () => {
+    let posts = 0
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch(request) {
+        const route = new URL(request.url).pathname
+        if (route === '/api/sessions/power-activity-lease') return Response.json({ ok: true })
+        if (route !== '/api/sessions' || request.method !== 'POST') return new Response(null, { status: 404 })
+        posts++
+        return new Response(null, { status: 201 })
+      },
+    })
+    try {
+      const client = new AdapterHttpClient('ws://127.0.0.1:' + server.port, { allowedProjectRoots: [tmpDir] })
+      const { runtime, bridge, sessionStore, notices } = createRuntime({ client })
+      sessionStore.set(CHAT_ID, 'original', tmpDir)
+      const previous = sessionStore.get(CHAT_ID)
+      expect(previous?.sessionId).toBe('original')
+      bridge.connectSession(CHAT_ID, 'original')
+      const owner = bridge.getSessionSignal(CHAT_ID)
+      await inbound(runtime, '/new', { dedupKey: 'once' })
+      expect(notices.at(-1)).toContain('/sessions')
+      await inbound(runtime, '/new', { dedupKey: 'once' })
+      await inbound(runtime, 'continue')
+      expect(posts).toBe(1)
+      expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+      expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+      expect(bridge.sent.map(item => item.content)).toEqual(['continue'])
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  it.each([false, true])('cancels /new without a default directory while initially bound: %s', async bound => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime({ workDir: '' })
+    httpClient.projects = [{ projectName: 'demo', realPath: tmpDir }]
+    if (bound) {
+      sessionStore.set(CHAT_ID, 'old', tmpDir)
+      bridge.connectSession(CHAT_ID, 'old')
+    }
+    const owner = bridge.getSessionSignal(CHAT_ID)
+    const previous = sessionStore.get(CHAT_ID)
+    await inbound(runtime, '/new')
+    expect(notices.at(-1)).toContain('选择项目')
+    await inbound(runtime, '/cancel')
+    expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+    expect(bridge.getSessionSignal(CHAT_ID)).toBe(owner)
+    expect(bridge.resets).toEqual([])
+    expect(httpClient.createdSessions).toEqual([])
+    expect(bridge.sent).toEqual([])
+  })
+
+  it.each(['first input', '/new'])('publishes only after open and discards provisional frames on timeout: %s', async input => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    if (input === '/new') sessionStore.set(CHAT_ID, 'original', tmpDir)
+    const previous = sessionStore.get(CHAT_ID)
+    const publish = spyOn(sessionStore, 'set')
+    bridge.waitForOpen = async () => {
+      await bridge.handlers.get(CHAT_ID)?.({
+        type: 'permission_request', requestId: 'provisional', toolName: 'Read', input: {},
+      })
+      return false
+    }
+    await inbound(runtime, input)
+    expect(publish).not.toHaveBeenCalled()
+    expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.createdSessions).toHaveLength(1)
+    expect(notices.join('\n')).not.toContain('provisional')
+    expect(notices.at(-1)).toContain('超时')
+  })
+
+  it('keeps the old binding on /new when a current server omits its initial snapshot', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    const previous = sessionStore.get(CHAT_ID)
+    expect(previous?.sessionId).toBe('original')
+    bridge.connectSession(CHAT_ID, 'original')
+    bridge.waitForOpen = async () => {
+      await bridge.handlers.get(CHAT_ID)?.({ type: 'connected', stopTurnId: null })
+      return true
+    }
+    await inbound(runtime, '/new')
+    expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+    expect(bridge.getSessionId(CHAT_ID)).toBe('original')
+    expect(notices.at(-1)).toContain('等待会话状态超时')
+    expect(bridge.sent).toEqual([])
+  })
+
+  it('keeps a cold binding behind ordinary access checks after /new times out', async () => {
+    const { runtime, bridge, sessionStore, httpClient } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    const previous = sessionStore.get(CHAT_ID)
+    expect(previous?.sessionId).toBe('original')
+    Object.assign(httpClient, { sessionAccess: async () => 'unavailable' })
+    spyOn(bridge, 'waitForOpen').mockResolvedValueOnce(false)
+    await inbound(runtime, '/new')
+    await inbound(runtime, 'hold')
+    expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+    expect(bridge.getSessionId(CHAT_ID)).toBeNull()
+    expect(bridge.sent).toEqual([])
+    expect(httpClient.createdSessions).toEqual([tmpDir])
+  })
+
+  it('pins the /new publication even when a legacy store setter returns void', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    const publish = sessionStore.set.bind(sessionStore)
+    spyOn(sessionStore, 'set').mockImplementationOnce((...args) => { publish(...args) })
+    await inbound(runtime, '/new')
+    expect(notices.at(-1)).toContain('已新建会话')
+    reselect(sessionStore)
+    await inbound(runtime, 'hold')
+    expect(notices.at(-1)).toContain('绑定已变更')
+    expect(bridge.sent).toEqual([])
+  })
+
+  it.each([false, true])('holds concurrent recovery while /new opens, initially bound: %s', async bound => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    if (bound) {
+      sessionStore.set(CHAT_ID, 'original', tmpDir)
+      httpClient.existingSessions.add('original')
+    }
+    let recovery: Awaited<ReturnType<ImChatRuntime['ensureExistingSession']>> | undefined
+    spyOn(bridge, 'waitForOpen').mockImplementationOnce(async () => {
+      await bridge.handlers.get(CHAT_ID)?.({ type: 'permission_requests_snapshot', turnActive: false })
+      recovery = await runtime.ensureExistingSession(CHAT_ID)
+      return true
+    })
+    await inbound(runtime, '/new')
+    expect(recovery?.status).toBe('unavailable')
+    expect(notices.at(-1)).toContain('已新建会话')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('session-1-1')
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('session-1-1')
+    expect(httpClient.createdSessions).toEqual([tmpDir])
+    expect(bridge.sent).toEqual([])
+  })
+
+  it('reconnects the old binding if the /new candidate closes before open', async () => {
+    const { runtime, bridge, sessionStore, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    const previous = sessionStore.get(CHAT_ID)
+    expect(previous?.sessionId).toBe('original')
+    bridge.connectSession(CHAT_ID, 'original')
+    bridge.waitForOpen = async () => {
+      bridge.resetSession(CHAT_ID)
+      return false
+    }
+    await inbound(runtime, '/new')
+    expect(sessionStore.get(CHAT_ID)).toEqual(previous)
+    expect(bridge.getSessionId(CHAT_ID)).toBe('original')
+    expect(notices.at(-1)).toContain('/sessions')
+    expect(bridge.sent).toEqual([])
+  })
+
+  it.each(['create', 'open'])('leaves a concurrent /resume socket and handler in place during /new %s', async stage => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    sessionStore.set(CHAT_ID, 'old', tmpDir)
+    bridge.connectSession(CHAT_ID, 'old')
+    httpClient.existingSessions.add('restored')
+    httpClient.sessions = [{
+      id: 'restored', title: 'History', workDir: tmpDir, workDirExists: true,
+      projectPath: tmpDir, createdAt: '2026-08-01', modifiedAt: '2026-08-02', messageCount: 1,
+    }]
+    let selected: ReturnType<typeof bridge.handlers.get>
+    const select = async () => {
+      await inbound(runtime, '/sessions')
+      await inbound(runtime, '/resume 1')
+      selected = bridge.handlers.get(CHAT_ID)
+    }
+    const create = spyOn(httpClient, 'createSession').mockImplementationOnce(async () => {
+      if (stage === 'create') await select()
+      return 'late'
+    })
+    bridge.waitForOpen = async () => {
+      if (bridge.getSessionId(CHAT_ID) === 'late') await select()
+      else await bridge.handlers.get(CHAT_ID)?.({ type: 'permission_requests_snapshot', turnActive: false })
+      return true
+    }
+    await runtime.startNewSession(CHAT_ID)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(selected).toBeDefined()
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('restored')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('restored')
+    expect(bridge.handlers.get(CHAT_ID)).toBe(selected)
+    expect(notices.at(-1)).toContain('绑定已变更')
+    expect(bridge.sent).toEqual([])
   })
 
   it('answers /status with the no-session text before any message', async () => {
@@ -1598,6 +1831,40 @@ describe('ImChatRuntime server stream', () => {
     expect(bridge.getSessionId(CHAT_ID)).toBe('manual')
     expect(bridge.sent.map(item => item.content)).toEqual(['original'])
     expect(notices.at(-1)).toContain('已新建会话')
+  })
+
+  it('gives /new priority while an automatic rebuild is opening its socket', async () => {
+    const { runtime, bridge, sessionStore, httpClient, notices } = createRuntime()
+    await inbound(runtime, 'original')
+    const opening = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<boolean>()
+    spyOn(bridge, 'waitForOpen').mockImplementationOnce(() => {
+      opening.resolve()
+      return release.promise
+    })
+    const manual = Promise.withResolvers<string>()
+    const creating = Promise.withResolvers<void>()
+    const rebuild = runtime.handleServerMessage(CHAT_ID, { type: 'error', message: 'Invalid signature in thinking block' })
+    await opening.promise
+    httpClient.createSession = () => {
+      creating.resolve()
+      return manual.promise
+    }
+    const starting = inbound(runtime, '/new')
+    try {
+      await creating.promise
+      release.resolve(true)
+      await rebuild
+      expect(sessionStore.get(CHAT_ID)).toBeNull()
+    } finally {
+      release.resolve(true)
+      manual.resolve('manual')
+      await Promise.all([rebuild, starting])
+    }
+    expect(sessionStore.get(CHAT_ID)?.sessionId).toBe('manual')
+    expect(bridge.getSessionId(CHAT_ID)).toBe('manual')
+    expect(notices.at(-1)).toContain('已新建会话')
+    expect(bridge.sent.map(item => item.content)).toEqual(['original'])
   })
 
   it('rebuilds the session when the server reports a stale thinking signature', async () => {

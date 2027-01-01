@@ -10,7 +10,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import path from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
-import { prepareStop } from '../common/chat-runtime.js'
+import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -34,7 +34,7 @@ import {
   ProjectPicker,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -89,14 +89,10 @@ const sessionWebhooks = new Map<string, string>()
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
-  beforeSelection: chatId => {
-    const previous = sessionStore.get(chatId)
-    return () => previous
-  },
+  beforeSelection: chatId => SessionRebuild.beforeSelection(sessionStore, chatId, bridge),
   httpClient,
   defaultWorkDir,
-  prepareNewSession,
-  createSession: (chatId, workDir) => createSessionForChat(chatId, workDir, null),
+  createSession: createSessionForChat,
 })
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const aiCardBuffers = new Map<string, MessageBuffer>()
@@ -447,26 +443,15 @@ async function openSessionForChat(
   expected: SessionEntry | null | undefined,
 ): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
-  try {
-    const previous = checkSessionBinding(chatId, sessionStore, expected)
-    bridge.resetSession(chatId)
-    clearTransientChatState(chatId)
-
-    const sessionId = await httpClient.createSession(workDir)
-    const target = connectCreatedSession(
-      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
-    )
-    const opened = await bridge.waitForOpen(chatId)
-    if (!opened) {
-      await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
-      return false
-    }
-    target.assertReady()
-    return target
-  } catch (err) {
-    await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
+  if (!workDir) {
+    await showProjectPicker(chatId)
     return false
   }
+  return createBoundSession({
+    bridge, sessionStore, httpClient, onServerMessage: handleServerMessage,
+    clearTransientState: prepareNewSession,
+    notify: (text, warning) => sendText(chatId, `${warning ? '⚠️' : '❌'} ${text}`),
+  }, chatId, workDir, expected)
 }
 
 function formatProjectList(projects: RecentProject[]): string {
@@ -492,10 +477,8 @@ async function showProjectPicker(chatId: string): Promise<void> {
   }
 }
 
-function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)): void {
-  sessionStore.delete(chatId, expected)
+function prepareNewSession(chatId: string): void {
   sessionSelectionController.clear(chatId)
-  bridge.resetSession(chatId)
   clearTransientChatState(chatId)
   runtimeStates.delete(chatId)
 }

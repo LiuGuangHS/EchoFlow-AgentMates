@@ -23,12 +23,18 @@ export function checkSessionBinding(chatId: string, store: SessionStore, expecte
 export type SessionBinding = ReturnType<typeof captureSessionBinding>
 
 type SessionSource = Pick<SessionEntry, 'sessionId' | 'workDir'> & { updatedAt?: number }
-const socketBindings = new WeakMap<AbortSignal, SessionSource>()
+// A socket marked null is provisional. It must not serve a command or an
+// approval until the conditional write has pinned its exact binding.
+const socketBindings = new WeakMap<AbortSignal, SessionSource | null>()
+
+export function markSessionOpening(owner: AbortSignal): void {
+  socketBindings.set(owner, null)
+}
 
 /** A reconnect can accept sends before its handler sees the first frame. */
 export function inheritSocketBinding(previous: AbortSignal, next: AbortSignal): void {
   const source = socketBindings.get(previous)
-  if (source) socketBindings.set(next, source)
+  if (source !== undefined) socketBindings.set(next, source)
 }
 
 /** The bridge preserves the handler across automatic reconnects to the same session. */
@@ -42,7 +48,7 @@ export function bindSessionHandler(
     // A chat can select a different session while the previous socket reconnects.
     if (bridge.getSessionId && bridge.getSessionId(chatId) !== source.sessionId) return false
     const owner = bridge.getSessionSignal?.(chatId)
-    if (owner && !socketBindings.has(owner)) socketBindings.set(owner, source)
+    if (owner && !socketBindings.get(owner)) socketBindings.set(owner, source)
     return true
   }
   record()
@@ -53,25 +59,9 @@ export function bindSessionHandler(
 
 export function matchesSocketBinding(owner: AbortSignal | undefined, session: SessionEntry | null): boolean {
   const source = owner && socketBindings.get(owner)
+  if (source === null) return false
   return !source || (session?.sessionId === source.sessionId && session.workDir === source.workDir &&
     (source.updatedAt === undefined || session.updatedAt === source.updatedAt))
-}
-
-/** Publish against the pre-create snapshot, then pin the same record to the new socket. */
-export function connectCreatedSession(
-  chatId: string,
-  bridge: WsBridge,
-  store: SessionStore,
-  previous: SessionEntry | null,
-  { sessionId, workDir }: Pick<SessionEntry, 'sessionId' | 'workDir'>,
-  handler: (message: ServerMessage) => void | Promise<void>,
-): SessionBinding {
-  const published = store.set(chatId, sessionId, workDir, previous)
-  const session = checkSessionBinding(chatId, store, published || undefined)
-  if (session?.sessionId !== sessionId || session.workDir !== workDir) throw new SessionStoreError(BINDING_CHANGED_NOTICE)
-  bridge.connectSession(chatId, sessionId)
-  bindSessionHandler(chatId, bridge, session, handler)
-  return captureSessionBinding(chatId, bridge, store, { session, owner: bridge.getSessionSignal(chatId) })
 }
 
 /** Keep the session and socket verified by recovery across the await back to the sender. */
@@ -165,6 +155,9 @@ async function restoreBinding({
   logPrefix,
   clearTransientState,
 }: RestoreStoredSessionBindingOptions): Promise<SessionRestoreResult> {
+  const changed = { status: 'unavailable', notice: BINDING_CHANGED_NOTICE } as const
+  const socket = bridge.getSessionSignal?.(chatId)
+  if (socket && socketBindings.get(socket) === null) return changed
   const stored = sessionStore.get(chatId, { forRestore: true })
   if (!stored) {
     resetStaleBridge(chatId, bridge, clearTransientState)
@@ -172,7 +165,6 @@ async function restoreBinding({
   }
 
   const connection = () => bridge.getSessionSignal?.(chatId) ?? bridge.getSessionId(chatId)
-  const changed = { status: 'unavailable', notice: BINDING_CHANGED_NOTICE } as const
   const restored = (): SessionRestoreResult => ({
     status: 'restored', session: stored, owner: bridge.getSessionSignal?.(chatId),
   })

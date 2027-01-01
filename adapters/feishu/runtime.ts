@@ -23,7 +23,7 @@ import {
 } from '../common/format.js'
 import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
 import { sameSessionBinding, SessionStore, type SessionEntry } from '../common/session-store.js'
-import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import {
   captureImPermissionCommands,
   formatImPermissionSubmissionNotice,
@@ -43,7 +43,7 @@ import {
   projectMatchNotice,
 } from '../common/project-selection-router.js'
 import {
-  captureSessionBinding, checkSessionBinding, connectCreatedSession, matchesSocketBinding,
+  captureSessionBinding, checkSessionBinding, matchesSocketBinding,
   restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
@@ -109,11 +109,10 @@ const replyTurns = new Map<string, {
 const projectPicker = new ProjectPicker(httpClient)
 const projectSelectionController = new ProjectSelectionController({
   picker: projectPicker,
-  beforeSelection: chatId => SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId)),
+  beforeSelection: chatId => SessionRebuild.beforeSelection(sessionStore, chatId, bridge, runtimeStates.get(chatId)),
   httpClient,
   defaultWorkDir,
-  prepareNewSession,
-  createSession: async (chatId, workDir) => Boolean(await openSessionForChat(chatId, workDir, null)),
+  createSession: async (chatId, workDir, expected) => Boolean(await openSessionForChat(chatId, workDir, expected)),
 })
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const pendingPermissions = new Map<string, Set<string>>()
@@ -762,35 +761,15 @@ async function openSessionForChat(
   rebuild?: SessionRebuild,
 ): Promise<SessionBinding | false> {
   sessionSelectionController.clear(chatId)
-  try {
-    const previous = checkSessionBinding(chatId, sessionStore, expected)
-    // Always tear down any stale WS connection before creating a new session.
-    // Without this, bridge.connectSession() below would short-circuit when an
-    // old OPEN connection still exists (e.g. /projects → pick_project path),
-    // leaving user messages routed to the previous session's workDir.
-    bridge.resetSession(chatId)
-    discardReply(chatId, 'session reset')
-
-    rebuild?.expectBinding(null)
-    const sessionId = await httpClient.createSession(workDir)
-    if (rebuild && !rebuild.isCurrent()) return false
-    const target = connectCreatedSession(
-      chatId, bridge, sessionStore, previous, { sessionId, workDir }, msg => handleServerMessage(chatId, msg),
-    )
-    rebuild?.expectBinding(target.session)
-    const opened = await bridge.waitForOpen(chatId)
-    if (rebuild && !rebuild.isCurrent()) return false
-    if (!opened) {
-      await sendText(chatId, '⚠️ 连接服务器超时，请重试。')
-      return false
-    }
-    target.assertReady()
-    return target
-  } catch (err) {
-    if (rebuild && !rebuild.isCurrent()) return false
-    await sendText(chatId, `❌ 无法创建会话: ${err instanceof Error ? err.message : String(err)}`)
+  if (!workDir) {
+    await showProjectPicker(chatId)
     return false
   }
+  return createBoundSession({
+    bridge, sessionStore, httpClient, onServerMessage: handleServerMessage,
+    clearTransientState: rebuild ? clearTransientChatState : prepareNewSession,
+    notify: (text, warning) => sendText(chatId, `${warning ? '⚠️' : '❌'} ${text}`),
+  }, chatId, workDir, expected, rebuild)
 }
 
 async function showProjectPicker(chatId: string): Promise<void> {
@@ -816,14 +795,9 @@ async function showProjectPicker(chatId: string): Promise<void> {
   }
 }
 
-function prepareNewSession(chatId: string, expected = sessionStore.get(chatId)): void {
-  sessionStore.delete(chatId, expected)
+function prepareNewSession(chatId: string): void {
   sessionSelectionController.clear(chatId)
-  bridge.resetSession(chatId)
-  discardReply(chatId, 'session reset')
-  pendingPermissions.delete(chatId)
-  promptedPermissions.delete(chatId)
-  submittingPermissions.delete(chatId)
+  clearTransientChatState(chatId)
   runtimeStates.delete(chatId)
 }
 
@@ -1313,7 +1287,7 @@ async function handleCardAction(data: any): Promise<any> {
     let toast = { type: 'warning', content: '该项目不可用，请发送 /projects 刷新列表。' }
     await enqueue(chatId, async () => {
       if (!isAllowedUser('feishu', event.operator!.open_id!)) return
-      const expected = SessionRebuild.beforeSelection(sessionStore, chatId, runtimeStates.get(chatId))
+      const expected = SessionRebuild.beforeSelection(sessionStore, chatId, bridge, runtimeStates.get(chatId))
       const match = await httpClient.matchProjectWithScope(realPath)
       if (!match.project || match.project.realPath !== realPath) {
         toast.content = projectMatchNotice(match)
@@ -1324,7 +1298,6 @@ async function handleCardAction(data: any): Promise<any> {
       if (!selected) return
       const previous = checkSessionBinding(chatId, sessionStore, expected())
       projectSelectionController.clear(chatId)
-      runtimeStates.delete(chatId)
       const ok = await openSessionForChat(chatId, selected.realPath, previous)
       if (ok) {
         toast = { type: 'info', content: `📁 ${selected.projectName}` }

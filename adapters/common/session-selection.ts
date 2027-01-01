@@ -1,15 +1,15 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { AdapterHttpClient, RecentProject, SessionListItem } from './http-client.js'
-import { bindSessionHandler } from './session-recovery.js'
-import { sameSessionBinding, type SessionEntry, type SessionStore } from './session-store.js'
+import { bindSessionHandler, markSessionOpening, matchesSocketBinding } from './session-recovery.js'
+import { BINDING_CHANGED_NOTICE, sameSessionBinding, type SessionEntry, type SessionStore } from './session-store.js'
 import { listProjectScope, matchScopedProject, projectMatchNotice, scopeNotice } from './project-selection-router.js'
 import type { ServerMessage, WsBridge } from './ws-bridge.js'
 
 export type SessionRestoreDeps = {
   httpClient: Pick<AdapterHttpClient, 'sessionExists'>
   bridge: Pick<WsBridge, 'resetSession' | 'connectSession' | 'onServerMessage' | 'waitForOpen'>
-    & Partial<Pick<WsBridge, 'getSessionSignal'>>
+    & Partial<Pick<WsBridge, 'getSessionSignal' | 'isSessionOpen'>>
   sessionStore: Pick<SessionStore, 'get' | 'set' | 'delete'>
   onServerMessage: (chatId: string, message: ServerMessage) => void | Promise<void>
   clearTransientState: (chatId: string) => void
@@ -53,40 +53,83 @@ export async function restoreSelectedSession(
   // A server event may have started a turn while the preflight was in flight.
   if (busy()) return { ok: false, message: '当前会话正在运行，请先发送 /stop，等停止后再切换。' }
 
+  const result = await connectAndPublishSession(deps, chatId, { id: session.id, workDir: session.workDir }, previous, 'restore')
+  if (!result.ok) return result
+  return { ok: true, message: `已恢复会话：${oneLine(session.title || '未命名会话', 80)}\n${session.workDir}\n会话 ID：${session.id}\n可以继续发送消息。` }
+}
+
+/** Both a new session and a history selection take ownership only after opening.
+ * Until then, keep the old binding and buffer the candidate's initial frames. */
+export async function connectAndPublishSession(
+  deps: Pick<SessionRestoreDeps, 'bridge' | 'sessionStore' | 'onServerMessage' | 'clearTransientState'>,
+  chatId: string,
+  session: { id: string; workDir: string },
+  previous: SessionEntry | null,
+  action: 'create' | 'restore',
+  onOpening?: (owner: AbortSignal) => void,
+): Promise<{ ok: true; published: SessionEntry | void; owner?: AbortSignal } | { ok: false; message: string }> {
+  const connection = () => deps.bridge.getSessionSignal?.(chatId)
+  const changed = { ok: false, message: action === 'create' ? BINDING_CHANGED_NOTICE : '会话连接已更改，请重新选择。' } as const
+  // /new can start with a cold binding. Leave it for normal access checks
+  // unless this operation is actually replacing its live socket.
+  const reconnect = previous && (action === 'restore' ||
+    (deps.bridge.isSessionOpen?.(chatId, previous.sessionId) && matchesSocketBinding(connection(), previous)))
   const buffered: ServerMessage[] = []
   let owner: AbortSignal | undefined
   let published: SessionEntry | void
   deps.bridge.resetSession(chatId)
   try {
-    deps.bridge.connectSession(chatId, session.id)
+    if (deps.bridge.connectSession(chatId, session.id) === false) throw new Error('无法连接会话')
     owner = connection()
+    if (owner) {
+      markSessionOpening(owner)
+      onOpening?.(owner)
+    }
     const snapshot = Promise.withResolvers<boolean>()
     deps.bridge.onServerMessage(chatId, (message) => {
+      if (owner?.aborted || connection() !== owner) return
       buffered.push(message)
       if (message.type === 'permission_requests_snapshot') snapshot.resolve(true)
     })
     if (!await deps.bridge.waitForOpen(chatId)) throw new Error('连接服务器超时')
+    if (connection() !== owner || owner?.aborted) throw new Error('连接已断开')
     // Wait for delivery through the bridge FIFO, including approvals queued before the snapshot.
     const timer = setTimeout(() => snapshot.resolve(false), INITIAL_SNAPSHOT_GRACE_MS)
     const received = await snapshot.promise
     clearTimeout(timer)
-    if (connection() !== owner) return changed
-    if (owner?.aborted) throw new Error('连接已断开')
+    if (connection() !== owner || owner?.aborted) throw new Error('连接已断开')
     // Both fields postdate the snapshot protocol. A missing snapshot here is incomplete state.
     if (!received && buffered.some(message => message.type === 'input_turn_snapshot' ||
         (message.type === 'connected' && 'stopTurnId' in message))) {
       throw new Error('等待会话状态超时')
     }
     published = deps.sessionStore.set(chatId, session.id, session.workDir, previous)
+    if (!published && action === 'create') {
+      // A legacy setter can return void. Pin the revision before presenting any frames.
+      const stored = deps.sessionStore.get(chatId)
+      if (stored?.sessionId !== session.id || stored.workDir !== session.workDir) throw new Error(BINDING_CHANGED_NOTICE)
+      published = stored
+    }
   } catch (err) {
-    if (connection() !== owner) return changed
-    deps.bridge.resetSession(chatId)
+    const socket = connection()
+    if (socket && socket !== owner) return changed
+    let current: SessionEntry | null
     try {
-      if (!sameSessionBinding(deps.sessionStore.get(chatId), previous)) return changed
+      current = deps.sessionStore.get(chatId)
     } catch (readError) {
+      deps.bridge.resetSession(chatId)
       return { ok: false, message: readError instanceof Error ? readError.message : String(readError) }
     }
-    if (previous) {
+    const unchanged = sameSessionBinding(current, previous)
+    if (!unchanged && socket && current?.sessionId === session.id) {
+      // A different binding now uses this ID. Ignore the stale socket until
+      // it closes, including any frames already queued for its old handler.
+      deps.bridge.onServerMessage(chatId, () => {})
+      return changed
+    }
+    deps.bridge.resetSession(chatId)
+    if (!unchanged) return changed
+    if (previous && reconnect) {
       try {
         deps.bridge.connectSession(chatId, previous.sessionId)
         bindSessionHandler(chatId, deps.bridge, previous, message => deps.onServerMessage(chatId, message))
@@ -94,7 +137,9 @@ export async function restoreSelectedSession(
         // The persisted binding is still intact; normal message recovery retries.
       }
     }
-    return { ok: false, message: `恢复失败，已保留原会话绑定：${err instanceof Error ? err.message : String(err)}。请重试。` }
+    const detail = err instanceof Error ? err.message : String(err)
+    if (action === 'create') return { ok: false, message: `${detail}。已创建会话，请通过 /sessions 核对。` }
+    return { ok: false, message: `恢复失败，已保留原会话绑定：${detail}。请重试。` }
   }
   // Queue live frames behind the initial batch, even while an approval notice is in flight.
   const presented = Promise.withResolvers<boolean>()
@@ -128,7 +173,7 @@ export async function restoreSelectedSession(
     presented.resolve(ready)
     if (!ready && owner && connection() === owner) deps.bridge.resetSession(chatId)
   }
-  return { ok: true, message: `已恢复会话：${oneLine(session.title || '未命名会话', 80)}\n${session.workDir}\n会话 ID：${session.id}\n可以继续发送消息。` }
+  return { ok: true, published, owner }
 }
 
 const PAGE_SIZE = 8
