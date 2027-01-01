@@ -21,6 +21,7 @@ import {
   SERVER_BIND_HOST,
   SERVER_CONTROL_HOST,
   SERVER_STARTUP_TIMEOUT_MS,
+  SidecarLaunchError,
   spawnSidecar,
   waitForServer,
   withAdapterProxyBridgeEnv,
@@ -169,7 +170,7 @@ export class ElectronServerRuntime {
   private server: ActiveServer | null = null
   private readonly adapters = new Map<AdapterFlag, AdapterProcess>()
   private startupError: string | null = null
-  private restartAfterExit = false
+  private retryOnNextRequest = false
   private automaticRestartAttempts = 0
   private restartBlockedUntil = 0
   private restartNotBefore = 0
@@ -205,7 +206,7 @@ export class ElectronServerRuntime {
     if (this.startPromise) return this.startPromise
     this.assertRestartCircuitAllowsStart()
 
-    this.restartAfterExit = false
+    this.retryOnNextRequest = false
     const generation = this.lifecycleGeneration
     const restartDelayMs = Math.max(0, this.restartNotBefore - this.deps.now())
     const starting = this.startServerAfterDelay(generation, restartDelayMs)
@@ -226,7 +227,7 @@ export class ElectronServerRuntime {
     // A retained start state means the sidecar is alive but not healthy yet
     // (typically a local index rebuild). Retrying must resume probing it, not
     // replay the previous timeout error or spawn a second process (#1746).
-    if (this.startupError && !this.restartAfterExit && !this.hasReusablePendingStart()) {
+    if (this.startupError && !this.retryOnNextRequest && !this.hasReusablePendingStart()) {
       throw new Error(this.startupError)
     }
     return await this.startServer()
@@ -333,7 +334,7 @@ export class ElectronServerRuntime {
     this.sidecarEnvPromise = null
     this.startupError = null
     this.restartBlockedUntil = 0
-    this.restartAfterExit = false
+    this.retryOnNextRequest = false
     await this.startServer()
   }
 
@@ -527,6 +528,11 @@ export class ElectronServerRuntime {
         this.handleServerError(child, error, logs)
       })
     } catch (error) {
+      // A repaired install can be retried from the startup error page. Only
+      // launch failures known to have no child are safe to repeat here.
+      if (error instanceof SidecarLaunchError && generation === this.lifecycleGeneration) {
+        this.retryOnNextRequest = true
+      }
       const message = error instanceof Error ? error.message : String(error)
       this.deps.appendHostDiagnostic(this.diagnosticsFile, `[claude-server] [startup-error] ${message}`)
       this.startupError = formatStartupError(message, logs)
@@ -797,7 +803,7 @@ export class ElectronServerRuntime {
       this.server = null
       this.stopAdaptersSidecars()
     }
-    this.restartAfterExit = true
+    this.retryOnNextRequest = true
     this.startupError = formatStartupError(message, logs)
     if (starting) {
       // The process is gone; a later retry must spawn a fresh one instead of
@@ -822,7 +828,7 @@ export class ElectronServerRuntime {
         if (this.lifecycleGeneration === restartGeneration) {
           // Keep a later renderer recovery request eligible to retry if this
           // immediate restart lost a port-release race or failed transiently.
-          this.restartAfterExit = true
+          this.retryOnNextRequest = true
         }
         const detail = sanitizeHostDiagnostic(error instanceof Error ? error.message : String(error))
         console.error(`[desktop] failed to restart server sidecar after exit: ${detail}`)
@@ -831,7 +837,7 @@ export class ElectronServerRuntime {
   }
 
   private openAutomaticRestartCircuit(message: string, logs: string[], now: number) {
-    this.restartAfterExit = false
+    this.retryOnNextRequest = false
     this.restartNotBefore = 0
     this.restartBlockedUntil = now + AUTOMATIC_RESTART_COOLDOWN_MS
     const circuitMessage = `automatic restart paused after ${AUTOMATIC_RESTART_LIMIT} consecutive crashes; retry in ${AUTOMATIC_RESTART_COOLDOWN_MS / 1_000} seconds`
@@ -850,7 +856,7 @@ export class ElectronServerRuntime {
     }
     this.restartBlockedUntil = 0
     this.automaticRestartAttempts = 0
-    this.restartAfterExit = true
+    this.retryOnNextRequest = true
   }
 
   private async resolveSidecarBaseEnv(): Promise<NodeJS.ProcessEnv> {

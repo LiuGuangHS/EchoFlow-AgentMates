@@ -914,53 +914,57 @@ export function createAdapterPlan({
 // left by an interrupted install or a security tool (#1486).
 const UNEXECUTABLE_SIDECAR_ERROR_CODES = new Set(['EFTYPE', 'ENOEXEC', 'EPERM', 'EBUSY', 'UNKNOWN'])
 
+// The executable was absent or the OS rejected it before creating a child.
+export class SidecarLaunchError extends Error {}
+
 export function spawnSidecar(plan: SidecarPlan, deps: SpawnSidecarDeps = {}): SidecarChild {
   const exists = deps.existsSyncFn ?? existsSync
   if (!exists(plan.command)) {
-    throw new Error(`Electron sidecar binary not found: ${plan.command}. Run "cd desktop && bun run build:sidecars" first.`)
+    throw new SidecarLaunchError(`Electron sidecar binary not found: ${plan.command}. Run "cd desktop && bun run build:sidecars" first.`)
   }
+  const host = plan.args[0] === 'server' ? browserHost : undefined
+  const im = plan.args[0] === 'server' ? remoteImHost : undefined
+  const ipc = Boolean(host || im)
+  const env = withoutInheritedIpc(plan.env)
+  if (host) env[BROWSER_PROCESS_MARKER] = '1'
+  if (ipc) env.ECHOFLOW_AGY_IPC = '1'
+  const migration = readEnvWithLegacy(plan.env, 'MIGRATION_CONTROL') === '1' && plan.args[0] === 'adapters'
+  let child: SidecarChild
   try {
-    const host = plan.args[0] === 'server' ? browserHost : undefined
-    const im = plan.args[0] === 'server' ? remoteImHost : undefined
-    const ipc = Boolean(host || im)
-    const env = withoutInheritedIpc(plan.env)
-    if (host) env[BROWSER_PROCESS_MARKER] = '1'
-    if (ipc) env.ECHOFLOW_AGY_IPC = '1'
-    const migration = readEnvWithLegacy(plan.env, 'MIGRATION_CONTROL') === '1' && plan.args[0] === 'adapters'
-    const child = (deps.spawnFn ?? spawn)(plan.command, plan.args, {
+    child = (deps.spawnFn ?? spawn)(plan.command, plan.args, {
       env,
       stdio: ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : [migration ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       ...(ipc && { serialization: 'json' as const }),
       windowsHide: true,
     }) as SidecarChild
-    if (remoteImHost && plan.args[0] === 'adapters') {
-      const flag = ADAPTER_FLAGS.find(item => plan.args.includes(item))
-      if (flag) remoteImHost.track(child, flag.slice(2))
-    }
-    if (ipc) attachAntigravityServer(child)
-    im?.attach(child)
-    if (host) {
-      host.detach?.()
-      const disconnect = attachWorkspaceBrowserProcess(child, host.connect)
-      const detach = () => {
-        child.removeListener('exit', detach)
-        child.removeListener('error', detach)
-        if (host.detach === detach) host.detach = undefined
-        disconnect()
-      }
-      host.detach = detach
-      child.once('exit', detach)
-      child.once('error', detach)
-    }
-    return child
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code
     if (typeof code !== 'string' || !UNEXECUTABLE_SIDECAR_ERROR_CODES.has(code)) throw error
-    throw new Error(
+    throw new SidecarLaunchError(
       `Electron sidecar could not be executed (${code}): ${plan.command}. The file may be damaged, incomplete, or blocked by security software. Reinstall ${PRODUCT_NAME} with the full installer, and allow its install directory in your security software if this keeps happening.`,
       { cause: error },
     )
   }
+  if (remoteImHost && plan.args[0] === 'adapters') {
+    const flag = ADAPTER_FLAGS.find(item => plan.args.includes(item))
+    if (flag) remoteImHost.track(child, flag.slice(2))
+  }
+  if (ipc) attachAntigravityServer(child)
+  im?.attach(child)
+  if (host) {
+    host.detach?.()
+    const disconnect = attachWorkspaceBrowserProcess(child, host.connect)
+    const detach = () => {
+      child.removeListener('exit', detach)
+      child.removeListener('error', detach)
+      if (host.detach === detach) host.detach = undefined
+      disconnect()
+    }
+    host.detach = detach
+    child.once('exit', detach)
+    child.once('error', detach)
+  }
+  return child
 }
 
 export type KillSidecarDeps = {

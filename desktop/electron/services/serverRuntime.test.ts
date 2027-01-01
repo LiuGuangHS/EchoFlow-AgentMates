@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SidecarChild, SidecarPlan } from './sidecarManager'
-import { ADAPTER_FLAGS, SYSTEM_PROXY_ERROR_ENV } from './sidecarManager'
+import { ADAPTER_FLAGS, SYSTEM_PROXY_ERROR_ENV, spawnSidecar } from './sidecarManager'
 import { ElectronServerRuntime } from './serverRuntime'
 import type { SystemProxyBridgeLike } from './systemProxyBridge'
 import { readEnvWithLegacy } from '../../../src/shared/brandCompatibility'
@@ -93,6 +93,7 @@ function createRuntime(options: {
   env?: NodeJS.ProcessEnv
   now?: () => number
   reserveServerPort?: () => Promise<number>
+  spawnSidecar?: typeof spawnSidecar
   resolveSystemProxy?: (url: string) => Promise<string>
   sleep?: (delayMs: number) => Promise<void>
   proxyBridge?: SystemProxyBridgeLike
@@ -113,7 +114,7 @@ function createRuntime(options: {
       preferredServerPorts: () => [],
       reserveServerPort: options.reserveServerPort ?? (async () => sidecarMocks.nextPort++),
       ...(options.sleep ? { sleep: options.sleep } : {}),
-      spawnSidecar: sidecarMocks.spawnSidecar,
+      spawnSidecar: options.spawnSidecar ?? sidecarMocks.spawnSidecar,
       waitForServer: async () => await sidecarMocks.waitForServerImpl(),
       writeLastServerPort: () => undefined,
       ...(options.proxyBridge
@@ -885,6 +886,50 @@ describe('ElectronServerRuntime', () => {
       '/isolated/user-data/diagnostics/electron-host.log',
       expect.stringContaining('[startup-error] spawn failed'),
     )
+  })
+
+  it('rechecks a repaired sidecar once for concurrent renderer retries after a failed launch', async () => {
+    const launch = vi.fn(sidecarMocks.spawnSidecar)
+      .mockImplementationOnce(plan => spawnSidecar(plan, { existsSyncFn: () => false }))
+      .mockImplementationOnce(plan => spawnSidecar(plan, {
+        existsSyncFn: () => true,
+        spawnFn: () => { throw Object.assign(new Error('bad executable'), { code: 'EFTYPE' }) },
+      }))
+    const runtime = createRuntime({ spawnSidecar: launch })
+
+    await expect(runtime.startServer()).rejects.toThrow('binary not found')
+    await expect(runtime.getServerUrl()).rejects.toThrow('EFTYPE')
+    expect(sidecarMocks.serverChildren).toHaveLength(0)
+    expect(sidecarMocks.adapterChildren).toHaveLength(0)
+
+    const recovered = await Promise.all([runtime.getServerUrl(), runtime.getServerUrl()])
+    expect(recovered).toEqual(['http://127.0.0.1:49323', 'http://127.0.0.1:49323'])
+    expect(await runtime.getServerUrl()).toBe(recovered[0])
+    expect(sidecarMocks.serverChildren).toHaveLength(1)
+    expect(sidecarMocks.adapterChildren).toHaveLength(ADAPTER_COUNT)
+    runtime.stopAll()
+  })
+
+  it('blocks a launch retry until an update shutdown is cancelled', async () => {
+    const launch = vi.fn(sidecarMocks.spawnSidecar)
+      .mockImplementationOnce(plan => spawnSidecar(plan, { existsSyncFn: () => false }))
+    const runtime = createRuntime({ spawnSidecar: launch })
+    await expect(runtime.startServer()).rejects.toThrow('binary not found')
+    await runtime.prepareForUpdate('update', () => undefined)
+    await expect(runtime.getServerUrl()).rejects.toThrow('shutting down')
+    expect(launch).toHaveBeenCalledTimes(1)
+    runtime.getUpdateCancellation('update')?.()
+    await expect(runtime.getServerUrl()).resolves.toBe('http://127.0.0.1:49322')
+    runtime.stopAll()
+  })
+
+  it('keeps an unclassified startup failure cached across server lookups', async () => {
+    const runtime = createRuntime()
+    sidecarMocks.spawnError = new Error('spawn failed')
+    await expect(runtime.startServer()).rejects.toThrow('spawn failed')
+    sidecarMocks.spawnError = null
+    await expect(runtime.getServerUrl()).rejects.toThrow('spawn failed')
+    expect(sidecarMocks.spawnSidecar).toHaveBeenCalledTimes(1)
   })
 
   it('rejects an in-flight start when the child exits before health publication', async () => {
