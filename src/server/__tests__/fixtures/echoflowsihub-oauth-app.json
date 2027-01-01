@@ -1,6 +1,7 @@
 {
   "client_id": "app_81d7e757b3248c5a7a2c",
-  "redirect_uri": "https://code.echoflow.cn/oauth/callback",
+  "launch_url": "https://agentmates.echoflow.cn/oauth/launch",
+  "redirect_uri": "https://agentmates.echoflow.cn/oauth/callback",
   "required": ["profile", "email", "channel:read", "usage:read", "balance:read", "offline_access"],
   "optional": [],
   "disabled": ["models:read", "inference:invoke"]

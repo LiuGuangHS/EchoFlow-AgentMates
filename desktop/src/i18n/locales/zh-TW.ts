@@ -436,7 +436,7 @@ export const zh: Record<TranslationKey, string> = {
   'echoflowsihub.selfTokenDefaultName': 'EchoFlow AgentMates',
   'echoflowsihub.signInFailed': '授權未完成，請返回瀏覽器查看提示，或重新登入。',
   'echoflowsihub.localLogout': '已在本機登出。請前往 EchoFlow SiHub 撤銷應用程式授權。',
-  'echoflowsihub.handoffNotConfigured': '瀏覽器登入服務尚未設定完成，請聯絡管理員檢查官網的授權回呼儲存設定。',
+  'echoflowsihub.handoffNotConfigured': '專線授權服務暫時無法使用。請聯絡管理員核對官網的授權網域和服務設定。',
   'echoflowsihub.notConfigured': `EchoFlow SiHub 應用程式憑證缺失或無效。請聯絡管理員檢查 ${PRODUCT_NAME} 的 OAuth 用戶端密鑰。`,
   'echoflowsihub.invalidRedirect': `${PRODUCT_NAME} 的 OAuth 回呼網址無效。請設定與 EchoFlow SiHub 登記值一致的 HTTPS 網址。`,
   'echoflowApiOfficialLogin.signIn': '登入主站',

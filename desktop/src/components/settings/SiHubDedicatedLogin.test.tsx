@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import registration from '../../../../src/server/__tests__/fixtures/echoflowsihub-oauth-app.json'
 import { ApiError, setBaseUrl } from '@/api/client'
 import { echoflowApi } from '@/api/echoflow'
 import { modelsApi } from '@/api/models'
@@ -36,11 +37,14 @@ vi.mock('@/lib/desktopHost', async importOriginal => {
 })
 
 const L = (key: Parameters<typeof translate>[1]) => translate('en', key)
+const redirectUri = registration.redirect_uri
+const redirectOrigin = new URL(redirectUri).origin
+
 function authorizationUrl(state: string) {
   const url = new URL('https://expapi.echoflowai.cc/app-oauth/authorize')
   url.search = new URLSearchParams({
     client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code',
-    redirect_uri: 'https://code.echoflow.cn/oauth/callback', state,
+    redirect_uri: redirectUri, state,
     scope: 'profile email channel:read usage:read balance:read offline_access',
     code_challenge_method: 'S256', code_challenge: 'x'.repeat(43),
   }).toString()
@@ -305,7 +309,6 @@ describe('SiHubDedicatedLogin', () => {
       const popup = { location: { href: '' }, close: vi.fn(), closed: false } as unknown as Window
       vi.mocked(window.open).mockReturnValueOnce(popup)
       const state = 'q'.repeat(43)
-      const redirectUri = 'https://code.echoflow.cn/oauth/callback'
       vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
         state, authorizeUrl: authorizationUrl(state),
         redirectUri, expiresAt: Date.now() + 300_000,
@@ -325,7 +328,7 @@ describe('SiHubDedicatedLogin', () => {
       await screen.findByText(L('echoflowsihub.waiting'))
       if (missing !== 'logged out') vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue(account)
       fireEvent(window, new MessageEvent('message', {
-        source: popup, origin: new URL(redirectUri).origin,
+        source: popup, origin: redirectOrigin,
         data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?code=fixture&state=' + state },
       }))
       await screen.findByRole('alert')
@@ -756,7 +759,7 @@ describe('SiHubDedicatedLogin', () => {
     vi.mocked(window.open).mockReturnValueOnce(popup as unknown as Window)
     const state = 's'.repeat(43)
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
-      state, authorizeUrl: authorizationUrl(state), redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      state, authorizeUrl: authorizationUrl(state), redirectUri,
       expiresAt: Date.now() + 300_000,
     })
     render(<EchoFlowAPIOfficialLogin onStart={vi.fn()} />)
@@ -769,7 +772,7 @@ describe('SiHubDedicatedLogin', () => {
     expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledExactlyOnceWith(state)
   })
 
-  it.each(['origin', 'redirect', 'scope', 'duplicate'] as const)('does not navigate to a mismatched OAuth %s', async problem => {
+  it.each(['origin', 'redirect', 'previous redirect', 'scope', 'duplicate'] as const)('does not navigate to a mismatched OAuth %s', async problem => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
     const popup = { location: { href: '' }, close: vi.fn() } as unknown as Window
@@ -778,6 +781,7 @@ describe('SiHubDedicatedLogin', () => {
     const url = new URL(authorizationUrl(state))
     if (problem === 'origin') url.hostname = 'unregistered.invalid'
     if (problem === 'redirect') url.searchParams.set('redirect_uri', 'https://unregistered.invalid/oauth/callback')
+    if (problem === 'previous redirect') url.searchParams.set('redirect_uri', 'https://code.echoflow.cn/oauth/callback')
     if (problem === 'scope') url.searchParams.set('scope', 'profile')
     if (problem === 'duplicate') url.searchParams.append('state', state)
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
@@ -788,6 +792,7 @@ describe('SiHubDedicatedLogin', () => {
     await screen.findByRole('alert')
     expect(popup.location.href).toBe('')
     expect(popup.close).toHaveBeenCalledOnce()
+    expect(echoflowApi.echoflowsihubBrowserCallback).not.toHaveBeenCalled()
     expect(echoflowApi.echoflowsihubBrowserCancel).toHaveBeenCalledExactlyOnceWith(state)
   })
 
@@ -797,7 +802,6 @@ describe('SiHubDedicatedLogin', () => {
     const popup = { location: { href: '' }, close: vi.fn() } as unknown as Window
     vi.mocked(window.open).mockReturnValueOnce(popup)
     const state = 's'.repeat(43)
-    const redirectUri = 'https://code.echoflow.cn/oauth/callback'
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
       state, authorizeUrl: authorizationUrl(state), redirectUri, expiresAt: Date.now() + 300_000,
     })
@@ -806,7 +810,7 @@ describe('SiHubDedicatedLogin', () => {
     fireEvent.click(signIn())
     await screen.findByText(L('echoflowsihub.waiting'))
     fireEvent(window, new MessageEvent('message', {
-      source: popup, origin: 'https://code.echoflow.cn',
+      source: popup, origin: redirectOrigin,
       data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?error=access_denied&state=' + state },
     }))
     expect(await screen.findByText(L('echoflowsihub.cancelled'))).toBeVisible()

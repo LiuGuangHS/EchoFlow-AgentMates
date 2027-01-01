@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import registration from '../../../../src/server/__tests__/fixtures/echoflowsihub-oauth-app.json'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { translate } from '../../i18n'
@@ -18,11 +19,14 @@ const endpointTab = (endpoint: 'main' | 'dedicated') =>
 const bindLabel = (endpoint: 'main' | 'dedicated') =>
   translate('en', 'echoflowApiOfficialLogin.bindAccount', { endpoint: endpointTab(endpoint) })
 
+const redirectUri = registration.redirect_uri
+const redirectOrigin = new URL(redirectUri).origin
+
 function authorizationUrl(state: string) {
   const url = new URL('https://expapi.echoflowai.cc/app-oauth/authorize')
   url.search = new URLSearchParams({
     client_id: 'app_81d7e757b3248c5a7a2c', response_type: 'code',
-    redirect_uri: 'https://code.echoflow.cn/oauth/callback', state,
+    redirect_uri: redirectUri, state,
     scope: 'profile email channel:read usage:read balance:read offline_access',
     code_challenge_method: 'S256', code_challenge: 'x'.repeat(43),
   }).toString()
@@ -1110,7 +1114,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
       state,
       authorizeUrl: authorizationUrl(state),
-      redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      redirectUri,
       expiresAt: Date.now() + 300_000,
     })
     vi.mocked(echoflowApi.echoflowsihubBrowserCallback).mockResolvedValue({ ok: true })
@@ -1123,47 +1127,43 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce())
     expect(window.open).toHaveBeenCalledExactlyOnceWith('', '_blank')
     expect(popup.location.href).toContain('https://expapi.echoflowai.cc/app-oauth/authorize')
+    expect(new URL(popup.location.href).searchParams.get('redirect_uri')).toBe(redirectUri)
     expect(hostMocks.openLogin).not.toHaveBeenCalled()
     const ready = (origin: string) => new MessageEvent('message', {
       source: popup, origin, data: { source: 'echoflow-sihub-oauth-ready' },
     })
+    const callback = redirectUri + '?code=fixture-code&state=' + state
+    const response = (origin: string) => new MessageEvent('message', {
+      source: popup, origin, data: { source: 'echoflow-sihub-oauth', callback },
+    })
     window.dispatchEvent(ready('https://other.example'))
+    window.dispatchEvent(ready('https://code.echoflow.cn'))
+    window.dispatchEvent(response('https://code.echoflow.cn'))
     for (const params of ['code=x&code=y', 'code=x&error=access_denied', 'error=server_error', 'code=%00', 'code=x&extra=y', 'code=x#']) {
       fireEvent(window, new MessageEvent('message', {
-        source: popup, origin: 'https://code.echoflow.cn',
-        data: { source: 'echoflow-sihub-oauth', callback: 'https://code.echoflow.cn/oauth/callback?state=' + state + '&' + params },
+        source: popup, origin: redirectOrigin,
+        data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?state=' + state + '&' + params },
       }))
     }
     expect(popup.postMessage).not.toHaveBeenCalled()
-    window.dispatchEvent(ready('https://code.echoflow.cn'))
+    window.dispatchEvent(ready(redirectOrigin))
     expect(popup.postMessage).toHaveBeenCalledExactlyOnceWith({
       source: 'echoflow-sihub-oauth-request', state,
-    }, 'https://code.echoflow.cn')
+    }, redirectOrigin)
     expect(echoflowApi.echoflowsihubBrowserCallback).not.toHaveBeenCalled()
     vi.mocked(echoflowApi.echoflowsihubStatus).mockResolvedValue(account)
 
     await act(async () => {
-      window.dispatchEvent(new MessageEvent('message', {
-        source: popup,
-        origin: 'https://code.echoflow.cn',
-        data: {
-          source: 'echoflow-sihub-oauth',
-          callback: 'https://code.echoflow.cn/oauth/callback?code=fixture-code&state=' + state,
-        },
-      }))
+      window.dispatchEvent(response(redirectOrigin))
     })
-    await waitFor(() => expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledWith(
-      'https://code.echoflow.cn/oauth/callback?code=fixture-code&state=' + state,
-    ))
+    await waitFor(() => expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenCalledWith(callback))
     if (retry) {
       expect(reload).not.toHaveBeenCalled()
       expect(popup.close).not.toHaveBeenCalled()
       fireEvent.click(screen.getByRole('button', { name: L('common.retry') }))
       await waitFor(() => expect(popup.close).toHaveBeenCalledOnce())
       expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce()
-      expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenNthCalledWith(2,
-        'https://code.echoflow.cn/oauth/callback?code=fixture-code&state=' + state,
-      )
+      expect(echoflowApi.echoflowsihubBrowserCallback).toHaveBeenNthCalledWith(2, callback)
     }
     expect(reload).toHaveBeenCalledOnce()
     expect(echoflowApi.echoflowsihubBrowserCancel).not.toHaveBeenCalled()
@@ -1182,7 +1182,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     vi.mocked(echoflowApi.echoflowsihubBrowserStart).mockResolvedValue({
       state,
       authorizeUrl: authorizationUrl(state),
-      redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      redirectUri,
       expiresAt: Date.now() + 300_000,
     })
     const exchange = Promise.withResolvers<{ ok: true }>()
@@ -1194,10 +1194,10 @@ describe('EchoFlowAPIOfficialLogin', () => {
     await waitFor(() => expect(echoflowApi.echoflowsihubBrowserStart).toHaveBeenCalledOnce())
     const callback = (code: string) => new MessageEvent('message', {
       source: popup,
-      origin: 'https://code.echoflow.cn',
+      origin: redirectOrigin,
       data: {
         source: 'echoflow-sihub-oauth',
-        callback: 'https://code.echoflow.cn/oauth/callback?code=' + code + '&state=' + state,
+        callback: redirectUri + '?code=' + code + '&state=' + state,
       },
     })
     fireEvent(window, callback('first'))
@@ -1221,7 +1221,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     expect(popup.close).toHaveBeenCalledOnce()
     const state = 'a'.repeat(43)
     await act(async () => start.resolve({
-      state, authorizeUrl: authorizationUrl(state), redirectUri: 'https://code.echoflow.cn/oauth/callback',
+      state, authorizeUrl: authorizationUrl(state), redirectUri,
       expiresAt: Date.now() + 300_000,
     }))
     expect(popup.location.href).toBe('')
@@ -1231,7 +1231,6 @@ describe('EchoFlowAPIOfficialLogin', () => {
   it.each(['callback failure', 'callback success', 'provider reload'] as const)('keeps the new SiHub login when a cancelled attempt finishes during %s', async phase => {
     hostMocks.isDesktop = false
     hostMocks.echoFlowAccount = false
-    const redirectUri = 'https://code.echoflow.cn/oauth/callback'
     const attempt = (state: string) => ({
       state, redirectUri, authorizeUrl: authorizationUrl(state), expiresAt: Date.now() + 300_000,
     })
@@ -1253,7 +1252,7 @@ describe('EchoFlowAPIOfficialLogin', () => {
     const saved = vi.fn()
     render(<EchoFlowAPIOfficialLogin onStart={saved} />)
     const callback = (source: Window, state: string, code: string) => new MessageEvent('message', {
-      source, origin: new URL(redirectUri).origin,
+      source, origin: redirectOrigin,
       data: { source: 'echoflow-sihub-oauth', callback: redirectUri + '?code=' + code + '&state=' + state },
     })
     const start = async (source: Window, state: string) => {

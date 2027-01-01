@@ -7,25 +7,20 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
 import { assertHeld, lock, lockDirectoryGuard, replaceLockedFile, withLease } from '../../utils/lockfile.js'
-import { PRODUCT_IDENTITY } from '../../utils/productIdentity.generated.js'
 import { getAxiosProxyOptions } from '../../utils/proxy.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { EchoFlowSiHubGrantIdSchema, EchoFlowSiHubModelSchema, type EchoFlowSiHubSource } from '../types/provider.js'
 import { echoFlowRetryHeader } from './echoflowApiService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
-import { ECHOFLOWSIHUB_APP } from './echoFlowSiHubOAuthConfig.js'
+import { ECHOFLOWSIHUB_APP, ECHOFLOWSIHUB_REDIRECT_URI } from './echoFlowSiHubOAuthConfig.js'
 import { getNetworkProxyFetchOptions, getNetworkProxyUrl, loadNetworkSettings } from './networkSettings.js'
 
 const issuer = 'https://expapi.echoflowai.cc'
-// OAuth redirect URLs must stay on the registered origin unless a new redirect URI
-// is registered with the identity provider.
-const oauthBase = new URL('/oauth/', PRODUCT_IDENTITY.legacyDocsUrls[0] ?? PRODUCT_IDENTITY.docsUrl)
 export const ECHOFLOWSIHUB_OAUTH = {
   issuer,
   authorization_endpoint: issuer + '/app-oauth/authorize',
   ...ECHOFLOWSIHUB_APP,
-  // Both browser handoff and legacy clients use the same registered HTTPS URL.
-  redirectUri: new URL('callback', oauthBase).href,
+  redirectUri: ECHOFLOWSIHUB_REDIRECT_URI,
 } as const
 const client = { client_id: ECHOFLOWSIHUB_OAUTH.client_id }
 const legacyScope = 'profile models:read inference:invoke offline_access'
@@ -123,7 +118,7 @@ type Session = {
 
 export class EchoFlowSiHubError extends Error {
   constructor(
-    readonly code: 'not_configured' | 'invalid_redirect_uri' | 'invalid_callback' | 'cancelled' | 'invalid_grant' | 'invalid_catalog' | 'no_models' | 'model_unavailable' | 'unavailable',
+    readonly code: 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri' | 'invalid_callback' | 'cancelled' | 'invalid_grant' | 'invalid_catalog' | 'no_models' | 'model_unavailable' | 'unavailable',
     readonly status?: number,
     readonly retryAfter?: string,
     readonly retryAfterMs?: string,
@@ -221,7 +216,7 @@ function temporaryStatus(status: number) {
 }
 
 async function broker(action: 'start' | 'token' | 'refresh' | 'revoke', body: Record<string, string>, signal?: AbortSignal) {
-  const url = new URL(action, oauthBase)
+  const url = new URL(action, ECHOFLOWSIHUB_OAUTH.redirectUri)
   const settings = await loadNetworkSettings()
   const deadline = AbortSignal.timeout(action === 'start' ? 8000 : timeout)
   const response = await fetch(url, {
@@ -232,9 +227,14 @@ async function broker(action: 'start' | 'token' | 'refresh' | 'revoke', body: Re
   })
   const data: unknown = await response.json()
   if (!response.ok) {
-    const result = z.object({ error: z.enum(['not_configured', 'invalid_grant', 'cancelled']) }).safeParse(data)
-    if (result.data?.error === 'invalid_grant' && temporaryStatus(response.status)) throw new EchoFlowSiHubError('unavailable')
-    throw new EchoFlowSiHubError(result.success ? result.data.error : 'unavailable')
+    const result = z.object({ error: z.enum(['not_configured', 'invalid_grant', 'cancelled', 'forbidden']) }).safeParse(data)
+    const reason = result.data?.error
+    if (reason === 'forbidden') {
+      const hostRejected = action === 'start' && response.status === 403
+      throw new EchoFlowSiHubError(hostRejected ? 'handoff_not_configured' : 'unavailable')
+    }
+    if (reason === 'invalid_grant' && temporaryStatus(response.status)) throw new EchoFlowSiHubError('unavailable')
+    throw new EchoFlowSiHubError(reason ?? 'unavailable')
   }
   return data
 }

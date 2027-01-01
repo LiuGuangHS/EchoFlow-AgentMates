@@ -1,9 +1,9 @@
-import { ECHOFLOWSIHUB_APP } from '../../../src/server/services/echoFlowSiHubOAuthConfig'
+import { ECHOFLOWSIHUB_APP, ECHOFLOWSIHUB_REDIRECT_URI } from '../../../src/server/services/echoFlowSiHubOAuthConfig'
 import type { EchoFlowLoginResult } from './desktopHost/types'
 import { PRODUCT_IDENTITY } from './productIdentity.generated'
 
 // Both local clients must agree on the registered website and the exact OAuth grant.
-const callback = new URL('/oauth/callback', PRODUCT_IDENTITY.legacyDocsUrls[0] ?? PRODUCT_IDENTITY.docsUrl)
+const callback = new URL(ECHOFLOWSIHUB_REDIRECT_URI)
 const grantFormat = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const stateFormat = /^[\w-]{43}$/
 const maxLifetime = 5 * 60_000

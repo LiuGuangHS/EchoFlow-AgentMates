@@ -436,7 +436,7 @@ export const jp: Record<TranslationKey, string> = {
   'echoflowsihub.selfTokenDefaultName': 'EchoFlow AgentMates',
   'echoflowsihub.signInFailed': '認証が完了しませんでした。ブラウザーの表示を確認するか、もう一度ログインしてください。',
   'echoflowsihub.localLogout': 'この端末からログアウトしました。EchoFlow SiHub でアプリの認証を取り消してください。',
-  'echoflowsihub.handoffNotConfigured': 'ブラウザーでのログインを利用できません。管理者に公式サイトの OAuth コールバック用ストレージの確認を依頼してください。',
+  'echoflowsihub.handoffNotConfigured': '専用線の認証サービスを利用できません。公式サイトの認証ドメインとサービス設定の確認を管理者に依頼してください。',
   'echoflowsihub.notConfigured': `EchoFlow SiHub のアプリ認証情報が未設定または無効です。${PRODUCT_NAME} の OAuth クライアントシークレットの確認を管理者に依頼してください。`,
   'echoflowsihub.invalidRedirect': `${PRODUCT_NAME} の OAuth リダイレクト URL が無効です。EchoFlow SiHub に登録した HTTPS URL を設定してください。`,
   'echoflowApiOfficialLogin.signIn': 'メインにログイン',

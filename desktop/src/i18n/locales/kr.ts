@@ -436,7 +436,7 @@ export const kr: Record<TranslationKey, string> = {
   'echoflowsihub.selfTokenDefaultName': 'EchoFlow AgentMates',
   'echoflowsihub.signInFailed': '승인이 완료되지 않았습니다. 브라우저의 안내를 확인하거나 다시 로그인하세요.',
   'echoflowsihub.localLogout': '이 기기에서 로그아웃했습니다. EchoFlow SiHub에서 앱 승인을 취소하세요.',
-  'echoflowsihub.handoffNotConfigured': '브라우저 로그인을 사용할 수 없습니다. 관리자에게 공식 사이트의 OAuth 콜백 저장소 확인을 요청하세요.',
+  'echoflowsihub.handoffNotConfigured': '전용선 인증 서비스를 사용할 수 없습니다. 관리자에게 공식 사이트의 인증 도메인과 서비스 설정을 확인해 달라고 요청하세요.',
   'echoflowsihub.notConfigured': `EchoFlow SiHub 앱 인증 정보가 없거나 유효하지 않습니다. 관리자에게 ${PRODUCT_NAME} OAuth 클라이언트 시크릿 확인을 요청하세요.`,
   'echoflowsihub.invalidRedirect': `${PRODUCT_NAME} OAuth 리디렉션 URL이 유효하지 않습니다. EchoFlow SiHub에 등록한 HTTPS URL을 설정하세요.`,
   'echoflowApiOfficialLogin.signIn': '메인 로그인',

@@ -5,6 +5,7 @@ import { createSiHubLoginDiagnostics, parseSiHubAuthorization, parseSiHubCallbac
 const issuer = 'https://expapi.echoflowai.cc'
 const state = 's'.repeat(43)
 const redirectUri = registration.redirect_uri
+const previousRedirectUri = 'https://code.echoflow.cn/oauth/callback'
 const authorize = new URL('/app-oauth/authorize', issuer)
 authorize.search = new URLSearchParams({
   client_id: registration.client_id, scope: registration.required.join(' '), response_type: 'code',
@@ -37,6 +38,16 @@ describe('SiHub authorization protocol', () => {
       .toBeLessThanOrEqual(Date.now() + 300_000)
   })
 
+  it('rejects the previous redirect in either or both sidecar fields', () => {
+    const previous = new URL(authorize)
+    previous.searchParams.set('redirect_uri', previousRedirectUri)
+    expect(parseSiHubAuthorization({ ...start, authorizeUrl: previous.href }, issuer)).toBeUndefined()
+    expect(parseSiHubAuthorization({ ...start, redirectUri: previousRedirectUri }, issuer)).toBeUndefined()
+    expect(parseSiHubAuthorization({
+      ...start, authorizeUrl: previous.href, redirectUri: previousRedirectUri,
+    }, issuer)).toBeUndefined()
+  })
+
   it.each([
     { authorizeUrl: 'not a URL' },
     { authorizeUrl: authorize.href + '#' },
@@ -57,6 +68,7 @@ describe('SiHub authorization protocol', () => {
     const search = '?code=fixture%2Dcode&state=' + state
     expect(parseSiHubCallback(target + search, transport)).toMatchObject({ state, search })
     expect(parseSiHubCallback(wrong + search, transport)).toBeUndefined()
+    expect(parseSiHubCallback(previousRedirectUri + search, transport)).toBeUndefined()
     expect(parseSiHubCallback(target + '?code=' + 'x'.repeat(2048) + '&state=' + state, transport)).toBeDefined()
     for (const query of [
       'code=' + 'x'.repeat(2049), 'code=a\nb', 'code=a%20b', 'code=a%00b',
