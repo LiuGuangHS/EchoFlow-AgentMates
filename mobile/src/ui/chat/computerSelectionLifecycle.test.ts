@@ -78,6 +78,10 @@ function runChat(scenario: string, platform = 'ios', env?: NodeJS.ProcessEnv) {
           const event = chat.parseServerEvent(frame)
           if (event && this.approvals.observe(event)) this.options.onState(this.state = chat.chatReducer(this.state, event))
         }
+        matchesInputSource(source, resumed) {
+          // The lightweight transport has no versioned stream. Reconnects need the real transport below.
+          return !resumed && source.id === this.state.runtime?.providerId && !this.state.antigravity
+        }
         start() { connections++; this.options.onConnection(initialConnection) }
         reconnect() { this.options.onConnection('reconnecting') }
         pause() { this.pauses = (this.pauses ?? 0) + 1 }
@@ -719,7 +723,10 @@ const firstHistoryRetry = networkClock + `
     let reads = 0
     client = {
       host,
-      async get() { return { id: route.id } },
+      async get(path) {
+        if (path === '/api/providers') return { activeId: null, providers: [] }
+        return { id: route.id }
+      },
       async history() {
         if (++reads === 1) throw new ApiError('history down', 503)
         if (reads === 2) return retry.promise
@@ -1078,7 +1085,8 @@ test('a successful initial configuration delivers once and immediate departure c
     accepted = true
     await enterChat()
     assert.deepEqual(sends, [{ type: 'set_runtime_config', ...desired }])
-    channel.options.onState({ ...channel.state, configPending: false, runtime: desired })
+    channel.runtimeConfirmed = true
+    channel.receive({ type: 'runtime_config_applied', ...desired })
     await flushEffects()
     assert.deepEqual(sends[1], buildComposerMessage('old-draft', [attachment], true, [{ sessionId: reference.id }]))
     assert.equal(peekPendingTask(host.id, route.id), undefined)
@@ -1108,7 +1116,8 @@ test('initial effect cleanup and setup on the same chat still deliver the new ta
 })
 
 test('the real chat page preserves failed selections, consumes sent or queued selections and restores withdrawn ones', () => {
-  runChat(`
+  runChat(firstTask + `
+    await enterChat()
     let box = composer()
     box.onDraft('用电脑检查')
     box.onReferences([computerUseReference])
@@ -2498,7 +2507,10 @@ const mutationSetup = networkClock + `
   let historyUnavailable = false
   client = {
     host, sameConnection(other) { return this === other },
-    async get(path) { return path.endsWith('/turn-checkpoints') ? { checkpoints: [] } : { id: route.id } },
+    async get(path) {
+      if (path === '/api/providers') return { activeId: null, providers: [] }
+      return path.endsWith('/turn-checkpoints') ? { checkpoints: [] } : { id: route.id }
+    },
     async history() {
       if (historyUnavailable) throw new ApiError('history down', 503)
       return { messages: history }
@@ -2569,6 +2581,8 @@ const mutationSetup = networkClock + `
     socket.receive(attached)
     for (const frame of socket.frames.splice(0)) socket.receive(frame)
     await enterChat()
+    // A fresh legacy stream resolves the active provider before a pending edit can leave.
+    await flushEffects()
     assert.equal(channel.connection, 'ready')
   }
 `
@@ -2816,6 +2830,8 @@ test('a covered native stream keeps ordinary retry for unrelated sessions, hosts
     beginSessionMutation({ ...client, host: { ...host, id: 'other' } }, route.id)('deleted')
     beginSessionMutation({ ...client }, route.id)()
     resume()
+    assert.equal(messages().length, 1, 'replay waits for the provider directory')
+    await Bun.sleep(0)
     assert.deepEqual(messages(), [messages()[0], messages()[0]])
     assert.deepEqual(executed, ['old input'])
     assert.equal(channel.connection, 'ready')
@@ -3274,6 +3290,8 @@ test('native material edit rejects an unseen tail or a changed retained prompt w
     await Bun.sleep(0)
     await replace(0, first)
     await replace(1, second)
+    assert.match(editor().disabledReason, /核对原会话的服务商/)
+    await flushEffects()
     editor().onConfirm()
     assert.equal(writes.length, 1)
     history = [{ ...history[0], id: 'replacement' }]
@@ -3651,6 +3669,7 @@ test.each(['same', 'changed', 'removed', 'invalid', 'picker'])('a protected acco
     if (outcome === 'changed') revision = 'changed'
     if (outcome === 'removed') available = false
     const sheet = view('RunSheet')
+    const readsBeforeInvalidation = reads
     assert.equal(sheet.editRevision, 'selected')
     assert.equal(sheet.ordinaryProvider, false)
     if (outcome === 'picker') {
@@ -3668,6 +3687,7 @@ test.each(['same', 'changed', 'removed', 'invalid', 'picker'])('a protected acco
     await enterChat()
     await enterChat()
     assert.ok(reads >= 2)
+    if (outcome === 'invalid' || outcome === 'picker') assert.equal(reads, readsBeforeInvalidation + 1)
     assert.notEqual(view('RunSheet').refreshEpoch, sheet.refreshEpoch)
     confirm(previous)
     old()
@@ -3801,6 +3821,8 @@ test('manual delivery after rewind keeps rejected material separate and consumes
     const id = first.items[0].id
     first.onSendNow(id)
     first.onSendNow(id)
+    assert.deepEqual(messages(), [], 'the paused input must wait for the directory check')
+    await enterChat()
     assert.deepEqual(messages().map(item => item.content), ['Q'])
     const refused = { type: 'error', code: 'CLI_NOT_RUNNING', message: 'not running', clientMessageId: messages()[0].clientMessageId }
     socket.receive(refused)
@@ -3811,6 +3833,7 @@ test('manual delivery after rewind keeps rejected material separate and consumes
     assert.deepEqual(queued().items.map(item => item.text), ['Q', 'E'])
     assert.equal(queued().items[0].id, id)
     queued().onSendNow(id)
+    await enterChat()
     complete()
     await enterChat()
     assert.deepEqual(messages().map(item => item.content), ['Q', 'Q'])

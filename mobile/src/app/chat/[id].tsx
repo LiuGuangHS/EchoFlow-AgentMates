@@ -1141,8 +1141,10 @@ function ChatSession({
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const restoring = !agy && !state.runtimeSelected && !state.requestedRuntime
-  // Only a previously confirmed account can be rebound on resume.
-  const pendingRuntime = state.recheckRuntime && !state.configPending ? state.requestedRuntime : undefined
+  // A rejected account needs a fresh directory, but only a reconnect can rebind it.
+  const rejectedAccount = state.runtimeOrdinaryProvider === false && state.error?.code === 'RUNTIME_CONFIG_INVALID'
+  const pendingRuntime = !state.configPending && (state.recheckRuntime || rejectedAccount)
+    ? state.requestedRuntime : undefined
   const savedId = pendingRuntime ? pendingRuntime.providerId : session?.runtimeProviderId
   const restoredModel = pendingRuntime?.modelId ?? session?.runtimeModelId
   const restoredId = (restoring || pendingRuntime) && savedId != null && preserveRuntimeProvider(savedId)
