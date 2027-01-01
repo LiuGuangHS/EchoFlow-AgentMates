@@ -14,7 +14,7 @@ import { readTarGz } from '../server/services/expertMarket/targz'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
-import { ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, isEchoFlowOwnershipMarker, resolveStorageBinding, upgradeEchoFlowOwnershipMarker, type StorageBinding } from '../utils/echoFlowConfigRoot'
+import { ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, isEchoFlowOwnershipMarker, parseRetainedWindowsState, resolveStorageBinding, upgradeEchoFlowOwnershipMarker, type StorageBinding } from '../utils/echoFlowConfigRoot'
 import { decodeJsonText, isRawJsonValue, parseStoredJson, preserveStoredNumber } from '../utils/jsonRead'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 
@@ -419,9 +419,12 @@ async function selectedLegacyFiles(source: StorageMigrationSource) {
 }
 
 async function assertLegacyDesktopState(file: string, digest: string, shared: boolean): Promise<void> {
-  const name = path.basename(file)
   // Preferences are copied byte-for-byte. Validate their ordinary numeric values.
   const state = parseStoredJson(await readVerifiedJsonText(file, digest))
+  assertDesktopStateFormat(path.basename(file), state, shared)
+}
+
+function assertDesktopStateFormat(name: string, state: unknown, shared: boolean) {
   if (!storedObject(state) || 'version' in state || 'schemaVersion' in state) {
     throw new Error(`Unproven legacy desktop state: ${name}`)
   }
@@ -3237,10 +3240,14 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
     }
     // Validate locked settings before a new intent binds the source digest.
     const upgrade = hooks.upgradeJson
+    const historyOnly = new Set<string>()
     for (const { relative, identity } of files) {
       const parts = relative.split(path.sep)
       if (parts.length === 1) {
-        await assertLegacyDesktopState(path.join(shared, relative), identity.digest, true)
+        const text = await readVerifiedJsonText(path.join(shared, relative), identity.digest)
+        const state = parseRetainedWindowsState(relative, text)
+        if (state === undefined) historyOnly.add(relative)
+        else assertDesktopStateFormat(relative, state, true)
       } else if (parts.length === 2 && parts[1] === 'settings.json') {
         if (!upgrade) throw new Error('Windows snapshot validators required')
         upgrade(path.join(INTERNAL_DIR, 'settings.json'), await readManagedJson(path.join(shared, relative), identity.digest))
@@ -3354,7 +3361,7 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
       }
       else continue
       const target = path.join(binding.root, destination)
-      if (Object.hasOwn(preserved, destination)) continue
+      if (historyOnly.has(destination) || Object.hasOwn(preserved, destination)) continue
       let ancestor = path.dirname(target)
       while (!await present(ancestor)) ancestor = path.dirname(ancestor)
       await assertUnlinkedDirectoryPath(ancestor)

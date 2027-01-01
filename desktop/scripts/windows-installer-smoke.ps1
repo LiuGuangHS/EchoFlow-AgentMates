@@ -1129,6 +1129,12 @@ function Invoke-SplitProfileSmoke {
     # The historical split record has no uuid. The history API generates one on each read.
     $splitSession = @{ id = '0ba36d9b-19a8-423c-b659-3b83e9ed92c1'; messageId = $null; content = 'offline' }
     $sharedHome = Join-Path $userProfile '.claude'
+    # A truncated legacy appearance preference must not block the first window.
+    $appearance = Join-Path $sharedHome 'appearance-state.json'
+    [IO.File]::WriteAllText($appearance, '{')
+    $appearanceHash = (Get-FileHash -LiteralPath $appearance -Algorithm SHA256).Hash
+    $savedAppearance = Join-Path $internalDir 'migration-history\windows-split-v1\sources\appearance-state.json'
+    $localAppearance = Join-Path $profileDir 'appearance-state.json'
     $sessionFile = "projects\example\$($splitSession.id).jsonl"
     $childFile = "projects\example\$($splitSession.id)\subagents\agent-1.jsonl"
     $hashes = @{}
@@ -1143,6 +1149,11 @@ function Invoke-SplitProfileSmoke {
     foreach ($launch in @('startup', 'relaunch')) {
       $null = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $splitSession
       Assert-PreviousVersionProfile -Stage $launch -RetainedBrowserHash $browserHash
+      if ((Get-FileHash -LiteralPath $appearance -Algorithm SHA256).Hash -ne $appearanceHash -or
+          (Get-FileHash -LiteralPath $savedAppearance -Algorithm SHA256).Hash -ne $appearanceHash -or
+          ((Test-Path -LiteralPath $localAppearance) -and (Get-FileHash -LiteralPath $localAppearance -Algorithm SHA256).Hash -eq $appearanceHash)) {
+        throw "Windows split storage lost or published a truncated appearance file on $launch"
+      }
       Assert-UpgradeTranscripts -Stage $launch -Hashes $hashes
       $saved = Get-Content -LiteralPath (Join-Path $internalDir 'providers.json') -Raw -Encoding UTF8 | ConvertFrom-Json
       if ($saved.activeId -cne 'active' -or $saved.providers.id -cnotcontains 'older' -or

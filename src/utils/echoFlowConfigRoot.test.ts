@@ -54,6 +54,21 @@ describe('central product storage identity', () => {
         writeFileSync(state, value)
         expect(retained()?.sharedHost).toBeUndefined()
       }
+      for (const [name, bytes] of [
+        ['window-state.json', '{'], ['window-state.json', '{"x":-80,"ma'],
+        ['appearance-state.json', ''], ['appearance-state.json', '{"isDark":tru'],
+        ['appearance-state.json', '{"lightBackground":"#ff'],
+      ] as const) {
+        const file = path.join(shared, name)
+        writeFileSync(file, bytes)
+        expect(retained()?.sharedHost).toBe(shared)
+        expect(readFileSync(file, 'utf8')).toBe(bytes)
+      }
+      const terminal = path.join(shared, 'terminal-config.json')
+      writeFileSync(terminal, '{')
+      expect(retained).toThrow(SyntaxError)
+      unlinkSync(terminal)
+      unlinkSync(path.join(shared, 'appearance-state.json'))
       unlinkSync(state)
       const sibling = path.join(shared, PRODUCT_IDENTITY.configDir)
       mkdirSync(sibling)
@@ -117,6 +132,43 @@ describe('central product storage identity', () => {
       expect(retained()).toBeUndefined()
       unlinkSync(path.join(homeDir, 'alias'))
       symlinkSync(cache, path.join(roaming, 'GPUCache'), 'junction')
+      expect(retained()).toBeUndefined()
+    } finally { rmSync(homeDir, { recursive: true, force: true }) }
+  })
+
+  test('leaves only recognized empty Windows cache directories beside a verified 0.7.7 Local root', () => {
+    const homeDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'windows-empty-cache-')))
+    const env = { LOCALAPPDATA: path.join(homeDir, 'Local'), APPDATA: path.join(homeDir, 'Roaming') }
+    const local = path.join(env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName)
+    const roaming = path.join(env.APPDATA, PRODUCT_IDENTITY.legacyDesktopPackageNames[0])
+    const retained = () => retainedWindowsProfile(local, { platform: 'win32', env, homeDir })?.roaming
+    try {
+      mkdirSync(local, { recursive: true })
+      const empty = ['Cache/Cache_Data', 'Code Cache/js', 'Code Cache/wasm', 'Crashpad', 'logs']
+      for (const name of empty) mkdirSync(path.join(roaming, name), { recursive: true })
+      expect(retained()).toBeUndefined()
+      writeFileSync(path.join(local, 'app.json'), JSON.stringify({
+        owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1,
+      }))
+      expect(retained()).toBe(roaming)
+      for (const name of empty) {
+        const file = path.join(roaming, name, 'data_0')
+        writeFileSync(file, 'saved')
+        expect(retained()).toBeUndefined()
+        unlinkSync(file)
+      }
+      const block = path.join(roaming, 'Cache', 'data_0')
+      writeFileSync(block, 'nonempty mixed layout')
+      expect(retained()).toBeUndefined()
+      unlinkSync(block)
+      const js = path.join(roaming, 'Code Cache', 'js')
+      rmSync(js, { recursive: true })
+      const external = path.join(homeDir, 'external')
+      mkdirSync(external)
+      symlinkSync(external, js, 'junction')
+      expect(retained()).toBeUndefined()
+      unlinkSync(js)
+      mkdirSync(path.join(roaming, 'Code Cache', 'unknown'))
       expect(retained()).toBeUndefined()
     } finally { rmSync(homeDir, { recursive: true, force: true }) }
   })

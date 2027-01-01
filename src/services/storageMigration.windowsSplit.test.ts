@@ -580,6 +580,61 @@ test.each([
   expect(await fs.exists(target)).toBe(false)
 })
 
+test('split refuses ambiguous, foreign and versioned UI state before recording an intent', async () => {
+  const f = await fixture()
+  const file = join(f.shared, 'window-state.json')
+  for (const [bytes, reason] of [
+    ['{"x":1,"x":2}', /Duplicate JSON key/],
+    ['{"x":1,"x":', SyntaxError],
+    ['{"foreign":true}', /Unproven legacy desktop state/],
+    ['{"schemaVersion":2', SyntaxError],
+    ['{"version":2}', /Unproven legacy desktop state/],
+    [Buffer.from([0xff]), TypeError],
+  ] as const) {
+    const raw = typeof bytes === 'string' ? Buffer.from(bytes) : bytes
+    await fs.writeFile(file, raw)
+    await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(reason)
+    expect(await fs.readFile(file)).toEqual(raw)
+    expect(await fs.exists(join(history(f.local), 'pending.json'))).toBe(false)
+    expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  }
+})
+
+test('split retains interrupted UI writes as evidence without claiming or publishing them', async () => {
+  const f = await fixture()
+  const run = () => migrateStartupStorage({ ...f, hooks })
+  const directory = history(f.local)
+  const window = join(f.root, 'window-state.json')
+  const appearance = join(f.root, 'appearance-state.json')
+  const local = '{"isDark":true,"followSystem":false,"background":"#000000","lightBackground":"#ffffff"}'
+  await fs.writeFile(appearance, local)
+  const damaged = { 'window-state.json': '{', 'appearance-state.json': '' }
+  for (const [name, bytes] of Object.entries(damaged)) await fs.writeFile(join(f.shared, name), bytes)
+  const sources = f.sources.filter(source => source.layout === 'desktop-state')
+  await expect(prepareStorageMigration({ binding: f.binding, sources })).rejects.toThrow(SyntaxError)
+  await interruptAfterProviderPublication(f)
+  expect(await fs.exists(window)).toBe(false)
+  const source = join(f.shared, 'window-state.json')
+  await fs.appendFile(source, ' ')
+  await expect(run()).rejects.toThrow(/changed after snapshot/)
+  expect(await fs.exists(join(directory, 'accepted.json'))).toBe(false)
+  await fs.writeFile(source, damaged['window-state.json'])
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(original)
+  expect(await fs.readFile(appearance, 'utf8')).toBe(local)
+  expect(await fs.exists(window)).toBe(false)
+  const regenerated = '{"x":1,"y":2,"width":1200,"height":800,"maximized":false}'
+  await fs.writeFile(window, regenerated)
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(window, 'utf8')).toBe(regenerated)
+  for (const [name, bytes] of Object.entries(damaged)) {
+    expect(await fs.readFile(join(f.shared, name), 'utf8')).toBe(bytes)
+    expect(await fs.readFile(join(directory, 'sources', name), 'utf8')).toBe(bytes)
+  }
+  await fs.appendFile(join(f.shared, 'appearance-state.json'), '{')
+  await expect(run()).rejects.toThrow(/changed after snapshot/)
+})
+
 test('split preference retry distinguishes a BOM edit from the pending bytes and preserves the Local marker', async () => {
   const f = await fixture()
   const source = join(f.shared, 'window-state.json')

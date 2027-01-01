@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { parseTree, type ParseError } from 'jsonc-parser/lib/esm/main.js'
 
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_APP_ID, PRODUCT_CONFIG_DIR } from './productIdentity.generated'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility'
@@ -144,19 +145,33 @@ export function retainedWindowsBrowserProfile(root: string, options: ResolveOpti
   if (!required.size) return browser
 }
 
-// Portable v0.7.7 also put project logs under Cache. Recognize only Chromium block files.
-function hasOnlyBrowserCaches(directory: string): boolean {
+const legacyCaches = new Set([...browserCaches, 'Crashpad', 'logs'])
+const emptyCacheLeaves = new Set(['Cache/Cache_Data', 'Code Cache/js', 'Code Cache/wasm'])
+
+// Portable v0.7.7 also put project logs under Cache. Keep the flat Chromium
+// block-file rule separate from the entirely empty legacy directory layout.
+function hasOnlyBrowserCaches(directory: string, previousLocal: boolean): boolean {
   const entries = readdirSync(directory)
-  if (!entries.length || entries.some(name => !browserCaches.has(name))) return false
-  return entries.every(name => {
+  const allowed = previousLocal ? legacyCaches : browserCaches
+  if (!entries.length || entries.some(name => !allowed.has(name))) return false
+  let allowBlocks = entries.every(name => browserCaches.has(name))
+  let allowEmptyLeaves = previousLocal
+  for (const name of entries) {
     const cache = path.join(directory, name)
     if (!lstatSync(cache).isDirectory()) return false
-    return readdirSync(cache).every(file => {
-      if (!/^(?:index|data_[0-3]|f_[0-9a-f]{6})$/.test(file)) return false
-      const stat = lstatSync(path.join(cache, file))
-      return stat.isFile() && stat.nlink === 1
-    })
-  })
+    for (const file of readdirSync(cache)) {
+      const item = path.join(cache, file)
+      if (allowBlocks && /^(?:index|data_[0-3]|f_[0-9a-f]{6})$/.test(file)) {
+        const stat = lstatSync(item)
+        if (!stat.isFile() || stat.nlink !== 1) return false
+        allowEmptyLeaves = false
+      } else if (allowEmptyLeaves && emptyCacheLeaves.has(`${name}/${file}`)) {
+        if (!lstatSync(item).isDirectory() || readdirSync(item).length) return false
+        allowBlocks = false
+      } else return false
+    }
+  }
+  return true
 }
 
 const legacyProfileNames = new Set([...LEGACY_OWNERSHIP_NAMES, ...PRODUCT_IDENTITY.legacyDesktopPackageNames])
@@ -203,7 +218,7 @@ export function retainedWindowsProfile(root: string, options: ResolveOptions = {
     const candidate = path.join(roamingParent, name)
     const previous = readWindowsProfileMarker(candidate)
     if (previous === undefined) continue
-    const cacheOnly = previous === null && hasOnlyBrowserCaches(candidate)
+    const cacheOnly = previous === null && hasOnlyBrowserCaches(candidate, previousLocal)
     if (!cacheOnly) {
       // The old package slug is a normal migration source outside the cache-only case.
       if (name !== PRODUCT_IDENTITY.legacyDesktopPackageNames[0] && name !== PRODUCT_IDENTITY.storageName) continue
@@ -218,13 +233,57 @@ export function retainedWindowsProfile(root: string, options: ResolveOptions = {
   return { roaming, sharedHost: hasOnlyLegacyHostState(shared) ? shared : undefined }
 }
 
+const windowFields = ['x', 'y', 'width', 'height', 'maximized']
+const appearanceFields = ['isDark', 'background', 'lightBackground', 'followSystem']
+
+function interruptedUiWrite(name: string, text: string): boolean {
+  const fields = name === 'window-state.json' ? windowFields
+    : name === 'appearance-state.json' ? appearanceFields : undefined
+  if (!fields) return false
+  if (!text.trim()) return true
+
+  // Only a prefix of the old flat object qualifies. An incomplete final
+  // string, boolean or negative coordinate can end in the middle of a token.
+  const errors: ParseError[] = []
+  const partial = parseTree(text, errors, { disallowComments: true })
+  if (partial?.type !== 'object' || errors.at(-1)?.offset !== text.length) return false
+  for (const { offset, length } of errors) {
+    if (offset + length !== text.length) return false
+    if (!length || text[offset] === '"') continue
+    if (!text.slice(0, offset).trimEnd().endsWith(':') ||
+      !['true', 'false', '-'].some(token => token.startsWith(text.slice(offset)))) return false
+  }
+  const remaining = new Set(fields)
+  for (const property of partial.children ?? []) {
+    const [key, value] = property.children ?? []
+    if (!key || value?.type === 'object' || value?.type === 'array') return false
+    if (key.offset + key.length === text.length) {
+      return [...remaining].some(field => JSON.stringify(field).startsWith(text.slice(key.offset)))
+    }
+    if (!remaining.delete(key.value)) return false
+  }
+  return true
+}
+
+/** Only for a verified Windows Local profile. An interrupted UI write can be
+ * left in place, but cannot establish ownership or seed the new desktop. */
+export function parseRetainedWindowsState(name: string, text: string): unknown {
+  try {
+    return parseStoredJson(text)
+  } catch (error) {
+    if (error instanceof SyntaxError && interruptedUiWrite(name, text)) return undefined
+    throw error
+  }
+}
+
 function knownDesktopState(shared: string, name: string): boolean {
   const file = path.join(shared, name)
   const stat = lstatSync(file, { throwIfNoEntry: false })
   if (!stat) return true
   if (stat.isSymbolicLink()) throw new Error(`Linked legacy storage requires explicit resolution: ${file}`)
   if (!stat.isFile() || stat.nlink !== 1) return false
-  const state = parseStoredJson(decodeJsonText(readFileSync(file)))
+  const state = parseRetainedWindowsState(name, decodeJsonText(readFileSync(file)))
+  if (state === undefined) return true
   if (!isRecord(state) || 'version' in state || 'schemaVersion' in state) return false
   if (name === 'window-state.json') {
     return ['x', 'y', 'width', 'height'].every(key => Number.isFinite(state[key])) &&
