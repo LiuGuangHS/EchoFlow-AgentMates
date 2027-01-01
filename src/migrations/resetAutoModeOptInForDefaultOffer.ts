@@ -1,12 +1,13 @@
 import { feature } from 'bun:bundle'
 import { logEvent } from 'src/services/analytics/index.js'
-import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
+import { getGlobalConfig } from '../utils/config.js'
 import { logError } from '../utils/log.js'
 import { getAutoModeEnabledState } from '../utils/permissions/permissionSetup.js'
 import {
   getSettingsForSource,
   updateSettingsForSource,
 } from '../utils/settings/settings.js'
+import { saveMigrationProgress } from './settingsMigration.js'
 
 /**
  * One-shot migration: clear skipAutoPermissionPrompt for users who accepted
@@ -34,18 +35,20 @@ export function resetAutoModeOptInForDefaultOffer(): void {
         user?.skipAutoPermissionPrompt &&
         user?.permissions?.defaultMode !== 'auto'
       ) {
-        updateSettingsForSource('userSettings', {
+        const { error } = updateSettingsForSource('userSettings', {
           skipAutoPermissionPrompt: undefined,
         })
+        if (error) throw error
         logEvent('tengu_migrate_reset_auto_opt_in_for_default_offer', {})
       }
 
-      saveGlobalConfig(c => {
+      saveMigrationProgress(c => {
         if (c.hasResetAutoModeOptInForDefaultOffer) return c
         return { ...c, hasResetAutoModeOptInForDefaultOffer: true }
       })
     } catch (error) {
       logError(new Error(`Failed to reset auto mode opt-in: ${error}`))
+      throw error
     }
   }
 }

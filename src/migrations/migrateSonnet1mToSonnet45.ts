@@ -2,11 +2,9 @@ import {
   getMainLoopModelOverride,
   setMainLoopModelOverride,
 } from '../bootstrap/state.js'
-import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
-import {
-  getSettingsForSource,
-  updateSettingsForSource,
-} from '../utils/settings/settings.js'
+import { getGlobalConfig } from '../utils/config.js'
+import { getSettingsForSource } from '../utils/settings/settings.js'
+import { migrateUserModel, saveMigrationProgress } from './settingsMigration.js'
 
 /**
  * Migrate users who had "sonnet[1m]" saved to the explicit "sonnet-4-5-20250929[1m]".
@@ -30,9 +28,7 @@ export function migrateSonnet1mToSonnet45(): void {
 
   const model = getSettingsForSource('userSettings')?.model
   if (model === 'sonnet[1m]') {
-    updateSettingsForSource('userSettings', {
-      model: 'sonnet-4-5-20250929[1m]',
-    })
+    migrateUserModel(model, 'sonnet-4-5-20250929[1m]')
   }
 
   // Also migrate the in-memory override if already set
@@ -41,7 +37,7 @@ export function migrateSonnet1mToSonnet45(): void {
     setMainLoopModelOverride('sonnet-4-5-20250929[1m]')
   }
 
-  saveGlobalConfig(current => ({
+  saveMigrationProgress(current => ({
     ...current,
     sonnet1m45MigrationComplete: true,
   }))

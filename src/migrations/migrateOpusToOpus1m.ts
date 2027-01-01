@@ -4,10 +4,8 @@ import {
   isOpus1mMergeEnabled,
   parseUserSpecifiedModel,
 } from '../utils/model/model.js'
-import {
-  getSettingsForSource,
-  updateSettingsForSource,
-} from '../utils/settings/settings.js'
+import { getSettingsForSource } from '../utils/settings/settings.js'
+import { migrateUserModel } from './settingsMigration.js'
 
 /**
  * Migrate users with 'opus' pinned in their settings to 'opus[1m]' when they
@@ -37,7 +35,7 @@ export function migrateOpusToOpus1m(): void {
     parseUserSpecifiedModel(getDefaultMainLoopModelSetting())
       ? undefined
       : migrated
-  updateSettingsForSource('userSettings', { model: modelToSet })
+  migrateUserModel(model, modelToSet)
 
   logEvent('tengu_opus_to_opus1m_migration', {})
 }

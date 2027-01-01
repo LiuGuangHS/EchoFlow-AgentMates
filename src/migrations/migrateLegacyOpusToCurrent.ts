@@ -2,13 +2,10 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { saveGlobalConfig } from '../utils/config.js'
 import { isLegacyModelRemapEnabled } from '../utils/model/model.js'
 import { getAPIProvider } from '../utils/model/providers.js'
-import {
-  getSettingsForSource,
-  updateSettingsForSource,
-} from '../utils/settings/settings.js'
+import { getSettingsForSource } from '../utils/settings/settings.js'
+import { migrateUserModel, saveMigrationProgress } from './settingsMigration.js'
 
 /**
  * Migrate first-party users off explicit Opus 4.0/4.1 model strings.
@@ -45,8 +42,8 @@ export function migrateLegacyOpusToCurrent(): void {
     return
   }
 
-  updateSettingsForSource('userSettings', { model: 'opus' })
-  saveGlobalConfig(current => ({
+  migrateUserModel(model, 'opus')
+  saveMigrationProgress(current => ({
     ...current,
     legacyOpusMigrationTimestamp: Date.now(),
   }))

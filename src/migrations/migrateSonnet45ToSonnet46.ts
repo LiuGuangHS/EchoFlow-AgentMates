@@ -7,12 +7,10 @@ import {
   isProSubscriber,
   isTeamPremiumSubscriber,
 } from '../utils/auth.js'
-import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
+import { getGlobalConfig } from '../utils/config.js'
 import { getAPIProvider } from '../utils/model/providers.js'
-import {
-  getSettingsForSource,
-  updateSettingsForSource,
-} from '../utils/settings/settings.js'
+import { getSettingsForSource } from '../utils/settings/settings.js'
+import { migrateUserModel, saveMigrationProgress } from './settingsMigration.js'
 
 /**
  * Migrate Pro/Max/Team Premium first-party users off explicit Sonnet 4.5
@@ -46,14 +44,12 @@ export function migrateSonnet45ToSonnet46(): void {
   }
 
   const has1m = model.endsWith('[1m]')
-  updateSettingsForSource('userSettings', {
-    model: has1m ? 'sonnet[1m]' : 'sonnet',
-  })
+  migrateUserModel(model, has1m ? 'sonnet[1m]' : 'sonnet')
 
   // Skip notification for brand-new users — they never experienced the old default
   const config = getGlobalConfig()
   if (config.numStartups > 1) {
-    saveGlobalConfig(current => ({
+    saveMigrationProgress(current => ({
       ...current,
       sonnet45To46MigrationTimestamp: Date.now(),
     }))

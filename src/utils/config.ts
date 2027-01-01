@@ -24,7 +24,7 @@ import { writeFileSyncAndFlush_DEPRECATED } from './file.js'
 import { getFsImplementation } from './fsOperations.js'
 import { findCanonicalGitRoot } from './git.js'
 import { safeParseJSON, safeParseJSONWithoutCache } from './json.js'
-import { stripBOM } from './jsonRead.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate, stripBOM } from './jsonRead.js'
 import * as lockfile from './lockfile.js'
 import { logError } from './log.js'
 import type { MemoryType } from './memory/types.js'
@@ -586,9 +586,8 @@ export type GlobalConfig = {
     timestamp: number
   }
 
-  // Version of the last-applied migration set. When equal to
-  // CURRENT_MIGRATION_VERSION, runMigrations() skips all sync migrations
-  // (avoiding 11× saveGlobalConfig lock+re-read on every startup).
+  // Version of the last-applied global migrations. Legacy fields from a
+  // different project or an interrupted write can still need migration.
   migrationVersion?: number
 }
 
@@ -809,6 +808,59 @@ function wouldLoseAuthState(fresh: {
     cached.hasCompletedOnboarding === true &&
     fresh.hasCompletedOnboarding !== true
   return lostOauth || lostOnboarding
+}
+
+function readMigrationSource(file: string): { bytes?: Uint8Array; config: Partial<GlobalConfig> } {
+  let bytes: Uint8Array
+  try {
+    bytes = getFsImplementation().readFileBytesSync(file)
+  } catch (error) {
+    if (getErrnoCode(error) === 'ENOENT') return { config: {} }
+    throw error
+  }
+  const config = parseStoredJson(decodeJsonText(bytes), {
+    isVersionField: path => path.length === 1 && path[0] === 'migrationVersion',
+  })
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('Expected a global configuration object')
+  }
+  return { bytes, config: config as Partial<GlobalConfig> }
+}
+
+// The ordinary config view can round a future version or hide a duplicate key.
+// Validate the source before publishing any settings to another file.
+export function canMigrateGlobalConfig(version: number | undefined): boolean {
+  try {
+    return readMigrationSource(getGlobalClaudeFile()).config.migrationVersion === version
+  } catch {
+    return false
+  }
+}
+
+// Migration cleanup must keep unrelated project records and may not fall back
+// to a non-locked write if another process owns the source.
+export function updateConfigForMigration(
+  version: number | undefined,
+  update: (current: GlobalConfig) => GlobalConfig,
+): boolean {
+  let written: GlobalConfig | undefined
+  try {
+    const changed = saveConfigWithLock(
+      getGlobalClaudeFile(),
+      createDefaultGlobalConfig,
+      current => {
+        if (current.migrationVersion !== version) return current
+        written = update(current)
+        return written
+      },
+      { migration: true },
+    )
+    if (changed && written) writeThroughGlobalConfigCache(migrateConfigFields(written))
+    return changed
+  } catch (error) {
+    logForDebugging(`Config migration deferred: ${error}`, { level: 'error' })
+    return false
+  }
 }
 
 export function saveGlobalConfig(
@@ -1222,10 +1274,11 @@ function saveConfig<A extends object>(
  * whether to invalidate the cache -- invalidating after a skipped write
  * destroys the good cached state the auth-loss guard depends on.
  */
-function saveConfigWithLock<A extends object>(
+function saveConfigWithLock(
   file: string,
-  createDefault: () => A,
-  mergeFn: (current: A) => A,
+  createDefault: () => GlobalConfig,
+  mergeFn: (current: GlobalConfig) => GlobalConfig,
+  options?: { migration: true },
 ): boolean {
   const defaultConfig = createDefault()
   const dir = dirname(file)
@@ -1240,6 +1293,8 @@ function saveConfigWithLock<A extends object>(
     const startTime = Date.now()
     release = lockfile.lockSync(file, {
       lockfilePath: lockFilePath,
+      // The first startup also acquires the normal lock before creating the file.
+      realpath: !options?.migration,
       onCompromised: err => {
         // Default onCompromised throws from a setTimeout callback, which
         // becomes an unhandled exception. Log instead -- the lock being
@@ -1285,7 +1340,10 @@ function saveConfigWithLock<A extends object>(
     // Re-read the current config to get latest state. If the file is
     // momentarily corrupted (concurrent writes, kill-during-write), this
     // returns defaults -- we must not write those back over good config.
-    const currentConfig = getConfig(file, createDefault)
+    const source = options?.migration ? readMigrationSource(file) : undefined
+    const currentConfig = source
+      ? { ...defaultConfig, ...source.config }
+      : getConfig(file, createDefault)
     if (file === getGlobalClaudeFile() && wouldLoseAuthState(currentConfig)) {
       logForDebugging(
         'saveConfigWithLock: re-read config is missing auth that cache has; refusing to write to avoid wiping ~/.claude.json. See GH #3117.',
@@ -1307,7 +1365,8 @@ function saveConfigWithLock<A extends object>(
     const filteredConfig = pickBy(
       mergedConfig,
       (value, key) =>
-        jsonStringify(value) !== jsonStringify(defaultConfig[key as keyof A]),
+        (source && Object.hasOwn(source.config, key)) ||
+        jsonStringify(value) !== jsonStringify(defaultConfig[key as keyof GlobalConfig]),
     )
 
     // Create timestamped backup of existing config before writing
@@ -1383,7 +1442,7 @@ function saveConfigWithLock<A extends object>(
     // Write config file with secure permissions - mode only applies to new files
     writeFileSyncAndFlush_DEPRECATED(
       file,
-      jsonStringify(filteredConfig, null, 2),
+      source ? stringifyJsonUpdate(filteredConfig, source.bytes) : jsonStringify(filteredConfig, null, 2),
       {
         encoding: 'utf-8',
         mode: 0o600,

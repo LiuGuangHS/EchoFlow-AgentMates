@@ -1,11 +1,11 @@
 import axios from 'axios'
-import { mkdir, readFile, writeFile } from 'fs/promises'
+import { lstat, mkdir, readFile, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
 import { coerce } from 'semver'
 import { getIsNonInteractiveSession } from '../bootstrap/state.js'
-import { getGlobalConfig, saveGlobalConfig } from './config.js'
+import { getGlobalConfig, saveGlobalConfig, updateConfigForMigration } from './config.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
-import { toError } from './errors.js'
+import { getErrnoCode, toError } from './errors.js'
 import { logError } from './log.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
 import { gt } from './semver.js'
@@ -53,26 +53,25 @@ export function _resetChangelogCacheForTesting(): void {
  * before any other config saves that might re-add the deprecated field.
  */
 export async function migrateChangelogFromConfig(): Promise<void> {
-  const config = getGlobalConfig()
-  if (!config.cachedChangelog) {
-    return
-  }
+  const { cachedChangelog, migrationVersion } = getGlobalConfig()
+  if (typeof cachedChangelog !== 'string' || !cachedChangelog) return
 
   const cachePath = getChangelogCachePath()
-
-  // If cache file doesn't exist, create it from old config
+  await mkdir(dirname(cachePath), { recursive: true })
   try {
-    await mkdir(dirname(cachePath), { recursive: true })
-    await writeFile(cachePath, config.cachedChangelog, {
-      encoding: 'utf-8',
-      flag: 'wx', // Write only if file doesn't exist
-    })
-  } catch {
-    // File already exists, which is fine - skip silently
+    await writeFile(cachePath, cachedChangelog, { flag: 'wx' })
+  } catch (error) {
+    // A failed or interrupted write must leave the source available for retry.
+    if (getErrnoCode(error) !== 'EEXIST' || !(await lstat(cachePath)).isFile()) return
+    const existing = await readFile(cachePath, 'utf8')
+    if (existing !== cachedChangelog && !Object.keys(parseChangelog(existing)).length) return
   }
 
-  // Remove the deprecated field from config
-  saveGlobalConfig(({ cachedChangelog: _, ...rest }) => rest)
+  updateConfigForMigration(migrationVersion, current => {
+    if (current.cachedChangelog !== cachedChangelog) return current
+    const { cachedChangelog: _, ...rest } = current
+    return rest
+  })
 }
 
 /**
