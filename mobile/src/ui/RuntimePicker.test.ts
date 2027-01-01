@@ -77,6 +77,9 @@ test('provider and model popup searches large lists, drills down, and applies wi
     // Missing auth shows its explanation and no selectable models.
     choice.source.auth = 'missing'
     assert.equal(find(render(), 'FlatList'), undefined)
+    choice.source.auth = 'ambiguous'
+    assert.equal(find(render(), 'FlatList'), undefined)
+    assert.match(find(render(), 'Callout').props.children, /升级电脑端/)
   `
   expect(() => execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })).not.toThrow()
 })

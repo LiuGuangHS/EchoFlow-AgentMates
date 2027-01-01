@@ -225,6 +225,8 @@ Open **模型配置** (Model configuration) to see the computer's providers. Com
 
 Before sending the first message, the phone waits for the computer to confirm your SiHub provider and model. If the account changed, the model was removed, or an older desktop app cannot confirm the selection, keep your draft. Check the account and app version on the computer, then reload the list on the phone, select a model and send the message manually.
 
+On both QR-paired and remote connections, some older desktop versions only report the service address and whether a key exists. If you use your own key at a SiHub Main or Dedicated address, the phone may also say it cannot confirm the model source. Upgrade the desktop app, reload the list and select the model again, or choose another provider manually. Your draft stays available.
+
 If the selected provider's catalog fails to load, **Reload** retries that provider without switching back to the computer's default. If the connection drops during draft optimization, tap **优化草稿** (Optimize draft) again to request a new suggestion.
 
 If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.

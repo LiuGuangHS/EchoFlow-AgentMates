@@ -9,6 +9,7 @@ import {
   SessionTransport,
   type ConnectionState,
   type HistoryStore,
+  type SessionTransportOptions,
   type SocketLike,
   type TransportTimers,
 } from './sessionTransport'
@@ -158,6 +159,7 @@ function harness(
     verify?: ApiClient['verify']
     gate?: { hold(): () => void }
     streams?: boolean
+    checkReplayProvider?: SessionTransportOptions['checkReplayProvider']
     hostId?: string
     sessionId?: string
   } = {}
@@ -199,6 +201,7 @@ function harness(
     timers,
     clock: () => timers.now + skew,
     gate: extra.gate,
+    checkReplayProvider: extra.checkReplayProvider,
     ...(extra.streams
       ? { newStreamId: () => `stream${String(++streamCount).padStart(16, '0')}` }
       : {}),
@@ -3540,6 +3543,80 @@ describe('resumable streams', () => {
       expect(h.transport.send({ type: 'set_runtime_config', ...selection })).toBe(true)
       moved.frame(last + 2, { type: 'runtime_config_applied', ...selection, runtimeRequestId: protectedRequestId(moved) })
       expect(h.transport.send(message, { firstTask, automatic: true })).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['resume', 'migration', 'ack', 'echo', 'slash', 'changed', 'late'])('the paired directory respects the stream deadline and input receipt (%s)', async outcome => {
+    const result = deferred<string | undefined>()
+    let request: AbortSignal | undefined
+    let restored = 0
+    const h = harness(undefined, undefined, undefined, {
+      streams: true,
+      checkReplayProvider: (_, signal) => {
+        request = signal
+        return result.promise
+      },
+    })
+    try {
+      const { socket, next } = await readyStream(h)
+      const config = { type: 'runtime_config_applied', providerId: 'mine', modelId: 'shared' }
+      socket.frame(next, config)
+      const message = { type: 'user_message', content: outcome === 'slash' ? '/compact' : 'only once' } as const
+      expect(h.transport.send(message, {
+        pairedProvider: { id: 'mine', implicit: false }, onRejected: () => { restored++ },
+      })).toBe(true)
+      if (outcome === 'migration') h.transport.migrate()
+      else {
+        socket.drop(1001)
+        h.timers.advance(500)
+        await flush()
+      }
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      h.timers.advance(1_000)
+      resumed.attach({ resumed: true, next: next + 1, last: next })
+      expect(request).toBeDefined()
+      const accepted = outcome === 'ack' || outcome === 'echo' || outcome === 'slash'
+      if (outcome === 'ack') resumed.onmessage?.({ data: JSON.stringify({ type: 'command_ack', cseq: 1 }) })
+      if (outcome === 'echo' || outcome === 'slash')
+        resumed.frame(next + 1, { type: 'user_message_replay', content: message.content })
+      if (outcome === 'changed') resumed.frame(next + 1, { ...config, providerId: 'other' })
+      if (outcome === 'late') {
+        h.transport.pause()
+        expect(request?.aborted).toBe(true)
+        result.resolve('mine')
+        await flush()
+        expect(restored).toBe(0)
+        expect(h.transport.connection).toBe('offline')
+        h.transport.resume()
+        await flush()
+        const stalled = h.sockets.at(-1)!
+        stalled.open()
+        h.timers.advance(15_000)
+        expect(stalled.closed).toBe(true)
+        expect(h.transport.connection).toBe('reconnecting')
+        expect(restored).toBe(0)
+        return
+      }
+      if (outcome === 'changed') result.resolve('mine')
+      if (accepted) result.reject(new Error('directory unavailable'))
+      await flush()
+      h.timers.advance(outcome === 'migration' ? 15_000 : 14_000)
+      await flush()
+      expect(resumed.closed).toBe(false)
+      expect(h.transport.connection).toBe('ready')
+      expect(h.errors).toEqual([])
+      expect(restored).toBe(accepted ? 0 : 1)
+      if (outcome === 'resume' || outcome === 'migration') expect(request?.aborted).toBe(true)
+      result.resolve('mine')
+      await flush()
+      expect(resumed.sent.some(frame => frame.type === 'user_message')).toBe(false)
+      expect(restored).toBe(accepted ? 0 : 1)
+      if (!accepted) {
+        expect(resumed.sent.filter(frame => frame.type === 'sync_state')).toHaveLength(1)
+        resumed.frame(next + 2, { type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+        expect(h.transport.send(message)).toBe(true)
+      }
     } finally { h.transport.dispose() }
   })
 

@@ -8,12 +8,14 @@ import {
   hasPhoneProviderKey,
   hasProjectedCatalog,
   isAccountCatalog,
+  isLegacyKeyedProvider,
   isProtectedProvider,
   normalizeCatalogModels,
   providerAccountRoute,
   readPairedProviderAccess,
   suppressesModelEffort,
   type PairedProvider,
+  type PairedProviderAccess,
 } from '../../../src/shared/pairedProviderCatalog'
 import {
   isModelReasoningEffort,
@@ -63,7 +65,7 @@ export type ProviderPreset = {
 export type RuntimeSource = {
   id: string | null
   name: string
-  auth: 'ready' | 'missing' | 'error'
+  auth: PairedProviderAccess<Model>['auth'] | 'ambiguous'
   builtin: boolean
   ordinaryProvider?: boolean
   editRevision?: string
@@ -124,17 +126,61 @@ export function runtimeMainModelId(provider?: Provider) {
   return provider?.models && isProtectedProvider(provider) ? resolveProviderSlotModelId(provider, 'main') : ''
 }
 
+// v0.7.7 projects a bound key and a custom key at either site identically.
+// A preset or model name alone says nothing about the selected source.
+export const legacySourceNotice = '旧版电脑无法确认 SiHub 的模型来源。请升级电脑端后核对来源，或选择其他服务商。'
+
+export function runtimeSourceNotice(source?: RuntimeSource) {
+  if (source?.auth === 'ambiguous') return legacySourceNotice
+  if (source?.auth === 'missing') return '请先在电脑上登录或配置此供应商，再重新读取。'
+  if (source?.auth === 'error') return '尚未确认此供应商的授权状态，请重新读取后再选模型。'
+  return '当前供应商已不可用，请重新选择。'
+}
+
+// A LAN scan can receive the v0.7.7 h5-browser projection too. Remember only
+// the need for a fresh check across the new-task handoff, never its result.
+const projectedLan = new WeakSet<ApiClient>()
+export function usesPairedProjection(client?: ApiClient | null) {
+  return !!client && (client.host.auth === 'remote' || projectedLan.has(client))
+}
+
+export function ambiguousPairedSource(client: ApiClient, provider?: Provider) {
+  if (!provider || provider.editRevision !== undefined ||
+      !isLegacyKeyedProvider(provider) || !isOrdinaryRuntimeProvider(provider)) return false
+  if (client.host?.auth !== 'remote') {
+    if (client.host?.auth !== 'lan' || client.host.id === phoneId ||
+        !('apiKey' in provider) || provider.apiKey !== '') return false
+    projectedLan.add(client)
+  }
+  try {
+    const { origin } = new URL(provider.baseUrl)
+    return origin === 'https://api.echoflowai.cc' || origin === 'https://expapi.echoflowai.cc'
+  } catch {
+    return false
+  }
+}
+
 /** v0.7.7 can silently use the default when reopening a deleted provider. */
 export async function restoredProviderKind(
   client: ApiClient,
-  id: string,
+  id: string | undefined,
   modelId: string | undefined,
-  signal: AbortSignal
-): Promise<{ kind: 'ordinary' | 'account'; editRevision?: string } | undefined> {
+  signal: AbortSignal,
+  liveId?: string,
+): Promise<{ kind: 'ordinary' | 'account' | 'ambiguous'; editRevision?: string; activeId?: string | null } | undefined> {
   const saved = await client.get<ProviderList>('/api/providers', { signal })
-  const provider = saved.providers.find(row => row.id === id)
-  if (!provider) return
-  if (isOrdinaryRuntimeProvider(provider)) return { kind: 'ordinary', ...providerRevision(provider) }
+  // A legacy session with no runtime override follows the active provider. null explicitly means Claude.
+  const providerId = id ?? saved.activeId
+  if (providerId !== null && (typeof providerId !== 'string' || !providerId.trim())) return
+  if (id === undefined && !preserveRuntimeProvider(providerId)) return { kind: 'ordinary', activeId: providerId }
+  // Another device can change the live source after the summary was read.
+  const provider = saved.providers.find(row => row.id === providerId)
+  const live = liveId ? saved.providers.find(row => row.id === liveId) : undefined
+  if (ambiguousPairedSource(client, provider) || ambiguousPairedSource(client, live))
+    return { kind: 'ambiguous' }
+  if (!provider || (liveId && !isOrdinaryRuntimeProvider(live))) return
+  if (isOrdinaryRuntimeProvider(provider))
+    return { kind: 'ordinary', ...providerRevision(live ?? provider), ...(id === undefined && { activeId: providerId }) }
   if (!modelId || !isProtectedProvider(provider)) return
   if (await canSelectRuntimeModel(client, provider, saved.activeId, modelId, signal))
     return { kind: 'account', ...providerRevision(provider) }
@@ -285,6 +331,7 @@ function hasPhoneProvider(list: ProviderList, id = list.activeId) {
 const defaultEdits = new WeakMap<RuntimeConfig, {
   editRevision?: string
   route: ReturnType<typeof runtimeSourceRoute>
+  providerChanged: boolean
   modelChanged: boolean
 }>()
 
@@ -295,13 +342,14 @@ export function runtimeDefaultSelection(
   editedModel: boolean,
   editedEffort?: string
 ) {
-  const modelChanged = source.id !== directory.activeId || model.id !== directory.current?.modelId
+  const providerChanged = source.id !== directory.activeId
+  const modelChanged = providerChanged || model.id !== directory.current?.modelId
   if (modelChanged && !editedModel) return null
   const effort = editedEffort !== directory.current?.effortLevel ? editedEffort : undefined
   const config = runtimeSelection(source.id, model, effort, true)
   if (!modelChanged && !config.effortLevel) return null
   const route = runtimeSourceRoute(directory.providers.find(row => row.id === source.id))
-  defaultEdits.set(config, { editRevision: source.editRevision, route, modelChanged })
+  defaultEdits.set(config, { editRevision: source.editRevision, route, providerChanged, modelChanged })
   return config
 }
 
@@ -343,13 +391,16 @@ async function applyRuntimeDefaults(
   function checkSelection(list: ProviderList, expectedActive: string | null) {
     if (local && !hasPhoneProvider(list, providerId))
       throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
-    if (!edit) return
     const provider = list.providers?.find(row => row.id === providerId)
+    if (ambiguousPairedSource(client, provider))
+      throw new ApiError(legacySourceNotice, 409, 'PROVIDER_UNAVAILABLE')
+    if (!edit) return
     if (edit.editRevision !== provider?.editRevision || edit.route !== runtimeSourceRoute(provider) ||
         runtimeProviderIdentity(list.activeId) !== expectedActive)
       throw new ApiError('服务商设置已变更，请重新选择模型。', 409, 'PROVIDER_UNAVAILABLE')
   }
-  checkSelection(saved, saveModel ? activeId : providerId)
+  // A model or effort edit must never reactivate a provider switched away on the host.
+  checkSelection(saved, edit?.providerChanged ? activeId : providerId)
   if (!local && Array.isArray(saved.providers)) {
     const official = OFFICIAL_RUNTIME_SOURCES.find(source => source.id === providerId)
     const provider = official ? { id: official.authId } : saved.providers.find(entry => entry.id === providerId)
@@ -400,7 +451,7 @@ async function sourceAccess(
   signal: AbortSignal | undefined,
   provider: PairedProvider,
   defaults?: RuntimeDirectory['defaults']
-): Promise<Pick<RuntimeSource, 'auth' | 'models'>> {
+): Promise<PairedProviderAccess<Model>> {
   if (client.host?.id === phoneId) return { auth: 'ready' }
   try {
     return await readPairedProviderAccess(
@@ -451,14 +502,17 @@ export async function loadRuntimeDirectory(
   const savedSources = await Promise.all(
     saved.providers
       .filter(provider => !official.some(source => source.id === runtimeProviderIdentity(provider.id)))
-      .map(async provider => ({
-        id: provider.id,
-        name: provider.name,
-        builtin: false,
-        ordinaryProvider: isOrdinaryRuntimeProvider(provider),
-        ...providerRevision(provider),
-        ...await sourceAccess(client, signal, provider, defaults),
-      }))
+      .map(async (provider): Promise<RuntimeSource> => {
+        const source = { id: provider.id, name: provider.name, builtin: false }
+        if (ambiguousPairedSource(client, provider))
+          return { ...source, auth: 'ambiguous', ordinaryProvider: false }
+        return {
+          ...source,
+          ordinaryProvider: isOrdinaryRuntimeProvider(provider),
+          ...providerRevision(provider),
+          ...await sourceAccess(client, signal, provider, defaults),
+        }
+      })
   )
   return {
     providers: phone?.providers ?? saved.providers,

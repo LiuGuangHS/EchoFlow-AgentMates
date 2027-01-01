@@ -8,6 +8,7 @@ import {
   effortUnavailableReason,
   isPhoneProviderRename,
   modelDetail,
+  runtimeSourceNotice,
   savePhoneModel,
   saveRuntimeDefaults,
   type LocalModel,
@@ -86,11 +87,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
     status?: string
     savedModel?: RuntimeDefaultTarget
     error?: string
-    beforeConflict?: RuntimeDefaultTarget
+    expectedDefault?: RuntimeDefaultTarget
   }>()
   // A replacement connection can reuse the host ID and the mounted page.
   const notice = feedback?.client === client ? feedback : undefined
-  const { error = '', savedModel, beforeConflict } = notice ?? {}
+  const { error = '', savedModel, expectedDefault } = notice ?? {}
   const modelStatus = '已保存' + client.host.name + '的默认模型。'
   const saveTarget = useRef<{
     directory: RuntimeDirectory
@@ -141,13 +142,16 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         setFeedback({ client, error: errorText(e) })
         return
       }
-      let message = errorText(e) + '。请核对已保存的设置。'
+      const conflict = e.status === 409 && (e.code === 'CONFLICT' || e.code === 'grant_changed')
+      const reason = conflict
+        ? (e.code === 'grant_changed' ? '授权已变更' : '服务商设置已变更')
+        : errorText(e).trimEnd().replace(/[。.]+$/, '')
+      let message = reason + '。请核对已保存的设置。'
       if (action === 'delete') {
         if (e.status === 409) message = '这是当前默认服务商，请先选择其他服务商和模型并保存。'
         else if (e.status === 404) message = '服务商已不存在，请核对列表。'
         else message = '未能确认删除结果，请核对服务商列表。'
       }
-      const conflict = e.status === 409 && (e.code === 'CONFLICT' || e.code === 'grant_changed')
       const { activeId, current } = target.directory
       // A dedicated catalog can lose a model without changing the provider revision.
       const rejectedModel = e.status === 400 && e.code === 'BAD_REQUEST' && !committed &&
@@ -155,11 +159,12 @@ function DefaultPicker({ client }: { client: ApiClient }) {
         (choice.providerId !== activeId || choice.modelId !== current?.modelId)
       if (!local && (e.code === 'PROVIDER_UNAVAILABLE' || conflict || rejectedModel)) {
         if (e.status === 409 && committed?.modelId && choice.selection?.effortLevel)
-          message = errorText(e) + '。电脑已记录模型选择，全局思考强度未保存。'
-        const previous = e.status === 409 && choice.selection?.effortLevel
-          ? { providerId: activeId, modelId: current?.modelId }
-          : undefined
-        setFeedback({ client, error: message, beforeConflict: committed ?? previous })
+          message = reason + '。电脑已记录模型选择，全局思考强度未保存。'
+        // A model-only conflict must not turn the next Save into a provider switch.
+        setFeedback({
+          client, error: message,
+          expectedDefault: committed ?? { providerId: activeId, modelId: current?.modelId },
+        })
         choice.recheck()
         return
       }
@@ -180,9 +185,9 @@ function DefaultPicker({ client }: { client: ApiClient }) {
   // Compare against the last confirmed write even if the host restored the original default.
   const activeId = choice.directory?.activeId
   const currentModel = choice.directory?.current?.modelId
-  const reselect = !!beforeConflict && !!choice.model &&
-    (beforeConflict.providerId !== activeId ||
-      (beforeConflict.modelId !== undefined && beforeConflict.modelId !== currentModel)) &&
+  const reselect = !!expectedDefault && !!choice.model &&
+    (expectedDefault.providerId !== activeId ||
+      (expectedDefault.modelId !== undefined && expectedDefault.modelId !== currentModel)) &&
     (choice.providerId !== activeId || choice.modelId !== currentModel)
   // A model can leave the catalog after its receipt, even when the global effort write succeeds.
   const confirmedDefault = savedModel?.modelId && savedModel.providerId === activeId &&
@@ -289,13 +294,7 @@ function DefaultPicker({ client }: { client: ApiClient }) {
             ? '请点「编辑服务商」填写 API 密钥，或选择其他服务商。'
             : '本机尚无可用的默认服务商，请选择服务商和模型并保存，或添加服务商。'}</Callout>
         ) : !authReady ? (
-          <Callout>
-            {choice.source?.auth === 'missing'
-              ? '请先在电脑上登录或配置此供应商，再重新读取。'
-              : choice.source?.auth === 'error'
-                ? '尚未确认此供应商的授权状态，请重新读取后再选模型。'
-                : '当前供应商已不可用，请重新选择。'}
-          </Callout>
+          <Callout>{runtimeSourceNotice(choice.source)}</Callout>
         ) : !choice.catalogReady && !choice.error ? (
           <Loading />
         ) : choice.models.length ? (
@@ -317,7 +316,11 @@ function DefaultPicker({ client }: { client: ApiClient }) {
                         .filter(Boolean)
                         .join('，')}
                       onPress={() => {
-                        if (choice.selectModel(model.id)) setFeedback(undefined)
+                        if (!choice.selectModel(model.id)) return
+                        // Re-reading must not reinterpret an edit of the active model as an activation.
+                        setFeedback(!local && choice.providerId === activeId
+                          ? { client, expectedDefault: { providerId: choice.providerId } }
+                          : undefined)
                       }}
                     />
                   </Fragment>
@@ -340,7 +343,16 @@ function DefaultPicker({ client }: { client: ApiClient }) {
             options={segments}
             value={at >= 0 ? (segments[at]?.value ?? '') : ''}
             disabled={busy}
-            onChange={choice.setEffort}
+            onChange={value => {
+              const target = saveTarget.current
+              if (!target || target.directory !== choice.directory || target.submitted) return
+              // A previously picked model may now be the desktop default.
+              // Changing only effort cannot authorize a later reactivation.
+              if (!local && choice.providerId === activeId && choice.modelId === currentModel) {
+                setFeedback({ client, expectedDefault: { providerId: choice.providerId, modelId: currentModel } })
+              }
+              choice.setEffort(value)
+            }}
           />
         ) : (
           <Callout>{effortUnavailableReason(choice)}</Callout>

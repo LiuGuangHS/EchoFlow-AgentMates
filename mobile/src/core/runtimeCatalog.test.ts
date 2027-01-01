@@ -576,6 +576,59 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(models[0].supportedReasoningEfforts).toContain('xhigh')
   })
 
+  test('only unmarked paired rows at the two legacy SiHub origins require a desktop upgrade', async () => {
+    const main = { ...provider('main'), baseUrl: 'https://API.echoflowai.cc:443/', hasApiKey: true }
+    const dedicated = { ...provider('dedicated', 'echoflowai'), baseUrl: 'https://expapi.echoflowai.cc', hasApiKey: true }
+    const providers = [
+      main, dedicated,
+      { ...main, id: 'projected', hasModelCatalog: false },
+      { ...dedicated, id: 'versioned', editRevision: 'v1' },
+      { ...dedicated, id: 'other', baseUrl: 'https://api.echoflowai.cc.example.org' },
+      { ...main, id: 'port', baseUrl: 'https://api.echoflowai.cc:8443' },
+    ]
+    for (const auth of ['remote', 'lan'] as const) {
+      const { client, requests } = clientFixture({ auth, providers })
+      for (const row of providers) {
+        const ambiguous = auth === 'remote' && (row === main || row === dedicated)
+        const restored = await restoredProviderKind(client, row.id, row.models.main, signal())
+        expect(restored?.kind).toBe(ambiguous ? 'ambiguous' : 'ordinary')
+      }
+      expect(requests).toEqual(providers.map(() => '/api/providers'))
+    }
+  })
+
+  test.each(['api', 'expapi'])('the v0.7.7 LAN projection cannot identify a key at %s.echoflowai.cc', async site => {
+    const row = { ...provider('line'), baseUrl: 'https://' + site + '.echoflowai.cc', apiKey: '', hasApiKey: true }
+    const providers = [
+      row,
+      { ...row, id: 'third', baseUrl: 'https://cdn.echoflowai.cc' },
+      { ...row, id: 'inline-key', apiKey: 'fixture' },
+      { ...row, id: 'versioned', editRevision: 'v2' },
+      { ...row, id: 'modern', hasModelCatalog: false },
+      { ...row, id: 'bound', accountRoute: 'main-key' as const, editRevision: 'v3', hasModelCatalog: false },
+      { ...row, id: 'inline-source', credentialSource: { kind: 'echoflow-token', endpoint: 'main' } },
+    ]
+    const { client } = clientFixture({ auth: 'lan', providers })
+    const directory = await loadRuntimeDirectory(client, signal())
+    expect(directory.sources.find(source => source.id === row.id)).toMatchObject({ auth: 'ambiguous', ordinaryProvider: false })
+    expect(await loadRuntimeModels(client, directory, row.id, signal())).toEqual([])
+    for (const source of providers) {
+      const restored = await restoredProviderKind(client, source.id, row.models.main, signal())
+      const account = source.id === 'bound' || source.id === 'inline-source'
+      expect(restored?.kind).toBe(source === row ? 'ambiguous' : account ? 'account' : 'ordinary')
+    }
+    const writes: string[] = []
+    const desk = new ApiClient(client.host, 'fixture', {
+      fetch: async (url, init) => {
+        if (init.method !== 'GET') writes.push(new URL(url).pathname)
+        return Response.json({ activeId: 'other', providers })
+      },
+    })
+    await expect(saveRuntimeDefaults(desk, { providerId: row.id, modelId: row.models.main, effortLevel: 'low' }))
+      .rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: expect.stringContaining('升级电脑') })
+    expect(writes).toEqual([])
+  })
+
   test('public account routes and old LAN tokens stay protected even with a saved key', async () => {
     const keyed = { ...provider('key'), hasApiKey: true, hasModelCatalog: false }
     const routes = ['main-free', 'main-key', 'dedicated-oauth', 'dedicated-key', 'dedicated-legacy'] as const

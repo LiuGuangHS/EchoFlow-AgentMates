@@ -467,7 +467,8 @@ const connectSocket = `
   await settle()
   socket.onopen()
   socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: false, next: 1, last: 0 })
-  socket.receive({ seq: 1, type: 'connected', sessionId: route.id, ...(!route.legacy && { stopTurnId: null, inputAttemptIds: true }) })
+  socket.receive({ seq: 1, type: 'connected', sessionId: route.id, ...(!route.legacy && { stopTurnId: null, inputAttemptIds: true }),
+    ...(route.runtimeRequestIds && { runtimeRequestIds: true }) })
   socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
   socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
   await settle()
@@ -721,6 +722,903 @@ test.each([
       assert.ok(!('editRevision' in messages()[0]))
     }
     check('')
+    page.dispose()
+  `)
+})
+
+const legacyPairedChat = nativeChat + `
+  host.auth = 'remote'
+  host.url = 'https://fixture.invalid'
+  route.legacy = true
+  const row = { id: 'mine', name: '自配', presetId: 'custom', hasApiKey: true, baseUrl: 'https://other.invalid' }
+  route.providers = { activeId: row.id, providers: [row, { ...row, id: 'other' }] }
+  route.catalog = { provider: { id: row.id }, models: [{ id: 'model', name: 'Model' }] }
+  const selected = { providerId: row.id, modelId: 'model', effortLevel: 'high' }
+  const notice = () => find(box().above, 'InlineError')?.props.text ?? ''
+`
+
+test('a legacy paired SiHub default leaves the original task editable before session creation', () => {
+  phoneScreen(legacyPairedChat + `
+    row.baseUrl = 'https://api.echoflowai.cc'
+    box().onDraft('draft')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    await tick()
+    assert.match(view('InlineError').text, /升级电脑.*核对.*来源/)
+    assert.equal(reads.length + creates.length, 0)
+    route.providers.activeId = 'other'
+    route.catalog.provider.id = 'other'
+    client = connection()
+    page.render()
+    await tick()
+    box().onSend()
+    assert.equal(reads.length + creates.length, 0)
+    check('draft', [file])
+    view(RunSheet).onRuntime({ ...selected, providerId: 'other' }, route.catalog.models[0], true)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    page.dispose()
+  `)
+})
+
+test('a legacy paired first task keeps its draft when the same row moves to SiHub during creation', () => {
+  phoneScreen(legacyPairedChat + `
+    box().onDraft('keep')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    row.baseUrl = 'https://api.echoflowai.cc'
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    page.dispose()
+  ` + connectedChat + `
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+    await settle()
+    assert.equal(messages().length, 0)
+    assert.ok(!wire.some(frame => frame.type === 'set_runtime_config'))
+    assert.match(notice(), /升级电脑.*核对.*来源/)
+    assert.equal(box().onSend(), false)
+    check('keep', [file])
+    const other = { ...selected, providerId: 'other' }
+    view(RunSheet).onRuntime(other, route.catalog.models[0], true)
+    socket.receive({ seq: 5, type: 'runtime_config_applied', ...other })
+    await settle()
+    assert.equal(messages().length, 0)
+    assert.doesNotMatch(notice(), /升级电脑/)
+    assert.equal(box().onSend(), true)
+    assert.equal(messages().length, 1)
+    page.dispose()
+  `)
+})
+
+test('resuming a legacy paired selection rechecks the public row even after a matching receipt', () => {
+  phoneScreen(legacyPairedChat + `
+    navigation.push({ params: { id: 'resume', host: host.id } })
+    page.dispose()
+  ` + connectedChat + `
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], true)
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+    await settle()
+    box().onDraft('keep')
+    const send = box().onSend
+    listeners.get('change')('background')
+    row.baseUrl = 'https://expapi.echoflowai.cc'
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 1, resumed: true, next: 5, last: 4 })
+    assert.equal(send(), false)
+    await settle()
+    assert.equal(box().onSend(), false)
+    assert.match(notice(), /升级电脑.*核对.*来源/)
+    assert.equal(messages().length, 0)
+    check('keep')
+    page.dispose()
+  `)
+})
+
+test('a lost command waits for the paired row before stream replay and returns to the composer on a SiHub switch', () => {
+  phoneScreen(legacyPairedChat + `
+    navigation.push({ params: { id: 'resume', host: host.id } })
+    page.dispose()
+  ` + commandChat + `
+    const get = client.get
+    let lists = 0
+    client.get = async (path, options) => {
+      if (path.endsWith('/summary')) return { id: route.id, runtimeProviderId: row.id, runtimeModelId: 'model' }
+      if (path === '/api/providers') lists++
+      return get(path, options)
+    }
+  ` + connectSocket + `
+    box().onDraft('return this')
+    box().onAttachments([file])
+    assert.equal(box().onSend(), true)
+    assert.equal(messages()[0].cseq, 1)
+    listeners.get('change')('background')
+    row.baseUrl = 'https://api.echoflowai.cc'
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: true, next: 4, last: 3 })
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(lists, 2)
+    assert.match(notice(), /升级电脑.*核对.*来源/)
+    check('return this', [file])
+    page.dispose()
+  `)
+})
+
+const pairedSession = legacyPairedChat + `
+  navigation.push({ params: { id: 'paired', host: host.id } })
+  page.dispose()
+` + commandChat + `
+  let summary = { id: route.id, runtimeProviderId: row.id, runtimeModelId: selected.modelId }
+  let lists = 0, readList = () => structuredClone(route.providers)
+  const get = client.get
+  client.get = async (path, options) => {
+    if (path.endsWith('/summary')) return summary
+    if (path !== '/api/providers') return get(path, options)
+    lists++
+    return readList(options.signal)
+  }
+  const fail = () => { throw new ApiError('offline', 503, 'UNAVAILABLE') }
+  const resume = async (cack, last, until = last) => {
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack, resumed: true, next: last + 1, last: until })
+    await settle()
+  }
+  const finish = async seq => {
+    socket.receive({ seq, type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    await settle()
+  }
+  const queueDraft = async seq => {
+    socket.receive({ seq, type: 'status', state: 'thinking' })
+    await settle()
+    box().onDraft('queued')
+    box().onAttachments([file])
+    assert.equal(box().onSend(), true)
+    await settle()
+    assert.equal(messages().length, 0)
+  }
+`
+
+const scannedLan = legacyPairedChat + `
+  host.auth = 'lan'
+  host.url = 'http://192.168.1.50:3456'
+  row.apiKey = ''
+`
+
+test.each(['default', 'creation', 'third-party'])('a scanned LAN projection checks the source before first delivery (%s)', change => {
+  const start = scannedLan + `
+    const change = ${JSON.stringify(change)}
+    if (change === 'default') row.baseUrl = 'https://api.echoflowai.cc'
+    box().onDraft('lan')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+  `
+  if (change === 'default') {
+    phoneScreen(start + `
+      await tick()
+      assert.equal(reads.length + creates.length, 0)
+      assert.match(view('InlineError').text, /升级电脑/)
+      check('lan', [file])
+      page.dispose()
+    `)
+    return
+  }
+  phoneScreen(start + `
+    reads[0].resolve(repo)
+    await tick()
+    if (change === 'creation') row.baseUrl = 'https://expapi.echoflowai.cc'
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    page.dispose()
+  ` + connectedChat + `
+    await settle()
+    const ordinary = change === 'third-party'
+    assert.equal(wire.some(frame => frame.type === 'set_runtime_config'), ordinary)
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+    await settle()
+    assert.equal(messages().length, ordinary ? 1 : 0)
+    if (ordinary) check('')
+    else {
+      assert.match(notice(), /升级电脑/)
+      assert.equal(box().onSend(), false)
+      check('lan', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['implicit', 'queue'])('a scanned LAN projection checks the active and queued source (%s)', when => {
+  phoneScreen(pairedSession + `
+    host.auth = 'lan'
+    host.url = 'http://192.168.1.50:3456'
+    row.apiKey = ''
+    const queued = ${when === 'queue'}
+    if (!queued) {
+      summary = { id: route.id }
+      row.baseUrl = 'https://api.echoflowai.cc'
+    }
+  ` + connectSocket + `
+    if (queued) {
+      await queueDraft(4)
+      row.baseUrl = 'https://expapi.echoflowai.cc'
+      await finish(5)
+      await settle()
+    } else {
+      box().onDraft('queued')
+      box().onAttachments([file])
+    }
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    assert.match(notice(), /升级电脑/)
+    check('queued', [file])
+    page.dispose()
+  `)
+})
+
+test.each(['same', 'changed', 'SiHub'])('a cold scanned LAN provider-only restore uses one directory (%s)', change => {
+  phoneScreen(pairedSession + `
+    host.auth = 'lan'
+    host.url = 'http://192.168.1.50:3456'
+    summary = { id: route.id, runtimeProviderId: row.id }
+    for (const provider of route.providers.providers) provider.apiKey = ''
+    const change = ${JSON.stringify(change)}
+    if (change === 'changed') route.providers.activeId = 'other'
+    if (change === 'SiHub') row.baseUrl = 'https://api.echoflowai.cc'
+    readList = () => lists === 1 ? structuredClone(route.providers) : fail()
+  ` + connectSocket + `
+    await settle()
+    box().onDraft('restored')
+    box().onAttachments([file])
+    const same = change === 'same'
+    assert.deepEqual([box().onSend(), lists], [same, 1])
+    assert.equal(messages().length, same ? 1 : 0)
+    if (same) {
+      assert.equal(messages()[0].attachments.length, 1)
+      check('')
+    } else check('restored', [file])
+    if (change === 'SiHub') assert.match(notice(), /升级电脑/)
+    page.dispose()
+  `)
+})
+
+test.each(['legacy', 'modern'])('a provider-only record follows the actual host selection rules (%s)', version => {
+  phoneScreen(pairedSession + `
+    const modern = ${version === 'modern'}
+    route.runtimeRequestIds = modern
+    route.legacy = !modern
+    summary = { id: route.id, runtimeProviderId: 'other' }
+    row.baseUrl = 'https://api.echoflowai.cc'
+    if (modern) row.accountRoute = 'main-key'
+    await settle()
+    assert.equal(box().disabled, true)
+    assert.equal(lists, 0)
+  ` + connectSocket + `
+    if (modern) {
+      socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected, providerId: 'other', configVersion: 0 })
+      await settle()
+    }
+    box().onDraft('restored')
+    box().onAttachments([file])
+    assert.equal(box().onSend(), modern)
+    assert.equal(messages().length, modern ? 1 : 0)
+    if (modern) assert.equal(messages()[0].attachments.length, 1)
+    else {
+      assert.match(notice(), /升级电脑/)
+      check('restored', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['legacy', 'modern'])('manual first delivery needs a selection receipt after suspension (%s)', version => {
+  phoneScreen(legacyPairedChat + `
+    const modern = ${version === 'modern'}
+    route.runtimeRequestIds = modern
+    route.legacy = !modern
+    row.baseUrl = 'https://api.echoflowai.cc'
+    if (modern) row.accountRoute = 'main-key'
+    const wanted = { ...selected, providerId: 'other' }
+    const revision = modern ? 'rev1' : undefined
+    route.providers.providers[1].editRevision = revision
+    box().onDraft('first')
+    box().onAttachments([file])
+    await tick()
+    view(RunSheet).onRuntime(wanted, route.catalog.models[0], true, revision)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    assert.deepEqual(peekPendingTask(host.id, 'created').runtime, wanted)
+    page.dispose()
+  ` + commandChat + `
+    const get = client.get
+    let release
+    const waiting = new Promise(done => { release = done })
+    client.get = async (path, options) => {
+      if (path.endsWith('/summary')) await waiting
+      return get(path, options)
+    }
+  ` + connectSocket + `
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: true, next: 4, last: 3 })
+    release()
+    await settle()
+    await settle()
+    assert.equal(wire.some(frame => frame.type === 'set_runtime_config'), false)
+    assert.equal(box().onSend(), false)
+    check('first', [file])
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...wanted })
+    await settle()
+    assert.equal(box().onSend(), false)
+    view(RunSheet).onRuntime(wanted, route.catalog.models[0], true, revision)
+    assert.equal(wire.at(-1).providerId, 'other')
+    socket.receive({ seq: 5, type: 'runtime_config_applied', ...wanted })
+    await settle()
+    assert.equal(messages().length, 0)
+    assert.equal(box().onSend(), true)
+    assert.deepEqual(messages().map(m => m.content), ['first'])
+    assert.equal(messages()[0].attachments.length, 1)
+    socket.receive({ seq: 6, type: 'status', state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'turn' })
+    socket.receive({ seq: 7, type: 'user_message_replay', content: 'first', messageUuid: 'turn' })
+    socket.receive({ seq: 8, type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+    await settle()
+    box().onDraft('next')
+    assert.equal(box().onSend(), true)
+    assert.deepEqual(messages().map(m => m.content), ['first', 'next'])
+    page.dispose()
+  `)
+})
+
+test.each(['queue', 'replay', 'repeat'])('a legacy summary keeps its model until the first live snapshot (%s)', action => {
+  phoneScreen(pairedSession + `
+    summary.effortLevel = selected.effortLevel
+  ` + connectSocket + `
+    const action = ${JSON.stringify(action)}
+    const replay = action === 'replay'
+    if (replay) {
+      box().onDraft('queued')
+      box().onAttachments([file])
+      assert.equal(box().onSend(), true)
+      await resume(0, 3, 4)
+    } else await queueDraft(4)
+    socket.receive({ seq: replay ? 4 : 5, type: 'runtime_config_applied', ...selected,
+      modelId: action === 'repeat' ? selected.modelId : 'other' })
+    if (!replay) await finish(6)
+    await settle()
+    assert.equal(messages().length, action === 'queue' ? 0 : 1)
+    if (action === 'repeat') check('')
+    else check('queued', [file])
+    page.dispose()
+  `)
+})
+
+const versionedSession = pairedSession + `
+  route.legacy = false
+  route.runtimeRequestIds = true
+  for (const provider of route.providers.providers) Object.assign(provider, {
+    hasModelCatalog: false, editRevision: 'rev1', models: { main: 'model' },
+  })
+  const configs = () => wire.filter(frame => frame.type === 'set_runtime_config')
+  const applied = (seq, configVersion, providerId = 'mine', runtimeRequestId) => socket.receive({
+    seq, type: 'runtime_config_applied', ...selected, configVersion, providerId, runtimeRequestId,
+  })
+`
+
+const peerSwitch = versionedSession + `
+  const other = route.providers.providers[1]
+  other.editRevision = 'rev2'
+` + connectSocket + `
+  applied(4, 1)
+  await settle()
+`
+
+test.each(['replay', 'replay rotated', 'accepted', 'queued', 'rotated', 'deleted'])('a peer switch before input binds the live provider revision (%s)', change => {
+  phoneScreen(peerSwitch + `
+    const change = ${JSON.stringify(change)}
+    applied(5, 2, other.id)
+    await settle()
+    const before = lists
+    const direct = change.startsWith('replay') || change === 'accepted'
+    if (direct) {
+      box().onDraft('queued')
+      box().onAttachments([file])
+      assert.equal(box().onSend(), true)
+      assert.equal(messages().length, 1)
+    } else await queueDraft(6)
+    if (change.endsWith('rotated') || change === 'accepted') other.editRevision = 'rev3'
+    if (change === 'deleted') route.providers.providers.pop()
+    if (direct) await resume(change === 'accepted' ? 1 : 0, 5)
+    else {
+      await resume(0, 6, 7)
+      await finish(7)
+    }
+    await settle()
+    assert.equal(configs().length, 0)
+    if (change.endsWith('rotated') || change === 'deleted') {
+      assert.equal(messages().length, direct ? 1 : 0)
+      check('queued', [file])
+    } else {
+      assert.equal(messages().length, change === 'replay' ? 2 : 1)
+      if (change === 'replay') assert.deepEqual(messages()[0], messages()[1])
+      assert.equal(messages()[0].attachments.length, 1)
+      check('')
+    }
+    assert.equal(lists, before + 1)
+    page.dispose()
+  `)
+})
+
+test('a peer cannot use a newly bound account through an earlier ordinary directory', () => {
+  phoneScreen(peerSwitch + `
+    other.accountRoute = 'main-key'
+    other.editRevision = 'rev3'
+    applied(5, 2, other.id)
+    await settle()
+    box().onDraft('next')
+    box().onAttachments([file])
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    assert.equal(configs().length, 0)
+    check('next', [file])
+    page.dispose()
+  `)
+})
+
+test('a peer switch after a completed local selection uses the new row in the run sheet', () => {
+  phoneScreen(versionedSession + connectSocket + `
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], true, row.editRevision)
+    applied(4, 1)
+    await settle()
+    box().onDraft('first')
+    assert.equal(box().onSend(), true)
+    socket.receive({ type: 'command_ack', cseq: 2 })
+    socket.receive({ seq: 5, type: 'user_message_replay', content: 'first' })
+    await finish(6)
+    route.providers.providers[1].editRevision = 'rev2'
+    applied(7, 2, 'other')
+    await settle()
+    assert.equal(view(RunSheet).runtime.providerId, 'other')
+    assert.equal(view(RunSheet).editRevision, 'rev2')
+    box().onDraft('next')
+    assert.equal(box().onSend(), true)
+    assert.deepEqual(messages().map(message => message.content), ['first', 'next'])
+    page.dispose()
+  `)
+})
+
+test.each(['repeat', 'version', 'peer', 'effort'])('same socket queue compares the original runtime once (%s)', change => {
+  phoneScreen(versionedSession + connectSocket + `
+    const change = ${JSON.stringify(change)}
+    applied(4, 1)
+    await settle()
+    await queueDraft(5)
+    const before = lists
+    socket.receive({ seq: 6, type: 'message_complete', usage: { input_tokens: 2, output_tokens: 1 } })
+    page.render()
+    const next = {
+      ...selected, providerId: change === 'peer' ? 'other' : 'mine',
+      configVersion: change === 'version' ? 2 : 1, effortLevel: change === 'effort' ? 'low' : 'high',
+    }
+    for (const seq of [7, 8]) socket.receive({ seq, type: 'runtime_config_applied', ...next })
+    await settle()
+    assert.equal(lists, before)
+    assert.equal(configs().length, 0)
+    if (change === 'repeat') {
+      assert.deepEqual(messages().map(frame => frame.content), ['queued'])
+      assert.equal(messages()[0].attachments.length, 1)
+      check('')
+    } else {
+      assert.equal(messages().length, 0)
+      check('queued', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test('a fresh stream cannot inherit a queued selection from an expired stream', () => {
+  phoneScreen(versionedSession + connectSocket + `
+    applied(4, 1)
+    await settle()
+    await queueDraft(5)
+    listeners.get('change')('background')
+    listeners.get('change')('active')
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'new', resumed: false, next: 1, last: 0, cack: 0 })
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'new', resumed: false, next: 1, last: 0, cack: 0 })
+    socket.receive({ seq: 1, type: 'connected', sessionId: route.id, inputAttemptIds: true, runtimeRequestIds: true })
+    socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+    applied(3, 1)
+    socket.receive({ seq: 4, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+    await settle()
+    await settle()
+    assert.equal(box().disabled, false)
+    assert.equal(messages().length, 0)
+    check('queued', [file])
+    page.dispose()
+  `)
+})
+
+test.each([
+  'picked', 'queued', 'replay', 'same', 'version', 'revision', 'replay revision', 'model', 'unknown', 'replay offline',
+])('resumed ordinary input stays with its confirmed source (%s)', change => {
+  phoneScreen(versionedSession + `
+    const change = ${JSON.stringify(change)}
+    const picked = change === 'picked'
+    const replay = change.startsWith('replay') || change === 'same'
+    if (picked) summary = { id: route.id }
+  ` + connectSocket + `
+    if (picked) view(RunSheet).onRuntime(selected, route.catalog.models[0], true, 'rev1')
+    applied(4, change === 'unknown' ? undefined : 1)
+    await settle()
+    if (replay) {
+      box().onDraft('queued')
+      box().onAttachments([file])
+      assert.equal(box().onSend(), true)
+    } else await queueDraft(5)
+    if (change.endsWith('revision')) row.editRevision = 'rev2'
+    if (change === 'replay offline') readList = fail
+    await resume(picked ? 1 : 0, replay ? 4 : 5, replay ? 5 : 7)
+    if (!replay) await finish(6)
+    const switched = change === 'queued' || change === 'replay'
+    if (change === 'model') socket.receive({ seq: 7, type: 'runtime_config_applied', ...selected, modelId: 'other', configVersion: 1 })
+    else if (change === 'unknown') applied(7, undefined)
+    else applied(replay ? 5 : 7, switched || change === 'version' ? 2 : 1, switched ? 'other' : 'mine')
+    await settle()
+    await settle()
+    assert.equal(box().disabled, false)
+    if (picked || change === 'same') {
+      assert.deepEqual(messages().map(frame => frame.content), picked ? ['queued'] : ['queued', 'queued'])
+      if (replay) assert.deepEqual(messages()[0], messages()[1])
+      assert.equal(messages()[0].attachments.length, 1)
+      check('')
+    } else {
+      assert.equal(messages().length, replay ? 1 : 0)
+      check('queued', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['same', 'peer', 'version', 'revision', 'unknown'])('a restored account cannot release a different version of the queued input (%s)', change => {
+  phoneScreen(versionedSession + `
+    const change = ${JSON.stringify(change)}
+    configured = true
+    row.accountRoute = 'main-key'
+    route.catalog.hasAuth = true
+    summary.effortLevel = selected.effortLevel
+  ` + connectSocket + `
+    await settle()
+    const initial = configs()[0]
+    assert.ok(initial.runtimeRequestId)
+    applied(4, change === 'unknown' ? undefined : 1, 'mine', initial.runtimeRequestId)
+    await settle()
+    await queueDraft(5)
+    if (change === 'revision') row.editRevision = 'rev2'
+    await resume(1, 5, 7)
+    await finish(6)
+    const version = change === 'unknown' ? undefined : change === 'version' || change === 'peer' ? 2 : 1
+    applied(7, version, change === 'peer' ? 'other' : 'mine')
+    await settle()
+    await settle()
+    if (change === 'same') {
+      const current = configs()[1]
+      assert.notEqual(current.runtimeRequestId, initial.runtimeRequestId)
+      applied(8, 1, 'mine', initial.runtimeRequestId)
+      await settle()
+      assert.equal(messages().length, 0)
+      applied(9, 1, 'mine', current.runtimeRequestId)
+      applied(10, 1, 'mine', current.runtimeRequestId)
+      await settle()
+      assert.equal(messages().length, 1)
+      assert.equal(messages()[0].runtimeRequestId, current.runtimeRequestId)
+      assert.equal(messages()[0].attachments.length, 1)
+    } else {
+      assert.equal(configs().length, 1)
+      assert.equal(messages().length, 0)
+      check('queued', [file])
+      const revision = row.editRevision
+      view(RunSheet).onRuntime(selected, route.catalog.models[0], false, revision)
+      const fresh = configs()[1]
+      assert.equal(fresh.editRevision, revision)
+      applied(8, 3, 'mine', fresh.runtimeRequestId)
+      await settle()
+      assert.equal(messages().length, 0)
+      check('queued', [file])
+      assert.equal(box().onSend(), true)
+      assert.equal(messages()[0].runtimeRequestId, fresh.runtimeRequestId)
+      assert.equal(messages()[0].attachments.length, 1)
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['missing', 'offline', 'account', 'switched', 'ordinary'])('legacy paired first delivery verifies the handoff without a saved runtime (%s)', change => {
+  phoneScreen(legacyPairedChat + `
+    box().onDraft('first')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'created', workDir: '/project' })
+    await tick()
+    page.dispose()
+  ` + commandChat + `
+    const change = ${JSON.stringify(change)}
+    const get = client.get
+    let lists = 0
+    client.get = async (path, options) => {
+      if (path === '/api/providers') {
+        lists++
+        if (change === 'offline') throw new ApiError('offline', 503, 'UNAVAILABLE')
+      }
+      return get(path, options)
+    }
+    if (change === 'missing') route.providers.providers.shift()
+    if (change === 'account') row.accountRoute = 'dedicated-key'
+  ` + connectSocket + `
+    await settle()
+    const configs = wire.filter(frame => frame.type === 'set_runtime_config')
+    if (change === 'switched') row.baseUrl = 'https://expapi.echoflowai.cc'
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+    await settle()
+    await settle()
+    if (change === 'ordinary') {
+      assert.equal(configs.length, 1)
+      assert.equal(configs[0].runtimeRequestId, undefined)
+      assert.deepEqual(messages().map(frame => frame.content), ['first'])
+      assert.equal(messages()[0].attachments.length, 1)
+      check('')
+    } else if (change === 'switched') {
+      assert.equal(messages().length, 0)
+      assert.match(notice(), /升级电脑/)
+      check('first', [file])
+    } else {
+      assert.equal(messages().length, 0)
+      assert.equal(configs.length, 0)
+      assert.equal(lists, 1)
+      assert.match(notice(), /重新选择/)
+      assert.equal(box().onSend(), false)
+      check('first', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['main', 'dedicated', 'offline', 'other', 'official', 'cdn', 'lan', 'modern', 'versioned'])('a queued paired message stays on its original provider (%s)', change => {
+  phoneScreen(pairedSession + `
+    const change = ${JSON.stringify(change)}
+    if (change === 'lan') {
+      host.auth = 'lan'
+      host.url = 'http://127.0.0.1:3456'
+    }
+    if (change === 'modern') {
+      route.legacy = false
+      route.runtimeRequestIds = true
+      row.hasModelCatalog = false
+    }
+    if (change === 'versioned') row.editRevision = 'v2'
+    if (change === 'cdn') row.baseUrl = 'https://cdn.echoflowai.cc'
+  ` + connectSocket + `
+    await queueDraft(4)
+    box().onDraft('later')
+    const corrected = change === 'other' || change === 'official'
+    if (change === 'offline') readList = fail
+    else if (corrected) socket.receive({ seq: 5, type: 'runtime_config_applied', ...selected, providerId: change === 'other' ? 'other' : null })
+    else if (change !== 'cdn') row.baseUrl = change === 'dedicated' ? 'https://expapi.echoflowai.cc' : 'https://api.echoflowai.cc'
+    await finish(corrected ? 6 : 5)
+    await settle()
+    if (['cdn', 'lan', 'modern', 'versioned'].includes(change)) {
+      assert.deepEqual(messages().map(frame => frame.content), ['queued'])
+      assert.equal(messages()[0].attachments.length, 1)
+      assert.equal(lists, change === 'cdn' ? 2 : 1)
+      check('later')
+    } else {
+      assert.equal(messages().length, 0)
+      check('queued\\n\\nlater', [file])
+      if (change === 'offline') assert.equal(box().onSend(), false)
+      if (change === 'main' || change === 'dedicated') assert.match(notice(), /升级电脑/)
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['offline', 'same', 'running', 'changed while running'])('a picked ordinary provider resumes with a queued draft (%s)', change => {
+  phoneScreen(pairedSession + `
+    summary = { id: route.id }
+  ` + connectSocket + `
+    view(RunSheet).onRuntime(selected, route.catalog.models[0], true)
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+    await settle()
+    await queueDraft(5)
+    const before = lists
+    const change = ${JSON.stringify(change)}
+    if (change === 'offline') readList = fail
+    await resume(1, 5, change.endsWith('running') ? 5 : 6)
+    if (change === 'changed while running') row.baseUrl = 'https://api.echoflowai.cc'
+    await finish(6)
+    await settle()
+    assert.equal(lists, before + 1)
+    if (change === 'offline' || change === 'changed while running') {
+      assert.equal(messages().length, 0)
+      check('queued', [file])
+      assert.equal(box().onSend(), false)
+      row.baseUrl = 'https://other.invalid'
+      readList = () => route.providers
+      view(RunSheet).onRuntime(selected, route.catalog.models[0], true)
+      socket.receive({ seq: 7, type: 'runtime_config_applied', ...selected })
+      await settle()
+      assert.equal(box().onSend(), true)
+    }
+    assert.deepEqual(messages().map(frame => frame.content), ['queued'])
+    assert.equal(messages()[0].attachments.length, 1)
+    check('')
+    page.dispose()
+  `)
+})
+
+test.each(['offline', 'other', 'ordinary', 'accepted'])('paired replay keeps the original route and receipt (%s)', change => {
+  phoneScreen(pairedSession + connectSocket + `
+    const change = ${JSON.stringify(change)}
+    box().onDraft('original')
+    box().onAttachments([file])
+    assert.equal(box().onSend(), true)
+    box().onDraft('later')
+    if (change === 'offline' || change === 'accepted') readList = fail
+    await resume(change === 'accepted' ? 1 : 0, 3, change === 'other' ? 4 : 3)
+    if (change === 'other') {
+      socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected, providerId: 'other' })
+      await settle()
+    }
+    if (change === 'ordinary') {
+      assert.deepEqual(messages(), [messages()[0], messages()[0]])
+      assert.equal(lists, 2)
+      await resume(1, 3)
+      assert.equal(messages().length, 2)
+      assert.equal(lists, 3)
+      check('later')
+    } else {
+      assert.equal(messages().length, 1)
+      assert.equal(lists, 2)
+      if (change === 'accepted') check('later')
+      else check('original\\n\\nlater', [file])
+    }
+    page.dispose()
+  `)
+})
+
+test.each(['guide', 'manual', 'ordinary guide'])('a paired queue also checks its source on explicit delivery (%s)', action => {
+  phoneScreen(pairedSession + connectSocket + `
+    await queueDraft(4)
+    const guide = ${action.endsWith('guide')}
+    if (!guide) {
+      socket.receive({ seq: 5, type: 'error', code: 'USER_TURN_FAILED', message: 'failed' })
+      await settle()
+    }
+    const ordinary = ${action === 'ordinary guide'}
+    if (!ordinary) row.baseUrl = 'https://expapi.echoflowai.cc'
+    const queued = find(box().above, require('./src/ui/chat/QueuedMessages').QueuedMessages).props
+    assert.ok(guide ? queued.guiding && !queued.guideDisabled : queued.paused)
+    const deliver = guide ? queued.onGuide : queued.onSendNow
+    deliver(queued.items[0].id)
+    deliver(queued.items[0].id)
+    await settle()
+    await settle()
+    assert.deepEqual(messages().map(frame => frame.content), ordinary ? ['queued'] : [])
+    assert.equal(lists, 2)
+    if (ordinary) check('')
+    else check('queued', [file])
+    page.dispose()
+  `)
+})
+
+test.each(['missing', 'account'])('a live paired provider cannot borrow the saved ordinary row (%s)', change => {
+  phoneScreen(pairedSession + connectSocket + `
+    if (${change === 'missing'}) route.providers.providers.pop()
+    else route.providers.providers[1].accountRoute = 'main-key'
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected, providerId: 'other' })
+    await settle()
+    box().onDraft('keep')
+    assert.equal(box().onSend(), false)
+    assert.equal(messages().length, 0)
+    check('keep')
+    page.dispose()
+  `)
+})
+
+test('a picked paired provider can send twice and resume once without checking each immediate send', () => {
+  phoneScreen(pairedSession + connectSocket + `
+    const other = { ...selected, providerId: 'other' }
+    view(RunSheet).onRuntime(other, route.catalog.models[0], true)
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...other })
+    await settle()
+    const before = lists
+    box().onDraft('first')
+    const send = box().onSend
+    assert.equal(send(), true)
+    assert.equal(send(), false)
+    socket.receive({ type: 'command_ack', cseq: 2 })
+    socket.receive({ seq: 5, type: 'user_message_replay', content: 'first' })
+    await finish(6)
+    box().onDraft('second')
+    assert.equal(box().onSend(), true)
+    assert.equal(lists, before)
+    await resume(2, 6)
+    assert.deepEqual(messages().map(frame => [frame.cseq, frame.content]), [[2, 'first'], [3, 'second'], [3, 'second']])
+    assert.equal(lists, before + 1)
+    check('')
+    page.dispose()
+  `)
+})
+
+test.each(['main', 'offline', 'ordinary', 'changed', 'official'])('a legacy paired session preserves its implicit or official source (%s)', change => {
+  phoneScreen(pairedSession + `
+    const change = ${JSON.stringify(change)}
+    summary = change === 'official' ? { ...summary, runtimeProviderId: null } : { id: route.id, messageCount: 0 }
+    if (change === 'main') row.baseUrl = 'https://api.echoflowai.cc'
+    if (change === 'offline') readList = fail
+  ` + connectSocket + `
+    box().onDraft('original')
+    box().onAttachments([file])
+    if (change === 'main' || change === 'offline') {
+      assert.equal(box().onSend(), false)
+      assert.equal(messages().length, 0)
+      check('original', [file])
+    } else {
+      assert.equal(box().onSend(), true)
+      if (change === 'changed') route.providers.activeId = 'other'
+      if (change === 'official') {
+        await resume(0, 3, 4)
+        socket.receive({ seq: 4, type: 'runtime_config_applied', ...selected })
+        await settle()
+      } else await resume(0, 3)
+      if (change === 'ordinary') {
+        assert.deepEqual(messages().map(frame => frame.cseq), [1, 1])
+        check('')
+      } else {
+        assert.equal(messages().length, 1)
+        check('original', [file])
+      }
+      assert.equal(lists, change === 'official' ? 1 : 2)
+    }
+    page.dispose()
+  `)
+})
+
+test('a withdrawn paired queue cannot be consumed by a late directory reply', () => {
+  phoneScreen(pairedSession + connectSocket + `
+    await queueDraft(4)
+    const queued = find(box().above, require('./src/ui/chat/QueuedMessages').QueuedMessages).props
+    let resolve
+    readList = () => new Promise(done => { resolve = done })
+    await finish(5)
+    assert.equal(messages().length, 0)
+    queued.onWithdraw(queued.items[0].id)
+    resolve(route.providers)
+    await settle()
+    assert.equal(messages().length, 0)
+    assert.equal(lists, 2)
+    check('queued', [file])
     page.dispose()
   `)
 })

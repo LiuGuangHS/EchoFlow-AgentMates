@@ -3,7 +3,7 @@ import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { readRuntimeModes } from '../../../../src/shared/runtimeModes'
 import { runtimeCatalog, serializeComposer, sessionTargets, validSessionTarget } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
-import { preserveRuntimeProvider, restoredProviderKind } from '../../core/runtimeCatalog'
+import { legacySourceNotice, preserveRuntimeProvider, restoredProviderKind, usesPairedProjection } from '../../core/runtimeCatalog'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AppState, FlatList, Platform, Pressable, View, type NativeScrollEvent } from 'react-native'
@@ -43,7 +43,7 @@ import {
   runtimeMatches,
 } from '../../core/chatActions'
 import { firstTaskHistoryItem, matchesPendingTarget, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
-import { equivalentChatItem, SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
+import { equivalentChatItem, SessionTransport, type ConnectionState, type PairedInputSource, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
 import { foregroundGate } from '../../core/foregroundGate'
@@ -396,8 +396,14 @@ function ChatSession({
   // 续传、换路接回不重读历史和检查点。
   const [syncEpoch, setSyncEpoch] = useState(0)
   const [runtimeRefresh, setRuntimeRefresh] = useState(0)
-  const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number }>()
+  const [workbench, setWorkbench] = useState<{ client: ApiClient; epoch: number; legacyPair: boolean }>()
   const connectionEpoch = useRef(0)
+  const replayCheck = useRef<{
+    id: string | undefined
+    liveId?: string
+    epoch: number
+    provider: Awaited<ReturnType<typeof restoredProviderKind>>
+  } | undefined>(undefined)
   // 连着失败的建连次数：两次就不再等满十秒才提示。
   const [failures, setFailures] = useState(0)
   const [session, setSession] = useState<Session | null>(null)
@@ -928,7 +934,7 @@ function ChatSession({
       // 续传和换路会复用同一个 channel，旧确认与选模回调只属于原连接。
       registered.reconnect()
       connectionEpoch.current++
-      setWorkbench({ client, epoch: connectionEpoch.current })
+      setWorkbench({ client, epoch: connectionEpoch.current, legacyPair: !local && channel.legacyPair })
     }
     const channel = new SessionTransport({
       client,
@@ -985,9 +991,20 @@ function ChatSession({
         }
       },
       onStreamMoved: refreshConnection,
+      checkReplayProvider: async (id, signal, editRevision, savedId) => {
+        // Ready consumes even a failed or expired check once, without starting a second read.
+        const epoch = connectionEpoch.current + 1
+        const check = { id: savedId ?? id, liveId: savedId ? id : undefined, epoch }
+        replayCheck.current = { ...check, provider: undefined }
+        const provider = await restoredProviderKind(client, check.id, undefined, signal, check.liveId)
+        if (signal.aborted) return
+        replayCheck.current = { ...check, provider }
+        if (provider?.kind === 'ordinary' && provider.editRevision === editRevision) return id ?? provider.activeId
+      },
       onConnection: (value) => {
         if (alive) {
           connectionRef.current = value
+          if (value !== 'ready') replayCheck.current = undefined
           activeApproval.current = undefined
           setConnection(value)
           setSyncEpoch(channel.syncEpoch)
@@ -1067,6 +1084,7 @@ function ChatSession({
     const release = () => {
       if (!alive) return
       alive = false
+      replayCheck.current = undefined
       activeApproval.current = undefined
       approvalDrafts.reconcile([])
       stopApprovals()
@@ -1123,38 +1141,112 @@ function ChatSession({
   const agy = state.antigravity
   const target = runtimeTarget(state)
   const restoring = !agy && !state.runtimeSelected && !state.requestedRuntime
-  const pendingRuntime = state.configPending ? undefined : state.requestedRuntime
+  // Only a previously confirmed account can be rebound on resume.
+  const pendingRuntime = state.recheckRuntime && !state.configPending ? state.requestedRuntime : undefined
   const savedId = pendingRuntime ? pendingRuntime.providerId : session?.runtimeProviderId
   const restoredModel = pendingRuntime?.modelId ?? session?.runtimeModelId
   const restoredId = (restoring || pendingRuntime) && savedId != null && preserveRuntimeProvider(savedId)
     ? savedId : undefined
+  // Recheck unversioned paired choices at handoff and on each new connection.
+  // A live snapshot can also arrive without a matching session summary.
+  const lastUser = state.items.findLast((item) => item.type === 'user')
+  const firstChoice = state.runtimeSelected || lastUser ? undefined : initialTask
+  const choice = firstChoice?.runtime ?? state.runtime
+  const choiceRevision = firstChoice ? firstChoice.target?.editRevision : state.runtimeEditRevision
+  const projected = workbench?.legacyPair &&
+    (usesPairedProjection(workbenchClient) || usesPairedProjection(initialTask?.target?.client))
+  // v0.7.7 only restores a model override. Even a cold LAN connection uses
+  // activeId for a provider-only summary, before we know how it projects keys.
+  const implicit = !!workbench?.legacyPair && restoring && !choice && !restoredModel
+  const checkPaired = !agy && workbench?.legacyPair && choiceRevision === undefined && (
+    (restoring && !restoredId && !firstChoice) ||
+    (projected && (restoring || !!firstChoice || state.runtimeOrdinaryProvider))
+  )
+  const queuedSource = queue[0]?.pairedProvider
+  const recheckQueued = queuedSource && queuedSource.epoch !== workbenchEpoch &&
+    state.runtimeOrdinaryProvider && !state.requestedRuntime
+  const checkSnapshot = restoring && !!session && !firstChoice && !local && workbench?.legacyPair === false
+  const pairedChoice = (checkSnapshot || checkPaired || recheckQueued) &&
+    choice?.providerId && choice.providerId !== restoredId && preserveRuntimeProvider(choice.providerId)
+    ? choice.providerId : undefined
+  const liveId = restoredId ? pairedChoice : undefined
+  const checkId = implicit ? undefined : restoredId ?? pairedChoice
+  const checkModel = restoredId ? restoredModel : undefined
+  const needsDirectory = !!checkId || implicit
+  const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
+  const waitingForDecision = state.permissions.length > 0 || state.computerUsePermissions.length > 0
+  const workspaceMissing =
+    session?.workspaceState === 'missing' ||
+    session?.workspaceState === 'worktree_removed' ||
+    session?.workDirExists === false
+  const queueGate: QueueGate = {
+    ready,
+    turnActive: state.turnActive,
+    waitingForDecision,
+    pendingUser,
+    configPending: state.configPending || !!state.requestedRuntime,
+    workspaceMissing,
+    lastTurnFailed: !!state.error,
+    deliveryUncertain: lastUser?.delivery === 'uncertain',
+  }
+  const [queueRequest, setQueueRequest] = useState<{ id: string; epoch: number; action: 'send' | 'steer' }>()
+  const manual = queueRequest?.epoch === workbenchEpoch && queue.some(item => item.id === queueRequest.id)
+    ? queueRequest : undefined
   const [providerCheck, setProviderCheck] = useState<{
     epoch: number
-    id: string
+    id: string | undefined
+    liveId?: string
     model?: string
     request?: ChatState['runtime']
+    delivery?: string | typeof queueRequest
     provider: Awaited<ReturnType<typeof restoredProviderKind>>
   }>()
+  // An unversioned queue needs a fresh read at delivery, even when the socket stayed open.
+  const delivery = checkPaired && providerCheck?.provider?.editRevision === undefined
+    ? manual ?? (queue.length && !queue[0].pausedFor && canFlushQueue(queueGate) ? queue[0].id : undefined)
+    : undefined
+  const checkingProvider = needsDirectory && (providerCheck?.epoch !== workbenchEpoch ||
+    providerCheck.id !== checkId || providerCheck.liveId !== liveId ||
+    providerCheck.model !== checkModel || providerCheck.request !== pendingRuntime ||
+    (!!delivery && delivery !== providerCheck.delivery))
+  // If resume finds the previous turn still running, verify once when the queued input can actually leave.
+  const waitingForTurn = checkPaired && state.turnActive && queue.length > 0 && !queue[0].pausedFor && !manual
   useEffect(() => {
-    if (!workbenchClient || !restoredId) return
+    if (!workbenchClient || !checkingProvider || state.configPending || (implicit && !session)) return
+    const replay = replayCheck.current
+    if (waitingForTurn && replay?.epoch !== workbenchEpoch) return
     const controller = new AbortController()
-    void restoredProviderKind(workbenchClient, restoredId, restoredModel, controller.signal)
+    if (replay?.epoch === workbenchEpoch) replayCheck.current = undefined
+    const result = replay?.epoch === workbenchEpoch && replay.id === checkId && replay.liveId === liveId
+      ? Promise.resolve(replay.provider)
+      : restoredProviderKind(workbenchClient, checkId, checkModel, controller.signal, liveId)
+    void result
       .catch(() => undefined)
       .then(provider => {
-        if (!controller.signal.aborted) setProviderCheck({
-          epoch: workbenchEpoch, id: restoredId, model: restoredModel, request: pendingRuntime, provider,
-        })
+        if (controller.signal.aborted) return
+        setProviderCheck(previous => ({
+          epoch: workbenchEpoch, id: checkId, liveId, model: checkModel, request: pendingRuntime, delivery,
+          // A failed refresh cannot clear a known ambiguity or reuse an old approval.
+          provider: provider ?? (previous && previous.id === checkId && previous.liveId === liveId &&
+            previous.provider?.kind === 'ambiguous' ? previous.provider : undefined),
+        }))
       })
     return () => controller.abort()
-  }, [workbenchClient, workbenchEpoch, restoredId, restoredModel, pendingRuntime])
-  const checkingProvider = !!restoredId && (providerCheck?.epoch !== workbenchEpoch ||
-    providerCheck.id !== restoredId || providerCheck.model !== restoredModel || providerCheck.request !== pendingRuntime)
-  const restoredProvider = restoredId && !checkingProvider ? providerCheck?.provider : undefined
+  }, [workbenchClient, workbenchEpoch, checkId, liveId, checkModel, pendingRuntime, implicit, session,
+    state.configPending, checkingProvider, delivery, waitingForTurn])
+  const restoredProvider = needsDirectory && !checkingProvider ? providerCheck?.provider : undefined
+  const ambiguousSource = restoredProvider?.kind === 'ambiguous'
+  const providerId = choice ? choice.providerId : implicit ? restoredProvider?.activeId : savedId
+  const editRevision = needsDirectory && providerId === (liveId ?? checkId ?? restoredProvider?.activeId)
+    ? restoredProvider?.editRevision : choiceRevision
   const revisionChanged = state.recheckRuntime && !checkingProvider &&
     (restoredProvider?.kind !== 'account' || restoredProvider.editRevision !== state.runtimeEditRevision)
-  const changedRuntime = !!state.runtime && (state.runtime.providerId !== savedId || state.runtime.modelId !== restoredModel)
-  const unverifiedProvider = (restoring && !!restoredModel && savedId === undefined) ||
-    (restoredId !== undefined && (!restoredId || restoredProvider?.kind !== 'ordinary'))
+  const defaultChanged = implicit && savedId !== undefined && providerId !== savedId
+  const missingSummary = restoring && ((!session && !local) || (!!restoredModel && savedId === undefined))
+  const unverifiedProvider = missingSummary || defaultChanged || checkId === '' ||
+    (needsDirectory && restoredProvider?.kind !== 'ordinary')
+  const sourceUnavailable = needsDirectory && !checkingProvider && (!restoredProvider || defaultChanged)
+  queueGate.configPending ||= unverifiedProvider
   // A queued microtask or an old send button can run before the next render.
   function inputRouteChanged() {
     const live = transport.current?.state
@@ -1185,10 +1277,6 @@ function ChatSession({
     ? discovery.commands : state.runtimeCommands
   const connectionNotice = useConnectionNotice(connection, failures)
   const busy = chatBusy(state)
-  const workspaceMissing =
-    session?.workspaceState === 'missing' ||
-    session?.workspaceState === 'worktree_removed' ||
-    session?.workDirExists === false
   const lean = session?.agentProfile === 'lean'
   // Session targets travel separately. Skill and plugin instructions precede the draft in the actual prompt.
   const commandCatalog = !lean && !agy && runtimeCommands === undefined
@@ -1206,26 +1294,22 @@ function ChatSession({
   // The shared question form submits answers or declines. Only mount it for a matching offer.
   const runtimeCard = approval && isRuntimeRequest(approval) &&
     !(choices?.kind === 'user-input' && choices.allow && choices.deny)
-  const pendingUser = state.items.some((item) => item.type === 'user' && item.pending)
-  const waitingForDecision =
-    state.permissions.length > 0 || state.computerUsePermissions.length > 0
   // 这一轮结束后按顺序发出排队的消息。发送失败（断线、电脑还没确认上一条）时
   // 保持排队，条件变化后再试；传输层本身也会拒绝在上一条未确认时再发。
-  const lastUser = state.items.findLast((item) => item.type === 'user')
-  const queueGate: QueueGate = {
-    ready,
-    turnActive: state.turnActive,
-    waitingForDecision,
-    pendingUser,
-    configPending: state.configPending || unverifiedProvider || !!state.requestedRuntime,
-    workspaceMissing,
-    lastTurnFailed: !!state.error,
-    deliveryUncertain: lastUser?.delivery === 'uncertain',
-  }
   const queuePaused = queue[0]?.pausedFor ? '会话可能已变化，请核对记录后手动处理排队消息。'
     : queue.length ? queuePauseReason(queueGate) : ''
-  const changedTarget = (item: QueuedMessage) => item.target !== target ||
-    (item.commandTarget && (!commandCatalog || !matchesCommandTarget(item.commandTarget, client, session?.workDir)))
+  function changedTarget(item: QueuedMessage) {
+    if (item.target !== target ||
+        (item.commandTarget && (!commandCatalog || !matchesCommandTarget(item.commandTarget, client, session?.workDir)))) return true
+    if (!ready || state.configPending || item.pausedFor) return false
+    if (state.requestedRuntime && !state.recheckRuntime) return true
+    if (checkingProvider) return false
+    if (ambiguousSource || sourceUnavailable || revisionChanged) return true
+    const source = item.pairedProvider
+    if (!source) return !agy && !local
+    return source.id !== providerId || source.editRevision !== editRevision ||
+      !transport.current?.matchesInputSource(source, source.epoch !== workbenchEpoch)
+  }
   const queueTargetChanged = queue.some(item => !item.pausedFor && changedTarget(item))
   function removeQueued(itemId: string) {
     changeDraft({ queue: leaving.current.queue.filter(item => item.id !== itemId) })
@@ -1291,6 +1375,7 @@ function ChatSession({
   function dispatchQueued(item: QueuedMessage, report: (message: string) => void, action: 'auto' | 'send' | 'steer') {
     const channel = transport.current
     if (!channel || unverifiedProvider || inputRouteChanged()) return false
+    const { pairedProvider } = item
     const deliver = (onRejected: () => void) => {
       if (action === 'steer') {
         const runId = state.runtimeUsage?.runId
@@ -1300,10 +1385,10 @@ function ChatSession({
           guideId: newStreamId(Platform.OS === 'web' ? globalThis.crypto : { getRandomValues }),
           onRejected,
         } : undefined
-        if (channel.steer(item.message, guide, onRejected, !!item.firstDraft)) return true
+        if (channel.steer(item.message, guide, onRejected, !!item.firstDraft, pairedProvider)) return true
         if (guide || state.turnActive) return false
       }
-      return dispatch(item.message, report, { onRejected, manualFirst: !!item.firstDraft, automatic: action === 'auto' })
+      return dispatch(item.message, report, { onRejected, pairedProvider, manualFirst: !!item.firstDraft, automatic: action === 'auto' })
     }
     if (item.firstDraft) return sendFirst((_, onRejected) => deliver(onRejected), item)
     if (!deliver(restoreRejected(item))) return false
@@ -1329,6 +1414,13 @@ function ChatSession({
     }
   }
   const flushQueue = useEffectEvent(() => {
+    if (manual) {
+      if (!ready || checkingProvider) return
+      setQueueRequest(undefined)
+      if (manual.action === 'steer') guideQueued(manual.id)
+      else sendQueuedNow(manual.id)
+      return
+    }
     const next = queue[0]
     // A withdrawal or manual send can consume the head before this microtask runs.
     if (!next || next.pausedFor || mutating.current || deleted.current || leaving.current.queue[0] !== next ||
@@ -1345,6 +1437,8 @@ function ChatSession({
     }
   }, [
     queue,
+    manual,
+    checkingProvider,
     queueTargetChanged,
     target,
     ready,
@@ -1385,6 +1479,10 @@ function ChatSession({
       }
     }, [dismissMessageMenu, cancelEditRequest, recoverEdit, restoreQueue])
   )
+  function requestDelivery(id: string, action: 'send' | 'steer') {
+    setQueueRequest(previous => previous?.epoch === workbenchEpoch && previous.id === id && previous.action === action
+      ? previous : { id, epoch: workbenchEpoch, action })
+  }
   function sendQueuedNow(itemId: string) {
     const item = leaving.current.queue.find((value) => value.id === itemId)
     if (!item || !queue.includes(item) || !mounted.current || mutating.current || deleted.current || draftOwner.aborted ||
@@ -1416,36 +1514,40 @@ function ChatSession({
     if (!mounted.current || mutating.current || (ids && queue !== leaving.current.queue)) return
     restoreQueue(leaving.current, ids)
   }
+  const savedRuntime = useMemo(() => session?.runtimeModelId && session.runtimeProviderId !== undefined
+    ? {
+        providerId: session.runtimeProviderId, modelId: session.runtimeModelId,
+        effortLevel: session.effortLevel, ...readRuntimeModes(session),
+      }
+    : undefined, [session])
   const runtime = agy
     ? { providerId: null, modelId: state.runtimeModelId ?? 'Antigravity', effortLevel: agy.configuration?.effort?.current }
-    : state.requestedRuntime ?? (unverifiedProvider ? undefined : state.runtime) ??
-    (session?.runtimeModelId && session.runtimeProviderId !== undefined
-      ? {
-          providerId: session.runtimeProviderId,
-          modelId: session.runtimeModelId,
-          effortLevel: session.effortLevel,
-          ...readRuntimeModes(session),
-        }
-      : undefined)
+    : state.requestedRuntime ?? (unverifiedProvider ? undefined : state.runtime) ?? savedRuntime
+  function inputSource(): PairedInputSource | undefined {
+    if (agy || local) return
+    return {
+      id: providerId, implicit, editRevision, runtime, savedId: liveId ? restoredId : undefined,
+      configVersion: transport.current?.runtimeVersion, epoch: workbenchEpoch, syncEpoch,
+    }
+  }
   // A saved account's directory proves availability. The socket must still
   // confirm its binding before the composer or queued input can use it.
   useEffect(() => {
-    if (!ready || !restoredId || !restoredModel || checkingProvider || (pendingRuntime && !state.recheckRuntime) ||
-        changedRuntime || state.configPending || state.turnActive || pendingUser || waitingForDecision ||
+    const config = pendingRuntime ?? savedRuntime
+    if (!ready || !restoredId || !config || checkingProvider ||
+        (state.runtime && !runtimeMatches(state.runtime, config, true)) ||
+        state.configPending || state.turnActive || pendingUser || waitingForDecision ||
         !session || session.archived || workspaceMissing || workbenchEpoch !== connectionEpoch.current) return
     const channel = transport.current
-    if (!channel || channel.state.requestedRuntime !== pendingRuntime || channel.state.runtime !== state.runtime) return
+    if (!channel || channel.state.requestedRuntime !== pendingRuntime || channel.state.runtime !== state.runtime ||
+        (pendingRuntime && !channel.state.recheckRuntime)) return
     const { task, edit, phase } = handoff.current
     if (task && phase !== 'done' && phase !== 'failed') return
     if (restoredProvider?.kind !== 'account' || revisionChanged ||
         (edit && edit.editRevision !== restoredProvider.editRevision)) return
-    const config = pendingRuntime ?? {
-      providerId: restoredId, modelId: restoredModel,
-      effortLevel: session.effortLevel, ...readRuntimeModes(session),
-    }
     channel.send({ type: 'set_runtime_config', ...config }, { editRevision: restoredProvider.editRevision })
-  }, [ready, restoredId, restoredModel, checkingProvider, restoredProvider, pendingRuntime, changedRuntime,
-    state.configPending, state.turnActive, state.runtime, state.recheckRuntime, revisionChanged,
+  }, [ready, restoredId, savedRuntime, checkingProvider, restoredProvider, pendingRuntime,
+    state.configPending, state.turnActive, state.runtime, revisionChanged,
     pendingUser, waitingForDecision, session, workspaceMissing, workbenchEpoch])
   const knownModel = !agy && chosenModel && chosenModel.id === runtime?.modelId ? chosenModel : null
   const modelLabel = runtime ? agy?.configuration?.model?.options.find(option => option.value === runtime.modelId)?.name ||
@@ -1608,7 +1710,7 @@ function ChatSession({
       setSheetError('')
       setPanel('edit')
     }
-    if (!channel?.send(message, { onRejected })) throw new Error('回退后未能发送，请核对会话。')
+    if (!channel?.send(message, { onRejected, pairedProvider: inputSource() })) throw new Error('回退后未能发送，请核对会话。')
     activeEdit.current = undefined
     handoff.current = sent
     setPanel(null)
@@ -1630,6 +1732,11 @@ function ChatSession({
     )
       return
     const live = transport.current?.state
+    if (task && checkPaired && checkingProvider) return
+    if (task && (ambiguousSource || (checkPaired && task.target?.ordinaryProvider && unverifiedProvider))) {
+      value.phase = 'failed'
+      return
+    }
     if (edit && live?.configPending) return
     const staleEdit = edit && (
       !focused.current || client !== edit.client || session.id !== id || !live || live.sessionId !== id ||
@@ -1652,9 +1759,10 @@ function ChatSession({
     }
     try {
       const desired = task?.runtime
-      // A matching snapshot can predate this connection's account binding.
-      const needsBinding = desired && value.phase !== 'config' &&
-        preserveRuntimeProvider(desired.providerId, task?.target?.ordinaryProvider)
+      // Even a matching paired snapshot can predate the first task's selection on this socket.
+      const needsBinding = desired && (value.phase === 'config'
+        ? !local && !transport.current?.runtimeConfirmed
+        : !local || preserveRuntimeProvider(desired.providerId, task?.target?.ordinaryProvider))
       if (desired && (needsBinding || !runtimeMatches(live?.runtime ?? state.runtime, desired))) {
         if (value.phase === 'config') {
           value.phase = 'failed'
@@ -1667,7 +1775,7 @@ function ChatSession({
         })) {
           value.phase = 'failed'
           setError('模型还没准备好，首条任务留在输入框里了。')
-        }
+        } else if (checkPaired && needsDirectory) setProviderCheck(undefined)
         return
       }
       const message = edit
@@ -1881,7 +1989,10 @@ function ChatSession({
   /** Returns true when the draft was sent or queued (and is being cleared). */
   function submit(): boolean {
     if (!mounted.current || workspaceMissing || draftOwner.aborted || deleted.current || mutating.current || leaving.current !== composer) return false
-    if (unverifiedProvider || state.requestedRuntime || inputRouteChanged()) {
+    if (ambiguousSource || sourceUnavailable) return false
+    const unconfirmedFirst = initialTask?.runtime && !local && (!state.runtimeSelected || projected || !workbench?.legacyPair) &&
+      (!lastUser || firstEditor.current === composer) && !transport.current?.runtimeConfirmed
+    if (unconfirmedFirst || unverifiedProvider || state.requestedRuntime || inputRouteChanged()) {
       setError('原会话的服务商或模型尚未确认，请重新选择后再发送。')
       return false
     }
@@ -1902,8 +2013,9 @@ function ChatSession({
       if (agy) validateMessageSize(message, host?.auth ?? 'lan')
       else validateCliInputSize(message, host?.auth ?? 'lan', transport.current?.requiresRuntimeRequestId)
       const firstDraft = !agy && canIdentifyCliInput(message) ? original : undefined
+      const pairedProvider = inputSource()
       const item = {
-        id: `queued-${++queueSeq}`, target, text: draft.trim(), attachments, team, references, message,
+        id: `queued-${++queueSeq}`, target, pairedProvider, text: draft.trim(), attachments, team, references, message,
         ...(firstDraft && { firstDraft }),
         ...(message.selectedCommand && { commandTarget: composer.commandTarget }),
       }
@@ -1916,7 +2028,7 @@ function ChatSession({
       if (firstDraft) {
         if (!sendFirst((_, onRejected) => dispatch(message, setError, { onRejected, manualFirst: true }))) return false
       } else {
-        if (!dispatch(message, setError, { onRejected: restoreRejected(item) })) return false
+        if (!dispatch(message, setError, { onRejected: restoreRejected(item), pairedProvider })) return false
         clearDraft()
       }
       showLatest()
@@ -2519,7 +2631,10 @@ function ChatSession({
         这段会话的工作目录已经不可用。请恢复目录后继续。
       </Callout>
     ) : null,
-    error || revisionChanged ? (
+    ambiguousSource || sourceUnavailable ? (
+      <InlineError key="source" text={ambiguousSource ? legacySourceNotice : '无法确认原服务商，请重新选择后再发送。'} />
+    ) : null,
+    error || (revisionChanged && !ambiguousSource) ? (
       <InlineError key="error" text={error || '服务商或模型已变化，请重新选择后再发送。'} />
     ) : null,
     approval && !runtimeCard && approvalWaiting ? (
@@ -2594,8 +2709,8 @@ function ChatSession({
       items={queue}
       paused={queuePaused}
       onWithdraw={(itemId) => withdrawQueued([itemId])}
-      onSendNow={sendQueuedNow}
-      onGuide={guideQueued}
+      onSendNow={checkPaired && needsDirectory ? id => requestDelivery(id, 'send') : sendQueuedNow}
+      onGuide={checkPaired && needsDirectory ? id => requestDelivery(id, 'steer') : guideQueued}
       guiding={state.turnActive && (!agy || (agy.state === 'active' && !!state.runtimeUsage?.runId))}
       guideDisabled={
         !ready ||
@@ -3198,7 +3313,7 @@ function ChatSession({
         }}
         runtime={runtime}
         ordinaryProvider={state.runtimeOrdinaryProvider ?? (restoredProvider && restoredProvider.kind === 'ordinary')}
-        editRevision={restoring ? restoredProvider?.editRevision : state.runtimeEditRevision}
+        editRevision={restoring ? editRevision : state.runtimeEditRevision}
         refreshEpoch={workbenchEpoch + runtimeRefresh}
         onRuntimeInvalid={() => {
           if (!runtime || state.requestedRuntime || state.configPending || unverifiedProvider || inputRouteChanged()) return
@@ -3208,10 +3323,13 @@ function ChatSession({
         onRuntime={(value, model, ordinaryProvider, editRevision) => {
           if (workbenchClient !== client || inputRouteChanged()) return
           cancelFirstTask(handoff.current)
-          if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError, { ordinaryProvider, editRevision }))
+          if (dispatch({ type: 'set_runtime_config', ...value }, setSheetError, { ordinaryProvider, editRevision })) {
+            if (workbench?.legacyPair && ordinaryProvider) setProviderCheck(undefined)
+            if (state.error?.code === 'RUNTIME_CONFIG_INVALID' && error === state.error.message) setError('')
             setChosenModel(
               nextChosenModel({ picked: model, appliedModelId: value.modelId, currentModelId: runtime?.modelId, chosen: chosenModel })
             )
+          }
         }}
         lean={lean}
         disabled={{

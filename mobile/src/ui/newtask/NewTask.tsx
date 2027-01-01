@@ -39,8 +39,10 @@ import { saveComposerDraft } from '../chat/queue'
 import { buildComposerMessage, editComposerCommand, matchesCommandTarget } from '../../core/chatComposer'
 import { validateCliInputSize } from '../../core/chat'
 import {
+  ambiguousPairedSource,
   checkRuntimeProvider,
   isOrdinaryRuntimeProvider,
+  legacySourceNotice,
   loadRuntimeDirectory,
   loadRuntimeModels,
   preserveRuntimeProvider,
@@ -88,6 +90,12 @@ type TaskModel = {
   error?: string
 }
 
+function taskProvider(client: ApiClient, list: ProviderList, id: string | null) {
+  const row = list.providers?.find(item => item.id === id)
+  if (ambiguousPairedSource(client, row)) throw new ApiError(legacySourceNotice, 409, 'PROVIDER_UNAVAILABLE')
+  return row
+}
+
 async function defaultTaskRuntime(client: ApiClient, signal: AbortSignal) {
   const [provider, defaults, catalog] = await Promise.all([
     client.get<ProviderList>('/api/providers', { signal }),
@@ -99,7 +107,7 @@ async function defaultTaskRuntime(client: ApiClient, signal: AbortSignal) {
     return
   const catalogOwner = catalog.provider === null ? null : catalog.provider?.id
   const providerId = checkRuntimeProvider(provider.activeId, defaults.providerId, catalogOwner)
-  const row = provider.providers?.find(item => item.id === providerId)
+  const row = taskProvider(client, provider, providerId)
   const protectedProvider = !!row && isProtectedProvider(row)
   const modelId = defaults.modelId?.trim() ? defaults.modelId
     : protectedProvider && row.models?.main ? resolveProviderSlotModelId(row, 'main') : ''
@@ -122,7 +130,7 @@ async function defaultTaskRuntime(client: ApiClient, signal: AbortSignal) {
 async function recheckTaskRuntime(client: ApiClient, signal: AbortSignal, selected: TaskRuntime) {
   const { providerId, modelId } = selected.config
   const directory = await loadRuntimeDirectory(client, signal)
-  const row = directory.providers.find(item => item.id === providerId)
+  const row = taskProvider(client, directory, providerId)
   if (!row || row.editRevision !== selected.editRevision ||
       isProtectedProvider(row) !== preserveRuntimeProvider(providerId, selected.ordinaryProvider))
     throw new ApiError(reselectModel, 409, 'RUNTIME_CONFIG_INVALID')
@@ -199,8 +207,10 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         publishModel({ client, signal, source: selected ? 'selected' : 'default', runtime })
     }).catch(e => {
       if (signal.aborted || currentModel.current !== read) return
-      const invalid = e instanceof ApiError && e.code === 'RUNTIME_CONFIG_INVALID'
-      publishModel({ ...read, source: invalid ? 'invalid' : 'failed', error: invalid ? reselectModel : errorText(e) })
+      const code = e instanceof ApiError ? e.code : undefined
+      const invalid = code === 'RUNTIME_CONFIG_INVALID' || code === 'PROVIDER_UNAVAILABLE'
+      const error = code === 'RUNTIME_CONFIG_INVALID' ? reselectModel : errorText(e)
+      publishModel({ ...read, source: invalid ? 'invalid' : 'failed', error })
     })
   }, [publishModel])
   const binding = model?.client === client ? model : undefined

@@ -12,6 +12,7 @@ import {
   runtimeMainModelId,
   runtimeModelSelection,
   runtimeProviderIdentity,
+  runtimeSourceNotice,
   runtimeSourceRoute,
   type Model,
   type RuntimeDirectory,
@@ -106,7 +107,9 @@ export function useRuntimeChoice({
           ? directory.activeId
           : runtimeProviderIdentity(scope.initialProvider)
         setDraft(previous => {
-          const keep = previous.scope === scope
+          // Only untouched defaults follow the host. A picked source is already a draft.
+          const keep = previous.scope === scope &&
+            (!scope.editingDefaults || previous.editedModel || previous.editedEffort || previous.invalid)
           const id = keep ? previous.providerId : initialId
           const source = directory.sources.find(row => row.id === id)
           const provider = directory.providers.find(row => row.id === id)
@@ -120,6 +123,8 @@ export function useRuntimeChoice({
             effort: scope.initialEffort ?? directory.current?.effortLevel,
             editRevision: scope.editRevision ?? (scope.initialModel && protectedChoice ? undefined : source?.editRevision),
           }
+          // An unversioned ID may reappear under a different account after a reload.
+          if (source?.auth === 'ambiguous') return { ...next, modelId: '' }
           // A refresh must never stamp a previous selection with the new version.
           if (next.modelId && (!source || next.route !== route || next.editRevision !== source.editRevision))
             return { ...next, modelId: '', invalid: true }
@@ -189,7 +194,7 @@ export function useRuntimeChoice({
         setCatalogRevision((value) => value + 1)
       if (id !== providerId) {
         setCatalog(null)
-        setDraft({ scope, providerId: id, modelId: '', effort, editedEffort: draft.editedEffort })
+        setDraft({ scope, providerId: id, modelId: '', editedModel: true, effort, editedEffort: draft.editedEffort })
       }
       setModelError(null)
     },
@@ -278,11 +283,7 @@ export function RuntimeChoiceView({
           ListEmptyComponent={<Text style={{ color: colors.ink3, padding: 16 }}>没有匹配的供应商。</Text>}
         />
       ) : choice.source?.auth !== 'ready' ? (
-        <Callout>
-          {choice.source?.auth === 'missing'
-            ? '请先在电脑上登录或配置此供应商，再重新读取。'
-            : '尚未确认此供应商的授权状态，请重新读取后再选模型。'}
-        </Callout>
+        <Callout>{runtimeSourceNotice(choice.source)}</Callout>
       ) : !choice.catalogReady && !choice.error ? <Loading /> : (
         <FlatList
           style={{ flex: 1 }}

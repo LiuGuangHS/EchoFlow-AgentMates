@@ -1,4 +1,4 @@
-import { readRuntimeModes } from '../../../src/shared/runtimeModes'
+import { readRuntimeModes, sameRuntimeModes } from '../../../src/shared/runtimeModes'
 import { ApiError, type ApiClient } from './client'
 import { ApprovalHandoff, approvalKey, selectToolApproval, type ApprovalSubmission } from './approvalHandoff'
 import { buildSocketOptions } from './connection'
@@ -53,10 +53,24 @@ export type ConnectionState =
 /** 翻更早历史的结果：界面据此区分加载成功、到底、正在翻和暂时不可用。 */
 export type LoadOlderResult = 'loaded' | 'busy' | 'unavailable' | 'end'
 type RuntimeGuide = { runId: string; guideId: string; onRejected(): void }
+/** Keep the original source in memory until the input is acknowledged or returned to drafts. */
+export type PairedInputSource = {
+  id: string | null | undefined
+  implicit: boolean
+  /** Keep the summary guard when the live provider differs. */
+  savedId?: string
+  runtime?: RuntimeConfig
+  configVersion?: number
+  editRevision?: string
+  epoch?: number
+  syncEpoch?: number
+}
 type CliInput = {
-  clientMessageId: string
+  // A slash command only has a stream sequence for local recovery, never a CLI admission id.
+  clientMessageId?: string
   item: ChatItem
   cseq?: number
+  pairedProvider?: PairedInputSource
   steering: boolean
   announced?: boolean
   onRejected(): void
@@ -93,6 +107,10 @@ export type SessionTransportOptions = {
   onState(state: ChatState): void
   onConnection(state: ConnectionState): void
   onStreamMoved?(): void
+  /** Check the original directory row once before replaying an unacknowledged command. */
+  checkReplayProvider?(
+    id: string | undefined, signal: AbortSignal, editRevision?: string, savedId?: string,
+  ): Promise<string | null | undefined>
   onError(error: Error): void
   timers?: TransportTimers
   history?: HistoryStore
@@ -153,13 +171,15 @@ export class SessionTransport {
   #retries = 0
   #historyReady = false
   #connectedSeen = false
+  #runtimeRequestIds = false
   #sessionSnapshotSeen = false
   #toolPermissionSnapshotSeen = false
   #computerUsePermissionSnapshotSeen = false
   readonly #approvals: ApprovalHandoff
   #buffer: ServerEvent[] = []
   // Keep the chosen route through delayed corrections. Confirmation belongs to one socket.
-  #runtimeSelection?: { config: RuntimeConfig; requestId?: string; configVersion?: number; confirmed: boolean }
+  #runtimeSelection?: { config: RuntimeConfig; requestId?: string; confirmed: boolean }
+  #runtimeVersion?: number
   #pendingConfig?: Extract<
     ClientMessage,
     { type: 'set_runtime_config' | 'set_permission_mode' | 'set_antigravity_config' }
@@ -187,7 +207,13 @@ export class SessionTransport {
     lastSeq: number
     ackedSeq: number
     /** 续传接上后，补发到这一帧为止；之后才重发还没执行的命令。 */
-    replay?: { until: number; cack: number; checkingApprovals: boolean }
+    replay?: {
+      until: number
+      cack: number
+      checkingApprovals: boolean
+      inputCheck?: AbortController
+      inputAllowed?: boolean
+    }
     failedApproval?: ApprovalSubmission
   }
   #streamsUnsupported = false
@@ -251,6 +277,18 @@ export class SessionTransport {
 
   get requiresRuntimeRequestId() {
     return !!this.#runtimeSelection?.requestId
+  }
+
+  get runtimeConfirmed() {
+    return this.#runtimeSelection?.confirmed === true
+  }
+
+  get runtimeVersion() {
+    return this.#runtimeVersion
+  }
+
+  get legacyPair() {
+    return !this.#runtimeRequestIds
   }
 
   /** 完成真正对齐（读过历史）的次数；续传、换路接回不算。依赖会话内容的周边数据据此重读。 */
@@ -348,17 +386,36 @@ export class SessionTransport {
     return last?.delivery === 'uncertain' ? last : undefined
   }
 
-  #canSendInput(automatic = false) {
-    if (this.state.requestedRuntime) return false
+  matchesInputSource(source: PairedInputSource, resumed: boolean) {
+    if (resumed && (source.id === undefined || (this.#runtimeRequestIds && source.configVersion === undefined))) return false
+    // Config versions are comparable only inside the stream that issued them.
+    if (source.syncEpoch !== undefined && source.syncEpoch !== this.#syncEpoch) return false
+    if (source.configVersion !== this.#runtimeVersion) return false
+    // A legacy summary may be the only runtime until a peer changes the model.
+    const live = this.state.runtime
+    if (!live) return !this.state.antigravity
+    if (live.providerId !== source.id) return false
+    return !source.runtime || source.runtime === live || runtimeMatches(live, source.runtime, true)
+  }
+
+  #canSendInput(automatic = false, pairedProvider?: PairedInputSource) {
+    if (this.state.requestedRuntime || (pairedProvider && !this.matchesInputSource(pairedProvider, false))) return false
     if (automatic && this.#unconfirmedAccountInput()) return false
     const selection = this.#runtimeSelection
-    return !selection || selection.confirmed || (!automatic && !selection.requestId)
+    if (!selection || selection.confirmed) return true
+    if (selection.requestId) return false
+    // Only queued input can use a matching resumed source. First delivery needs this socket's own receipt.
+    if (!automatic) return true
+    if (!pairedProvider || pairedProvider.id !== selection.config.providerId) return false
+    const verified = pairedProvider.configVersion !== undefined || (this.legacyPair && this.state.runtimeOrdinaryProvider)
+    return !!verified && runtimeMatches(this.state.runtime, selection.config)
   }
 
   send(message: ClientMessage, options?: {
     firstTask?: boolean
     manualFirst?: boolean
     automatic?: boolean
+    pairedProvider?: PairedInputSource
     ordinaryProvider?: boolean
     editRevision?: string
     onRejected?(): void
@@ -399,12 +456,12 @@ export class SessionTransport {
         this.state.turnActive ||
         pending ||
         this.state.configPending ||
-        !this.#canSendInput(options?.firstTask || options?.automatic) ||
+        !this.#canSendInput(options?.firstTask || options?.automatic, options?.automatic ? options.pairedProvider : undefined) ||
         (!message.content.trim() && !message.attachments?.length))
     )
       return false
     if (!this.#approvals.canSend(this.state, message)) return false
-    const input = message.type === 'user_message' && this.#identifyInput(message, options?.onRejected)
+    const input = message.type === 'user_message' ? this.#identifyInput(message, options?.onRejected) : undefined
     // Assign once before encoding so a stream replay keeps the same submission ID.
     const identified = this.state.inputAttemptIds &&
       (message.type === 'permission_response' || message.type === 'computer_use_permission_response')
@@ -470,9 +527,10 @@ export class SessionTransport {
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
         this.#turnEpoch++
         let next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
-        if (input && options?.onRejected) this.#cliInput = {
-          clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
-          cseq: encoded.cseq, steering: false, onRejected: options.onRejected,
+        const pairedProvider = options?.pairedProvider
+        if (options?.onRejected && (input || pairedProvider)) this.#cliInput = {
+          clientMessageId: input?.clientMessageId, item: next.items.at(-1)!,
+          cseq: encoded.cseq, pairedProvider, steering: false, onRejected: options.onRejected,
         }
         // A user-confirmed retry can follow existing history, but still goes out only once.
         if (options?.firstTask || (options?.manualFirst && input))
@@ -499,7 +557,10 @@ export class SessionTransport {
    * 服务端收到新消息会替换当前 activeTurn，若上一条还在写 SDK 之前，
    * 它会被静默丢掉，客户端却只看到一条已发送的乐观消息。
    */
-  steer(message: ClientMessage, guide?: RuntimeGuide, onRejected?: () => void, manualFirst = false): boolean {
+  steer(
+    message: ClientMessage, guide?: RuntimeGuide, onRejected?: () => void,
+    manualFirst = false, pairedProvider?: PairedInputSource,
+  ): boolean {
     if (message.type !== 'user_message' || message.guideId !== undefined) return false
     if (guide) {
       if (this.state.antigravity?.state !== 'active' || this.state.runtimeUsage?.runId !== guide.runId ||
@@ -528,7 +589,7 @@ export class SessionTransport {
       (!message.content.trim() && !message.attachments?.length)
     )
       return false
-    const input = !guide && this.#identifyInput(message, onRejected)
+    const input = guide ? undefined : this.#identifyInput(message, onRejected)
     const encoded = this.#encode(guide ? { ...message, guideId: guide.guideId } : input || message)
     if (!encoded) return false
     try {
@@ -539,9 +600,9 @@ export class SessionTransport {
       // 先显示在消息流里；服务端回放同一段文字时会按 pending 匹配并确认，
       // 不会出现两条一样的消息。
       const next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences, guide?.guideId)
-      if (input && onRejected) this.#cliInput = {
-        clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
-        cseq: encoded.cseq, steering: true, onRejected,
+      if (onRejected && (input || pairedProvider)) this.#cliInput = {
+        clientMessageId: input?.clientMessageId, item: next.items.at(-1)!,
+        cseq: encoded.cseq, pairedProvider, steering: true, onRejected,
       }
       this.#publish(manualFirst && input ? this.#trackFirstTask(next, encoded.cseq) : next)
       return true
@@ -643,6 +704,7 @@ export class SessionTransport {
       return
     }
     // 没对齐完就断了的流续不上：换一条新流，从头对齐。
+    this.#runtimeVersion = undefined
     const disconnected = this.#waitForFirstTurn(this.state)
     this.#cliInput = undefined
     if (this.#stream && (this.#stream.epoch || this.#stream.lastSeq)) {
@@ -743,9 +805,10 @@ export class SessionTransport {
   #bind(socket: SocketLike, generation: number) {
     const selection = this.#runtimeSelection
     if (selection) {
-      const recheckRuntime = selection.confirmed
+      const recheckRuntime = selection.confirmed && this.#stream?.synced === true &&
+        (!this.#runtimeRequestIds || this.#runtimeVersion !== undefined)
       selection.confirmed = false
-      if (selection.requestId && !this.state.requestedRuntime) {
+      if (selection.requestId && (!this.state.requestedRuntime || this.state.recheckRuntime)) {
         this.#publish({ ...this.state, requestedRuntime: selection.config, recheckRuntime })
       }
     }
@@ -756,8 +819,7 @@ export class SessionTransport {
       this.#timers.clear(this.#syncTimer)
       this.#syncTimer = this.#timers.set(() => {
         if (!this.#valid(generation) || this.connection === 'ready') return
-        this.#options.onError(new ApiError('会话同步超时', 0, 'SYNC_TIMEOUT'))
-        this.#disconnect()
+        this.#syncTimedOut()
       }, SYNC_TIMEOUT_MS)
       // 接回原来的流：等电脑答复能不能续，再决定要不要重新对齐。补发迟迟收不完也由上面的时限兜底。
       if (this.#resuming) return
@@ -830,7 +892,10 @@ export class SessionTransport {
       return
     }
     if (event && (event.type !== 'connected' || event.sessionId === this.#options.sessionId)) {
-      if (event.type === 'connected') this.#connectedSeen = true
+      if (event.type === 'connected') {
+        this.#connectedSeen = true
+        this.#runtimeRequestIds = event.runtimeRequestIds === true
+      }
       if (event.type === 'session_state') this.#sessionSnapshotSeen = true
       if (event.type === 'permission_requests_snapshot') {
         if (event.toolRequestIds !== undefined) this.#toolPermissionSnapshotSeen = true
@@ -926,19 +991,15 @@ export class SessionTransport {
   }
 
   #applyEvent(event: ServerEvent) {
-    const input = this.#cliInput
+    // A slash command has no admission ID, but the reducer can still confirm its own live row.
+    const input = this.#cliInput?.clientMessageId || event.type === 'user_message_replay' ? this.#cliInput : undefined
     if ((event.type === 'error' || event.type === 'status') && event.clientMessageId !== undefined) {
       if (!input || input.clientMessageId !== event.clientMessageId) return
       if (event.type === 'status' && event.state === 'thinking' && input.item.expectedReplayUuid &&
           event.stopTurnId && event.stopTurnId !== input.item.expectedReplayUuid) return
       if (event.type === 'error') {
         if (!isCliInputRefusal(event)) return
-        this.#finishInput(input)
-        const items = this.state.items.filter(item => item.id !== input.item.id)
-        this.#publish(chatReducer({ ...this.state, items }, event))
-        input.onRejected()
-        // Optimistic thinking may already belong to another turn. Only the host can settle it.
-        if (this.state.turnActive) this.#requestSync()
+        this.#rejectInput(input, event)
         return
       }
     }
@@ -973,19 +1034,23 @@ export class SessionTransport {
     if (event.type === 'runtime_config_applied') {
       const requested = this.state.requestedRuntime
       const selection = this.#runtimeSelection
-      // An untagged snapshot may be a v0.7.7 fallback or another client's change.
-      if (requested && !runtimeAck) return
+      const version = event.configVersion !== undefined && Number.isSafeInteger(event.configVersion) && event.configVersion >= 0
+        ? event.configVersion : undefined
+      const previous = this.#runtimeVersion
+      if (version !== undefined && previous !== undefined && version < previous) return
+      // During resume a peer's change must retire the old choice before the page can rebind it.
+      if (requested && !runtimeAck) {
+        if (this.state.recheckRuntime && (version !== previous || !runtimeMatches(event, requested, true)))
+          this.invalidateRuntime(requested)
+        return
+      }
       if (selection) {
         const protectedRoute = !!selection.requestId
-        // 换号可以保留同一模型。只用本连接自己的回执建立版本基线。
-        const version = event.configVersion
-        const versioned = version !== undefined && Number.isSafeInteger(version) && version >= 0
-        if (versioned && selection.configVersion !== undefined) {
-          if (version < selection.configVersion) return
-          if (version > selection.configVersion && event.runtimeRequestId !== selection.requestId)
-            return this.invalidateRuntime(selection.config)
-        }
-        const matches = runtimeMatches(event, selection.config, protectedRoute)
+        if (!runtimeAck && previous !== undefined && version !== previous &&
+            (!protectedRoute || event.runtimeRequestId !== selection.requestId))
+          return this.invalidateRuntime(selection.config)
+        const matches = runtimeMatches(event, selection.config, protectedRoute) &&
+          (protectedRoute || sameRuntimeModes(event, selection.config))
         const requestedMatches = runtimeMatches(event.requestedConfig ?? event, selection.config, protectedRoute)
         if (runtimeAck && protectedRoute && event.runtimeRequestId !== selection.requestId) {
           // Legacy corrections may reject this choice, never confirm it.
@@ -999,9 +1064,15 @@ export class SessionTransport {
         }
         // An unsolicited change can invalidate a receipt but cannot grant a new one.
         selection.confirmed = matches && !staleCorrection && (runtimeAck || selection.confirmed)
-        if (protectedRoute && versioned && event.runtimeRequestId === selection.requestId)
-          selection.configVersion = version
       }
+      // Equivalent snapshots must not retire the current composer or its scheduled queue flush.
+      if (!runtimeAck && !event.requestedConfig && !this.state.antigravity && this.state.runtime && version === previous) {
+        if (runtimeMatches(event, this.state.runtime, true)) return
+        // A provider switch advances the version. Conflicting owners require a fresh selection.
+        if (this.#runtimeRequestIds && version !== undefined && event.providerId !== this.state.runtime.providerId)
+          return this.invalidateRuntime(this.state.runtime)
+      }
+      this.#runtimeVersion = version
     }
     const modeAck =
       pending?.type === 'set_permission_mode' &&
@@ -1009,7 +1080,10 @@ export class SessionTransport {
       event.mode === pending.mode
     const wasActive = this.state.turnActive
     let next = chatReducer(this.state, event)
-    if (event.type === 'antigravity_session' && next !== this.state && next.antigravity) {
+    // After an ordinary selection was used, a peer's new provider needs its own revision.
+    const switchedProvider = event.type === 'runtime_config_applied' && this.#runtimeRequestIds &&
+      !this.#runtimeSelection && this.state.runtimeSelected && event.providerId !== this.state.runtime?.providerId
+    if (switchedProvider || (event.type === 'antigravity_session' && next !== this.state && next.antigravity)) {
       this.#runtimeSelection = undefined
       next = {
         ...next, requestedRuntime: undefined, runtimeSelected: undefined,
@@ -1132,7 +1206,7 @@ export class SessionTransport {
   }
 
   #scheduleReconcile(attempt = 0, turnEpoch = this.#turnEpoch) {
-    if (this.#cliInput && this.state.items.some(item => item.id === this.#cliInput?.item.id && item.pending)) return
+    if (this.#cliInput?.clientMessageId && this.state.items.some(item => item.id === this.#cliInput?.item.id && item.pending)) return
     this.#timers.clear(this.#refreshTimer)
     const generation = this.#generation
     this.#refreshTimer = this.#timers.set(
@@ -1396,6 +1470,7 @@ export class SessionTransport {
     this.#paginationPending = false
     for (const request of this.#requests) request.abort()
     this.#requests.clear()
+    if (this.#stream) this.#stream.replay = undefined
     this.#dropMigration()
     this.#pingsInFlight = this.#probePongs = 0
     if (this.#socket) {
@@ -1634,7 +1709,7 @@ export class SessionTransport {
   // 支持回合号的电脑从首发起就等本机 thinking。旧端只在断线后隔离补发和历史。
   #waitForFirstTurn(state: ChatState, cack?: number): ChatState {
     const input = this.#cliInput
-    if (!input || input.announced || input.item.id !== this.#firstTask?.id) return state
+    if (!input?.clientMessageId || input.announced || input.item.id !== this.#firstTask?.id) return state
     const legacyReplayAcknowledged = state.stopTurnId === undefined && cack !== undefined &&
       input.cseq !== undefined && input.cseq <= cack
     if (input.item.expectedReplayUuid === null && input.item.legacyReplayAcknowledged === legacyReplayAcknowledged) return state
@@ -1642,6 +1717,15 @@ export class SessionTransport {
     if (!current?.pending) return state
     input.item = { ...current, expectedReplayUuid: null, legacyReplayAcknowledged }
     return { ...state, items: state.items.map(item => item === current ? input.item : item) }
+  }
+
+  #rejectInput(input: CliInput, event?: Extract<ServerEvent, { type: 'error' }>) {
+    this.#finishInput(input)
+    const next = { ...this.state, items: this.state.items.filter(item => item.id !== input.item.id) }
+    this.#publish(event ? chatReducer(next, event) : next)
+    input.onRejected()
+    // Optimistic thinking may already belong to another turn. Only the host can settle it.
+    if (this.state.turnActive) this.#requestSync()
   }
 
   #finishInput(input: CliInput) {
@@ -1750,6 +1834,21 @@ export class SessionTransport {
     this.#finishReplay()
   }
 
+  #syncTimedOut() {
+    const replay = this.#stream?.replay
+    // All stream frames and approvals have arrived. A slow directory must not restart this socket.
+    if (replay?.inputCheck) {
+      replay.inputCheck.abort()
+      this.#requests.delete(replay.inputCheck)
+      replay.inputCheck = undefined
+      replay.inputAllowed = false
+      this.#finishReplay()
+      if (this.#stream?.replay !== replay) return
+    }
+    this.#options.onError(new ApiError('会话同步超时', 0, 'SYNC_TIMEOUT'))
+    this.#disconnect()
+  }
+
   #releaseExhaustedApproval(message: ClientMessage, cseq: number, cack: number) {
     if (message.type !== 'permission_response' && message.type !== 'computer_use_permission_response') return
     const kind = message.type === 'permission_response' ? 'tool' : 'computer_use'
@@ -1782,10 +1881,12 @@ export class SessionTransport {
       this.#socket?.readyState !== 1
     )
       return
-    if (stream.replay.checkingApprovals && (!this.#toolPermissionSnapshotSeen || !this.#computerUsePermissionSnapshotSeen))
+    const replay = stream.replay
+    if (replay.inputCheck) return
+    if (replay.checkingApprovals && (!this.#toolPermissionSnapshotSeen || !this.#computerUsePermissionSnapshotSeen))
       return
     const queued = this.#outbox.unacknowledged(0)
-    if (!stream.replay.checkingApprovals) {
+    if (!replay.checkingApprovals) {
       // Computer Use 超时可能只从电脑的待办表移除。写入抛错时也要等本次查询的快照。
       const checkTools = stream.failedApproval?.kind === 'tool' ||
         (!this.#toolPermissionSnapshotSeen && this.state.permissions.length > 0) ||
@@ -1793,7 +1894,7 @@ export class SessionTransport {
           this.#approvals.canSend(this.state, item.message, item.cseq))
       const checkComputerUse = this.state.computerUsePermissions.length > 0
       if (checkTools || checkComputerUse) {
-        stream.replay.checkingApprovals = true
+        replay.checkingApprovals = true
         this.#toolPermissionSnapshotSeen = !checkTools
         this.#computerUsePermissionSnapshotSeen = !checkComputerUse
         try { this.#socket.send(JSON.stringify({ type: 'sync_state' })) }
@@ -1801,7 +1902,32 @@ export class SessionTransport {
         return
       }
     }
-    const { cack } = stream.replay
+    const input = this.#cliInput
+    if (input?.pairedProvider && replay.inputAllowed === undefined && input.cseq !== this.#firstTask?.cseq &&
+        queued.some(item => item.cseq === input.cseq && item.resends < MAX_COMMAND_RESENDS)) {
+      const source = input.pairedProvider
+      const { id, implicit, editRevision } = source
+      const sameProvider = this.matchesInputSource(source, true) && this.#canSendInput(true)
+      const needsDirectory = implicit || (id !== undefined && preserveRuntimeProvider(id))
+      replay.inputAllowed = sameProvider && !needsDirectory
+      if (sameProvider && needsDirectory && this.#options.checkReplayProvider) {
+        const controller = this.#requestController()
+        replay.inputCheck = controller
+        const check = this.#options.checkReplayProvider(
+          implicit ? undefined : id ?? undefined, controller.signal, editRevision, source.savedId,
+        )
+        void check.catch(() => undefined).then(verified => {
+          this.#requests.delete(controller)
+          if (controller.signal.aborted || stream.replay !== replay) return
+          replay.inputCheck = undefined
+          replay.inputAllowed = verified === id && this.matchesInputSource(source, true)
+          // Re-read the outbox: an acknowledgement can arrive during the directory read.
+          this.#finishReplay()
+        })
+        return
+      }
+    }
+    const { cack } = replay
     const failed = stream.failedApproval
     if (failed?.cseq !== undefined)
       this.#approvals.releaseUndelivered(failed.kind, failed.requestId, failed.cseq, cack, failed.requestInstanceId)
@@ -1819,6 +1945,10 @@ export class SessionTransport {
       if (item.message.type === 'user_message' && item.message.guideId) {
         this.#outbox.drop(item.cseq)
         if (this.#guide?.guideId === item.message.guideId) undelivered = true
+        continue
+      }
+      if (input && item.cseq === input.cseq && replay.inputAllowed === false) {
+        this.#rejectInput(input)
         continue
       }
       if (item.target !== runtimeTarget(this.state) || !runtimeAllows(this.state.antigravity, item.message) ||
@@ -1957,8 +2087,7 @@ export class SessionTransport {
     this.#timers.clear(this.#syncTimer)
     this.#syncTimer = this.#timers.set(() => {
       if (!this.#valid(generation) || !this.#replaying()) return
-      this.#options.onError(new ApiError('会话同步超时', 0, 'SYNC_TIMEOUT'))
-      this.#disconnect()
+      this.#syncTimedOut()
     }, SYNC_TIMEOUT_MS)
   }
   #dropMigration() {

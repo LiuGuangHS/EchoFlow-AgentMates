@@ -176,6 +176,94 @@ const changedDefaults = pairedModels + `
     }
 `
 
+test('rereading untouched defaults follows the desktop model, effort and provider without writing', () => {
+  phoneScreen(changedDefaults + `
+    const initial = await render()
+    const get = client.get
+    client.get = path => {
+      if (path === '/api/models/current' && activeId === account.id)
+        return { providerId: activeId, model: { id: 'next' } }
+      if (path === '/api/effort') return { level: 'high' }
+      return get(path)
+    }
+    find(initial, 'SectionHeader', '服务商').props.action.onPress()
+    const updated = await render()
+    assert.equal(find(updated, 'ModelOption', 'next').props.selected, true)
+    assert.equal(find(updated, 'EffortTrack').props.value, 'high')
+    assert.equal(save(updated).disabled, true)
+
+    activeId = other.id
+    find(updated, 'SectionHeader', '服务商').props.action.onPress()
+    const switched = await render()
+    assert.equal(find(switched, 'SettingRow').props.title, 'Other')
+    assert.equal(find(switched, 'ModelOption', 'personal').props.selected, true)
+    assert.equal(save(switched).disabled, true)
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test('rereading an effort edit keeps the draft and never revives an invalid version', () => {
+  phoneScreen(changedDefaults + `
+    find(await render(), 'EffortTrack').props.onChange('high')
+    const refresh = async () => {
+      find(await render(), 'SectionHeader', '服务商').props.action.onPress()
+      return render()
+    }
+    const edited = await refresh()
+    assert.equal(find(edited, 'EffortTrack').props.value, 'high')
+    assert.equal(save(edited).disabled, false)
+    account.editRevision = 'account-2'
+    assert.equal(save(await refresh()).disabled, true)
+    const invalid = await refresh()
+    assert.equal(find(invalid, 'ModelOption', 'extra').props.selected, false)
+    find(invalid, 'ModelOption', 'extra').props.onPress()
+    assert.equal(find(await render(), 'EffortTrack').props.value, 'high')
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test.each(['initial', 'matched'])('an effort-only edit needs reselection after a desktop switch and reread (%s default)', start => {
+  phoneScreen(changedDefaults + `
+    const matched = ${start === 'matched'}
+    const get = client.get
+    client.get = async path => {
+      const result = await get(path)
+      if (path === '/api/models' && activeId === other.id)
+        result.models[0].supportedReasoningEfforts = ['low', 'high']
+      return result
+    }
+    if (matched) {
+      const pending = await pickOther()
+      activeId = other.id
+      find(pending, 'SectionHeader', '服务商').props.action.onPress()
+    }
+    const current = await render()
+    const model = matched ? 'personal' : 'extra'
+    assert.equal(find(current, 'ModelOption', model).props.selected, true)
+    assert.equal(save(current).disabled, true)
+    find(current, 'EffortTrack').props.onChange('high')
+    const edited = await render()
+    assert.equal(save(edited).disabled, false)
+
+    activeId = matched ? account.id : other.id
+    find(edited, 'SectionHeader', '服务商').props.action.onPress()
+    const refreshed = await render()
+    if (!save(refreshed).disabled) save(refreshed).onPress()
+    await tick()
+    assert.deepEqual(writes, [])
+    assert.equal(save(refreshed).disabled, true)
+    const banner = find(refreshed, 'ScrollView').props.children[0]
+    assert.match(JSON.stringify(banner), /重新选择模型/)
+    const row = find(refreshed, 'ModelOption', model)
+    assert.equal(row.props.selected, false)
+    row.props.onPress()
+    assert.equal(find(await render(), 'EffortTrack').props.value, 'high')
+    page.dispose()
+  `)
+})
+
 test('settings reads and selection do not write, effort alone changes only effort', () => {
   phoneScreen(changedDefaults + `
     let tree = await render()
@@ -281,6 +369,93 @@ test('settings stop after an accepted model change if the account rotates before
     await tick()
     assert.equal(account.editRevision, 'account-2')
     assert.deepEqual(writes, [['/api/models/current', { modelId: 'next', expectedProviderId: 'account', expectedRevision: 'account-1' }]])
+    page.dispose()
+  `)
+})
+
+const legacyPairedKey = changedDefaults + `
+    host.auth = 'remote'
+    selectModelOnActivation = false
+    delete other.accountRoute
+    delete other.hasModelCatalog
+    delete other.editRevision
+    other.baseUrl = 'https://custom.example.org'
+`
+
+const activeLegacyKey = legacyPairedKey + `
+    delete account.accountRoute
+    delete account.hasModelCatalog
+    delete account.editRevision
+    account.hasApiKey = true
+    account.baseUrl = 'https://custom.example.org'
+    account.models = { main: 'extra' }
+`
+
+test.each(['effort', 'model'])('settings recheck the current legacy paired source before writing %s', field => {
+  phoneScreen(activeLegacyKey + `
+    const initial = await render()
+    if (${field === 'effort'}) find(initial, 'EffortTrack').props.onChange('high')
+    else find(initial, 'ModelOption', 'next').props.onPress()
+    const edit = save(await render())
+    assert.equal(edit.disabled, false)
+    afterRead = path => {
+      if (path === '/api/providers') account.baseUrl = 'https://api.echoflowai.cc'
+    }
+    edit.onPress()
+    await tick()
+    const blocked = await render()
+    assert.equal(account.baseUrl, 'https://api.echoflowai.cc')
+    assert.deepEqual(writes, [])
+    assert.match(find(blocked, 'Callout').props.children, /升级电脑端/)
+    assert.equal(find(blocked, 'ModelOption'), undefined)
+    assert.equal(save(blocked).disabled, true)
+
+    afterRead = () => {}
+    account.baseUrl = 'https://replacement.example.org'
+    find(blocked, 'SectionHeader', '服务商').props.action.onPress()
+    const refreshed = await render()
+    const row = find(refreshed, 'ModelOption', ${field === 'effort' ? "'extra'" : "'next'"})
+    assert.equal(row.props.selected, false)
+    assert.equal(save(refreshed).disabled, true)
+    edit.onPress()
+    await tick()
+    assert.deepEqual(writes, [])
+    row.props.onPress()
+    const retry = save(await render())
+    assert.equal(retry.disabled, false)
+    retry.onPress()
+    await tick()
+    assert.deepEqual(writes, ${field === 'effort'}
+      ? [['/api/effort', { level: 'high', expectedProviderId: 'account' }]]
+      : [['/api/models/current', { modelId: 'next', expectedProviderId: 'account' }]])
+    page.dispose()
+  `)
+})
+
+test('settings explain why a v0.7.7 paired SiHub source cannot become the default', () => {
+  phoneScreen(legacyPairedKey + `
+    other.baseUrl = 'https://api.echoflowai.cc'
+    find(await render(), 'SettingRow', 'Account').props.onPress()
+    find(await render(), 'ChoiceRow', 'Other').props.onPress()
+    const tree = await render()
+    assert.equal(find(tree, 'ModelOption'), undefined)
+    assert.match(find(tree, 'Callout').props.children, /升级电脑端/)
+    assert.equal(save(tree).disabled, true)
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test.each(['before', 'after'])('settings stop if an old paired source changes to SiHub %s activation', stage => {
+  phoneScreen(legacyPairedKey + `
+    const tree = await pickOther()
+    const change = () => { other.baseUrl = 'https://expapi.echoflowai.cc' }
+    if (${stage === 'before'}) change()
+    else afterWrite = change
+    save(tree).onPress()
+    await tick()
+    assert.deepEqual(writes, ${stage === 'before'} ? [] : [['/api/providers/other/activate', {}]])
+    assert.equal(save(await render()).disabled, true)
     page.dispose()
   `)
 })
@@ -395,6 +570,8 @@ test.each(['grant_changed', 'CONFLICT'])('409 %s rechecks the chosen account and
     save(await render()).onPress()
     await tick()
     let refreshed = await render()
+    assert.doesNotMatch(JSON.stringify(refreshed), /Settings changed|。。/)
+    assert.match(JSON.stringify(refreshed), /授权已变更|服务商设置已变更/)
     assert.ok(reads.includes('/api/providers'))
     assert.ok(reads.includes('/api/models/catalog?provider=other'))
     assert.equal(find(refreshed, 'SettingRow').props.title, 'Other')
@@ -625,6 +802,52 @@ test.each(['reconnect', 'unmount', 'legacy activation'])('stops a multi-step def
     assert.equal(writes.length, 1)
     assert.equal(reads.length, before)
     if (boundary !== 'unmount') page.dispose()
+  `)
+})
+
+test.each(['409', 'reread', 'desktop switch before save'])('a model-only edit cannot reactivate a provider after %s without a new choice', boundary => {
+  phoneScreen(pairedHttp + `
+    find(await render(), 'ModelOption', 'next').props.onPress()
+    const edited = await render()
+    const submit = save(edited).onPress
+    const conflictOnSave = ${boundary === '409'}
+    if (conflictOnSave) {
+      write = () => {
+        activeId = other.id
+        return conflict('CONFLICT')
+      }
+      submit()
+    } else {
+      activeId = other.id
+      if (${boundary === 'reread'}) find(edited, 'SectionHeader', '服务商').props.action.onPress()
+      else submit()
+    }
+    await tick()
+    const refreshed = await render()
+    assert.equal(find(refreshed, 'SettingRow').props.title, 'Account')
+    assert.equal(save(refreshed).disabled, true)
+    assert.match(JSON.stringify(refreshed), /重新选择模型/)
+    submit()
+    save(refreshed).onPress()
+    await tick()
+    const initial = conflictOnSave ? [[
+      '/api/models/current', { modelId: 'next', expectedProviderId: 'account', expectedRevision: 'account-1' },
+    ]] : []
+    assert.deepEqual(writes, initial)
+
+    find(refreshed, 'SectionHeader', '服务商').props.action.onPress()
+    const reread = await render()
+    const next = find(reread, 'ModelOption', 'next')
+    assert.equal(next.props.selected, false)
+    assert.equal(save(reread).disabled, true)
+    next.props.onPress()
+    write = () => Response.json({ modelSelectionCommitted: true, committedModelId: 'next' })
+    save(await render()).onPress()
+    await tick()
+    assert.deepEqual(writes, [...initial,
+      ['/api/providers/account/activate', { selectModelId: 'next', expectedRevision: 'account-1' }],
+    ])
+    page.dispose()
   `)
 })
 

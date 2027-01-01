@@ -2,6 +2,7 @@ import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { mergeComposerReferences, type ComposerReference } from '../../core/composerReferences'
 import type { ComposerAttachment, ComposerCommand } from '../../core/chatComposer'
 import type { ApiClient } from '../../core/client'
+import type { PairedInputSource } from '../../core/sessionTransport'
 import type { ClientMessage } from '../../core/types'
 import type { NativeTask } from '../../state/nativeTaskDrafts'
 import type { Drafts } from '../../state/storage'
@@ -13,6 +14,7 @@ import type { Drafts } from '../../state/storage'
 export type QueuedMessage = {
   id: string
   target?: string
+  pairedProvider?: PairedInputSource
   /** Local ownership only. A later edit of the same session cannot inherit this receipt. */
   firstDraft?: NativeTask
   /** 删除或回退前的输入只能在原连接上手动处理。 */
