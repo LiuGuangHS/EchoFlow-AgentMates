@@ -216,6 +216,7 @@ afterEach(() => {
   useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
   useActivityPanelStore.setState(useActivityPanelStore.getInitialState(), true)
   useCLITaskStore.setState(useCLITaskStore.getInitialState(), true)
+  useSessionDelegationStore.setState({ bySession: {} })
   useTrajectoryViewStore.setState({ modes: {}, opened: {}, nav: null })
 })
 
@@ -1287,14 +1288,14 @@ describe('ActiveSession trajectory view', () => {
 })
 
 describe('ActiveSession task polling', () => {
-  it('opens side chat through the workspace without replacing the main surface', () => {
+  it('opens side chat through the workspace without replacing the main surface', async () => {
     const id = 'side-question-session'
     useSettingsStore.setState({ locale: 'en' })
     useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
     useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'main', timestamp: 1 }] } } })
     useWorkspaceStore.getState().setLayout(id, 'split')
-    render(<ActiveSession sessionId={id} />)
+    await act(async () => { render(<ActiveSession sessionId={id} />) })
     const workbench = screen.getByTestId('workbench-panel')
     const main = screen.getByTestId('message-list')
     fireEvent.click(screen.getAllByRole('button', { name: 'Side chat' })[0]!)
@@ -1304,7 +1305,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('message-list')).toBe(main)
   })
 
-  it.each([false, true])('offers no side chat in a blank session until it has a conversation (mobile: %s)', (isMobile) => {
+  it.each([false, true])('offers no side chat in a blank session until it has a conversation (mobile: %s)', async (isMobile) => {
     viewportMocks.isMobile = isMobile
     const id = `blank-side-parent-${isMobile ? 'mobile' : 'desktop'}`
     useSettingsStore.setState({ locale: 'en' })
@@ -1312,7 +1313,7 @@ describe('ActiveSession task polling', () => {
     useSessionStore.setState({ sessions: [{ id, title: 'Untitled Session', messageCount: 0, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
     if (!isMobile) useWorkspaceStore.getState().setLayout(id, 'split')
-    render(<ActiveSession sessionId={id} />)
+    await act(async () => { render(<ActiveSession sessionId={id} />) })
 
     expect(screen.getByTestId('empty-session-hero')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
@@ -1332,23 +1333,23 @@ describe('ActiveSession task polling', () => {
     expect(openSideChat).toHaveBeenCalledWith(id)
   })
 
-  it('does not offer side chats for restored lean sessions', () => {
+  it('does not offer side chats for restored lean sessions', async () => {
     const id = 'lean-parent'
     useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
     useSessionStore.setState({ sessions: [{ id, agentProfile: 'lean', title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
-    render(<ActiveSession sessionId={id} />)
+    await act(async () => { render(<ActiveSession sessionId={id} />) })
     expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
   })
 
-  it('can hide a mobile side chat without destroying its temporary tab', () => {
+  it('can hide a mobile side chat without destroying its temporary tab', async () => {
     viewportMocks.isMobile = true
     const id = 'mobile-side-parent'
     useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, title: 'Main', type: 'session', status: 'idle' }] })
     useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true } } })
     const tabId = useWorkspaceStore.getState().openTarget(id, { kind: 'side-chat', sideChatId: 'side-mobile' })!
-    render(<ActiveSession sessionId={id} />)
+    await act(async () => { render(<ActiveSession sessionId={id} />) })
     expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'full')
     fireEvent.click(screen.getByRole('button', { name: 'Hide Workspace' }))
     expect(screen.queryByTestId('workbench-panel')).not.toBeInTheDocument()
@@ -1356,7 +1357,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('active-session-chat-column')).not.toHaveClass('hidden')
   })
 
-  it('keeps the same message list bound to its session while settings is selected', () => {
+  it('keeps the same message list bound to its session while settings is selected', async () => {
     const sessionId = 'retained-session'
     useSessionStore.setState({
       sessions: [{
@@ -1395,7 +1396,7 @@ describe('ActiveSession task polling', () => {
     const chatInput = screen.getByTestId('chat-input')
 
     act(() => useTabStore.getState().setActiveTab('__settings__'))
-    rerender(<ActiveSession sessionId={sessionId} active={false} />)
+    await act(async () => { rerender(<ActiveSession sessionId={sessionId} active={false} />) })
 
     expect(screen.getByTestId('message-list')).toBe(messageList)
     expect(screen.getByTestId('chat-input')).toBe(chatInput)
@@ -1446,7 +1447,7 @@ describe('ActiveSession task polling', () => {
     expect(browserHostMocks.create).toHaveBeenCalledTimes(1)
   })
 
-  it('shows cleaned worktrees as retained history and uses the source project for tools', () => {
+  it('shows cleaned worktrees as retained history and uses the source project for tools', async () => {
     const sessionId = 'cleaned-worktree-session'
     useSettingsStore.setState({ locale: 'en' })
 
@@ -1494,7 +1495,7 @@ describe('ActiveSession task polling', () => {
         },
       },
     })
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByText(
       'The temporary workspace was cleaned up. History is still available; start a new session in /repo to continue.',
@@ -1513,7 +1514,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('workspace-terminal-host-1')).toHaveAttribute('data-cwd', '/repo')
   })
 
-  it('treats a persisted historical session as non-empty before messages finish loading', () => {
+  it('treats a persisted historical session as non-empty before messages finish loading', async () => {
     const sessionId = 'history-loading-session'
 
     useSessionStore.setState({
@@ -1559,13 +1560,13 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByTestId('message-list')).toBeInTheDocument()
     expect(screen.getByTestId('chat-input')).toHaveAttribute('data-variant', 'default')
   })
 
-  it('replaces the empty hero with the transcript as soon as first-turn preparation begins', () => {
+  it('replaces the empty hero with the transcript as soon as first-turn preparation begins', async () => {
     const sessionId = 'preparing-first-turn-session'
     useSessionStore.setState({
       sessions: [{
@@ -1596,7 +1597,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
     expect(screen.getByTestId('empty-session-hero')).toBeInTheDocument()
     expect(screen.getByTestId('durable-team-plan')).toBeInTheDocument()
     act(() => useChatStore.getState().handleServerMessage(sessionId, { type: 'antigravity_session', state: 'available' }))
@@ -1629,7 +1630,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('chat-input')).toHaveAttribute('data-variant', 'default')
   })
 
-  it('turns a blank session into the new-session page: project question, starters and recent threads', () => {
+  it('turns a blank session into the new-session page: project question, starters and recent threads', async () => {
     const sessionId = 'blank-new-session'
     const base = Date.now()
     const listItem = (id: string, title: string, messageCount: number, minutesAgo: number, workDir = '/workspace/project') => ({
@@ -1667,7 +1668,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const hero = screen.getByTestId('empty-session-hero')
     expect(within(hero).getByRole('heading', { level: 1 })).toHaveTextContent('project')
@@ -1843,7 +1844,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByRole('heading', { name: 'Regular Header Session' })).toBeInTheDocument()
   })
 
-  it('shows a loading state for historical sessions while messages are loading', () => {
+  it('shows a loading state for historical sessions while messages are loading', async () => {
     const sessionId = 'history-visible-loading-session'
 
     useSessionStore.setState({
@@ -1875,7 +1876,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByRole('status')).toHaveTextContent(/Loading|加载中/)
     expect(screen.queryByTestId('message-list')).not.toBeInTheDocument()
@@ -2018,7 +2019,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('message-list')).toBeInTheDocument()
   })
 
-  it('keeps persistent activity surfaces out of the composer area', () => {
+  it('keeps persistent activity surfaces out of the composer area', async () => {
     const sessionId = 'activity-clean-composer-session'
 
     useCLITaskStore.setState({
@@ -2088,7 +2089,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const chatColumn = screen.getByTestId('active-session-chat-column')
     expect(chatColumn).toContainElement(screen.getByTestId('chat-input'))
@@ -2400,7 +2401,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.queryByTestId('session-activity-panel')).not.toBeInTheDocument()
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
@@ -2463,7 +2464,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.queryByTestId('session-activity-panel')).not.toBeInTheDocument()
   })
 
-  it('renders completed historical TodoWrite activity in the rail', () => {
+  it('renders completed historical TodoWrite activity in the rail', async () => {
     const sessionId = 'activity-todowrite-history-session'
 
     useActivityPanelStore.getState().open(sessionId)
@@ -2522,7 +2523,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const panel = screen.getByTestId('session-activity-panel')
     expect(panel).toHaveAttribute('data-placement', 'rail')
@@ -2892,7 +2893,7 @@ describe('ActiveSession task polling', () => {
     expect(useTeamStore.getState().workbenchesBySession[sessionId]?.snapshots).toHaveLength(1)
   })
 
-  it('shows an interrupted team as interrupted in the header strip, though its tasks read as running', () => {
+  it('shows an interrupted team as interrupted in the header strip, though its tasks read as running', async () => {
     const sessionId = 'team-interrupted-strip-session'
     useTeamStore.setState({
       workbenchesBySession: {
@@ -2930,7 +2931,7 @@ describe('ActiveSession task polling', () => {
       },
     })
     try {
-      render(<ActiveSession />)
+      await act(async () => { render(<ActiveSession />) })
       expect(screen.getByTestId('agent-teams-strip')).toHaveTextContent('Parallel execution')
 
       act(() => {
@@ -2943,7 +2944,7 @@ describe('ActiveSession task polling', () => {
       expect(strip).toHaveTextContent('Interrupted')
       expect(strip).not.toHaveTextContent('Parallel execution')
     } finally {
-      useTeamPlanStore.setState({ bySession: {} })
+      act(() => useTeamPlanStore.setState({ bySession: {} }))
     }
   })
 
@@ -3271,7 +3272,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByText('Finished smoke run')).toBeInTheDocument()
 
@@ -3287,7 +3288,7 @@ describe('ActiveSession task polling', () => {
     act(() => {
       useTabStore.getState().setActiveTab(otherSessionId)
     })
-    act(() => {
+    await act(async () => {
       useTabStore.getState().setActiveTab(sessionId)
     })
 
@@ -3324,7 +3325,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByText('Finished smoke rerun')).toBeInTheDocument()
   })
 
-  it('keeps the session header active while a background task is still running after the turn completes', () => {
+  it('keeps the session header active while a background task is still running after the turn completes', async () => {
     const sessionId = 'background-shell-running-session'
 
     useSessionStore.setState({
@@ -3381,7 +3382,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByText(/session active|会话活跃中/)).toBeInTheDocument()
     expect(screen.getByTestId('chat-input')).toHaveAttribute('data-variant', 'default')
@@ -3459,7 +3460,7 @@ describe('ActiveSession task polling', () => {
     useCLITaskStore.setState(originalCliTaskState)
   })
 
-  it('renders the workspace panel to the right of chat and supports resizing', () => {
+  it('renders the workspace panel to the right of chat and supports resizing', async () => {
     const sessionId = 'workspace-session'
 
     useSessionStore.setState({
@@ -3506,7 +3507,7 @@ describe('ActiveSession task polling', () => {
     })
     useWorkspaceStore.getState().openTarget(sessionId, { kind: 'file', path: 'src/a.ts' })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const contentRow = screen.getByTestId('active-session-content-row')
     const chatColumn = screen.getByTestId('active-session-chat-column')
@@ -3575,7 +3576,7 @@ describe('ActiveSession task polling', () => {
     expect(useWorkspaceStore.getState().sideWidth).toBe(526)
   })
 
-  it('does not render the workspace panel when closed', () => {
+  it('does not render the workspace panel when closed', async () => {
     const regularSessionId = 'regular-session'
 
     useSessionStore.setState({
@@ -3621,11 +3622,11 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
     expect(screen.queryByTestId('workspace-surface-side')).not.toBeInTheDocument()
   })
 
-  it('keeps chat as the primary surface on mobile by hiding workspace and terminal panels', () => {
+  it('keeps chat as the primary surface on mobile by hiding workspace and terminal panels', async () => {
     const sessionId = 'mobile-session'
     viewportMocks.isMobile = true
 
@@ -3677,7 +3678,7 @@ describe('ActiveSession task polling', () => {
       useSessionStore.getState().sessions.find((entry) => entry.id === sessionId)?.workDir ?? '',
     )
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByTestId('active-session-chat-column')).toHaveClass('min-w-0')
     expect(screen.getByTestId('message-list')).toHaveAttribute('data-compact', 'false')
@@ -3810,7 +3811,7 @@ describe('ActiveSession task polling', () => {
     expect(useTabStore.getState().tabs.some((tab) => tab.type === 'terminal')).toBe(false)
   })
 
-  it('keeps the docked terminal usable on a new empty session', () => {
+  it('keeps the docked terminal usable on a new empty session', async () => {
     const sessionId = 'empty-terminal-session'
 
     useSessionStore.setState({
@@ -3860,7 +3861,7 @@ describe('ActiveSession task polling', () => {
       useSessionStore.getState().sessions.find((entry) => entry.id === sessionId)?.workDir ?? '',
     )
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByTestId('active-session-chat-column')).toHaveClass('min-h-0')
     expect(screen.getByTestId('empty-session-hero')).toHaveClass('min-h-0')
@@ -3920,7 +3921,7 @@ describe('ActiveSession task polling', () => {
       useSessionStore.getState().sessions.find((entry) => entry.id === sessionId)?.workDir ?? '',
     )
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const runtimeIdBefore = screen
       .getByTestId('workspace-terminal-host-1')
@@ -3992,7 +3993,7 @@ describe('ActiveSession header', () => {
     })
   }
 
-  it('offers the native agent after a local capability, then shows the confirmed account and model on resume', () => {
+  it('offers the native agent after a local capability, then shows the confirmed account and model on resume', async () => {
     const id = 'native-main'
     mountSessionWithLongTitle(id)
     vi.stubGlobal('desktopHost', { ...getDesktopHost(), isDesktop: true })
@@ -4009,7 +4010,7 @@ describe('ActiveSession header', () => {
       models: { main: selection.modelId, haiku: '', opus: '', sonnet: '' },
     }] })
     try {
-      render(<ActiveSession />)
+      await act(async () => { render(<ActiveSession />) })
       expect(screen.queryByTestId('open-native-agent')).toBeNull()
       act(() => chat.handleServerMessage(id, { type: 'native_agent_session', state: 'available' }))
       const open = screen.getByRole('button', { name: 'EchoFlow AgentMates built-in Agent' })
@@ -4177,11 +4178,11 @@ describe('ActiveSession header', () => {
     expect(control).toHaveTextContent('External Agent on this computer')
   })
 
-  it('keeps a long title on one truncated line and hovers the full text', () => {
+  it('keeps a long title on one truncated line and hovers the full text', async () => {
     const sessionId = 'long-title-session'
     mountSessionWithLongTitle(sessionId)
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const heading = within(screen.getByTestId('session-header')).getByRole('heading', { level: 1 })
     expect(heading).toHaveTextContent(longTitle)
@@ -4232,11 +4233,11 @@ describe('ActiveSession header', () => {
     expect(order.indexOf('session-header-branch')).toBeGreaterThan(0)
   })
 
-  it('keeps the separators between metadata items, never in front of them', () => {
+  it('keeps the separators between metadata items, never in front of them', async () => {
     const sessionId = 'idle-header-session'
     mountSessionWithLongTitle(sessionId)
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     const heading = within(screen.getByTestId('session-header')).getByRole('heading', { level: 1 })
     const meta = (heading.parentElement as HTMLElement).nextElementSibling as HTMLElement
@@ -4342,19 +4343,19 @@ describe('ActiveSession activity panel auto-close grace', () => {
     expect(screen.queryByTestId('active-goal-strip')).toBeNull()
   })
 
-  it('keeps the panel open through transient empty states and only closes after the grace period', () => {
+  it('keeps the panel open through transient empty states and only closes after the grace period', async () => {
     vi.useFakeTimers()
     seedActivitySession()
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
     act(() => {
       useActivityPanelStore.getState().open(sessionId)
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
 
     // History reload window: activity caches are briefly drained while loading.
-    act(() => {
+    await act(async () => {
       patchSession({ backgroundAgentTasks: {}, messages: [], historyStatus: 'loading' })
-      vi.advanceTimersByTime(5000)
+      await vi.advanceTimersByTimeAsync(5000)
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
 
@@ -4364,22 +4365,22 @@ describe('ActiveSession activity panel auto-close grace', () => {
     act(() => {
       patchSession({ historyStatus: 'ready' })
     })
-    act(() => {
-      vi.advanceTimersByTime(1000)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
 
     // The empty state outlives the grace period: genuinely no activity left.
-    act(() => {
-      vi.advanceTimersByTime(1500)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500)
     })
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(false)
   })
 
-  it('cancels the pending close when activity reappears inside the grace period', () => {
+  it('cancels the pending close when activity reappears inside the grace period', async () => {
     vi.useFakeTimers()
     seedActivitySession()
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
     act(() => {
       useActivityPanelStore.getState().open(sessionId)
     })
@@ -4387,8 +4388,8 @@ describe('ActiveSession activity panel auto-close grace', () => {
     act(() => {
       patchSession({ backgroundAgentTasks: {}, messages: [], historyStatus: 'ready' })
     })
-    act(() => {
-      vi.advanceTimersByTime(1000)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000)
     })
     act(() => {
       patchSession({
@@ -4404,8 +4405,8 @@ describe('ActiveSession activity panel auto-close grace', () => {
         },
       })
     })
-    act(() => {
-      vi.advanceTimersByTime(5000)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000)
     })
 
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(true)
@@ -4423,11 +4424,6 @@ describe('ActiveSession delegated sessions', () => {
     changes: [],
   }
 
-  afterEach(() => {
-    vi.restoreAllMocks()
-    useSessionDelegationStore.setState({ bySession: {} })
-  })
-
   // On a phone the activity sheet is stacked above dialogs, so the model
   // dialog opened from it rendered underneath, behind the sheet's scrim.
   it.each([
@@ -4441,12 +4437,12 @@ describe('ActiveSession delegated sessions', () => {
     useSessionStore.setState({ sessions: [{ id: sessionId, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [sessionId]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'delegated', timestamp: 1 }] } } })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
     await waitFor(() => expect(useSessionDelegationStore.getState().bySession[sessionId]?.rows).toHaveLength(1))
     act(() => useActivityPanelStore.getState().open(sessionId))
     const panel = await screen.findByTestId(phone ? 'session-activity-sheet' : 'session-activity-panel')
 
-    fireEvent.click(within(panel).getByRole('button', { name: 'Change models' }))
+    await act(async () => { fireEvent.click(within(panel).getByRole('button', { name: 'Change models' })) })
     expect(await screen.findByRole('dialog', { name: 'Session assignments' })).toBeInTheDocument()
     expect(useActivityPanelStore.getState().isOpen(sessionId)).toBe(panelStaysOpen)
   })

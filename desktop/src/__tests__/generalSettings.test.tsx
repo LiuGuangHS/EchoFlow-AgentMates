@@ -189,6 +189,12 @@ function installElectronDesktopHost() {
   }
 }
 
+// Some tests inspect the first render before the provider list arrives.
+async function finishProviderLoad() {
+  const request = providerStoreState.fetchProviders.mock.results.at(-1)!.value
+  await act(async () => { await request })
+}
+
 describe('Settings > General tab', () => {
   beforeEach(() => {
     vi.useRealTimers()
@@ -407,6 +413,13 @@ describe('Settings > General tab', () => {
     return () => useSessionStore.setState({ fetchSessions })
   })
 
+  async function finishGeneralLoad() {
+    const fetchStyles = vi.mocked(useSettingsStore.getState().fetchOutputStyles)
+    await act(async () => {
+      await Promise.all(fetchStyles.mock.results.map(result => result.value))
+    })
+  }
+
   it('shows WebFetch preflight toggle enabled by default', async () => {
     render(<Settings />)
 
@@ -450,6 +463,7 @@ describe('Settings > General tab', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Ink Blue' }))
     expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('ink-blue')
+    return finishGeneralLoad()
   })
 
   it('gives the settings rail the handoff width and a rounded selected item', async () => {
@@ -490,6 +504,7 @@ describe('Settings > General tab', () => {
 
     expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Warm Classic' })).toHaveAttribute('aria-pressed', 'false')
+    return finishGeneralLoad()
   })
 
   it('offers a switch for following the system appearance', () => {
@@ -503,6 +518,7 @@ describe('Settings > General tab', () => {
     fireEvent.click(followSwitch)
 
     expect(useUIStore.getState().followSystemTheme).toBe(true)
+    return finishGeneralLoad()
   })
 
   it('splits the picker into one row per ground while following the system', () => {
@@ -518,6 +534,7 @@ describe('Settings > General tab', () => {
     for (const label of ['Pure White', 'Paper', 'Warm Classic', 'Celadon', 'Ink Night', 'Ink Blue']) {
       expect(screen.getByRole('button', { name: label }), label).toBeInTheDocument()
     }
+    return finishGeneralLoad()
   })
 
   it('marks each ground preference rather than the applied palette', () => {
@@ -532,6 +549,7 @@ describe('Settings > General tab', () => {
     expect(screen.getByRole('button', { name: 'Ink Blue' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByRole('button', { name: 'Ink Night' })).toHaveAttribute('aria-pressed', 'false')
+    return finishGeneralLoad()
   })
 
   it('names each system palette group and marks the selected option without relying on color', () => {
@@ -548,6 +566,7 @@ describe('Settings > General tab', () => {
         expect(button.querySelector('svg')).toBeNull()
       }
     }
+    return finishGeneralLoad()
   })
 
   it('disables built-in palette selection until the pending theme save completes', () => {
@@ -568,6 +587,7 @@ describe('Settings > General tab', () => {
     } finally {
       act(() => useThemeStore.setState({ saving: previous }))
     }
+    return finishGeneralLoad()
   })
 
   it('keeps the theme swatches at preview size on a wide settings frame', () => {
@@ -583,6 +603,7 @@ describe('Settings > General tab', () => {
     for (const label of ['Pure White', 'Ink Night']) {
       expect(screen.getByRole('button', { name: label }).parentElement, label).toHaveClass('grid-cols-4', 'max-w-[600px]')
     }
+    return finishGeneralLoad()
   })
 
   it('hides the light-half hint when not following the system', () => {
@@ -591,6 +612,7 @@ describe('Settings > General tab', () => {
     fireEvent.click(screen.getByText('General'))
 
     expect(screen.queryByText('Use in light mode')).not.toBeInTheDocument()
+    return finishGeneralLoad()
   })
 
   it('highlights the theme on screen after the OS flipped it and the switch is released', () => {
@@ -626,6 +648,7 @@ describe('Settings > General tab', () => {
       teardownTheme()
       vi.unstubAllGlobals()
     }
+    return finishGeneralLoad()
   })
 
   it('groups General settings into topic sections in a stable order', async () => {
@@ -1109,6 +1132,7 @@ describe('Settings > General tab', () => {
     fireEvent.click(screen.getByText('General'))
 
     expect(screen.getByText('The storage change has been saved. Restart the app for the new data directory to take effect.')).toBeInTheDocument()
+    return finishGeneralLoad()
   })
 
   it('previews UI zoom while dragging and applies it once on release', async () => {
@@ -1186,6 +1210,7 @@ describe('Settings > General tab', () => {
     expect(slider).toHaveAttribute('aria-valuetext', '100%')
     fireEvent.change(slider, { target: { value: '1.01' } })
     expect(save).toHaveBeenCalledExactlyOnceWith(1.01)
+    return finishGeneralLoad()
   })
 
   it('opens the Token usage tab from Settings navigation above Diagnostics', () => {
@@ -1204,6 +1229,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     expect(screen.getByRole('button', { name: 'Trace' })).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('lets the user disable WebFetch preflight skipping', async () => {
@@ -1227,6 +1253,7 @@ describe('Settings > General tab', () => {
     fireEvent.click(toggle)
 
     expect(useSettingsStore.getState().setThinkingEnabled).toHaveBeenCalledWith(false)
+    return finishGeneralLoad()
   })
 
   it('sets the new-session effort through the current model capability profile', async () => {
@@ -1457,7 +1484,7 @@ describe('Settings > General tab', () => {
       expect(useSettingsStore.getState().nextPromptSuggestionsEnabled).toBe(false)
     } finally {
       updateUser.mockRestore()
-      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
     }
   })
 
@@ -1479,7 +1506,7 @@ describe('Settings > General tab', () => {
       expect(useUIStore.getState().toasts.at(-1)).toMatchObject({ type: 'error' })
 
       // Turning it off can fail too: the switch stays on and the user is told.
-      useSettingsStore.setState({ nextPromptSuggestionsEnabled: true })
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: true }))
       await act(async () => {
         fireEvent.click(within(agentSection).getByRole('switch', { name: 'Next-message suggestions' }))
       })
@@ -1487,7 +1514,7 @@ describe('Settings > General tab', () => {
       expect(useUIStore.getState().toasts.at(-1)).toMatchObject({ type: 'error' })
     } finally {
       updateUser.mockRestore()
-      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
     }
   })
 
@@ -1526,6 +1553,7 @@ describe('Settings > General tab', () => {
       expect(within(row!).getByText(label)).toBeVisible()
       expect(within(row!).getByRole('switch')).toBe(toggle)
     }
+    return finishGeneralLoad()
   })
 
   it('lets the user disable Agent Trace collection without leaving General settings', async () => {
@@ -1818,7 +1846,14 @@ describe('Settings > General tab', () => {
     expect(screen.getByLabelText('Fixed port')).toBeVisible()
   })
 
-  it('moves H5 access out of General into its own Settings tab', () => {
+  async function openAdvancedConnectionSettings() {
+    const section = screen.getByRole('region', { name: 'Phone connection' })
+    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
+    await act(async () => { fireEvent.click(within(section).getByText('Advanced connection settings')) })
+    return section
+  }
+
+  it('moves H5 access out of General into its own Settings tab', async () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('General'))
@@ -1829,9 +1864,7 @@ describe('Settings > General tab', () => {
     expect((generalTab.compareDocumentPosition(h5Tab) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
     fireEvent.click(h5Tab)
 
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     expect(within(section).getByLabelText('Enable local connection')).not.toBeChecked()
     expect(within(section).getByText('Disabled')).toBeInTheDocument()
     expect(within(section).queryByText('Token preview')).not.toBeInTheDocument()
@@ -2001,7 +2034,7 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('rejects an out-of-range fixed port before saving', () => {
+  it('rejects an out-of-range fixed port before saving', async () => {
     useSettingsStore.setState({
       h5Access: {
         enabled: true,
@@ -2016,9 +2049,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Phone connection'))
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     fireEvent.change(within(section).getByLabelText('Fixed port'), {
       target: { value: '99' },
     })
@@ -2028,7 +2059,7 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().updateH5AccessSettings).not.toHaveBeenCalled()
   })
 
-  it('rejects a browser-blocked fixed port before saving', () => {
+  it('rejects a browser-blocked fixed port before saving', async () => {
     useSettingsStore.setState({
       h5Access: {
         enabled: true,
@@ -2043,9 +2074,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Phone connection'))
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     fireEvent.change(within(section).getByLabelText('Fixed port'), {
       target: { value: '5061' },
     })
@@ -2087,7 +2116,7 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('rejects an out-of-range disconnect grace period before saving', () => {
+  it('rejects an out-of-range disconnect grace period before saving', async () => {
     useSettingsStore.setState({
       h5Access: {
         enabled: true,
@@ -2102,9 +2131,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Phone connection'))
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     fireEvent.change(within(section).getByLabelText('Disconnect grace (sec)'), {
       target: { value: '2' },
     })
@@ -2114,7 +2141,7 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().updateH5AccessSettings).not.toHaveBeenCalled()
   })
 
-  it('shows a restart note while the saved fixed port is not active yet', () => {
+  it('shows a restart note while the saved fixed port is not active yet', async () => {
     useSettingsStore.setState({
       h5Access: {
         enabled: true,
@@ -2137,9 +2164,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Phone connection'))
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
 
     const note = within(section).getByTestId('h5-access-fixed-port-restart-note')
     expect(note.textContent).toContain('28670')
@@ -2206,15 +2231,13 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('shows the H5-specific store error when the H5 settings load failed', () => {
+  it('shows the H5-specific store error when the H5 settings load failed', async () => {
     useSettingsStore.setState({ h5AccessError: 'H5 unavailable' })
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     expect(within(section).getByText('H5 unavailable')).toBeInTheDocument()
   })
 
@@ -2326,7 +2349,7 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('shows the proxy note when the saved H5 URL is a reverse proxy', () => {
+  it('shows the proxy note when the saved H5 URL is a reverse proxy', async () => {
     useSettingsStore.setState({
       h5Access: {
         enabled: true,
@@ -2348,9 +2371,7 @@ describe('Settings > General tab', () => {
     render(<Settings />)
     fireEvent.click(screen.getByText('Phone connection'))
 
-    const section = screen.getByRole('region', { name: 'Phone connection' })
-    fireEvent.click(within(section).getByRole('tab', { name: 'Same Wi-Fi' }))
-    fireEvent.click(within(section).getByText('Advanced connection settings'))
+    const section = await openAdvancedConnectionSettings()
     expect(within(section).getByTestId('h5-access-proxy-note')).toBeInTheDocument()
     expect(within(section).queryByTestId('h5-access-stale-host-banner')).toBeNull()
   })
@@ -2489,6 +2510,7 @@ describe('Settings > General tab', () => {
     expect(screen.getByText('Terminal')).toBeInTheDocument()
     expect(screen.getByText('MCP')).toBeInTheDocument()
     expect(screen.getByText('Plugins')).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('warns when the user settings contain only a proxy-managed placeholder', async () => {
@@ -2550,6 +2572,7 @@ describe('Settings > Providers tab', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
     const other = screen.getByTestId('claude-official-provider')
     expect(other.className).not.toContain('border-[var(--color-primary-fixed-dim)]')
+    return finishProviderLoad()
   })
 
   it('does not query official OAuth status before providers finish loading', () => {
@@ -2560,6 +2583,7 @@ describe('Settings > Providers tab', () => {
     render(<Settings />)
 
     expect(screen.queryByTestId('claude-official-login')).not.toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('does not query ChatGPT OAuth status before providers finish loading', () => {
@@ -2570,6 +2594,7 @@ describe('Settings > Providers tab', () => {
     render(<Settings />)
 
     expect(screen.queryByTestId('chatgpt-official-login')).not.toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('shows official OAuth status only after official provider is confirmed active', () => {
@@ -2583,6 +2608,7 @@ describe('Settings > Providers tab', () => {
     fireEvent.click(screen.getByRole('tab', { name: /Official sign-in/ }))
 
     expect(screen.getByTestId('claude-official-login')).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('shows ChatGPT Official as the active built-in provider', () => {
@@ -2597,6 +2623,7 @@ describe('Settings > Providers tab', () => {
     expect(within(openAIProvider).getByText('Default')).toBeInTheDocument()
     expect(screen.getByTestId('chatgpt-official-login')).toBeInTheDocument()
     expect(screen.queryByTestId('claude-official-login')).not.toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('shows Grok Official as the active built-in provider', () => {
@@ -2609,6 +2636,7 @@ describe('Settings > Providers tab', () => {
     expect(within(provider).getByText('Grok Official')).toBeInTheDocument()
     expect(within(provider).getByText('Default')).toBeInTheDocument()
     expect(screen.getByTestId('grok-official-login')).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   const sortableRows = () => screen.getAllByRole('button', { name: 'Drag to reorder' })
@@ -2627,6 +2655,7 @@ describe('Settings > Providers tab', () => {
       'grok-official-provider',
       'deepseek-account-provider',
     ])
+    return finishProviderLoad()
   })
 
   it('falls back to the default provider order when stored order is missing', () => {
@@ -2642,6 +2671,7 @@ describe('Settings > Providers tab', () => {
       'grok-official-provider',
       'deepseek-account-provider',
     ])
+    return finishProviderLoad()
   })
 
   it('requires confirmation before deleting a provider', async () => {
@@ -2671,9 +2701,9 @@ describe('Settings > Providers tab', () => {
     ['en', 'Model Settings', 'Add Model', 'Configuration name'],
     ['jp', 'モデル設定', 'モデルを追加', '設定名'],
     ['kr', '모델 설정', '모델 추가', '설정 이름'],
-  ] as const)('uses model terminology throughout settings in %s', (locale, menu, add, name) => {
+  ] as const)('uses model terminology throughout settings in %s', async (locale, menu, add, name) => {
     useSettingsStore.setState({ locale })
-    render(<Settings />)
+    await act(async () => { render(<Settings />) })
 
     expect(screen.getByRole('button', { name: new RegExp(menu) })).toBeInTheDocument()
     // The pane is titled with the rail label itself, so the two never disagree.
@@ -2812,6 +2842,7 @@ describe('Settings > Providers tab', () => {
     // The panel is closed now; this finds the trigger, which reflects the pick.
     expect(within(dialog).getByRole('button', { name: /OpenAI Responses API \(proxy\)/i })).toBeInTheDocument()
     expect(within(dialog).getByText('Requests will be translated via the local proxy')).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('uses the proxy in settings JSON and connection tests when nested tool media is unsupported', async () => {
@@ -2897,6 +2928,7 @@ describe('Settings > Providers tab', () => {
     expect(within(dialog).getByPlaceholderText('例如： deepseek-v4-flash')).toBeInTheDocument()
     expect(within(dialog).getByText('要填写 API Key 才能获取模型列表')).toBeInTheDocument()
     expect(within(dialog).queryByPlaceholderText('e.g. deepseek-v4-flash')).not.toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('normalizes blank model mappings to the main model when saving a provider', async () => {
@@ -3535,6 +3567,7 @@ describe('Settings > Providers tab', () => {
 
     expect(apiKeyInput).toHaveAttribute('type', 'text')
     expect(within(dialog).getByRole('button', { name: 'Hide API Key' })).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   function setCustomPreset() {
@@ -3610,6 +3643,7 @@ describe('Settings > Providers tab', () => {
 
     expect(fetchButton).toBeEnabled()
     expect(within(dialog).getByText(/only when the upstream provider publishes a model list endpoint/i)).toBeInTheDocument()
+    return finishProviderLoad()
   })
 
   it('gives every model slot a picker once the model list is fetched', async () => {

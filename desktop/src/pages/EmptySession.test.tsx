@@ -297,6 +297,20 @@ function notGitRepositoryContext(): RepositoryContextResult {
   }
 }
 
+// A test can still be waiting for session creation. Finish only the lookups
+// started by the draft and its menus, after checking the immediate UI.
+async function finishDraftLoads() {
+  const lookups = [
+    ...mocks.listReferences.mock.results,
+    ...mocks.listAgents.mock.results,
+    ...mocks.listSkills.mock.results,
+    ...mocks.draftCommands.mock.results,
+  ]
+  await act(async () => {
+    await Promise.all(lookups.map(result => result.value))
+  })
+}
+
 /** Opens the run-location pill's menu. */
 async function openLaunchMenu() {
   fireEvent.click(await screen.findByRole('button', { name: /^Location/ }))
@@ -2060,6 +2074,7 @@ describe('EmptySession', () => {
 
     expect(screen.queryByTestId('new-session-starter')).not.toBeInTheDocument()
     expect(screen.getByTestId('empty-session-composer-shell')).toHaveClass('absolute', 'bottom-0')
+    return finishDraftLoads()
   })
 
   it('puts the project above the hero on a phone, where the keyboard cannot cover it', async () => {
@@ -2166,6 +2181,7 @@ describe('EmptySession', () => {
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
       expect(document.querySelector('.composer-mention')).toHaveTextContent('Design tools')
       expect(mocks.wsSend).not.toHaveBeenCalled()
+      await finishDraftLoads()
     }
   })
 
@@ -2211,6 +2227,7 @@ describe('EmptySession', () => {
     expect(trigger).not.toHaveAttribute('aria-controls')
     expect(getComposerText()).toBe('Review')
     expect(mocks.createSession).not.toHaveBeenCalled()
+    await finishDraftLoads()
   })
 
   it('returns to the draft immediately after choosing slash commands from the tools', async () => {
@@ -2220,6 +2237,7 @@ describe('EmptySession', () => {
     expect(getComposerText()).toBe('/')
     expect(getComposerElement()).toHaveFocus()
     expect(mocks.createSession).not.toHaveBeenCalled()
+    await finishDraftLoads()
   })
 
   it('focuses the inserted agent command without submitting the draft', async () => {
@@ -2234,6 +2252,7 @@ describe('EmptySession', () => {
     expect(getComposerText()).toBe('/agent debugger ')
     expect(getComposerElement()).toHaveFocus()
     expect(mocks.createSession).not.toHaveBeenCalled()
+    await finishDraftLoads()
   })
 
   it('inserts a structured project file mention selected through the plus menu search', async () => {
@@ -2466,6 +2485,7 @@ describe('EmptySession', () => {
     fireEvent.click(agentOption)
 
     expect(getComposerText()).toBe('/agent debugger ')
+    await finishDraftLoads()
   })
 
   it('opens the draft model selector for /model without creating or sending a session', async () => {
@@ -2495,6 +2515,7 @@ describe('EmptySession', () => {
     const wrapper = getComposerElement().parentElement
     expect(wrapper).toHaveClass('flex-1')
     expect(wrapper).toHaveClass('min-w-0')
+    return finishDraftLoads()
   })
 
   it('shows /save-workflow help without creating or sending a session', async () => {
@@ -2546,6 +2567,7 @@ describe('EmptySession', () => {
     expect(getComposerText()).toBe('/agent debugger ')
     expect(mocks.createSession).not.toHaveBeenCalled()
     expect(mocks.wsSend).not.toHaveBeenCalled()
+    await finishDraftLoads()
   })
 
   // The launch controls used to be a bar welded under the composer, which is
@@ -2853,7 +2875,7 @@ describe('EmptySession', () => {
         effortLevel: 'high',
       })
     } finally {
-      useSettingsStore.setState(restoreSettings)
+      act(() => useSettingsStore.setState(restoreSettings))
     }
   })
 
@@ -4096,6 +4118,7 @@ describe('EmptySession', () => {
     chooseMode('Lean')
     expect(useUIStore.getState().toasts.some(toast => toast.message.includes('Ask permissions'))).toBe(true)
     expect(screen.getByRole('button', { name: 'Permission mode: default' })).toBeInTheDocument()
+    return finishDraftLoads()
   })
 
   it('keeps the lean reset from plan when the global default changes afterwards', async () => {
@@ -4125,6 +4148,7 @@ describe('EmptySession', () => {
     expect(mocks.createSession).not.toHaveBeenCalled()
     expect(getComposerText()).toBe('/agent review this')
     expect(useUIStore.getState().toasts.some(toast => toast.message === 'This command is unavailable in lean mode. Switch this draft to Standard and try again.')).toBe(true)
+    return finishDraftLoads()
   })
 
   // A lean session trusts the names its own list carries, so a project
@@ -4157,13 +4181,14 @@ describe('EmptySession', () => {
     render(<EmptySession />)
     chooseMode('Lean')
     await waitFor(() => expect(mocks.listReferences).toHaveBeenCalledWith(undefined, undefined, 'lean'))
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    await finishDraftLoads()
     setComposerText('/review', 7)
     expect(screen.queryByRole('option', { name: '/review' })).not.toBeInTheDocument()
     setComposerText('/review src', 11)
     fireEvent.click(screen.getByRole('button', { name: /Run/i }))
     expect(mocks.createSession).not.toHaveBeenCalled()
     expect(useUIStore.getState().toasts.some(toast => toast.message === 'This command is unavailable in lean mode. Switch this draft to Standard and try again.')).toBe(true)
+    await finishDraftLoads()
   })
 
   // The runtime refuses a skill that forks a subagent, so a lean draft must not
@@ -4229,6 +4254,7 @@ describe('EmptySession', () => {
     rerender(<EmptySession visible />)
     expect(screen.getByTestId('agent-profile-chip')).toHaveTextContent('Lean')
     expect(getComposerText()).toBe('keep these edits')
+    return finishDraftLoads()
   })
 
   it('creates a lean conversation and leaves its draft editable when creation fails', async () => {
@@ -4245,6 +4271,7 @@ describe('EmptySession', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Switch back to Standard mode' })).toBeInTheDocument())
     fireEvent.click(screen.getByRole('button', { name: 'Switch back to Standard mode' }))
     expect(screen.queryByTestId('agent-profile-chip')).not.toBeInTheDocument()
+    await finishDraftLoads()
   })
 
   // The mode is a row of the "+" menu, with its explanation under it, and the
@@ -4266,6 +4293,7 @@ describe('EmptySession', () => {
     expect(screen.getByTestId('agent-profile-detail')).toHaveTextContent('web fetch, sub-agents, task lists')
     expect(screen.getByTestId('agent-profile-detail')).toHaveTextContent('Unavailable Connectors (MCP), Agent Teams')
     expect(screen.getByTestId('agent-profile-chip')).toHaveTextContent(/^Lean$/)
+    return finishDraftLoads()
   })
 
   it('takes a lean draft back to Standard from the chip', async () => {
@@ -4297,6 +4325,7 @@ describe('EmptySession', () => {
     } finally {
       window.localStorage.removeItem(AGENT_TEAMS_NOTICE_STORAGE_KEY)
     }
+    return finishDraftLoads()
   })
 
   it('fixes the mode while the conversation is being created', async () => {
@@ -4310,6 +4339,7 @@ describe('EmptySession', () => {
     expect(screen.queryByRole('button', { name: 'Switch back to Standard mode' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
     expect(within(screen.getByRole('radiogroup', { name: 'Agent mode' })).getByRole('radio', { name: 'Standard' })).toBeDisabled()
+    await finishDraftLoads()
   })
 
   // jsdom lays nothing out, so this pins the pieces a real-browser measurement
@@ -4413,6 +4443,7 @@ describe('EmptySession', () => {
     fireEvent.click(within(await screen.findByTestId('agent-profile-sheet')).getByRole('radio', { name: /Lean · experimental/ }))
     expect(useUIStore.getState().toasts.some(toast => toast.message.includes('Ask permissions'))).toBe(true)
     expect(screen.getByRole('button', { name: 'Permission mode: default' })).toBeInTheDocument()
+    await finishDraftLoads()
   })
 
   it('offers no mode row on the phone while lean mode is switched off in Settings', () => {
@@ -4422,6 +4453,7 @@ describe('EmptySession', () => {
     const sheet = screen.getByTestId('mobile-composer-sheet')
     expect(within(sheet).getByRole('button', { name: /Execution Permissions/ })).toBeInTheDocument()
     expect(within(sheet).queryByRole('button', { name: /^Agent mode/ })).not.toBeInTheDocument()
+    return finishDraftLoads()
   })
 
   it('holds the phone mode row while the conversation is being created', async () => {
@@ -4434,6 +4466,7 @@ describe('EmptySession', () => {
     await waitFor(() => expect(mocks.createSession).toHaveBeenCalled())
     fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
     expect(within(screen.getByTestId('mobile-composer-sheet')).getByRole('button', { name: /^Agent mode/ })).toBeDisabled()
+    await finishDraftLoads()
   })
 
   it('starts in a selected non-Git project without showing a repository warning', async () => {
@@ -4763,6 +4796,7 @@ describe('EmptySession', () => {
       expect(getComposerText()).toBe('参考 /tmp/internal/playbooks/1-a.html 做同款')
       expect(useUIStore.getState().pendingSceneDraft).toBeNull()
       expect(mocks.createSession).not.toHaveBeenCalled()
+      return finishDraftLoads()
     })
 
     it('tells the draft whether it holds unsent text', () => {
@@ -4778,6 +4812,7 @@ describe('EmptySession', () => {
       expect(hasContent()).toBe(true)
       setComposerText('', 0)
       expect(hasContent()).toBe(false)
+      return finishDraftLoads()
     })
 
     it('counts an attachment as unsent content', async () => {
@@ -5089,6 +5124,7 @@ describe('EmptySession', () => {
       render(<EmptySession draftRevision={draft.revision + 1} />)
       setComposerText('typed elsewhere', 15)
       expect(useUIStore.getState().newSessionDraft).toBe(draft)
+      return finishDraftLoads()
     })
 
     // Run is enabled with only a project chosen, so a draft without a word in
@@ -5308,8 +5344,8 @@ describe('EmptySession', () => {
       await screen.findByRole('button', { name: 'Transcribing…' })
     }
 
-    it('puts the microphone between the model picker and the send button', () => {
-      render(<EmptySession />)
+    it('puts the microphone between the model picker and the send button', async () => {
+      await act(async () => { render(<EmptySession />) })
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
@@ -5318,9 +5354,9 @@ describe('EmptySession', () => {
       expect(voice.nextElementSibling).toBe(run)
     })
 
-    it('keeps the microphone right after the model picker when the lean mode is enabled', () => {
+    it('keeps the microphone right after the model picker when the lean mode is enabled', async () => {
       useSettingsStore.setState({ leanModeEnabled: true })
-      render(<EmptySession />)
+      await act(async () => { render(<EmptySession />) })
 
       const model = screen.getByTestId('model-selector')
       const voice = screen.getByTestId('voice-input')
@@ -5329,15 +5365,15 @@ describe('EmptySession', () => {
       expect(voice.nextElementSibling).toBe(run)
     })
 
-    it('does not render the microphone until dictation is ready', () => {
+    it('does not render the microphone until dictation is ready', async () => {
       mocks.voiceSupported.mockReturnValue(false)
-      render(<EmptySession />)
+      await act(async () => { render(<EmptySession />) })
       expect(screen.queryByTestId('voice-input')).toBeNull()
     })
 
-    it('does not render the microphone in the browser (H5)', () => {
+    it('does not render the microphone in the browser (H5)', async () => {
       mocks.isDesktopRuntime = false
-      render(<EmptySession />)
+      await act(async () => { render(<EmptySession />) })
       expect(screen.queryByTestId('voice-input')).toBeNull()
     })
 

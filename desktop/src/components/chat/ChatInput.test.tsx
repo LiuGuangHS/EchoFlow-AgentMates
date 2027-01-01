@@ -224,6 +224,19 @@ import {
   hydrateProjectDisplayNames,
 } from '../../stores/projectDisplayNameStore'
 
+// Keep first-render and same-turn assertions synchronous. Only wait for the
+// lookups issued by this test, including refreshes when a menu closes.
+async function finishComposerLoads() {
+  const lookups = [
+    ...mocks.listReferences.mock.results,
+    ...mocks.listAgents.mock.results,
+    ...mocks.getGitInfo.mock.results,
+  ]
+  await act(async () => {
+    await Promise.all(lookups.map(result => result.value))
+  })
+}
+
 /**
  * Opens the run-location pill's menu. Directory, branch and worktree all live
  * behind it now — they used to be three standing buttons on a bar under the
@@ -513,6 +526,7 @@ describe('ChatInput file mentions', () => {
       'This temporary workspace was cleaned up. Start a new session in the original project to continue.',
     )
     expect(editor).toHaveAttribute('contenteditable', 'false')
+    return finishComposerLoads()
   })
 
   it('passes diff metadata to the composer card and clears the reference after send', async () => {
@@ -728,6 +742,7 @@ describe('ChatInput file mentions', () => {
     expect(tray.className).toMatch(/(^|\s)max-h-\[/)
     expect(tray).toHaveClass('overflow-y-auto')
     expect(tray).not.toContainElement(screen.getByRole('textbox'))
+    return finishComposerLoads()
   })
 
   it('keeps unsent composer drafts isolated when switching between session tabs', async () => {
@@ -1009,7 +1024,8 @@ describe('ChatInput file mentions', () => {
       mocks.dialogOpen.mockResolvedValueOnce('/other')
       fireEvent.click(location)
       fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
-      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+      const chooseFolder = await screen.findByRole('button', { name: /Choose a different folder/ })
+      await act(async () => { fireEvent.click(chooseFolder) })
     }
 
     await pickOtherProject()
@@ -1226,6 +1242,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.create).not.toHaveBeenCalled()
     expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
     expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('edited retry')
+    await finishComposerLoads()
   })
 
   it.each(['unconfirmed', 'received', 'absolute upload', 'newer input', 'image only', 'mention', 'missing file', 'mention missing file'] as const)(
@@ -1723,6 +1740,7 @@ describe('ChatInput file mentions', () => {
       attachments: [expect.objectContaining({ path: '/repo/notes.md' })], sessionReferences: [{ sessionId: 'source' }],
     })
     expect(screen.queryByTestId('agent-team-chip')).toBeNull()
+    return finishComposerLoads()
   })
 
   it('keeps a late team prefill behind the live draft and lets the user remove the team from the menu', async () => {
@@ -1748,6 +1766,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, {
       type: 'user_message', content: text, attachments: [], sessionReferences: [{ sessionId: 'source' }],
     })
+    await finishComposerLoads()
   })
 
   it('restores file mention pills from a draft prefill', async () => {
@@ -1886,13 +1905,15 @@ describe('ChatInput file mentions', () => {
     const focus = vi.spyOn(editor, 'focus')
     remove.focus()
     fireEvent.click(remove)
-    await Promise.resolve()
-    expect(remove).not.toBeInTheDocument()
-    expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
-    if (visible) expect(editor.dom).toHaveFocus()
-    else expect(editor.dom).not.toHaveFocus()
-    // The pending prefill frame must not focus a second time or revive a hidden chat.
-    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    await act(async () => {
+      await Promise.resolve()
+      expect(remove).not.toBeInTheDocument()
+      expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
+      if (visible) expect(editor.dom).toHaveFocus()
+      else expect(editor.dom).not.toHaveFocus()
+      // The pending prefill frame must not focus a second time or revive a hidden chat.
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    })
     expect(focus).toHaveBeenCalledTimes(visible ? 1 : 0)
   })
 
@@ -1998,6 +2019,7 @@ describe('ChatInput file mentions', () => {
     expect(getComposerText()).toBe('Fix the calculation')
     expect(useUIStore.getState().toasts.at(-1)?.message).toContain('Choose another permission mode')
     expect(useSessionStore.getState().sessions[0]?.permissionMode).toBe('plan')
+    return finishComposerLoads()
   })
 
   it('sends an absolute file path as ordinary input in lean mode', async () => {
@@ -2021,6 +2043,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
     expect(getComposerText()).toBe('/btw Why this change?')
     expect(useUIStore.getState().toasts.some(toast => toast.message === 'This command is unavailable in lean mode. Start a standard chat to use it.')).toBe(true)
+    return finishComposerLoads()
   })
 
   // The badge used to read "Lean · experimental" next to an info button. On a
@@ -2044,6 +2067,7 @@ describe('ChatInput file mentions', () => {
     const detail = screen.getByTestId('agent-profile-detail')
     expect(detail).toHaveTextContent('Mode is fixed for this conversation')
     expect(detail).toHaveTextContent('Unavailable')
+    return finishComposerLoads()
   })
 
   it('shows a standard conversation no mode chip and no mode row', () => {
@@ -2051,6 +2075,7 @@ describe('ChatInput file mentions', () => {
     expect(screen.queryByTestId('agent-profile-chip')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
     expect(screen.queryByRole('radiogroup', { name: 'Agent mode' })).not.toBeInTheDocument()
+    return finishComposerLoads()
   })
 
   it('moves the locked lean badge off the phone toolbar into the + sheet, leaving the model its room', async () => {
@@ -2105,6 +2130,7 @@ describe('ChatInput file mentions', () => {
     expect(permission).toHaveAttribute('data-menu-align', 'right')
     expect(trailing.firstElementChild).toContainElement(permission)
     expect(leading).not.toContainElement(permission)
+    return finishComposerLoads()
   })
 
   // A phone keeps the row it always had; its mode lives in the + sheet.
@@ -2142,6 +2168,7 @@ describe('ChatInput file mentions', () => {
     const sheet = screen.getByTestId('mobile-composer-sheet')
     expect(within(sheet).getByRole('button', { name: /Execution Permissions/ })).toBeInTheDocument()
     expect(within(sheet).queryByRole('button', { name: /^Agent mode/ })).not.toBeInTheDocument()
+    await finishComposerLoads()
   })
 
   describe('phone commands', () => {
@@ -2374,6 +2401,7 @@ describe('ChatInput file mentions', () => {
       })
       expect(workspace.newDraft).toBe(newer)
       expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
+      return finishComposerLoads()
     })
 
     it('keeps the visible phone draft recoverable without requiring a tab switch or unmount', async () => {
@@ -2388,6 +2416,7 @@ describe('ChatInput file mentions', () => {
       setComposerText('')
       expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
       expect(mocks.wsSend).not.toHaveBeenCalled()
+      await finishComposerLoads()
     })
 
     it.each([
@@ -2406,6 +2435,7 @@ describe('ChatInput file mentions', () => {
       expect(useUIStore.getState().pendingSettingsTab).toBe(tab)
       expect(useTabStore.getState().activeTabId).toBe('__settings__')
       expect(mocks.wsSend).not.toHaveBeenCalled()
+      return finishComposerLoads()
     })
 
     it.each([
@@ -2489,6 +2519,7 @@ describe('ChatInput file mentions', () => {
     // `.claude/commands/foo.md` as the server lists it for a lean session: a
     // sourceless command that already passed the lean runtime rule.
     const legacyCommand = { name: 'foo', description: 'Project legacy command', argumentHint: '<topic>', kind: 'command' as const }
+    const pressEnter = () => act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
     const openLeanSession = (slashCommands: SlashCommandOption[]) => {
       useUIStore.setState({ toasts: [] })
       useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, agentProfile: 'lean' as const })) }))
@@ -2503,16 +2534,16 @@ describe('ChatInput file mentions', () => {
       setComposerText('/fo', 3)
       expect(await screen.findByRole('option', { name: '/foo' })).toBeInTheDocument()
       setComposerText('/foo bar', 8)
-      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      await pressEnter()
       expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/foo bar', attachments: [] })
       expect(useUIStore.getState().toasts.map(toast => toast.message)).not.toContain(leanUnavailable)
     })
 
-    it.each(['/agent debug this', '/plan', '/team build it', '/workflow run', '/btw why'])('keeps rejecting %s next to a listed custom command', (text) => {
+    it.each(['/agent debug this', '/plan', '/team build it', '/workflow run', '/btw why'])('keeps rejecting %s next to a listed custom command', async (text) => {
       openLeanSession([legacyCommand])
       render(<ChatInput compact />)
       setComposerText(text, text.length)
-      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      await pressEnter()
       expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
       expect(mocks.sideOpen).not.toHaveBeenCalled()
       expect(getComposerText()).toBe(text)
@@ -2522,25 +2553,25 @@ describe('ChatInput file mentions', () => {
     it.each([
       ['a listed command of that name', '/btw why', [legacyCommand, { name: 'btw', description: 'Project note command', kind: 'command' as const }]],
       ['uppercase input', '/BTW why', [legacyCommand]],
-    ])('keeps /btw unavailable with %s', (_case, text, slashCommands) => {
+    ])('keeps /btw unavailable with %s', async (_case, text, slashCommands) => {
       // The desktop turns /btw into a side chat before any runtime sees it, and
       // lean offers no side chat — so no list entry can make it available.
       openLeanSession(slashCommands)
       render(<ChatInput compact />)
       setComposerText(text, text.length)
-      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      await pressEnter()
       expect(mocks.sideOpen).not.toHaveBeenCalled()
       expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
       expect(useUIStore.getState().toasts.at(-1)?.message).toBe(leanUnavailable)
     })
 
-    it('runs a listed command that shares a desktop built-in name, as the runtime would', () => {
+    it('runs a listed command that shares a desktop built-in name, as the runtime would', async () => {
       // A project `review.md` shadows the built-in /review in the CLI loader, and
       // the server listed it for this lean session.
       openLeanSession([{ name: 'review', description: 'Project review command', kind: 'command' }])
       render(<ChatInput compact />)
       setComposerText('/review src', 11)
-      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      await pressEnter()
       expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/review src', attachments: [] })
     })
 
@@ -2553,7 +2584,7 @@ describe('ChatInput file mentions', () => {
       expect(screen.getByRole('option', { name: '/context' })).toBeInTheDocument()
       expect(screen.queryByRole('option', { name: '/config' })).not.toBeInTheDocument()
       setComposerText('/foo bar', 8)
-      act(() => fireEvent.keyDown(getComposerElement(), { key: 'Enter' }))
+      await pressEnter()
       expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: '/foo bar', attachments: [] })
       expect(useUIStore.getState().toasts.map(toast => toast.message)).not.toContain(leanUnavailable)
     })
@@ -2840,6 +2871,7 @@ describe('ChatInput file mentions', () => {
       receive({ type: 'native_delivery', state: 'not_sent', messageUuid })
       expect(getComposerText()).toBe(next || 'original  ')
     }
+    return finishComposerLoads()
   })
 
   it.each(['', 'new text'])('keeps the mounted editor safe during native history recovery (%s)', async next => {
@@ -2876,6 +2908,7 @@ describe('ChatInput file mentions', () => {
     expect(getComposerText()).toBe('elsewhere')
     rerender(<ChatInput sessionId={sessionId} compact />)
     expect(getComposerText()).toBe('original')
+    return finishComposerLoads()
   })
 
   it('keeps the native draft through resume, blocks extra controls and sends only plain text after active', async () => {
@@ -2914,6 +2947,7 @@ describe('ChatInput file mentions', () => {
     expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled()
     act(() => chat.handleServerMessage(sessionId, { type: 'status', state: 'idle' }))
     expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+    await finishComposerLoads()
   })
 
   it('optimizes an Antigravity draft, undoes it, and discards stale results after editing or switching hosts', async () => {
@@ -2949,6 +2983,7 @@ describe('ChatInput file mentions', () => {
     const sheet = within(screen.getByTestId('mobile-composer-sheet'))
     expect(sheet.getByRole('button', { name: /^Context/ })).toBeInTheDocument()
     expect(sheet.queryByRole('button', { name: /Execution Permissions|^Model/ })).toBeNull()
+    return finishComposerLoads()
   })
 
   it('uses the active ACP skill catalog and preserves a withdrawn command as a draft', async () => {
@@ -3163,6 +3198,7 @@ describe('ChatInput file mentions', () => {
     const guidedMessages = useChatStore.getState().sessions[sessionId]?.messages
       .filter((message) => message.type === 'user_text' && message.content === 'please adjust the current direction')
     expect(guidedMessages).toHaveLength(1)
+    await finishComposerLoads()
   })
 
   describe('while a question is waiting for an answer', () => {
@@ -3207,6 +3243,7 @@ describe('ChatInput file mentions', () => {
         'data-placeholder',
         'Answer the question above first.',
       )
+      return finishComposerLoads()
     })
 
     it('drops a submit instead of queueing it behind the question', () => {
@@ -3222,6 +3259,7 @@ describe('ChatInput file mentions', () => {
       }))
       expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages ?? []).toEqual([])
       expect(screen.queryByTestId('pending-user-message')).not.toBeInTheDocument()
+      return finishComposerLoads()
     })
 
     it('blocks "Guide now" until the question is gone', () => {
@@ -3238,6 +3276,7 @@ describe('ChatInput file mentions', () => {
       setQuestionPending(false)
 
       expect(screen.getByRole('button', { name: /Guide now/i })).toHaveProperty('disabled', false)
+      return finishComposerLoads()
     })
 
     it('unlocks once the question is answered or stopped', () => {
@@ -3255,6 +3294,7 @@ describe('ChatInput file mentions', () => {
         'data-placeholder',
         'Ask EchoFlow AgentMates to edit, debug or explain...',
       )
+      return finishComposerLoads()
     })
   })
 
@@ -3653,6 +3693,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'latest draft' }))
     expect(getComposerText()).toBe('')
     expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages?.map(item => item.content)).toEqual(['later'])
+    return finishComposerLoads()
   })
 
   function setQueuedPromptText(text: string) {
@@ -4012,6 +4053,7 @@ describe('ChatInput file mentions', () => {
       fireEvent.keyDown(screen.getByLabelText('Queued message text'), { key: 'Escape' })
       expect(within(rows[1]!).getByRole('button', { name: 'Edit queued message' })).toHaveFocus()
       expect(frames()).toEqual([])
+      return finishComposerLoads()
     })
 
     it('blocks a refused CLI retry until approvals clear and sends the original attachment without consuming a new draft', async () => {
@@ -4098,6 +4140,7 @@ describe('ChatInput file mentions', () => {
       expect(screen.getByRole('button', { name: 'Resend' })).toBeDisabled()
       expect(screen.getByRole('button', { name: 'Delete queued message' })).toBeEnabled()
       expect(frames()).toHaveLength(1)
+      return finishComposerLoads()
     })
 
     it('edits an older paused phone queue item without injecting the stored session label into the request', async () => {
@@ -4253,6 +4296,7 @@ describe('ChatInput file mentions', () => {
         type: 'user_message', content: withAgentTeamRequest('Now Check this'),
         attachments: [], sessionReferences: [{ sessionId: 'source' }],
       }])
+      return finishComposerLoads()
     })
 
     it('retains the other same-name pills through an identical-text replacement and another edit', async () => {
@@ -4480,6 +4524,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({
       type: 'user_message',
     }))
+    await finishComposerLoads()
   })
 
   it.each([
@@ -4605,6 +4650,7 @@ describe('ChatInput file mentions', () => {
       { type: 'assistant_text', content: 'workingdone now' },
       { type: 'user_text', content: 'continue after completion' },
     ])
+    await finishComposerLoads()
   })
 
   it('retains the draft after Antigravity fails until Claude is confirmed', () => {
@@ -4617,6 +4663,7 @@ describe('ChatInput file mentions', () => {
     act(() => useChatStore.getState().handleServerMessage(sessionId, { type: 'cli_runtime_applied', cliRuntimeId: 'bundled' }))
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message', content: 'keep me' }))
+    return finishComposerLoads()
   })
 
   it('keeps the selected Antigravity session when an empty composer has a worktree draft', () => {
@@ -4628,6 +4675,7 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput variant="hero" />)
     expect(screen.queryByTestId('model-selector-shell')).toBeNull()
     expect(screen.queryByRole('button', { name: /^Location:/ })).toBeNull()
+    return finishComposerLoads()
   })
 
   it('shows branch and worktree launch controls for an empty active Git session', async () => {
@@ -4877,6 +4925,7 @@ describe('ChatInput file mentions', () => {
       content: 'continue while the agent runs',
       attachments: [],
     })
+    return finishComposerLoads()
   })
 
   it('keeps the rendered pending addition when another window approves during a foreground Stop click', () => {
@@ -4910,6 +4959,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, {
       type: 'stop_generation', target: { sessionId, turnId: 'turn', team: { ...team, approval } },
     })
+    return finishComposerLoads()
   })
 
   it.each(['launching', 'running'] as const)('offers Stop for an approved %s team with an idle lead and no background-agent notification', state => {
@@ -4949,6 +4999,7 @@ describe('ChatInput file mentions', () => {
 
     act(() => { useTeamPlanStore.setState({ bySession: { [sessionId]: { ...entry, plan: { ...plan, state: 'interrupted' } } } }) })
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    return finishComposerLoads()
   })
 
   it('stops offering Stop once Stop has paused every member of a running team', () => {
@@ -4987,6 +5038,7 @@ describe('ChatInput file mentions', () => {
 
     act(() => showTeam('idle'))
     expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    return finishComposerLoads()
   })
 
   it.each(['local_bash', 'dream'])('does not turn Run into Stop for a running %s task', (taskType) => {
@@ -5013,6 +5065,7 @@ describe('ChatInput file mentions', () => {
 
     expect(screen.getByRole('button', { name: 'Run' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+    return finishComposerLoads()
   })
 
   // This used to assert that the run button shed its label before the location
@@ -6648,6 +6701,7 @@ describe('ChatInput file mentions', () => {
     fireEvent.click(await screen.findByRole('option', { name: 'Auth review' }))
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages?.[0]).toMatchObject({ sessionReferences: [{ sessionId: 'prior' }] })
+    await finishComposerLoads()
   })
 
   it('asks for @ candidates with the session provider and refetches when the provider changes', async () => {
@@ -6668,7 +6722,7 @@ describe('ChatInput file mentions', () => {
       fireEvent.click(await screen.findByRole('option', { name: /imagegen/i }))
       await waitFor(() => expect(document.querySelector('[data-mention-kind="skill"]')).toBeInTheDocument())
     } finally {
-      act(() => useSessionRuntimeStore.getState().clearSelection(sessionId))
+      await act(async () => { useSessionRuntimeStore.getState().clearSelection(sessionId) })
     }
   })
 
@@ -6730,6 +6784,7 @@ describe('ChatInput file mentions', () => {
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
       expect(document.querySelector('.composer-mention')).toHaveTextContent('Design tools')
       expect(mocks.wsSend).not.toHaveBeenCalled()
+      await finishComposerLoads()
     }
   })
 
@@ -6785,6 +6840,7 @@ describe('ChatInput file mentions', () => {
     expect(getComposerText()).toBe('/')
     expect(getComposerElement()).toHaveFocus()
     expect(mocks.wsSend).not.toHaveBeenCalled()
+    await finishComposerLoads()
   })
 
   it('inserts a structured project file mention selected through the plus menu search', async () => {
@@ -6999,6 +7055,7 @@ describe('ChatInput file mentions', () => {
     setComposerText('Just me', 7)
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, { type: 'user_message', content: 'Just me', attachments: [] })
+    await finishComposerLoads()
   })
 
   it('lists a skill under Recently used after it was sent', async () => {
@@ -7798,6 +7855,7 @@ describe('ChatInput file mentions', () => {
       expect(trigger).toHaveAttribute('aria-expanded', 'false')
       expect(getComposerText()).toBe('Keep my draft')
     }
+    await finishComposerLoads()
   })
 
   it('keeps a deferred phone model action with the composer that opened the tools sheet', async () => {
@@ -7970,6 +8028,7 @@ describe('ChatInput file mentions', () => {
 
     expect(screen.getByTestId('chat-input-toolbar').className).toBe(draftGeometry.toolbar)
     expect(screen.getByTestId('chat-input-toolbar').className).not.toMatch(/-m[xy]-\d/)
+    await finishComposerLoads()
   })
 
   // The hero row is `flex`, and a paragraph holding an unbreakable run (a
@@ -7997,6 +8056,7 @@ describe('ChatInput file mentions', () => {
     expect(readingColumn).toBeTruthy()
     expect(readingColumn?.contains(getComposerElement())).toBe(true)
     expect(getComposerElement()).toHaveClass('chat-reading-text')
+    return finishComposerLoads()
   })
 
   it('uses Shift+Enter for a newline when Enter is the configured send shortcut', async () => {
@@ -8209,6 +8269,7 @@ describe('ChatInput file mentions', () => {
     expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, {
       type: 'user_message', content: '/clear', attachments: [],
     })
+    await finishComposerLoads()
   })
 
   it('prioritizes active-session slash commands by command name when filtering', async () => {
@@ -8341,6 +8402,7 @@ describe('ChatInput file mentions', () => {
     fireEvent.click(agentOption)
 
     expect(getComposerText()).toBe('/agent debugger ')
+    await finishComposerLoads()
   })
 
   it('selects a highlighted agent entry from /agent without sending until the configured send shortcut is used', async () => {
@@ -8387,6 +8449,7 @@ describe('ChatInput file mentions', () => {
       content: prompt,
       attachments: [],
     })
+    await finishComposerLoads()
   })
 
   it('highlights only actionable ultracode tokens and follows the persisted setting in both directions', async () => {
@@ -8460,16 +8523,16 @@ describe('ChatInput file mentions', () => {
       })
     }
 
-    beforeEach(() => {
+    beforeEach(async () => {
       useSettingsStore.setState({ chatSendBehavior: 'enter' })
+      await act(async () => { render(<ChatInput />) })
     })
 
     afterEach(() => {
-      useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+      act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
     })
 
     it('shows the predicted prompt as ghost text and Tab fills the draft without sending it', () => {
-      render(<ChatInput />)
       offerSuggestion('run the tests')
 
       expect(ghost()).toHaveTextContent('run the tests')
@@ -8494,7 +8557,6 @@ describe('ChatInput file mentions', () => {
     })
 
     it('accepts with ArrowRight, hides while typing, comes back on an empty draft, and Esc dismisses it', () => {
-      render(<ChatInput />)
       offerSuggestion('commit this')
 
       fireEvent.keyDown(getComposerElement(), { key: 'ArrowRight' })
@@ -8520,7 +8582,6 @@ describe('ChatInput file mentions', () => {
     })
 
     it('never sends the suggestion from Enter on an empty draft', () => {
-      render(<ChatInput />)
       offerSuggestion('push it')
 
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
@@ -8530,8 +8591,7 @@ describe('ChatInput file mentions', () => {
       expect(ghost()).toHaveTextContent('push it')
     })
 
-    it('stays hidden while the setting is off, a modifier is held, or the composer tools menu owns Tab', () => {
-      render(<ChatInput />)
+    it('stays hidden while the setting is off, a modifier is held, or the composer tools menu owns Tab', async () => {
       offerSuggestion('run the tests')
       act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
       expect(ghost()).toBeNull()
@@ -8543,7 +8603,7 @@ describe('ChatInput file mentions', () => {
       fireEvent.keyDown(getComposerElement(), { key: 'Tab', shiftKey: true })
       expect(getComposerText()).toBe('')
 
-      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      await act(async () => { fireEvent.click(screen.getByLabelText('Open composer tools')) })
       expect(ghost()).toBeNull()
       fireEvent.keyDown(getComposerElement(), { key: 'Tab' })
       expect(getComposerText()).toBe('')
@@ -8631,8 +8691,8 @@ describe('ChatInput file mentions', () => {
       expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toContain('now')
     })
 
-    it('puts the microphone between the model picker and the send button', () => {
-      render(<ChatInput />)
+    it('puts the microphone between the model picker and the send button', async () => {
+      await act(async () => { render(<ChatInput />) })
 
       const trailing = screen.getByTestId('chat-input-toolbar-trailing')
       const order = Array.from(trailing.children).map((child) => (child as HTMLElement).dataset.testid ?? child.textContent)
@@ -8663,21 +8723,21 @@ describe('ChatInput file mentions', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Cancel recording (Esc)' }))
         expect(ghost()).not.toBeNull()
       } finally {
-        useSettingsStore.setState({ nextPromptSuggestionsEnabled: false })
+        act(() => useSettingsStore.setState({ nextPromptSuggestionsEnabled: false }))
       }
     })
 
-    it('does not render the microphone until dictation is ready', () => {
+    it('does not render the microphone until dictation is ready', async () => {
       useVoiceInputStore.setState({
         catalog: { ...useVoiceInputStore.getState().catalog!, preferences: { enabled: false, providerId: 'sensevoice-local', language: 'zh', downloadSource: 'auto', correctionEnabled: false, correctionProviderId: null, correctionModelId: null } },
       })
-      render(<ChatInput />)
+      await act(async () => { render(<ChatInput />) })
       expect(screen.queryByTestId('voice-input')).toBeNull()
     })
 
-    it('does not render the microphone in the browser (H5)', () => {
+    it('does not render the microphone in the browser (H5)', async () => {
       Reflect.deleteProperty(window, 'desktopHost')
-      render(<ChatInput />)
+      await act(async () => { render(<ChatInput />) })
       expect(screen.queryByTestId('voice-input')).toBeNull()
     })
 
