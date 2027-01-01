@@ -10023,8 +10023,7 @@ describe('chatStore history mapping', () => {
 
     await useChatStore.getState().loadHistory(TEST_SESSION_ID)
 
-    expect(setTasksFromTodosMock).not.toHaveBeenCalledWith(childTodos, TEST_SESSION_ID)
-    expect(setTasksFromTodosMock).toHaveBeenCalledWith([], TEST_SESSION_ID)
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
     expect(markCompletedAndDismissedMock).not.toHaveBeenCalled()
   })
 
@@ -10056,7 +10055,7 @@ describe('chatStore history mapping', () => {
 
     await useChatStore.getState().loadHistory(TEST_SESSION_ID)
 
-    expect(setTasksFromTodosMock).toHaveBeenCalledWith([], TEST_SESSION_ID)
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
     expect(markCompletedAndDismissedMock).toHaveBeenCalledWith(TEST_SESSION_ID)
   })
 
@@ -10086,7 +10085,7 @@ describe('chatStore history mapping', () => {
     expect(setTasksFromTodosMock).toHaveBeenCalledWith(todos, TEST_SESSION_ID)
   })
 
-  it('clears reloaded task state after completed history is followed by a user turn', async () => {
+  it('dismisses completed tasks on reload without clearing a separate task list', async () => {
     vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
       messages: [
         {
@@ -10114,7 +10113,7 @@ describe('chatStore history mapping', () => {
 
     await useChatStore.getState().reloadHistory(TEST_SESSION_ID)
 
-    expect(setTasksFromTodosMock).toHaveBeenCalledWith([], TEST_SESSION_ID)
+    expect(setTasksFromTodosMock).not.toHaveBeenCalled()
     expect(markCompletedAndDismissedMock).toHaveBeenCalledWith(TEST_SESSION_ID)
   })
 
@@ -23265,14 +23264,19 @@ describe('chatStore activity state survival across reload paths', () => {
     const id = TEST_SESSION_ID
     const history = vi.mocked(sessionsApi.getFullHistory)
     const row = { type: 'user' as const, timestamp: '2026-01-01T00:00:00Z' }
+    const clearPlan = {
+      type: 'assistant' as const, timestamp: row.timestamp, id: 'current-plan',
+      content: [{ type: 'tool_use', name: 'TodoWrite', id: 'clear', input: { todos: [] } }],
+    }
     let finish!: (result: SessionHistoryPage) => void
     history.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
-      .mockResolvedValueOnce({ messages: [{ ...row, id: 'current', content: 'current' }] })
+      .mockResolvedValueOnce({ messages: [{ ...row, id: 'current', content: 'current' }, clearPlan] })
     useChatStore.setState({ sessions: { [id]: makeSession() } })
     const store = useChatStore.getState()
     const stale = store[method](id)
     const queued = method === 'loadHistory' ? store.reloadHistory(id) : undefined
     endConnection()
+    cliTaskStoreSnapshot.sessionId = id
     useChatStore.setState({ sessions: { [id]: makeSession() } })
     const current = store.loadHistory(id)
     const requestsBeforeOldResponse = history.mock.calls.length
@@ -23280,10 +23284,11 @@ describe('chatStore activity state survival across reload paths', () => {
     await Promise.all([stale, queued, current])
 
     expect(requestsBeforeOldResponse).toBe(2)
-    expect(useChatStore.getState().sessions[id]?.messages.map(message => message.id)).toEqual(['current'])
+    expect(useChatStore.getState().sessions[id]?.messages.map(message => message.id)).toEqual(['current', 'current-plan-block-0'])
     expect(history).toHaveBeenCalledTimes(2)
     expect(history.mock.calls[0]![1]?.signal?.aborted).toBe(true)
     expect(setTasksFromTodosMock).toHaveBeenCalledTimes(1)
+    expect(setTasksFromTodosMock).toHaveBeenCalledWith([], id)
     expect(updateTabStatusMock).not.toHaveBeenCalled()
   })
 

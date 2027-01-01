@@ -1,5 +1,6 @@
 import { create } from 'zustand'
-import { cliTasksApi } from '../api/cliTasks'
+import { cliTasksApi, type TaskListCleanup } from '../api/cliTasks'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import type { CLITask, TaskStatus } from '../types/cliTask'
 
 type TodoItem = {
@@ -49,7 +50,24 @@ export type CLITaskSnapshot = Pick<CLITaskStore, 'tasks' | 'completedAndDismisse
 let taskRequestSequence = 0
 let taskRequestGeneration = 0
 const latestAppliedTaskRequestBySession = new Map<string, number>()
-const activeTaskPollBySession = new Map<string, Promise<void>>()
+// The bar tracks a single session. A return to the same ID starts a new generation.
+let activeTaskPoll: Promise<void> | undefined
+
+// A TodoWrite or a later poll can share the same IDs. Only the actual array
+// returned by the server (including a restored snapshot) owns its cleanup.
+const cleanupByTasks = new WeakMap<CLITask[], { cleanup: TaskListCleanup, connection: AbortSignal }>()
+
+async function readSessionTasks(sessionId: string) {
+  const connection = connectionSignal()
+  const { tasks, cleanup } = await cliTasksApi.getTasksForList(sessionId)
+  if (
+    cleanup && Array.isArray(cleanup.taskIds) && cleanup.taskIds.length === tasks.length &&
+    tasks.every((task, index) => task.taskListId === sessionId && task.id === cleanup.taskIds[index])
+  ) {
+    cleanupByTasks.set(tasks, { cleanup, connection })
+  }
+  return tasks
+}
 
 type TaskRequest = {
   requestId: number
@@ -75,6 +93,7 @@ function markTaskResponseApplied(sessionId: string, request: TaskRequest): void 
 function invalidateTaskRequests(): void {
   taskRequestGeneration += 1
   latestAppliedTaskRequestBySession.clear()
+  activeTaskPoll = undefined
 }
 
 function buildCompletedTaskKey(tasks: CLITask[]): string | null {
@@ -138,13 +157,12 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
       })
     }
 
-    const activePoll = activeTaskPollBySession.get(sessionId)
-    if (activePoll) return activePoll
+    if (activeTaskPoll) return activeTaskPoll
 
     const poll = (async () => {
       const request = beginTaskRequest()
       try {
-        const { tasks } = await cliTasksApi.getTasksForList(sessionId)
+        const tasks = await readSessionTasks(sessionId)
         if (
           canApplyTaskResponse(sessionId, request)
           && get().sessionId === sessionId
@@ -161,13 +179,11 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
       }
     })()
 
-    activeTaskPollBySession.set(sessionId, poll)
+    activeTaskPoll = poll
     try {
       await poll
     } finally {
-      if (activeTaskPollBySession.get(sessionId) === poll) {
-        activeTaskPollBySession.delete(sessionId)
-      }
+      if (activeTaskPoll === poll) activeTaskPoll = undefined
     }
   },
 
@@ -176,7 +192,7 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
     if (!sessionId) return
     const request = beginTaskRequest()
     try {
-      const { tasks } = await cliTasksApi.getTasksForList(sessionId)
+      const tasks = await readSessionTasks(sessionId)
       if (
         canApplyTaskResponse(sessionId, request)
         && get().sessionId === sessionId
@@ -200,6 +216,7 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
     const tasks = mapTodosToTasks(todos, sessionId)
     set((state) => ({
       tasks,
+      resetting: false,
       ...resolveDismissState(tasks, state.dismissedCompletionKey),
     }))
   },
@@ -210,6 +227,7 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
     invalidateTaskRequests()
     set({
       tasks: snapshot.tasks,
+      resetting: false,
       completedAndDismissed: snapshot.completedAndDismissed,
       dismissedCompletionKey: snapshot.dismissedCompletionKey,
     })
@@ -236,6 +254,7 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
     if (!completionKey) return
 
     invalidateTaskRequests()
+    const generation = taskRequestGeneration
     set({
       tasks: [],
       resetting: true,
@@ -244,13 +263,20 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
       expanded: false,
     })
 
+    const snapshot = cleanupByTasks.get(tasks)
+    const target = snapshot && !snapshot.connection.aborted
+      ? { taskListId: sessionId, cleanup: snapshot.cleanup }
+      : sessionId
+    let refresh = false
     try {
-      await cliTasksApi.resetTaskList(sessionId)
-    } finally {
-      if (get().sessionId === sessionId) {
-        set({ resetting: false })
-      }
+      await cliTasksApi.resetTaskList(target)
+    } catch {
+      // A conflict or an unknown outcome requires a fresh read, never a reset retry.
+      refresh = !snapshot?.connection.aborted
     }
+    if (get().sessionId !== sessionId || generation !== taskRequestGeneration) return
+    set({ resetting: false })
+    if (refresh) await get().refreshTasks(sessionId)
   },
 
   clearTasks: (targetSessionId) => {
@@ -270,3 +296,5 @@ export const useCLITaskStore = create<CLITaskStore>((set, get) => ({
     set((s) => ({ expanded: !s.expanded }))
   },
 }))
+
+subscribeConnection(() => useCLITaskStore.getState().clearTasks())

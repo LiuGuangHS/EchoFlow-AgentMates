@@ -200,6 +200,58 @@ export function isTodoV2Enabled(): boolean {
   return !getIsNonInteractiveSession()
 }
 
+export const TaskListCleanupSchema = lazySchema(() => z.object({
+  revision: z.number().int().nonnegative(),
+  generation: z.number().int().nonnegative(),
+  taskIds: z.array(z.string().regex(/^[a-zA-Z0-9_-]+$/)).min(1)
+    .refine(ids => new Set(ids).size === ids.length),
+}).strict())
+
+export type TaskListCleanup = z.infer<ReturnType<typeof TaskListCleanupSchema>>
+
+/** Optimistic read before loading tasks. Cleanup checks both counters under lock. */
+export async function readTaskListCleanupVersion(taskListId: string) {
+  if (!taskListId || taskListId !== sanitizePathComponent(taskListId)) return
+  const lifecycle = await readTaskListLifecycleState(taskListId)
+  if (lifecycle.deleted) return
+  const revision = await readTaskListRevisionLocked(taskListId)
+  return { generation: lifecycle.generation, revision }
+}
+
+/** A continuation may discard only the visible completions in its own snapshot. */
+export async function clearCompletedTasks(
+  taskListId: string,
+  expected: TaskListCleanup,
+  isCurrent?: () => boolean,
+): Promise<boolean> {
+  if (!taskListId || taskListId !== sanitizePathComponent(taskListId)) return false
+  return withTaskListLifecycleLock(taskListId, async () => {
+    const lifecycle = await readTaskListLifecycleState(taskListId)
+    if (lifecycle.deleted || lifecycle.generation !== expected.generation) return false
+    const lockPath = await ensureTaskListLockFile(taskListId)
+    return withTaskLock(lockPath, async () => {
+      if (await readTaskListRevisionLocked(taskListId) !== expected.revision) return false
+      const targets = new Set(expected.taskIds)
+      const files = await readdir(getTasksDir(taskListId), { withFileTypes: true })
+      const completed: string[] = []
+      for (const file of files) {
+        if (!file.isFile() || !file.name.endsWith('.json')) continue
+        const id = file.name.slice(0, -5)
+        if (!id || id !== sanitizePathComponent(id)) continue
+        const task = await getTask(taskListId, id)
+        if (!task || task.metadata?._internal || !task.subject) continue
+        if (task.id !== id || task.status !== 'completed' || !targets.has(id)) return false
+        completed.push(file.name)
+      }
+      if (!completed.length || completed.length !== expected.taskIds.length) return false
+      // The CLI can switch teams or stop observing while waiting for either lock.
+      if (isCurrent && !isCurrent()) return false
+      await removeTaskFilesLocked(taskListId, completed)
+      return true
+    })
+  })
+}
+
 /**
  * Resets the task list for a new swarm - clears any existing tasks.
  * Writes a high water mark file to prevent ID reuse after reset.
@@ -215,15 +267,6 @@ export async function resetTaskList(taskListId: string): Promise<void> {
   const lockPath = await ensureTaskListLockFile(taskListId)
 
   return withTaskLock(lockPath, async () => {
-    // Find the current highest ID and save it to the high water mark file
-    const currentHighest = await findHighestTaskIdFromFiles(taskListId)
-    if (currentHighest > 0) {
-      const existingMark = await readHighWaterMark(taskListId)
-      if (currentHighest > existingMark) {
-        await writeHighWaterMark(taskListId, currentHighest)
-      }
-    }
-
     // Delete all task files
     let files: string[]
     try {
@@ -234,18 +277,27 @@ export async function resetTaskList(taskListId: string): Promise<void> {
     const taskFiles = files.filter(
       file => file.endsWith('.json') && !file.startsWith('.'),
     )
-    if (taskFiles.length > 0) await bumpTaskListRevisionLocked(taskListId)
-    for (const file of taskFiles) {
-      const filePath = join(dir, file)
-      lockfile.assertHeld()
-      try {
-        await unlink(filePath)
-      } catch (error) {
-        if (getErrnoCode(error) !== 'ENOENT') throw error
-      }
-    }
-    notifyTasksUpdated()
+    await removeTaskFilesLocked(taskListId, taskFiles)
   })
+}
+
+async function removeTaskFilesLocked(taskListId: string, taskFiles: string[]): Promise<void> {
+  const dir = getTasksDir(taskListId)
+  const currentHighest = highestTaskIdInFiles(taskFiles)
+  if (currentHighest > 0 && currentHighest > (await readHighWaterMark(taskListId))) {
+    await writeHighWaterMark(taskListId, currentHighest)
+  }
+  if (taskFiles.length > 0) await bumpTaskListRevisionLocked(taskListId)
+  for (const file of taskFiles) {
+    const filePath = join(dir, file)
+    lockfile.assertHeld()
+    try {
+      await unlink(filePath)
+    } catch (error) {
+      if (getErrnoCode(error) !== 'ENOENT') throw error
+    }
+  }
+  notifyTasksUpdated()
 }
 
 /**
@@ -348,6 +400,10 @@ async function findHighestTaskIdFromFiles(taskListId: string): Promise<number> {
   } catch {
     return 0
   }
+  return highestTaskIdInFiles(files)
+}
+
+function highestTaskIdInFiles(files: string[]): number {
   let highest = 0
   for (const file of files) {
     if (!file.endsWith('.json')) {
@@ -710,19 +766,48 @@ export async function deleteTask(
   return (await deleteTaskWithCommit(taskListId, taskId)).deleted
 }
 
-export async function listTasks(taskListId: string): Promise<Task[]> {
+async function readTaskFiles(taskListId: string) {
   const dir = getTasksDir(taskListId)
   let files: string[]
   try {
     files = await readdir(dir)
-  } catch {
-    return []
+  } catch (error) {
+    // A new list has no directory until its first task is created.
+    if (getErrnoCode(error) !== 'ENOENT') return null
+    files = []
   }
   const taskIds = files
     .filter(f => f.endsWith('.json'))
     .map(f => f.replace('.json', ''))
   const results = await Promise.all(taskIds.map(id => getTask(taskListId, id)))
-  return results.filter((t): t is Task => t !== null)
+  return { taskIds, results }
+}
+
+export async function listTasks(taskListId: string): Promise<Task[]> {
+  const files = await readTaskFiles(taskListId)
+  return files?.results.filter((task): task is Task => task !== null) ?? []
+}
+
+export type TaskDependencySnapshot = {
+  tasks: Task[]
+  complete: boolean
+  completedIds: ReadonlySet<string>
+}
+
+/**
+ * A partial listing is useful for display, but absence cannot prove completion.
+ * Deleting a blocker explicitly removes its id from the dependent's blockedBy.
+ */
+export async function readTaskDependencySnapshot(taskListId: string): Promise<TaskDependencySnapshot> {
+  const files = await readTaskFiles(taskListId)
+  const tasks = files?.results.filter((task, index): task is Task =>
+    task !== null && task.id === files.taskIds[index],
+  ) ?? []
+  return {
+    tasks,
+    complete: tasks.length === files?.taskIds.length,
+    completedIds: new Set(tasks.filter(task => task.status === 'completed').map(task => task.id)),
+  }
 }
 
 export type TaskListSnapshot = {
@@ -1177,14 +1262,8 @@ export async function claimTask(
       return { success: false, reason: 'already_resolved', task }
     }
 
-    // Check for unresolved blockers (open or in_progress tasks block)
-    const allTasks = await listTasks(taskListId)
-    const unresolvedTaskIds = new Set(
-      allTasks.filter(t => t.status !== 'completed').map(t => t.id),
-    )
-    const blockedByTasks = task.blockedBy.filter(id =>
-      unresolvedTaskIds.has(id),
-    )
+    const { completedIds } = await readTaskDependencySnapshot(taskListId)
+    const blockedByTasks = task.blockedBy.filter(id => !completedIds.has(id))
     if (blockedByTasks.length > 0) {
       return { success: false, reason: 'blocked', task, blockedByTasks }
     }
@@ -1218,7 +1297,7 @@ async function claimTaskWithBusyCheck(
 
   return withTaskLock(lockPath, async () => {
     // Read all tasks to check agent status and task state atomically
-    const allTasks = await listTasks(taskListId)
+    const { tasks: allTasks, completedIds } = await readTaskDependencySnapshot(taskListId)
 
     // Find the task we want to claim
     const task = allTasks.find(t => t.id === taskId)
@@ -1236,13 +1315,7 @@ async function claimTaskWithBusyCheck(
       return { success: false, reason: 'already_resolved', task }
     }
 
-    // Check for unresolved blockers (open or in_progress tasks block)
-    const unresolvedTaskIds = new Set(
-      allTasks.filter(t => t.status !== 'completed').map(t => t.id),
-    )
-    const blockedByTasks = task.blockedBy.filter(id =>
-      unresolvedTaskIds.has(id),
-    )
+    const blockedByTasks = task.blockedBy.filter(id => !completedIds.has(id))
     if (blockedByTasks.length > 0) {
       return { success: false, reason: 'blocked', task, blockedByTasks }
     }

@@ -8,6 +8,7 @@
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
+import { readTaskListCleanupVersion, type TaskListCleanup } from '../../utils/tasks.js'
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed'
 
@@ -71,9 +72,20 @@ export class TaskService {
 
   /** 获取指定 task list 的所有任务 */
   async getTasksForList(taskListId: string): Promise<TaskInfo[]> {
+    return (await this.getTaskListSnapshot(taskListId, false)).tasks
+  }
+
+  async getTaskListSnapshot(
+    taskListId: string,
+    includeCleanup = true,
+  ): Promise<{ tasks: TaskInfo[], cleanup?: TaskListCleanup }> {
     const listDir = path.join(this.getTasksDir(), taskListId)
     try {
       const entries = await fs.readdir(listDir)
+      // Preserve legacy reads even if the revision or lifecycle is unreadable.
+      const version = includeCleanup && entries.some(name => name.endsWith('.json'))
+        ? await readTaskListCleanupVersion(taskListId).catch(() => undefined)
+        : undefined
       const tasks: TaskInfo[] = []
 
       for (const filename of entries) {
@@ -89,14 +101,18 @@ export class TaskService {
       }
 
       // Sort by numeric ID
-      return tasks.sort((a, b) => {
+      tasks.sort((a, b) => {
         const numA = parseInt(a.id, 10)
         const numB = parseInt(b.id, 10)
         if (!isNaN(numA) && !isNaN(numB)) return numA - numB
         return a.id.localeCompare(b.id)
       })
+      if (version && tasks.length && tasks.every(task => task.status === 'completed')) {
+        return { tasks, cleanup: { ...version, taskIds: tasks.map(task => task.id) } }
+      }
+      return { tasks }
     } catch (err: any) {
-      if (err.code === 'ENOENT') return []
+      if (err.code === 'ENOENT') return { tasks: [] }
       throw err
     }
   }

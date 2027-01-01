@@ -21,7 +21,7 @@ import { cleanupTeamDirectories, getTeamDir, mutateTeamFileAsync, readTeamFile, 
 import { getTeamsDir as getTeamsDirectory } from '../../utils/envUtils.js'
 import { isENOENT } from '../../utils/errors.js'
 import { TEAM_LEAD_NAME } from '../../utils/swarm/constants.js'
-import { createTask, deleteTask, listTasks, updateTask, withTaskListLifecycleLock, getCanonicalTeamTaskListId, type Task } from '../../utils/tasks.js'
+import { createTask, deleteTask, listTasks, readTaskDependencySnapshot, updateTask, withTaskListLifecycleLock, getCanonicalTeamTaskListId, type Task, type TaskDependencySnapshot } from '../../utils/tasks.js'
 import { parseMemberCommand } from '../../utils/swarm/memberCommand.js'
 import { getInboxPath, readUnreadMessages, readMailboxHistory, markMessagesAsReadByPredicate, writeToMailbox, createIdleNotification, formatTeammateMessages, isShutdownRequest, type TeammateMessage } from '../../utils/teammateMailbox.js'
 import { formatTeammateAutoContinuePrompt, isTransientTurnFailure, summarizeTurnFailure, TEAMMATE_AUTO_CONTINUE_DELAYS_MS } from '../../utils/swarm/turnFailure.js'
@@ -94,9 +94,10 @@ type WorkerRuntime = {
   /**
    * Approved instructions held back because every task the member owns waits
    * on unfinished work. They go out when one of its tasks becomes ready, or
-   * when the user writes to the member, whichever comes first.
+   * when the user writes to the member, whichever comes first. A restored
+   * member uses null until the supervisor can rebuild the task id mapping.
    */
-  brief?: string
+  brief?: string | null
   /** When a shutdown request last reached the member; an approval after it makes its exit an ordinary one. */
   shutdownRequestedAt?: number
   /** The turn in flight answers a shutdown request. */
@@ -235,7 +236,8 @@ export async function startTeamWorkersBarrier<T>(
 }
 
 async function materializeTasks(plan: TeamPlanRecord, created: string[]): Promise<Record<string, string>> {
-  const existing = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
+  const { tasks: existing, complete } = await readTaskDependencySnapshot(getCanonicalTeamTaskListId(plan.teamName))
+  if (!complete && plan.approvedSnapshot!.tasks.length) throw new TeamPlanError('Cannot read all existing tasks before team launch')
   const mapping: Record<string, string> = {}
   for (const task of plan.approvedSnapshot!.tasks) {
     const old = existing.find(entry => entry.metadata?.teamPlanId === plan.planId && entry.metadata?.teamPlanTaskId === task.id)
@@ -254,13 +256,14 @@ async function materializeTasks(plan: TeamPlanRecord, created: string[]): Promis
   for (const task of plan.approvedSnapshot!.tasks) {
     const owner = plan.approvedSnapshot!.members.find(member => member.id === task.ownerId)
     requireTeamOwner(plan)
-    await updateTask(getCanonicalTeamTaskListId(plan.teamName), mapping[task.id]!, {
+    const updated = await updateTask(getCanonicalTeamTaskListId(plan.teamName), mapping[task.id]!, {
       subject: task.subject, description: task.description ?? '',
       owner: owner?.name,
       blockedBy: task.dependencies.map(id => mapping[id]!),
       blocks: plan.approvedSnapshot!.tasks.filter(other => other.dependencies.includes(task.id)).map(other => mapping[other.id]!),
       metadata: { ...existing.find(entry => entry.id === mapping[task.id])?.metadata, teamPlanId: plan.planId, teamPlanTaskId: task.id },
     })
+    if (!updated) throw new TeamPlanError(`Cannot record dependencies for task ${task.id}`)
   }
   return mapping
 }
@@ -271,11 +274,16 @@ async function materializeTasks(plan: TeamPlanRecord, created: string[]): Promis
  * cannot see that from its own tasks, and without it a result only ever went
  * to the lead, reaching the member that needed it late or not at all.
  */
-function memberBrief(member: TeamPlanMember, members: TeamPlanMember[], tasks: TeamPlanTask[], taskMapping: Record<string, string>): string {
+function memberBrief(member: TeamPlanMember, members: TeamPlanMember[], tasks: TeamPlanTask[], taskMapping: Record<string, string>, restoredTasks?: Task[]): string {
   const ownerName = (task: TeamPlanTask) => members.find(candidate => candidate.id === task.ownerId)?.name ?? TEAM_LEAD_NAME
   const assigned = tasks.filter(task => task.ownerId === member.id).map(task => {
     const handOffTo = [...new Set(tasks.filter(other => other.dependencies.includes(task.id)).map(ownerName))].filter(name => name !== member.name)
-    return { ...task, id: taskMapping[task.id], dependencies: task.dependencies.map(dep => taskMapping[dep]), ...(handOffTo.length > 0 ? { handOffTo } : {}) }
+    const id = taskMapping[task.id]
+    const dependencies = task.dependencies.map(dep => taskMapping[dep])
+    // A user can wake a restored member before the upstream file is readable.
+    // Its own task still records the blocker ids, without implying completion.
+    const current = dependencies.every(Boolean) ? undefined : restoredTasks?.find(entry => entry.id === id)
+    return { ...task, id, dependencies: current?.blockedBy ?? dependencies, ...(handOffTo.length > 0 ? { handOffTo } : {}) }
   })
   const handOff = assigned.some(task => 'handOffTo' in task)
     ? '\n\nWhen you finish a task that has handOffTo: first SendMessage its result to each member listed there, then mark it completed. Their work starts from your message the moment you complete the task.'
@@ -283,19 +291,24 @@ function memberBrief(member: TeamPlanMember, members: TeamPlanMember[], tasks: T
   return `${member.agentSnapshot?.initialPrompt ? member.agentSnapshot.initialPrompt + "\n" : ""}${member.prompt}\n\nApproved shared tasks (use TaskGet/TaskUpdate; start a task only once all of its dependencies are completed):\n${JSON.stringify(assigned)}${handOff}`
 }
 
-function unresolvedTaskIds(tasks: Task[]): Set<string> {
-  return new Set(tasks.filter(task => task.status !== 'completed').map(task => task.id))
+function restoredTaskMapping(planId: string, tasks: Task[]): Record<string, string> {
+  return Object.fromEntries(tasks
+    .filter(task => task.metadata?.teamPlanId === planId && typeof task.metadata?.teamPlanTaskId === 'string')
+    .map(task => [task.metadata!.teamPlanTaskId as string, task.id]))
 }
 
 /** Unfinished tasks the member owns whose dependencies are all complete. */
-function readyTasksOf(memberName: string, tasks: Task[]): Task[] {
-  const unresolved = unresolvedTaskIds(tasks)
-  return tasks.filter(task => task.owner === memberName && task.status !== 'completed' && task.blockedBy.every(id => !unresolved.has(id)))
+function readyTasksOf(memberName: string, snapshot: TaskDependencySnapshot): Task[] {
+  if (!snapshot.complete) return []
+  const { tasks, completedIds } = snapshot
+  return tasks.filter(task => task.owner === memberName && task.status !== 'completed' && task.blockedBy.every(id => completedIds.has(id)))
 }
 
-/** The member owns unfinished work and all of it waits on other tasks. */
-function waitsForDependencies(memberName: string, tasks: Task[]): boolean {
-  return tasks.some(task => task.owner === memberName && task.status !== 'completed') && readyTasksOf(memberName, tasks).length === 0
+/** A missing assignment cannot establish that the member has no work to wait for. */
+function waitsForDependencies(memberName: string, snapshot: TaskDependencySnapshot, assignedIds: string[]): boolean {
+  const owned = snapshot.tasks.filter(task => task.owner === memberName)
+  if (assignedIds.some(id => !owned.some(task => task.id === id))) return true
+  return owned.some(task => task.status !== 'completed') && readyTasksOf(memberName, snapshot).length === 0
 }
 
 function finishedAllTasks(name: string, tasks: Task[]) {
@@ -870,11 +883,19 @@ async function acknowledgeWorkerMail(launch: TeamLaunch, worker: WorkerRuntime):
   return true
 }
 
-async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
-  return trackWorkerPowerOperation(worker, () => deliverToWorkerOnce(launch, worker, messages))
+async function deliverToWorker(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], tasks?: Task[]): Promise<boolean> {
+  // A refused write leaves the brief pending. Rebuild it from the next read
+  // instead of retaining a partial mapping from a restart or a user wake.
+  let brief = worker.brief
+  if (brief === null && tasks) {
+    const approved = launch.plan.approvedSnapshot!
+    const mapping = restoredTaskMapping(launch.plan.planId, tasks)
+    brief = memberBrief(worker.member, approved.members, approved.tasks, mapping, tasks)
+  }
+  return trackWorkerPowerOperation(worker, () => deliverToWorkerOnce(launch, worker, messages, brief ?? undefined))
 }
 
-async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[]): Promise<boolean> {
+async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, messages: TeammateMessage[], brief?: string): Promise<boolean> {
   if (launch.stopped || worker.frozen || (worker.userStop && !hasResumeMessage(worker, messages))) return false
   // A new instruction starts a fresh retry budget: the lead or the user has
   // looked at the failure and decided the member should go on.
@@ -883,14 +904,14 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
   // the turn it starts records its own outcome.
   // A member that has not started yet gets its approved instructions with the
   // first thing it is told, unless that is only to shut down.
-  const starts = worker.brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
+  const starts = brief !== undefined && !messages.every(message => isShutdownRequest(message.text))
   if (messages.some(message => isShutdownRequest(message.text))) {
     worker.shutdownRequestedAt = Date.now()
     worker.shutdownTurnPending = true
   }
   const text = formatTeammateMessages(messages)
   const interrupted = worker.retryInterrupted
-  if (!await sendWorkerMail(launch, worker, messages, starts ? `${worker.brief}\n\n${text}` : text, starts)) return false
+  if (!await sendWorkerMail(launch, worker, messages, starts ? `${brief}\n\n${text}` : text, starts)) return false
   if (interrupted && !worker.retryInterrupted) {
     await updateWorkerEntry(launch, worker, ({ retryInterrupted: _interrupted, ...entry }) =>
       entry.isActive ? withoutFailure(entry) : entry,
@@ -906,12 +927,11 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
  * completed). Process members have no poll loop of their own, so without this
  * a dependency chain stalls until the lead happens to notice.
  */
-async function wakeForReadyTask(launch: TeamLaunch, worker: WorkerRuntime, entry: MemberEntry | undefined, tasks: Task[]): Promise<void> {
+async function wakeForReadyTask(launch: TeamLaunch, worker: WorkerRuntime, entry: MemberEntry | undefined, snapshot: TaskDependencySnapshot): Promise<void> {
   if (!entry || entry.isActive || worker.autoContinueTimer || !conversationService.hasSession(worker.sessionId)) return
   if (worker.lastResultAt === undefined || Date.now() - worker.lastResultAt < timing.unblockedTaskWakeDelayMs) return
-  const unresolved = unresolvedTaskIds(tasks)
-  const ready = tasks.find(task => task.owner === worker.member.name && task.status === 'pending' && !worker.wokenForTaskIds.has(task.id)
-    && task.blockedBy.length > 0 && task.blockedBy.every(id => !unresolved.has(id)))
+  const ready = readyTasksOf(worker.member.name, snapshot).find(task =>
+    task.status === 'pending' && task.blockedBy.length > 0 && !worker.wokenForTaskIds.has(task.id))
   if (!ready) return
   const accepted = await deliverToWorker(launch, worker, [{
     from: 'task-list',
@@ -960,8 +980,8 @@ function isHeldThisPass(worker: WorkerRuntime, messages: TeammateMessage[], lead
  * approved. A Stop or a server restart may have ended its idle process; it
  * starts again for this, as it would for a message.
  */
-async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, tasks: Task[], held: TeammateMessage[]): Promise<void> {
-  const ready = readyTasksOf(worker.member.name, tasks)
+async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, snapshot: TaskDependencySnapshot, held: TeammateMessage[]): Promise<void> {
+  const ready = readyTasksOf(worker.member.name, snapshot)
   if (ready.length === 0) return
   if (!conversationService.hasSession(worker.sessionId)) {
     void migrationMaintenance.track(restartWorker(launch, worker, 'message'))
@@ -970,6 +990,7 @@ async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, tasks: 
   // The members it depends on were told to send their results before
   // completing. When one did not, say so now rather than let this member find
   // out halfway through that it is working without its input.
+  const { tasks } = snapshot
   const teammates = new Set([...launch.workers.values()].map(other => other.member.name))
   const upstream = new Set(ready.flatMap(task => task.blockedBy).map(id => tasks.find(task => task.id === id)?.owner)
     .filter((owner): owner is string => !!owner && owner !== worker.member.name && teammates.has(owner)))
@@ -984,7 +1005,7 @@ async function startWhenReady(launch: TeamLaunch, worker: WorkerRuntime, tasks: 
     text: `Ready now (dependencies complete): ${ready.map(task => `#${task.id} ${task.subject}`).join('; ')}${missing}`,
     timestamp: new Date().toISOString(),
     read: false,
-  }])
+  }], tasks)
   // Only a delivered brief replaces the separate task wake.
   if (accepted) {
     for (const task of ready) worker.wokenForTaskIds.add(task.id)
@@ -1051,7 +1072,7 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     return
   }
   const leadAlive = conversationService.hasSession(launch.parentId)
-  let tasks: Task[] | undefined
+  let snapshot: TaskDependencySnapshot | undefined
   for (const worker of launch.workers.values()) {
     // A restart in flight delivers on a later pass, once its process is ready;
     // it never holds up the rest of the team.
@@ -1115,9 +1136,9 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
     const held = worker.brief !== undefined && !messages.some(message => message.from === 'user' || isShutdownRequest(message.text))
     if (messages.length === 0 || held) {
       if (!leadAlive) continue
-      tasks ??= await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName)).catch(() => [])
-      if (worker.brief !== undefined) await startWhenReady(launch, worker, tasks, messages)
-      else await wakeForReadyTask(launch, worker, entry, tasks)
+      snapshot ??= await readTaskDependencySnapshot(getCanonicalTeamTaskListId(launch.plan.teamName))
+      if (worker.brief !== undefined) await startWhenReady(launch, worker, snapshot, messages)
+      else await wakeForReadyTask(launch, worker, entry, snapshot)
       continue
     }
     if (!conversationService.hasSession(worker.sessionId)) {
@@ -1129,7 +1150,10 @@ async function superviseLaunch(launch: TeamLaunch): Promise<void> {
       continue
     }
     if (entry.isActive && !worker.unstartedMail && !messages.some(message => isShutdownRequest(message.text))) continue
-    await deliverToWorker(launch, worker, messages)
+    if (worker.brief === null && !messages.every(message => isShutdownRequest(message.text))) {
+      snapshot ??= await readTaskDependencySnapshot(getCanonicalTeamTaskListId(launch.plan.teamName))
+    }
+    await deliverToWorker(launch, worker, messages, snapshot?.tasks)
   }
 }
 
@@ -1289,7 +1313,7 @@ export async function noteLeadUserMessage(parentSessionId: string, canContinue: 
     if (!canSend()) return
     const pending = (worker: WorkerRuntime) => worker.released && !worker.frozen && worker.wakeNotice === 'pending'
     if (![...launch.workers.values()].some(pending)) continue
-    const tasks = await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName)).catch(() => [] as Task[])
+    const snapshot = await readTaskDependencySnapshot(getCanonicalTeamTaskListId(launch.plan.teamName))
     if (!canSend()) return
     const waiting = [...launch.workers.values()].filter(pending)
     if (waiting.length === 0) continue
@@ -1297,15 +1321,16 @@ export async function noteLeadUserMessage(parentSessionId: string, canContinue: 
     for (const worker of waiting) worker.wakeNotice = notice
     const stoppedByUser = waiting.some(worker => worker.userStop)
     const stoppedByRestart = !stoppedByUser && waiting.every(worker => worker.stoppedByRestart && !worker.failure)
-    const unresolved = unresolvedTaskIds(tasks)
+    const { tasks, completedIds } = snapshot
     const lines = waiting.map(worker => {
       const open = tasks.filter(task => task.owner === worker.member.name && task.status !== 'completed')
       const label = worker.failure ? `${worker.member.name} (stopped on an error: ${worker.failure})`
         : worker.stoppedByRestart && !stoppedByRestart ? `${worker.member.name} (stopped when the app restarted)` : worker.member.name
       // A member whose start failed is reported like any other failure.
       if (worker.brief !== undefined && !worker.failure) {
-        const ready = readyTasksOf(worker.member.name, tasks)
-        const blockers = [...new Set(open.flatMap(task => task.blockedBy.filter(id => unresolved.has(id))))]
+        if (!snapshot.complete) return `- ${label}: not started yet; task dependencies could not be verified`
+        const ready = readyTasksOf(worker.member.name, snapshot)
+        const blockers = [...new Set(open.flatMap(task => task.blockedBy.filter(id => !completedIds.has(id))))]
         if (ready.length > 0) return `- ${label}: not started yet; ${ready.map(task => `#${task.id} ${task.subject}`).join('; ')} is ready for it, so message it to start`
         if (blockers.length > 0) return `- ${label}: not started yet; it starts by itself once ${blockers.map(id => `#${id}`).join(', ')} ${blockers.length === 1 ? 'is' : 'are'} completed, and messages to it wait until then`
         return `- ${label}: not started yet; no unfinished task`
@@ -1933,8 +1958,11 @@ export async function launchTeamPlanRuntime(plan: TeamPlanRecord): Promise<{ mem
     // Every member's process starts now, but one whose tasks all wait on other
     // tasks gets its instructions only once one of them is ready. Handing them
     // out at once let members start before the work they depend on existed.
-    const startingTasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
-    const waiting = new Set(members.filter(member => waitsForDependencies(member.name, startingTasks)).map(member => member.id))
+    const startingTasks = await readTaskDependencySnapshot(getCanonicalTeamTaskListId(plan.teamName))
+    const waiting = new Set(members.filter(member => {
+      const assigned = approved.tasks.filter(task => task.ownerId === member.id).map(task => taskMapping[task.id]!)
+      return waitsForDependencies(member.name, startingTasks, assigned)
+    }).map(member => member.id))
     await startTeamWorkersBarrier(members, async member => {
       if (launch.stopped || !conversationService.hasSession(plan.sessionId)) throw new Error('Team launch cancelled')
       const id = randomUUID()
@@ -2088,11 +2116,11 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord, currentPlan
   const team = readTeamFile(plan.teamName)
   if (!team || team.leadSessionId !== plan.sessionId || incarnationOf(team) !== plan.incarnationId) return false
   const control = runtimeControl(team)
-  const tasks = await listTasks(getCanonicalTeamTaskListId(plan.teamName))
+  const { tasks, complete } = await readTaskDependencySnapshot(getCanonicalTeamTaskListId(plan.teamName))
   const memberIds = plan.launch?.memberIds ?? {}
   const workers = new Map<string, WorkerRuntime>()
   const needsReview = new Set<string>()
-  let taskMapping: Record<string, string> | undefined
+  const taskMapping = restoredTaskMapping(plan.planId, tasks)
   for (const member of plan.approvedSnapshot.members) {
     const sessionId = memberIds[member.id] ?? team.members.find(entry => entry.planMemberId === member.id && entry.backendType === 'process')?.sessionId
     if (!sessionId) continue
@@ -2109,12 +2137,10 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord, currentPlan
       worker.wakeNotice = 'pending'
       worker.stoppedByRestart = true
     }
-    // Still waiting for its first ready task: rebuild the instructions it was approved with.
     if (entry.awaitingDependencies === true) {
-      taskMapping ??= Object.fromEntries(tasks
-        .filter(task => task.metadata?.teamPlanId === plan.planId && typeof task.metadata?.teamPlanTaskId === 'string')
-        .map(task => [task.metadata!.teamPlanTaskId as string, task.id]))
-      worker.brief = memberBrief(member, plan.approvedSnapshot.members, plan.approvedSnapshot.tasks, taskMapping)
+      const approved = plan.approvedSnapshot
+      const missing = approved.tasks.some(task => task.ownerId === member.id && !taskMapping[task.id])
+      worker.brief = complete && !missing ? memberBrief(member, approved.members, approved.tasks, taskMapping, tasks) : null
     }
     // The mailbox archives acknowledgements before replacing the live inbox.
     // After a crash, only the overlapping identities need receipt repair.
@@ -2169,7 +2195,7 @@ export async function rehydrateTeamPlanRuntime(plan: TeamPlanRecord, currentPlan
         }
         if (rest.hold === 'resuming') rest.hold = 'unknown'
         if (rest.approvalIds?.length) rest.hold = 'waiting_approval'
-        else if (finishedAllTasks(entry.name, tasks) && !rest.mailDelivery && rest.hold !== 'unknown') rest.hold = 'completed'
+        else if (complete && finishedAllTasks(entry.name, tasks) && !rest.mailDelivery && rest.hold !== 'unknown') rest.hold = 'completed'
         else if (!rest.hold && (control?.state === 'pausing' || worker.userStop?.keys === null || needsReview.has(worker.sessionId))) rest.hold = 'paused'
         if (rest.hold) worker.frozen = true
         if (autoRetry || entry.retryInterrupted === true) {
@@ -2282,7 +2308,7 @@ export async function hasPendingTeamPowerWork(): Promise<boolean> {
     if ([...launch.workers.values()].some(worker => worker.starting || worker.powerOperations)) return true
     if (launch.stopped) continue
     if (hasActiveTeamWorkForParent(launch.parentId)) return true
-    let tasks: Task[] | undefined
+    let snapshot: TaskDependencySnapshot | undefined
     const leadAlive = conversationService.hasSession(launch.parentId)
     for (const worker of launch.workers.values()) {
       if (!worker.released || worker.frozen || worker.uncertainDelivery) continue
@@ -2295,8 +2321,8 @@ export async function hasPendingTeamPowerWork(): Promise<boolean> {
       }
       if (mail.length > 0 && (leadAlive || mail.some(message => message.from === 'user'))) return true
       if (leadAlive) {
-        tasks ??= await listTasks(getCanonicalTeamTaskListId(launch.plan.teamName))
-        if (readyTasksOf(worker.member.name, tasks).some(task =>
+        snapshot ??= await readTaskDependencySnapshot(getCanonicalTeamTaskListId(launch.plan.teamName))
+        if (readyTasksOf(worker.member.name, snapshot).some(task =>
           worker.brief !== undefined || (task.blockedBy.length > 0 && !worker.wokenForTaskIds.has(task.id)))) return true
       }
     }

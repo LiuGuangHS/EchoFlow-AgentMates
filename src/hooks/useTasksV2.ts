@@ -1,15 +1,18 @@
 import { type FSWatcher, watch } from 'fs'
 import { useEffect, useSyncExternalStore } from 'react'
 import { useAppState, useSetAppState } from '../state/AppState.js'
+import { logError } from '../utils/log.js'
 import { createSignal } from '../utils/signal.js'
-import type { Task } from '../utils/tasks.js'
 import {
+  clearCompletedTasks,
   getTaskListId,
   getTasksDir,
   isTodoV2Enabled,
   listTasks,
   onTasksUpdated,
-  resetTaskList,
+  readTaskListCleanupVersion,
+  type Task,
+  type TaskListCleanup,
 } from '../utils/tasks.js'
 import { isTeamLead } from '../utils/teammate.js'
 
@@ -27,18 +30,16 @@ const FALLBACK_POLL_MS = 5000 // Fallback in case fs.watch misses events
  * Implements the useSyncExternalStore contract: subscribe/getSnapshot.
  */
 class TasksV2Store {
-  /** Stable array reference; replaced only on fetch. undefined until started. */
+  /** Stable between fetches. Empty lists and lists still loading are hidden. */
   #tasks: Task[] | undefined = undefined
-  /**
-   * Set when the hide timer has elapsed (all tasks completed for >5s), or
-   * when the task list is empty. Starts false so the first fetch runs the
-   * "all completed → schedule 5s hide" path (matches original behavior:
-   * resuming a session with completed tasks shows them briefly).
-   */
-  #hidden = false
   #watcher: FSWatcher | null = null
   #watchedDir: string | null = null
-  #hideTimer: ReturnType<typeof setTimeout> | null = null
+  #hideTimer: {
+    handle: ReturnType<typeof setTimeout>
+    taskListId: string
+    key: string
+  } | null = null
+  #fetchSequence = 0
   #debounceTimer: ReturnType<typeof setTimeout> | null = null
   #pollTimer: ReturnType<typeof setTimeout> | null = null
   #unsubscribeTasksUpdated: (() => void) | null = null
@@ -51,7 +52,7 @@ class TasksV2Store {
    * updates (required for Object.is stability). Returns undefined when hidden.
    */
   getSnapshot = (): Task[] | undefined => {
-    return this.#hidden ? undefined : this.#tasks
+    return this.#tasks
   }
 
   subscribe = (fn: () => void): (() => void) => {
@@ -105,34 +106,39 @@ class TasksV2Store {
   }
 
   #debouncedFetch = (): void => {
+    if (!this.#started) return
+    // Invalidate immediately, even if a second switch lands before the debounce.
+    if (this.#hideTimer && this.#hideTimer.taskListId !== getTaskListId()) {
+      this.#clearHideTimer()
+    }
     if (this.#debounceTimer) clearTimeout(this.#debounceTimer)
     this.#debounceTimer = setTimeout(() => void this.#fetch(), DEBOUNCE_MS)
     this.#debounceTimer.unref()
   }
 
   #fetch = async (): Promise<void> => {
+    if (!this.#started) return
+    const sequence = ++this.#fetchSequence
     const taskListId = getTaskListId()
     // Task list ID can change mid-session (TeamCreateTool sets
     // leaderTeamName) — point the watcher at the current dir.
     this.#rewatch(getTasksDir(taskListId))
+    const version = await readTaskListCleanupVersion(taskListId).catch(() => undefined)
     const current = (await listTasks(taskListId)).filter(
       t => !t.metadata?._internal,
     )
-    this.#tasks = current
+    if (sequence !== this.#fetchSequence || taskListId !== getTaskListId()) return
+    this.#tasks = current.length ? current : undefined
 
     const hasIncomplete = current.some(t => t.status !== 'completed')
 
-    if (hasIncomplete || current.length === 0) {
-      // Has unresolved tasks (open/in_progress) or empty — reset hide state
-      this.#hidden = current.length === 0
+    if (hasIncomplete || !this.#tasks || !version) {
       this.#clearHideTimer()
-    } else if (this.#hideTimer === null && !this.#hidden) {
-      // All tasks just became completed — schedule clear
-      this.#hideTimer = setTimeout(
-        this.#onHideTimerFired.bind(this, taskListId),
-        HIDE_DELAY_MS,
-      )
-      this.#hideTimer.unref()
+    } else {
+      this.#scheduleHide(taskListId, {
+        ...version,
+        taskIds: current.map(task => task.id).sort(),
+      })
     }
 
     this.#notify()
@@ -151,39 +157,41 @@ class TasksV2Store {
     }
   }
 
-  #onHideTimerFired(scheduledForTaskListId: string): void {
-    this.#hideTimer = null
-    // Bail if the task list ID changed since scheduling (team created/deleted
-    // during the 5s window) — don't reset the wrong list.
-    const currentId = getTaskListId()
-    if (currentId !== scheduledForTaskListId) return
-    // Verify all tasks are still completed before clearing
-    void listTasks(currentId).then(async tasksToCheck => {
-      const allStillCompleted =
-        tasksToCheck.length > 0 &&
-        tasksToCheck.every(t => t.status === 'completed')
-      if (allStillCompleted) {
-        await resetTaskList(currentId)
-        this.#tasks = []
-        this.#hidden = true
+  #scheduleHide(taskListId: string, cleanup: TaskListCleanup): void {
+    const key = JSON.stringify([taskListId, cleanup])
+    if (this.#hideTimer?.key === key) return
+    this.#clearHideTimer()
+
+    const handle = setTimeout(async () => {
+      const isCurrent = () => this.#hideTimer?.handle === handle && taskListId === getTaskListId()
+      try {
+        if (isCurrent()) await clearCompletedTasks(taskListId, cleanup, isCurrent)
+      } catch (error) {
+        logError(error)
       }
-      this.#notify()
-    })
+      if (this.#hideTimer?.handle !== handle) return
+      this.#hideTimer = null
+      // A conflict may have introduced new work. Publish only what survived.
+      await this.#fetch()
+    }, HIDE_DELAY_MS)
+    this.#hideTimer = { handle, taskListId, key }
+    handle.unref()
   }
 
   #clearHideTimer(): void {
     if (this.#hideTimer) {
-      clearTimeout(this.#hideTimer)
+      clearTimeout(this.#hideTimer.handle)
       this.#hideTimer = null
     }
   }
 
   /**
    * Tear down the watcher, timers, and in-process subscription. Called when
-   * the last subscriber unsubscribes. Preserves #tasks/#hidden cache so a
+   * the last subscriber unsubscribes. Preserves the cached tasks so a
    * subsequent re-subscribe renders the last known state immediately.
    */
   #stop(): void {
+    this.#fetchSequence++
     this.#watcher?.close()
     this.#watcher = null
     this.#watchedDir = null

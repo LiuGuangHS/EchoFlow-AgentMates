@@ -17,6 +17,7 @@ import {
   getTaskListId,
   isTodoV2Enabled,
   listTasks,
+  readTaskDependencySnapshot,
   type Task,
   TaskStatusSchema,
   updateTaskAtomically,
@@ -203,10 +204,8 @@ export const TaskUpdateTool = buildTool({
       status !== existingTask.status &&
       existingTask.blockedBy.length > 0
     ) {
-      const unresolved = new Set(
-        (await listTasks(taskListId)).filter(task => task.status !== 'completed').map(task => task.id),
-      )
-      const waitingOn = existingTask.blockedBy.filter(id => unresolved.has(id))
+      const { completedIds } = await readTaskDependencySnapshot(taskListId)
+      const waitingOn = existingTask.blockedBy.filter(id => !completedIds.has(id))
       if (waitingOn.length > 0) {
         return {
           data: {

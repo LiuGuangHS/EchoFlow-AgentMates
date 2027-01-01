@@ -26,7 +26,7 @@ import {
 import { SettingsService } from '../services/settingsService.js'
 import { taskService } from '../services/taskService.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { resetTaskList } from '../../utils/tasks.js'
+import { clearCompletedTasks, TaskListCleanupSchema } from '../../utils/tasks.js'
 import {
   resolveAgentModelDisplay,
   resolveAgentOverrides,
@@ -295,7 +295,8 @@ function getAvailableCustomAgentTools(): string[] {
 // GET /api/tasks/lists                   → list all task lists with summaries
 // GET /api/tasks/lists/:taskListId       → get all tasks for a specific task list
 // GET /api/tasks/lists/:taskListId/:id   → get a single task
-// POST /api/tasks/lists/:taskListId/reset → clear a completed task list
+// POST /api/tasks/lists/:taskListId/clear-completed → conditional desktop cleanup
+// POST /api/tasks/lists/:taskListId/reset → legacy desktop cleanup
 
 async function handleTasksApi(
   req: Request,
@@ -307,8 +308,20 @@ async function handleTasksApi(
     const taskListId = segments[3]
     const taskId = segments[4]
 
+    if (req.method === 'POST' && taskListId && taskId === 'clear-completed' && segments.length === 5) {
+      const expected = TaskListCleanupSchema().safeParse(await parseJsonBody(req))
+      if (!expected.success) throw ApiError.badRequest('Invalid task cleanup snapshot')
+      if (!await clearCompletedTasks(taskListId, expected.data)) {
+        throw ApiError.conflict('Task list changed before cleanup')
+      }
+      return Response.json({ ok: true })
+    }
+
     if (req.method === 'POST' && taskListId && taskId === 'reset') {
-      await resetTaskList(taskListId)
+      // Older desktops send no snapshot and expect a successful no-op when
+      // there is nothing to clear. TeamCreate uses resetTaskList directly.
+      const { cleanup } = await taskService.getTaskListSnapshot(taskListId)
+      if (cleanup) await clearCompletedTasks(taskListId, cleanup)
       return Response.json({ ok: true })
     }
 
@@ -329,8 +342,7 @@ async function handleTasksApi(
 
     if (taskListId) {
       // GET /api/tasks/lists/:taskListId
-      const tasks = await taskService.getTasksForList(taskListId)
-      return Response.json({ tasks })
+      return Response.json(await taskService.getTaskListSnapshot(taskListId))
     }
 
     // GET /api/tasks/lists

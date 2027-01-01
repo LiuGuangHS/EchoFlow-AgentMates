@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import * as os from 'os'
-import type { Task } from '../../utils/tasks.js'
+import { beginTaskListLifecycle, createTask, resetTaskList, updateTask, type Task } from '../../utils/tasks.js'
 import { TaskService } from '../services/taskService.js'
 
 const taskFixture = (overrides: Partial<Task>): Task => ({
@@ -228,5 +228,112 @@ describe('Tasks API', () => {
   it('should reject non-GET methods', async () => {
     const res = await fetch(`${baseUrl}/api/tasks`, { method: 'POST' })
     expect(res.status).toBe(405)
+  })
+
+  describe('automatic cleanup', () => {
+    const listId = 'desktop-session-1'
+    const completed = taskFixture({ status: 'completed' })
+    const pending: Omit<Task, 'id'> = {
+      subject: 'New task', description: '', status: 'pending', blocks: [], blockedBy: [],
+    }
+    const dir = () => path.join(tmpDir, 'tasks', listId)
+    const file = (name: string) => path.join(dir(), name)
+    const listUrl = () => `${baseUrl}/api/tasks/lists/${listId}`
+    const snapshot = async () => (await fetch(listUrl())).json()
+    const cleanup = (body: unknown) => fetch(`${listUrl()}/clear-completed`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+
+    beforeEach(async () => {
+      await fs.mkdir(dir(), { recursive: true })
+      await fs.writeFile(file('1.json'), JSON.stringify(completed))
+    })
+
+    it('keeps legacy desktop cleanup safe while a new team can still explicitly reset everything', async () => {
+      const hidden = JSON.stringify({ ...pending, id: '2', metadata: { _internal: true } })
+      await fs.writeFile(file('2.json'), hidden)
+      await fs.writeFile(file('bad.json'), '{broken')
+      expect((await snapshot()).tasks).toMatchObject([{ id: '1' }])
+      await fs.writeFile(file('3.json'), JSON.stringify(taskFixture({ id: '3' })))
+      const legacy = () => fetch(`${listUrl()}/reset`, { method: 'POST' })
+      expect(await (await legacy()).json()).toEqual({ ok: true })
+      expect((await snapshot()).tasks).toMatchObject([{ id: '1' }, { id: '3', status: 'pending' }])
+      await fs.writeFile(file('3.json'), JSON.stringify({ ...completed, id: '3' }))
+      expect(await (await legacy()).json()).toEqual({ ok: true })
+      expect((await snapshot()).tasks).toEqual([])
+      expect(await fs.readFile(file('2.json'), 'utf8')).toBe(hidden)
+      expect(await fs.readFile(file('bad.json'), 'utf8')).toBe('{broken')
+
+      await fs.writeFile(file('4.json'), JSON.stringify(taskFixture({ id: '4' })))
+      await resetTaskList(listId)
+      const files = await fs.readdir(dir())
+      expect(files.filter(name => name.endsWith('.json'))).toEqual([])
+      expect(await fs.readFile(file('.highwatermark'), 'utf8')).toBe('4')
+    })
+
+    it('checks the complete visible set for a new task even without a revision bump', async () => {
+      const before = await snapshot()
+      await fs.writeFile(file('2.json'), JSON.stringify(taskFixture({ id: '2' })))
+      expect((await cleanup(before.cleanup)).status).toBe(409)
+      expect((await snapshot()).tasks).toMatchObject([{ id: '1' }, { id: '2', status: 'pending' }])
+    })
+
+    it('clears only observed completions, even on a list predating revisions', async () => {
+      const hidden = JSON.stringify({ ...completed, id: '2', metadata: { _internal: true } })
+      await fs.writeFile(file('2.json'), hidden)
+      await fs.writeFile(file('3.json'), JSON.stringify({ ...completed, id: '3' }))
+      await fs.writeFile(file('bad.json'), '{broken')
+      const before = await snapshot()
+      expect(before.tasks.map((task: Task) => task.id)).toEqual(['1', '3'])
+      expect(before.cleanup).toEqual({ revision: 0, generation: 0, taskIds: ['1', '3'] })
+      expect((await cleanup(before.cleanup)).status).toBe(200)
+      expect((await snapshot()).tasks).toEqual([])
+      expect(await fs.readFile(file('2.json'), 'utf8')).toBe(hidden)
+      expect(await fs.readFile(file('bad.json'), 'utf8')).toBe('{broken')
+      expect(await fs.readFile(file('.revision'), 'utf8')).toBe('1')
+      expect((await cleanup(before.cleanup)).status).toBe(409)
+      expect(await createTask(listId, pending)).toBe('4')
+    })
+
+    it('rejects a concurrent creation and a reopened then re-completed task', async () => {
+      const first = await snapshot()
+      await updateTask(listId, '1', { status: 'in_progress' })
+      await updateTask(listId, '1', { status: 'completed' })
+      expect((await cleanup(first.cleanup)).status).toBe(409)
+      const second = await snapshot()
+      await createTask(listId, pending)
+      expect((await cleanup(second.cleanup)).status).toBe(409)
+      expect((await snapshot()).tasks).toMatchObject([
+        { id: '1', status: 'completed' }, { id: '2', status: 'pending' },
+      ])
+      expect(await fs.readFile(file('.revision'), 'utf8')).toBe('3')
+    })
+
+    it.each([
+      ['reopened', JSON.stringify({ ...completed, id: '2', status: 'pending' })],
+      ['hidden', JSON.stringify({ ...completed, id: '2', metadata: { _internal: true } })],
+      ['damaged', '{broken'],
+      ['mismatched', JSON.stringify({ ...completed, id: 'other' })],
+    ])('checks every target before unlinking when an unversioned file is %s', async (_, replacement) => {
+      await fs.writeFile(file('2.json'), JSON.stringify({ ...completed, id: '2' }))
+      const before = await snapshot()
+      await fs.writeFile(file('2.json'), replacement)
+      expect((await cleanup(before.cleanup)).status).toBe(409)
+      expect(await fs.readFile(file('1.json'), 'utf8')).toBe(JSON.stringify(completed))
+      expect(await fs.readFile(file('2.json'), 'utf8')).toBe(replacement)
+      expect(await fs.readdir(dir())).not.toContain('.revision')
+    })
+
+    it('declines missing or ambiguous targets and a previous lifecycle', async () => {
+      const { cleanup: original } = await snapshot()
+      for (const taskIds of [[], ['1', '1'], ['foo/1'], [1]]) {
+        expect((await cleanup({ ...original, taskIds })).status).toBe(400)
+      }
+      expect((await cleanup({ ...original, taskIds: ['2'] })).status).toBe(409)
+      await beginTaskListLifecycle(listId, { teamName: listId, createdAt: 100 })
+      expect((await cleanup(original)).status).toBe(409)
+      expect((await snapshot()).tasks).toMatchObject([{ id: '1' }])
+    })
   })
 })

@@ -22,6 +22,7 @@ import {
   createTaskWithCommit,
   deleteTaskWithCommit,
   getCanonicalTeamTaskListId,
+  getTaskPath,
   getTasksDir,
   readTaskListLifecycleState,
   readTaskListSnapshot,
@@ -503,6 +504,40 @@ describe('Task tool execution ordering', () => {
 })
 
 describe('Task dependencies', () => {
+  it.each(['claim', 'busy claim', 'in_progress', 'completed'] as const)('rejects %s while a blocker is unreadable', async action => {
+    const configDir = await mkdtemp(join(tmpdir(), 'task-blocker-'))
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const teamName = 'dependency-team'
+    try {
+      const task = { subject: 'Inventory', description: '', status: 'pending' as const, blocks: [], blockedBy: [] }
+      const { taskId: blocker } = await createTaskWithCommit(teamName, task)
+      const { taskId } = await createTaskWithCommit(teamName, { ...task, subject: 'Review', blockedBy: [blocker] })
+      const path = getTaskPath(teamName, blocker)
+      await writeFile(path, '{')
+      const context = createContext()
+      setDynamicTeamContext({ agentId: 'analyst@dependency-team', agentName: 'analyst', teamName, planModeRequired: false })
+      const attempt = async () => {
+        if (action === 'claim' || action === 'busy claim') {
+          return claimTask(teamName, taskId, 'analyst', { checkAgentBusy: action === 'busy claim', markInProgress: true })
+        }
+        return (await TaskUpdateTool.call({ taskId, status: action }, context)).data
+      }
+      const refused = await attempt()
+      expect(refused.success).toBe(false)
+      if ('reason' in refused) expect(refused).toMatchObject({ reason: 'blocked', blockedByTasks: [blocker] })
+      else expect(refused).toMatchObject({ error: expect.stringContaining('waits on #1') })
+      expect(await readTaskListSnapshot(teamName)).toMatchObject({ revision: 2, tasks: [{ id: taskId, status: 'pending' }] })
+      await writeFile(path, JSON.stringify({ ...task, id: blocker, status: 'completed' }))
+      expect((await attempt()).success).toBe(true)
+    } finally {
+      clearDynamicTeamContext()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      await rm(configDir, { recursive: true, force: true })
+    }
+  })
+
   it('a teammate cannot start or finish a task ahead of the tasks it waits on, the lead can', async () => {
     const configDir = await mkdtemp(join(tmpdir(), 'task-tool-dependencies-'))
     const taskListId = 'task-tool-dependency-team'

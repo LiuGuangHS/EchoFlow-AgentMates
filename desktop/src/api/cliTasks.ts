@@ -2,7 +2,8 @@ import { api } from './client'
 import type { CLITask, TaskListSummary } from '../types/cliTask'
 
 type TaskListsResponse = { lists: TaskListSummary[] }
-type TasksResponse = { tasks: CLITask[] }
+export type TaskListCleanup = { revision: number, generation: number, taskIds: string[] }
+type TasksResponse = { tasks: CLITask[], cleanup?: TaskListCleanup }
 type TaskResponse = { task: CLITask }
 
 export const cliTasksApi = {
@@ -21,9 +22,13 @@ export const cliTasksApi = {
     return api.get<TaskResponse>(`/api/tasks/lists/${encodeURIComponent(taskListId)}/${taskId}`)
   },
 
-  /** Clear all persisted tasks for a completed task list */
-  resetTaskList(taskListId: string) {
-    return api.post<{ ok: true }>(`/api/tasks/lists/${encodeURIComponent(taskListId)}/reset`)
+  /** Older hosts have only an unconditional reset. Dismiss those lists locally. */
+  async resetTaskList(target: string | { taskListId: string, cleanup: TaskListCleanup }) {
+    if (typeof target === 'string') return
+    return api.post<{ ok: true }>(
+      `/api/tasks/lists/${encodeURIComponent(target.taskListId)}/clear-completed`,
+      target.cleanup,
+    )
   },
 
   /** List all tasks across all task lists */

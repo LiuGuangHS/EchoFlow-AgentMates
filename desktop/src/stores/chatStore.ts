@@ -3653,7 +3653,8 @@ async function recoverSessionHistory(
     }) }))
     const taskCurrent = useCLITaskStore.getState()
     if (complete.todos && taskCurrent.sessionId === taskBaseline.sessionId && taskCurrent.tasks === taskBaseline.tasks) {
-      taskCurrent.setTasksFromTodos(extractLastTodoWriteFromHistory(rootMessages) ?? [], sessionId)
+      const todos = extractLastTodoWriteFromHistory(rootMessages)
+      if (todos !== null) taskCurrent.setTasksFromTodos(todos, sessionId)
       if (hasUserMessagesAfterTaskCompletion(rootMessages)) taskCurrent.markCompletedAndDismissed(sessionId)
     }
   } catch {
@@ -5940,19 +5941,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           currentTaskStore.sessionId !== requestedTaskStoreSessionId ||
           currentTaskStore.tasks !== requestedTasks
         if (historyComplete && !taskStoreChangedWhileLoading) {
-          if (lastTodos && lastTodos.length > 0) {
-            if (
-              currentTaskStore.sessionId === sessionId &&
-              (
-                discardBaselineMessages ||
-                terminalReconnectBoundary !== undefined ||
-                currentTaskStore.tasks.length === 0
-              )
-            ) {
-              currentTaskStore.setTasksFromTodos(lastTodos, sessionId)
-            }
-          } else {
-            currentTaskStore.setTasksFromTodos([], sessionId)
+          // An absent TodoWrite says nothing about the separate CLI task list.
+          // An explicit empty array still clears a plan and retires older reads.
+          if (
+            lastTodos !== null &&
+            currentTaskStore.sessionId === sessionId &&
+            (
+              lastTodos.length === 0 ||
+              discardBaselineMessages ||
+              terminalReconnectBoundary !== undefined ||
+              currentTaskStore.tasks.length === 0
+            )
+          ) {
+            currentTaskStore.setTasksFromTodos(lastTodos, sessionId)
           }
           if (hasMessagesAfterTaskCompletion) {
             currentTaskStore.markCompletedAndDismissed(sessionId)
@@ -6264,11 +6265,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         currentTaskStore.sessionId !== requestedTaskStoreSessionId ||
         currentTaskStore.tasks !== requestedTasks
       if (historyComplete && !taskStoreChangedWhileReloading) {
-        if (lastTodos && lastTodos.length > 0) {
-          currentTaskStore.setTasksFromTodos(lastTodos, sessionId)
-        } else {
-          currentTaskStore.setTasksFromTodos([], sessionId)
-        }
+        if (lastTodos !== null) currentTaskStore.setTasksFromTodos(lastTodos, sessionId)
         if (hasMessagesAfterTaskCompletion) {
           currentTaskStore.markCompletedAndDismissed(sessionId)
         }

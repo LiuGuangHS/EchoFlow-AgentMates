@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cliTasksApi } from '../api/cliTasks'
+import { endConnection } from '../api/connectionLifetime'
 import type { CLITask, TaskStatus } from '../types/cliTask'
 import { useCLITaskStore } from './cliTaskStore'
 
@@ -25,7 +26,7 @@ function makeTask(taskListId: string, status: TaskStatus = 'in_progress'): CLITa
 describe('cliTaskStore', () => {
   beforeEach(() => {
     useCLITaskStore.getState().clearTasks()
-    vi.clearAllMocks()
+    vi.resetAllMocks()
   })
 
   afterEach(() => {
@@ -154,6 +155,64 @@ describe('cliTaskStore', () => {
     expect(useCLITaskStore.getState().tasks).toMatchObject([
       { taskListId: 'session-1', status: 'in_progress' },
     ])
+  })
+
+  it('opens a new poll on A after A → B → A and keeps coalescing after the stale A settles', async () => {
+    const old = Promise.withResolvers<{ tasks: CLITask[] }>()
+    const current = Promise.withResolvers<{ tasks: CLITask[] }>()
+    const getTasks = vi.mocked(cliTasksApi.getTasksForList)
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ tasks: [makeTask('B')] })
+      .mockReturnValueOnce(current.promise)
+    const { fetchSessionTasks } = useCLITaskStore.getState()
+    const first = fetchSessionTasks('A')
+    await fetchSessionTasks('B')
+    const reopened = fetchSessionTasks('A')
+    const callsOnReturn = getTasks.mock.calls.map(([id]) => id)
+    old.resolve({ tasks: [makeTask('A', 'completed')] })
+    await first
+    expect(useCLITaskStore.getState().tasks).toEqual([])
+    const overlapping = fetchSessionTasks('A')
+    current.resolve({ tasks: [makeTask('A', 'pending')] })
+    await Promise.all([reopened, overlapping])
+
+    expect(callsOnReturn).toEqual(['A', 'B', 'A'])
+    expect(getTasks).toHaveBeenCalledTimes(3)
+    expect(useCLITaskStore.getState().tasks).toEqual([makeTask('A', 'pending')])
+  })
+
+  it('retires pending reads and completed tasks when another host reuses the session ID', async () => {
+    const old = Promise.withResolvers<{ tasks: CLITask[] }>()
+    const getTasks = vi.mocked(cliTasksApi.getTasksForList)
+      .mockResolvedValueOnce({ tasks: [makeTask('A', 'completed')] })
+      .mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce(new Error('new host offline'))
+    const { fetchSessionTasks } = useCLITaskStore.getState()
+    await fetchSessionTasks('A')
+    const first = fetchSessionTasks('A')
+    endConnection()
+    const onDisconnect = useCLITaskStore.getState().tasks
+    const reopened = fetchSessionTasks('A')
+    old.resolve({ tasks: [makeTask('A', 'in_progress')] })
+    await Promise.all([first, reopened])
+
+    expect(onDisconnect).toEqual([])
+    expect(getTasks).toHaveBeenCalledTimes(3)
+    expect(useCLITaskStore.getState().tasks).toEqual([])
+  })
+
+  it('accepts a new poll after a live update and ignores an earlier read from the same session', async () => {
+    const old = Promise.withResolvers<{ tasks: CLITask[] }>()
+    vi.mocked(cliTasksApi.getTasksForList)
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ tasks: [makeTask('A', 'pending')] })
+    const { fetchSessionTasks, setTasksFromTodos } = useCLITaskStore.getState()
+    const first = fetchSessionTasks('A')
+    setTasksFromTodos([{ content: 'Done', status: 'completed' }], 'A')
+    const current = fetchSessionTasks('A')
+    old.resolve({ tasks: [makeTask('A', 'completed')] })
+    await Promise.all([first, current])
+    expect(useCLITaskStore.getState().tasks).toEqual([makeTask('A', 'pending')])
   })
 
   it('coalesces overlapping task polls for the same session', async () => {
