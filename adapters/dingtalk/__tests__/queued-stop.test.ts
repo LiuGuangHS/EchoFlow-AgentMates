@@ -69,7 +69,7 @@ testQueuedPermission(dingTalk, 'ignores a premature /always and its redelivery, 
 
 const cardListeners: Record<string, StreamListener> = {}
 const cards: Array<{ outTrackId: string; alwaysValue: string; denyValue: string }> = []
-testQueuedPermission({
+const cardAdapter = {
   ...dingTalk,
   env: { ...dingTalk.env, DINGTALK_PERMISSION_CARD_TEMPLATE_ID: 'fixture.schema' },
   start(fixture) {
@@ -86,7 +86,39 @@ testQueuedPermission({
     if (url.pathname === '/v1.0/card/instances/deliver') return Response.json({})
     return dingTalk.fetch(url, init, notices)
   },
-}, 'rejects queued replies and expired card actions after a snapshot leaves only the new request', async ({
+} satisfies Parameters<typeof testQueuedPermission>[0]
+
+const press = (id: number, outTrackId: string, value: string, userId = user) => cardListeners[TOPIC_CARD]!({
+  headers: { messageId: String(id) },
+  data: JSON.stringify({
+    type: 'actionCallback', userId, outTrackId,
+    content: JSON.stringify({ cardPrivateData: { params: { value } } }),
+  }),
+} as Parameters<StreamListener>[0])
+
+testQueuedPermission({
+  ...cardAdapter,
+  fetch(url, init, notices) {
+    if (url.pathname === '/api/sessions' && init?.method === 'POST') {
+      return Response.json({ message: 'creation rejected' }, { status: 503 })
+    }
+    return cardAdapter.fetch(url, init, notices)
+  },
+}, 'keeps the original approval card actionable once after a failed /new', async ({ receive, send, frames, notices }) => {
+  await receive({ ...request, requestId: 'req', requestInstanceId: 'original' })
+  const card = cards[0]!
+  await send('/new', 2)
+  expect(notices.at(-1)).toContain('creation rejected')
+  await press(3, card.outTrackId, card.denyValue)
+  expect(frames).toEqual([
+    { type: 'permission_response', requestId: 'req', requestInstanceId: 'original', allowed: false },
+  ])
+  await send('1', 4)
+  expect(notices.at(-1)).toContain('请勿重复提交')
+  expect(frames).toHaveLength(1)
+})
+
+testQueuedPermission(cardAdapter, 'rejects queued replies and expired card actions after a snapshot leaves only the new request', async ({
   receive, queueReplies, send, frames, notices,
 }) => {
   await receive({ ...request, requestId: 'req-old', requestInstanceId: 'expired' })
@@ -101,13 +133,6 @@ testQueuedPermission({
     ['permission_expired', 'req-old'], ['permission_current', 'req-new'],
   ])
   const [old, current] = cards
-  const press = (id: number, outTrackId: string, value: string, userId = user) => cardListeners[TOPIC_CARD]!({
-    headers: { messageId: String(id) },
-    data: JSON.stringify({
-      type: 'actionCallback', userId, outTrackId,
-      content: JSON.stringify({ cardPrivateData: { params: { value } } }),
-    }),
-  } as Parameters<StreamListener>[0])
   await press(4, old.outTrackId, old.alwaysValue)
   await press(5, old.outTrackId, current.alwaysValue)
   await press(6, current.outTrackId, current.alwaysValue, 'other-user')

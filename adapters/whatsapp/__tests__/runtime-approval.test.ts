@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import type { WhatsAppSocket } from '../session.js'
 import { enqueue } from '../../common/chat-queue.js'
+import { AdapterHttpClient } from '../../common/http-client.js'
 import { SessionStore } from '../../common/session-store.js'
 
 type Runtime = typeof import('../runtime.js')
@@ -393,6 +394,25 @@ test('WhatsApp logs the image rejection reason and delivers only the original te
     } finally {
       warn.mockRestore()
     }
+  })
+})
+
+test('WhatsApp completes a split image once across a failed /new', async () => {
+  await withRuntime(async (runtime, socket, root) => {
+    runtime.sessionStore.set(chat, 'original', root)
+    const source = 'data:image/png;base64,AQ=='
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: '![original](' })
+    const create = spyOn(AdapterHttpClient.prototype, 'createSession').mockRejectedValueOnce(Error('receipt lost'))
+    try {
+      await runtime.handleIncomingMessage({ key: { id: 'new', remoteJid: chat }, message: { conversation: '/new' } })
+      expect(socket.sendMessage.mock.calls.at(-1)?.[1].text).toContain('receipt lost')
+    } finally {
+      create.mockRestore()
+    }
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: source + ') ![duplicate](' + source + ')' })
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    const images = socket.sendMessage.mock.calls.filter(([, message]) => message.image)
+    expect(images.map(([jid, message]) => [jid, message.caption])).toEqual([[chat, 'original']])
   })
 })
 

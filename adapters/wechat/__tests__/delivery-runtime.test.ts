@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as sockets from 'ws'
 import { enqueue } from '../../common/chat-queue.js'
+import { AdapterHttpClient } from '../../common/http-client.js'
 import { adapterMigrationLifecycle } from '../../common/migration-lifecycle.js'
 import { bindSessionHandler } from '../../common/session-recovery.js'
 import { BINDING_CHANGED_NOTICE, SessionStore } from '../../common/session-store.js'
@@ -673,6 +674,31 @@ function approvalRecipients(requestId: string) {
   return attempts.filter(attempt => attempt.item_list[0].text_item.text.includes('/allow ' + requestId))
     .map(attempt => attempt.to_user_id)
 }
+
+it('keeps the reviewed WeChat approval without redelivery after a failed /new connection', async () => {
+  const id = await acknowledgeApproval()
+  const create = spyOn(AdapterHttpClient.prototype, 'createSession').mockResolvedValueOnce('second')
+  const ws = sockets as unknown as { default: () => WechatPeer }
+  const candidate = new WechatPeer()
+  const socket = spyOn(ws, 'default').mockImplementation(() => candidate)
+  Object.assign(socket, { OPEN: 1, CLOSED: 3 })
+  const open = spyOn(runtime.bridge, 'waitForOpen').mockImplementationOnce(async () => {
+    await candidate.receive({ ...request, requestId: 'candidate' })
+    return false
+  })
+  try {
+    expect(await command('/new')).toContain('连接服务器超时')
+    expect(approvalRecipients('candidate')).toEqual([])
+    expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+    expect(await command('/delivery ' + id)).toContain('人工核对：第 1 项已收到')
+    await runtime.handleServerMessage(chat, request)
+    expect(approvalRecipients(request.requestId)).toEqual([chat])
+  } finally {
+    open.mockRestore()
+    socket.mockRestore()
+    create.mockRestore()
+  }
+})
 
 it('keeps a reviewed approval through /new, /sessions, /resume and a restarted connection', async () => {
   const first = { id: 'first', title: '原会话', workDir: home, modifiedAt: '2026-12-20T12:00:00Z', messageCount: 1 }
