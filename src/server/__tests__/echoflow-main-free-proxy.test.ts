@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { runWithAgentProviderRoute, withRequestProviderRoute } from '../../utils/model/providerEnvScope.js'
 import { type ApiAttemptBudget, CannotRetryError, withRetry } from '../../services/api/withRetry.js'
 import { ensureStandaloneProviderProxy, stopStandaloneProviderProxyForTests } from '../proxy/standaloneProviderProxy.js'
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
@@ -617,8 +618,9 @@ describe('main free-tier provider proxy', () => {
     }
   })
 
-  test('only a bound desktop free proxy receives the shared budget marker', async () => {
-    const { reference, binding } = await openProcess(await configuredProvider())
+  test.each(['session', 'agent'])('only the bound desktop free proxy receives the %s budget marker', async owner => {
+    const providerId = await configuredProvider()
+    const { reference, binding } = await openProcess(providerId)
     const origin = 'http://127.0.0.1:' + ProviderService.getServerPort()
     const bound = origin + '/proxy/providers/' + reference
     const old = origin + '/proxy/providers/~process-' + crypto.randomUUID()
@@ -633,7 +635,7 @@ describe('main free-tier provider proxy', () => {
       process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
       process.env.ECHOFLOW_DESKTOP_SERVER_URL = origin
       for (const baseURL of [origin, old, bound]) {
-        process.env.ANTHROPIC_BASE_URL = baseURL
+        process.env.ANTHROPIC_BASE_URL = owner === 'session' ? baseURL : old
         const client = new Anthropic({
           baseURL, apiKey: 'proxy-managed', maxRetries: 0,
           fetch: async (input, init) => {
@@ -647,7 +649,11 @@ describe('main free-tier provider proxy', () => {
         const run = withRetry(async () => client, current => current.beta.messages.create({
           model, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }],
         }), { model, thinkingConfig: { type: 'disabled' }, apiAttemptBudget: { remaining: 1 } })
-        await expect(run.next()).rejects.toBeInstanceOf(CannotRetryError)
+        const route = owner === 'agent'
+          ? { providerId, providerName: 'Free', model, env: { ANTHROPIC_BASE_URL: baseURL } }
+          : undefined
+        const request = runWithAgentProviderRoute(route, () => withRequestProviderRoute(model, run))
+        await expect(request.next()).rejects.toBeInstanceOf(CannotRetryError)
       }
       expect(markers).toEqual([false, false, true])
       expect(inferenceCalls).toHaveLength(1)

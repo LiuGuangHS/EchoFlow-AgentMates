@@ -489,7 +489,7 @@ function localRetryKey(client: RetryClient, allowDesktop = true): LocalRetryKey 
       base.pathname.startsWith(prefix) &&
       /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(base.pathname.slice(prefix.length)) &&
       isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) &&
-      client.baseURL === process.env.ANTHROPIC_BASE_URL &&
+      client.baseURL === readProviderEnv('ANTHROPIC_BASE_URL') &&
       base.origin === readLegacyProductEnv('DESKTOP_SERVER_URL')) return '1'
 }
 
