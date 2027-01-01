@@ -1831,32 +1831,18 @@ class Project {
 
     const currentSessionId = getSessionId()
     const sessionId = (target?.sessionId ?? currentSessionId) as UUID
-    const originalFile = target?.filePath
-    const isCurrentSession = sessionId === (currentSessionId as UUID) &&
-      (!originalFile || this.sessionFile === null || this.sessionFileOwner === currentSessionId)
-
-    let sessionFile: string
-    if (isCurrentSession) {
+    let sessionFile = this.sessionFile
+    if (target && (target.sessionId !== currentSessionId ||
+        (sessionFile !== null && this.sessionFileOwner !== currentSessionId))) {
+      // A handoff can change the active file while a queued entry awaits its branch.
+      sessionFile = target.filePath
+    }
+    if (sessionFile === null) {
       // Buffer until materializeSessionFile runs (first user/assistant message).
-      if (this.sessionFile === null) {
-        const owner = target ?? captureEntryTarget(getTranscriptPath(), currentSessionId)
-        this.discardRevokedBatch(this.pendingEntries, owner.disabledEpoch)
-        this.pendingEntries.push({ entry, target: owner })
-        return
-      }
-      sessionFile = this.sessionFile
-    } else {
-      const existing = originalFile ?? (await this.getExistingSessionFile(sessionId))
-      checkTranscriptRoot(root)
-      if (!existing) {
-        logError(
-          new Error(
-            `appendEntry: session file not found for other session ${sessionId}`,
-          ),
-        )
-        return
-      }
-      sessionFile = existing
+      const owner = target ?? captureEntryTarget(getTranscriptPath(), currentSessionId)
+      this.discardRevokedBatch(this.pendingEntries, owner.disabledEpoch)
+      this.pendingEntries.push({ entry, target: owner })
+      return
     }
 
     // Only load current session messages if needed
@@ -1989,30 +1975,6 @@ class Project {
     }
 
     return this.sessionFile
-  }
-
-  /**
-   * Returns the session file path if it exists, null otherwise.
-   * Used for writing to sessions other than the current one.
-   * Caches positive results so we only stat once per session.
-   */
-  private existingSessionFiles = new Map<string, string>()
-  private async getExistingSessionFile(
-    sessionId: UUID,
-  ): Promise<string | null> {
-    const key = storageKey(sessionId)
-    const cached = this.existingSessionFiles.get(key)
-    if (cached) return cached
-
-    const targetFile = getTranscriptPathForSession(sessionId)
-    try {
-      await stat(targetFile)
-      this.existingSessionFiles.set(key, targetFile)
-      return targetFile
-    } catch (e) {
-      if (isFsInaccessible(e)) return null
-      throw e
-    }
   }
 
   private async persistToRemote(sessionId: UUID, entry: TranscriptMessage) {

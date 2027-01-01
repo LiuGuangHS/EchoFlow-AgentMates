@@ -474,6 +474,40 @@ test('revocation while building a transcript entry also excludes the late reply'
   expect(saved).toContain('fresh')
 })
 
+test.each(['', '  \t\r\n', '\uFEFF\r\n'])('empty user settings keep the CLI default for history (%j)', async content => {
+  const settings = join(root, 'settings.json')
+  writeFileSync(settings, content)
+  expect(getInitialSettings().cleanupPeriodDays).not.toBe(0)
+  await recordTranscript([createUserMessage({ content: 'kept with empty settings' })])
+  await flushSessionStorage()
+  expect(existsSync(getTranscriptPath())).toBe(true)
+  expect(readFileSync(getTranscriptPath(), 'utf8')).toContain('kept with empty settings')
+  expect(shouldCaptureApiTrace()).toBe(true)
+  expect(readFileSync(settings, 'utf8')).toBe(content)
+})
+
+test('a broken retention setting cannot release a pending write or a late response', async () => {
+  retention(365)
+  setPromptId(crypto.randomUUID())
+  const first = createUserMessage({ content: 'private question' })
+  await recordTranscript([first])
+  const settings = join(root, 'settings.json')
+  const broken = '{"cleanupPeriodDays":0'
+  writeFileSync(settings, broken)
+  await flushSessionStorage()
+  expect(shouldCaptureApiTrace()).toBe(false)
+  expect(readFileSync(settings, 'utf8')).toBe(broken)
+  retention(365)
+  const history = [first, createAssistantMessage({ content: 'private reply' })]
+  await recordTranscript(history)
+  setPromptId(crypto.randomUUID())
+  await recordTranscript([...history, createUserMessage({ content: 'new question' })])
+  await flushSessionStorage()
+  const saved = readFileSync(getTranscriptPath(), 'utf8')
+  expect(saved).not.toContain('private')
+  expect(saved).toContain('new question')
+})
+
 test('reopening user retention allows a clean session even when the watcher still has zero', async () => {
   retention(0)
   expect(getInitialSettings().cleanupPeriodDays).toBe(0)

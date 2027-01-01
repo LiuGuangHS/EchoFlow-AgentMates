@@ -307,7 +307,7 @@ function cliSetting(scope: string, kind: 'history' | 'trace'): CliSetting {
   if (previous?.revision === revision) return previous
 
   const bytes = revision ? readFileSync(path) : undefined
-  const settings = bytes ? parseManagedSettings(bytes) : {}
+  const settings = bytes ? parseCaptureSettings(bytes, kind) : {}
   const enabled = kind === 'history' ? settings.cleanupPeriodDays !== 0 : managedTraceEnabled(settings)
   const digest = bytes ? createHash('sha256').update(bytes).digest('hex') : ''
   // Unrelated settings edits leave permission intact. An identical replacement
@@ -3633,8 +3633,11 @@ function normalizeTraceCaptureSettings(
   return { enabled: managedTraceEnabled(settings), storageDir }
 }
 
-function parseManagedSettings(bytes: Uint8Array): Record<string, unknown> {
-  return normalizeJsonObject(parseStoredJson(decodeJsonText(bytes))) ?? {}
+function parseCaptureSettings(bytes: Uint8Array, kind: 'history' | 'trace' = 'trace'): Record<string, unknown> {
+  const text = decodeJsonText(bytes)
+  // The CLI settings reader treats a blank user file as an empty object.
+  if (kind === 'history' && !text.trim()) return {}
+  return normalizeJsonObject(parseStoredJson(text)) ?? {}
 }
 
 function readManagedSettingsSync(
@@ -3645,7 +3648,7 @@ function readManagedSettingsSync(
     if (!existsSync(filePath)) return {}
     const stat = statSync(filePath)
     if (!stat.isFile()) return {}
-    return parseManagedSettings(readFileSync(filePath))
+    return parseCaptureSettings(readFileSync(filePath))
   } catch {
     return {}
   }
@@ -3655,7 +3658,7 @@ async function readManagedSettings(
   scope = getClaudeConfigHomeDir(),
 ): Promise<Record<string, unknown>> {
   try {
-    return parseManagedSettings(await fs.readFile(getManagedSettingsPath(scope)))
+    return parseCaptureSettings(await fs.readFile(getManagedSettingsPath(scope)))
   } catch {
     return {}
   }
