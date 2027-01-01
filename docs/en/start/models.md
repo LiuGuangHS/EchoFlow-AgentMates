@@ -26,7 +26,7 @@ For connections created with **Add Model**, see **After saving** to test the con
 
 Main and Dedicated have independent sign-ins. You can keep both connected and choose which account or allowance to use for each chat.
 
-- **Free models on Main** — Click **Sign in for free models** and sign in to Main in your system browser. The app checks your device eligibility and free allowance. The chat stops when the allowance runs out.
+- **Free models on Main** — Click **Sign in for free models** and sign in on the embedded Main page. You can also choose your system browser under **More actions**. The app checks your device eligibility and free allowance. The chat stops when the allowance runs out.
 - **Paid main models** — After signing in to Main, select **Use paid models** to send messages against your Main account balance. The first time you use Main models, the app creates an API key if needed. It has no expiry, per-key quota, or model restrictions.
 - **Dedicated** — Click **Sign in and start** and approve OAuth access with PKCE in your system browser. The app automatically retrieves a channel key. Messages use your Dedicated account's quota or balance.
 

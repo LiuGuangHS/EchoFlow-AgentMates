@@ -45,6 +45,25 @@ const open = vi.fn()
 const main = (account: EchoFlowAccount | null) => ({ account, accounts: { main: account, dedicated: null } })
 const accounts = vi.mocked(echoflowApi.getAccounts)
 const initialHost = window.desktopHost
+const mainReceipt = { status: 'authenticated', userId: signedIn.userId } as const
+
+function offerEmbeddedLogin() {
+  const login = vi.fn().mockResolvedValue(mainReceipt)
+  window.desktopHost!.echoFlow.openMainLogin = login
+  accounts.mockResolvedValueOnce(main(null))
+  vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: signedIn })
+  return login
+}
+
+function expectBrowserRequest() {
+  const request = {
+    attemptId: 'fixture', authUrl: 'https://api.echoflowai.cc/desktop-login?request=console123', expiresAt: Date.now() + 300_000,
+  }
+  vi.mocked(echoflowApi.startDesktopAuth).mockResolvedValue(request)
+  vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'pending', callbackReceived: false })
+  vi.mocked(echoflowApi.cancelDesktopAuth).mockResolvedValue({ status: 'cancelled' })
+  return request
+}
 
 describe('Main station models', () => {
   beforeEach(() => {
@@ -75,6 +94,282 @@ describe('Main station models', () => {
     window.desktopHost = initialHost
     useProviderStore.setState(useProviderStore.getInitialState(), true)
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
+  })
+
+  it('uses the embedded main login for the primary button and starts once after the verified account is read back', async () => {
+    const login = offerEmbeddedLogin()
+    const confirmation = Promise.withResolvers<{ account: EchoFlowAccount }>()
+    vi.mocked(echoflowApi.refreshAccount).mockReturnValueOnce(confirmation.promise)
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    expect(login).toHaveBeenCalledExactlyOnceWith(expect.any(String), null)
+    expect(echoflowApi.startDesktopAuth).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+    expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith('main', signedIn.userId)
+    expect(setup).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: L('echoflowsihub.signIn') })).toBeDisabled()
+    await act(async () => confirmation.resolve({ account: signedIn }))
+    expect(setup).toHaveBeenCalledExactlyOnceWith({ userId: signedIn.userId })
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: free.id, modelId: model }))
+    expect(echoflowApi.prepareMainToken).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().activeId).toBe('unrelated')
+  })
+
+  it('uses the same embedded account confirmation for sign-in only without creating a Key', async () => {
+    const login = offerEmbeddedLogin()
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.signIn')) })
+    expect(login).toHaveBeenCalledOnce()
+    expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith('main', signedIn.userId)
+    expect(setup).not.toHaveBeenCalled()
+    expect(echoflowApi.prepareMainToken).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('offers explicit use of a recovered site session before creating a Key', async () => {
+    offerEmbeddedLogin().mockResolvedValue({ ...mainReceipt, requiresConfirmation: true })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    expect(setup).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+    expect(card().getByText(L('echoflowApiOfficialLogin.confirmRestored'))).toBeVisible()
+    await act(async () => { fireEvent.click(button('echoflowsihub.useFree')) })
+    expect(setup).toHaveBeenCalledExactlyOnceWith({ userId: signedIn.userId })
+    expect(start).toHaveBeenCalledOnce()
+  })
+
+  it('uses explicit browser approval to switch a connected main account instead of accepting the same embedded session again', async () => {
+    const login = vi.fn()
+    window.desktopHost!.echoFlow.openMainLogin = login
+    const request = expectBrowserRequest()
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    fireEvent.click(card().getByRole('button', { name: translate('en', 'echoflowsihub.more', { name: L('echoflowsihub.main') }) }))
+    await act(async () => { fireEvent.click(button('echoflowsihub.switchAccount')) })
+    expect(open).toHaveBeenCalledExactlyOnceWith(request.authUrl)
+    expect(login).not.toHaveBeenCalled()
+    expect(setup).not.toHaveBeenCalled()
+  })
+
+  it('reports an unavailable account read without reporting that the main user changed', async () => {
+    offerEmbeddedLogin()
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    accounts.mockRejectedValueOnce(new Error('read unavailable'))
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    expect(card().getByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.loadFailed'))
+    expect(echoflowApi.refreshAccount).not.toHaveBeenCalled()
+    expect(setup).not.toHaveBeenCalled()
+  })
+
+  it('reloads provider revisions after a sign-in refresh publishes a previously pending Key', async () => {
+    offerEmbeddedLogin()
+    accounts.mockResolvedValue(main({ ...complete, tokens: [{ ...appKey, pendingProviderSync: true }] }))
+    vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: complete })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.signIn')) })
+    expect(reload).toHaveBeenCalledOnce()
+    expect(setup).not.toHaveBeenCalled()
+  })
+
+  it.each(['cancelled', 'unknown', 'failed', 'no identity', 'wrong owner', 'wrong station', 'expired', 'refresh failed'])(
+    'does not prepare a Key when the embedded login is %s', async scenario => {
+      vi.useFakeTimers()
+      const login = offerEmbeddedLogin()
+      if (scenario === 'no identity') login.mockResolvedValue('authenticated')
+      else if (scenario === 'wrong owner') login.mockResolvedValue({ ...mainReceipt, userId: 'other' })
+      else if (scenario === 'wrong station') accounts.mockResolvedValue(main({ ...signedIn, endpoint: 'dedicated' }))
+      else if (scenario === 'expired') vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: { ...signedIn, live: false } })
+      else if (scenario === 'refresh failed') vi.mocked(echoflowApi.refreshAccount).mockRejectedValue(new Error('offline'))
+      else login.mockResolvedValue(scenario)
+      await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+      fireEvent.click(button('echoflowsihub.signInFree'))
+      await act(async () => vi.advanceTimersByTimeAsync(2500))
+      expect(login).toHaveBeenCalledOnce()
+      expect(setup).not.toHaveBeenCalled()
+      expect(echoflowApi.prepareMainToken).not.toHaveBeenCalled()
+      expect(start).not.toHaveBeenCalled()
+      if (scenario === 'wrong owner' || scenario === 'wrong station') {
+        expect(card().getByRole('alert')).toHaveTextContent(L('echoflowsihub.accountChanged'))
+        expect(echoflowApi.refreshAccount).not.toHaveBeenCalled()
+      }
+    },
+  )
+
+  it('discards a late embedded success after the user closed the login pane', async () => {
+    const result = Promise.withResolvers<typeof mainReceipt>()
+    const login = offerEmbeddedLogin().mockReturnValue(result.promise)
+    const cancel = vi.fn().mockResolvedValue(undefined)
+    window.desktopHost!.echoFlow.cancelLogin = cancel
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    fireEvent.click(button('echoflowsihub.signInFree'))
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowApiOfficialLogin.cancel') }))
+    await act(async () => result.resolve(mainReceipt))
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(login.mock.calls[0]![0])
+    expect(setup).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('resumes the same browser request after sign-in landed at /console and waits for explicit approval', async () => {
+    vi.useFakeTimers()
+    const login = offerEmbeddedLogin()
+    const request = expectBrowserRequest()
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    fireEvent.click(card().getByRole('button', { name: translate('en', 'echoflowsihub.more', { name: L('echoflowsihub.main') }) }))
+    fireEvent.click(button('echoflowApiOfficialLogin.browserAuthFree'))
+    await act(async () => vi.advanceTimersByTimeAsync(4100))
+    expect(login).not.toHaveBeenCalled()
+    expect(open).toHaveBeenCalledExactlyOnceWith(request.authUrl)
+    expect(card().getByText(L('echoflowApiOfficialLogin.browserAuthConsole'))).toBeVisible()
+    expect(setup).not.toHaveBeenCalled()
+    expect(echoflowApi.refreshAccount).not.toHaveBeenCalled()
+    const reopening = Promise.withResolvers<void>()
+    open.mockReturnValueOnce(reopening.promise)
+    const resume = button('echoflowApiOfficialLogin.browserAuthResume')
+    await act(async () => { fireEvent.click(resume) })
+    expect(resume).toBeDisabled()
+    fireEvent.click(resume)
+    await act(async () => reopening.resolve())
+    expect(open.mock.calls).toEqual([[request.authUrl], [request.authUrl]])
+    expect(echoflowApi.startDesktopAuth).toHaveBeenCalledOnce()
+    expect(echoflowApi.cancelDesktopAuth).not.toHaveBeenCalled()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'pending', callbackReceived: true })
+    await act(async () => vi.advanceTimersByTimeAsync(2000))
+    expect(card().queryByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthResume') })).toBeNull()
+    expect(setup).not.toHaveBeenCalled()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'authorized', account: signedIn })
+    await act(async () => vi.advanceTimersByTimeAsync(5000))
+    expect(echoflowApi.refreshAccount).toHaveBeenCalledExactlyOnceWith('main', signedIn.userId)
+    expect(setup).toHaveBeenCalledExactlyOnceWith({ userId: signedIn.userId })
+    expect(start).toHaveBeenCalledOnce()
+    expect(echoflowApi.desktopAuthStatus).toHaveBeenCalledTimes(5)
+  })
+
+  it.each(['expired', 'cancelled', 'received', 'authorized'] as const)(
+    'rechecks a browser attempt before reopening it when already %s', async phase => {
+      vi.useFakeTimers()
+      accounts.mockResolvedValue(main(null))
+      expectBrowserRequest()
+      vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: signedIn })
+      await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+      await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+      vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue(phase === 'received'
+        ? { status: 'pending', callbackReceived: true }
+        : phase === 'authorized' ? { status: phase, account: signedIn } : { status: phase })
+      await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.browserAuthResume')) })
+      expect(open).toHaveBeenCalledOnce()
+      expect(echoflowApi.startDesktopAuth).toHaveBeenCalledOnce()
+      expect(card().queryByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthResume') })).toBeNull()
+      expect(setup).toHaveBeenCalledTimes(phase === 'authorized' ? 1 : 0)
+      expect(start).toHaveBeenCalledTimes(phase === 'authorized' ? 1 : 0)
+      if (phase === 'cancelled') {
+        expect(card().getByText(L('echoflowsihub.cancelled'))).toBeVisible()
+        expect(card().queryByRole('alert')).toBeNull()
+      }
+      if (phase === 'expired') expect(card().getByRole('alert')).toHaveTextContent(L('echoflowApiOfficialLogin.browserAuthExpired'))
+    },
+  )
+
+  it.each([
+    ['denied', 'echoflowApiOfficialLogin.browserAuthDenied'],
+    ['exchange_failed', 'echoflowApiOfficialLogin.browserAuthFailed'],
+    ['account_unverified', 'echoflowApiOfficialLogin.browserAuthUnverified'],
+    ['save_failed', 'echoflowApiOfficialLogin.signInUnknown'],
+  ] as const)('explains the main authorization failure %s without displaying the server response', async (reason, label) => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValue(main(null))
+    expectBrowserRequest()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'failed', reason, message: 'fixture detail' })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    await act(async () => vi.advanceTimersByTimeAsync(2100))
+    expect(card().queryByText('fixture detail')).toBeNull()
+    expect(card().getByText(L(label))).toBeVisible()
+    expect(button('echoflowsihub.signInFree')).toBeEnabled()
+    expect(echoflowApi.refreshAccount).not.toHaveBeenCalled()
+    expect(setup).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed system browser launch and releases its unused main listener', async () => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValue(main(null))
+    const request = expectBrowserRequest()
+    open.mockRejectedValueOnce(new Error('browser unavailable'))
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    await act(async () => vi.advanceTimersByTimeAsync(2100))
+    expect(card().getByRole('alert')).toHaveTextContent(L('echoflowsihub.browserUnavailable'))
+    expect(echoflowApi.cancelDesktopAuth).toHaveBeenCalledExactlyOnceWith(request.attemptId)
+    expect(echoflowApi.desktopAuthStatus).not.toHaveBeenCalled()
+    expect(setup).not.toHaveBeenCalled()
+  })
+
+  it('keeps the first approval valid after the browser could not reopen and ignores a late failure', async () => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValue(main(null))
+    expectBrowserRequest()
+    vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: signedIn })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    open.mockRejectedValueOnce(new Error('unavailable'))
+    await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.browserAuthResume')) })
+    expect(card().getByRole('alert')).toHaveTextContent(L('echoflowsihub.reopenFailed'))
+    expect(echoflowApi.cancelDesktopAuth).not.toHaveBeenCalled()
+    const reopening = Promise.withResolvers<void>()
+    open.mockReturnValueOnce(reopening.promise)
+    await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.browserAuthResume')) })
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'authorized', account: signedIn })
+    await act(async () => vi.advanceTimersByTimeAsync(2100))
+    await act(async () => reopening.reject(new Error('late')))
+    expect(start).toHaveBeenCalledOnce()
+    expect(card().queryByRole('alert')).toBeNull()
+  })
+
+  it('rereads an account committed just before cancellation without starting setup', async () => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValueOnce(main(null))
+    expectBrowserRequest()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'pending', callbackReceived: true })
+    vi.mocked(echoflowApi.cancelDesktopAuth).mockResolvedValue({ status: 'authorized' })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    fireEvent.click(button('echoflowsihub.signInFree'))
+    await act(async () => vi.advanceTimersByTimeAsync(2100))
+    await act(async () => { fireEvent.click(button('common.cancel')) })
+    expect(accounts).toHaveBeenCalledTimes(2)
+    expect(button('echoflowsihub.useFree')).toBeEnabled()
+    expect(setup).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+  })
+
+  it('keeps polling across a stale pending reply at expiry and accepts a timely server approval', async () => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValue(main(null))
+    const request = expectBrowserRequest()
+    const stale = Promise.withResolvers<{ status: 'pending'; callbackReceived: false }>()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockReturnValueOnce(stale.promise)
+      .mockResolvedValue({ status: 'authorized', account: signedIn })
+    vi.mocked(echoflowApi.refreshAccount).mockResolvedValue({ account: signedIn })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    fireEvent.click(button('echoflowApiOfficialLogin.browserAuthResume'))
+    vi.setSystemTime(request.expiresAt + 1)
+    await act(async () => stale.resolve({ status: 'pending', callbackReceived: false }))
+    await act(async () => vi.advanceTimersByTimeAsync(2100))
+    expect(echoflowApi.cancelDesktopAuth).not.toHaveBeenCalled()
+    expect(open).toHaveBeenCalledOnce()
+    expect(start).toHaveBeenCalledOnce()
+  })
+
+  it('waits for a legacy listener without reopening a potentially consumed approval', async () => {
+    vi.useFakeTimers()
+    accounts.mockResolvedValue(main(null))
+    expectBrowserRequest()
+    vi.mocked(echoflowApi.desktopAuthStatus).mockResolvedValue({ status: 'pending' })
+    await act(async () => { render(<EchoFlowAPIOfficialLogin onStart={start} />) })
+    await act(async () => { fireEvent.click(button('echoflowsihub.signInFree')) })
+    await act(async () => { fireEvent.click(button('echoflowApiOfficialLogin.browserAuthResume')) })
+    expect(open).toHaveBeenCalledOnce()
+    expect(card().queryByRole('button', { name: L('echoflowApiOfficialLogin.browserAuthResume') })).toBeNull()
+    expect(button('common.cancel')).toBeEnabled()
   })
 
   it('shows the full free-tier catalog and syncs the free provider automatically after browser sign-in', async () => {

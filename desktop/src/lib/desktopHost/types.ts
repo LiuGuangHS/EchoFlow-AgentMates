@@ -169,6 +169,9 @@ export type PreviewBounds = {
 export type WorkspaceBrowserBounds = PreviewBounds
 
 export type EchoFlowLoginEndpoint = 'main' | 'dedicated'
+export type EchoFlowMainLoginResult =
+  | 'cancelled' | 'failed' | 'unknown'
+  | { status: 'authenticated'; userId: string; requiresConfirmation?: boolean }
 export type EchoFlowLoginResult =
   | 'authenticated' | 'cancelled' | 'failed' | 'unknown' | 'no_models'
   | 'not_configured' | 'handoff_not_configured' | 'invalid_redirect_uri' | 'timeout' | 'browser_unavailable'
@@ -533,6 +536,7 @@ export type DesktopHost = {
   isDesktop: boolean
   capabilities: DesktopHostCapabilities
   echoFlow: {
+    openMainLogin?(attemptId: string, bounds: PreviewBounds | null): Promise<EchoFlowMainLoginResult>
     openLogin(endpoint: EchoFlowLoginEndpoint | 'echoflowsihub', attemptId: string, bounds: PreviewBounds | null): Promise<EchoFlowLoginResult>
     setLoginBounds(attemptId: string, bounds: PreviewBounds | null): Promise<void>
     checkLogin?(attemptId: string): Promise<void>

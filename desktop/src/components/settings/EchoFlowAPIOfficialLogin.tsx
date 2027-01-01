@@ -12,6 +12,7 @@ import {
   channelFailure, mainSetupError, prepareFreeModels, preparePaidModels, readMainSelection, type MainSetupState, type MainUse,
 } from '@/lib/echoFlowChannels'
 import { supportsSiHubSignIn } from '@/lib/providerModels'
+import { startMainStationBrowserLogin, type MainBrowserPhase } from '@/lib/mainStationBrowserLogin'
 import { connectionSignal } from '@/api/connectionLifetime'
 import type { RuntimeSelection } from '@/types/runtime'
 import { EchoFlowChannels } from './EchoFlowChannels'
@@ -30,7 +31,7 @@ import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { getDesktopHost } from '@/lib/desktopHost'
-import type { DesktopHost, PreviewBounds } from '@/lib/desktopHost/types'
+import type { EchoFlowLoginResult, EchoFlowMainLoginResult, PreviewBounds } from '@/lib/desktopHost/types'
 import { ApiError } from '../../api/client'
 
 type Props = {
@@ -90,7 +91,6 @@ type LineFeedback = {
 
 const ENDPOINTS = ['main', 'dedicated'] as const
 const ACCOUNT_RECHECK_DELAYS = [0, 250, 750]
-const BROWSER_AUTH_STATUS_ERROR_LIMIT = 3
 const pendingDisconnects = new Map<EchoFlowEndpoint, Promise<unknown>>()
 
 function isLive(account: EchoFlowAccount | null | undefined): account is EchoFlowAccount {
@@ -130,25 +130,19 @@ export function EchoFlowAPIOfficialLogin({
   const [showManagementToken, setShowManagementToken] = useState(false)
   const [credentialEditor, setCredentialEditor] = useState(false)
   const [feedback, setFeedback] = useState<Record<EchoFlowEndpoint, LineFeedback>>({ main: {}, dedicated: {} })
-  const [browserAuth, setBrowserAuth] = useState<{ attemptId: string; waiting: boolean } | null>(null)
-  const browserAuthTimer = useRef<ReturnType<typeof setInterval> | null>(null)
-  const browserAuthAttemptRef = useRef<string | null>(null)
-  const browserAuthStatusErrors = useRef(0)
-  const stopBrowserAuthPolling = () => {
-    if (browserAuthTimer.current) clearInterval(browserAuthTimer.current)
-    browserAuthTimer.current = null
-  }
+  const [browserPhase, setBrowserPhase] = useState<MainBrowserPhase>()
+  const browserAuth = useRef<ReturnType<typeof startMainStationBrowserLogin> | null>(null)
 
   useEffect(() => () => {
-    stopBrowserAuthPolling()
-    const attemptId = browserAuthAttemptRef.current
-    if (attemptId) void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
+    browserAuth.current?.cancel()
+    browserAuth.current = null
   }, [])
 
   const { busy } = feedback.main
   const account = accounts.main
   const desktopHost = getDesktopHost()
   const canUseNativeLogin = desktopHost.capabilities.echoFlowAccount
+  const canConfirmNativeLogin = canUseNativeLogin && !!desktopHost.echoFlow.openMainLogin
   const canUseBrowserAuth = !desktopHost.isDesktop && supportsSiHubSignIn()
   const canUseAccountAuth = canUseNativeLogin || canUseBrowserAuth
 
@@ -172,7 +166,8 @@ export function EchoFlowAPIOfficialLogin({
         const next = loadedAccounts ?? { main: legacyAccount, dedicated: null }
         const accepted: Partial<Accounts> = {}
         for (const endpoint of currentEndpoints()) {
-          const loaded = next[endpoint]
+          const candidate = next[endpoint]
+          const loaded = candidate?.endpoint && candidate.endpoint !== endpoint ? null : candidate
           accepted[endpoint] = loaded
           if (endpoint === 'main' && loaded) {
             setCredentials(current => current.userIdEdited ? current : { ...current, userId: loaded.userId })
@@ -286,9 +281,9 @@ export function EchoFlowAPIOfficialLogin({
     }
   }
 
-  const signIn = () => {
+  const signIn = (withFreeModels: boolean) => {
     const endpoint = 'main'
-    if (activeLoginId.current || isWriting) return
+    if (owner.aborted || activeLoginId.current || isWriting || dedicatedLoginActive) return
     const id = crypto.randomUUID()
     const isCurrent = startOperation(endpoint)
     activeLoginId.current = id
@@ -297,9 +292,9 @@ export function EchoFlowAPIOfficialLogin({
     const onClose = () => onLoginActive?.(false)
     setLogin({ id, endpoint, onClose, run: async (bounds) => {
       const host = getDesktopHost().echoFlow
-      let outcome: Awaited<ReturnType<DesktopHost['echoFlow']['openLogin']>>
+      let outcome: EchoFlowLoginResult | EchoFlowMainLoginResult
       try {
-        outcome = await host.openLogin(endpoint, id, bounds)
+        outcome = host.openMainLogin ? await host.openMainLogin(id, bounds) : await host.openLogin(endpoint, id, bounds)
       } catch {
         outcome = 'failed'
       }
@@ -328,12 +323,26 @@ export function EchoFlowAPIOfficialLogin({
             return
           }
         }
-      } else if (outcome === 'authenticated' && paneOpen) {
+      } else if (paneOpen && typeof outcome === 'object' && outcome?.status === 'authenticated' && 'userId' in outcome) {
+        setLineFeedback(endpoint, { busy: 'refresh' })
+        const loaded = await load([endpoint])
+        if (!isCurrent()) return
+        if (loaded.main === undefined) {
+          setLineFeedback(endpoint, { busy: undefined })
+          return
+        }
+        if (!outcome.userId || loaded.main?.userId !== outcome.userId) {
+          setLineFeedback(endpoint, { busy: undefined, error: t('echoflowsihub.accountChanged') })
+          return
+        }
+        await confirmMainLogin(loaded.main, isCurrent, withFreeModels, outcome.requiresConfirmation ? 'restored' : 'embedded')
+      } else if (outcome === 'authenticated' && paneOpen && !host.openMainLogin && !withFreeModels) {
+        // Older hosts return no identity. They can refresh an account, but never provision a Key.
         setLineFeedback(endpoint, { busy: 'refresh' })
         const loaded = await load([endpoint])
         if (isCurrent()) void refreshLine(endpoint, isCurrent, loaded[endpoint]?.userId)
       } else {
-        if (outcome === 'failed' && paneOpen) setLineFeedback(endpoint, { error: t('echoflowApiOfficialLogin.signInFailed') })
+        if (paneOpen) setLineFeedback(endpoint, { error: t('echoflowApiOfficialLogin.signInFailed') })
         void load([endpoint], false)
       }
     } })
@@ -400,7 +409,7 @@ export function EchoFlowAPIOfficialLogin({
     try {
       const { account: refreshed } = await echoflowApi.refreshAccount(endpoint, userId)
       if (!isCurrent()) return
-      if (userId && refreshed.userId !== userId) {
+      if ((userId && refreshed.userId !== userId) || (refreshed.endpoint && refreshed.endpoint !== endpoint)) {
         setLineFeedback(endpoint, { error: t('echoflowsihub.accountChanged') })
         await loadAccounts.current?.([endpoint], false)
         return
@@ -558,91 +567,75 @@ export function EchoFlowAPIOfficialLogin({
   </>
 
   const loginBlocked = isWriting || !!login || dedicatedLoginActive
-  const mainLogin = canUseNativeLogin && <Button ref={signInButtonRef} size="sm" variant="secondary"
-    onClick={signIn} disabled={loginBlocked}>{t(isLive(account) ? 'echoflowsihub.switchAccount' : 'echoflowApiOfficialLogin.signIn')}</Button>
-  const browserAuthLogin = canUseAccountAuth && !browserAuth?.waiting && <Button size="sm" variant="secondary"
+  const embeddedAction = canUseNativeLogin && (!isLive(account) || !canConfirmNativeLogin)
+  const mainLogin = embeddedAction && <Button ref={signInButtonRef} size="sm" variant="secondary"
+    onClick={() => signIn(false)} disabled={loginBlocked}>{t(isLive(account) ? 'echoflowsihub.switchAccount' : 'echoflowApiOfficialLogin.signIn')}</Button>
+  const browserAuthLogin = canUseAccountAuth && !browserPhase && <Button size="sm" variant="secondary"
     disabled={loginBlocked} icon={<ExternalLink size={14} strokeWidth={1.75} />}
     onClick={() => void startBrowserAuth(false)}>
-    {t(isLive(account) && !canUseNativeLogin ? 'echoflowsihub.switchAccount' : 'echoflowApiOfficialLogin.browserAuthSignIn')}
+    {t(isLive(account) && !embeddedAction ? 'echoflowsihub.switchAccount' : 'echoflowApiOfficialLogin.browserAuthSignIn')}
   </Button>
 
-  const cancelBrowserAuth = () => {
-    stopBrowserAuthPolling()
-    const attemptId = browserAuthAttemptRef.current
-    browserAuthAttemptRef.current = null
-    setBrowserAuth(null)
-    setLineFeedback('main', { busy: undefined })
-    if (attemptId) void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
+  const confirmMainLogin = async (
+    confirmed: EchoFlowAccount, isCurrent: () => boolean, withFreeModels: boolean, source: 'embedded' | 'restored' | 'browser',
+  ) => {
+    const { userId } = confirmed
+    if (!userId?.trim() || (confirmed.endpoint && confirmed.endpoint !== 'main') || !isLive(confirmed)) {
+      setLineFeedback('main', { busy: undefined, error: t('echoflowsihub.accountChanged') })
+      return
+    }
+    storeAccount('main', confirmed)
+    setCredentials(current => current.userIdEdited ? current : { ...current, userId })
+    setLineFeedback('main', { busy: 'refresh' })
+    const pendingKey = confirmed.tokens?.some(token => token.pendingProviderSync)
+    const refreshed = await refreshLine('main', isCurrent, userId, pendingKey)
+    if (!refreshed || !isCurrent() || !isLive(refreshed)) return
+    if (withFreeModels && source === 'restored') {
+      setLineFeedback('main', { notice: t('echoflowApiOfficialLogin.confirmRestored') })
+    } else if (withFreeModels) {
+      await setup('free', isCurrent, { userId })
+    } else if (source === 'browser') {
+      setLineFeedback('main', { notice: t('echoflowApiOfficialLogin.browserAuthSuccess') })
+    }
+  }
+
+  const cancelBrowserAuth = async () => {
+    const attempt = browserAuth.current
+    if (!attempt) return
+    const isCurrent = startOperation('main')
+    browserAuth.current = null
+    setBrowserPhase(undefined)
+    const status = await attempt.cancel()
+    if (isCurrent() && status !== 'cancelled') await loadAccounts.current?.(['main'])
   }
 
   const startBrowserAuth = async (withFreeModels: boolean) => {
-    if (browserAuth?.waiting || loginBlocked) return
-    stopBrowserAuthPolling()
+    if (owner.aborted || browserAuth.current || loginBlocked) return
     const isCurrent = startOperation('main', 'browserAuth')
-    try {
-      const { attemptId, authUrl } = await echoflowApi.startDesktopAuth()
-      if (!isCurrent()) {
-        void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
-        return
-      }
-      browserAuthAttemptRef.current = attemptId
-      browserAuthStatusErrors.current = 0
-      setBrowserAuth({ attemptId, waiting: true })
-      await getDesktopHost().shell.open(authUrl)
-      if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
-      let checking = false
-      browserAuthTimer.current = setInterval(() => {
-        if (checking) return
-        checking = true
-        void echoflowApi.desktopAuthStatus(attemptId).then(async result => {
-          if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
-          if (result.status === 'pending') {
-            browserAuthStatusErrors.current = 0
-            return
-          }
-          stopBrowserAuthPolling()
-          browserAuthAttemptRef.current = null
-          browserAuthStatusErrors.current = 0
-          setBrowserAuth(null)
-          if (result.status === 'authorized' && result.account) {
-            storeAccount('main', result.account)
-            const { userId } = result.account
-            setCredentials(current => current.userIdEdited ? current : { ...current, userId })
-            setLineFeedback('main', { busy: 'refresh' })
-            const refreshed = await refreshLine('main', isCurrent, userId)
-            if (!refreshed || !isCurrent()) return
-            if (!isLive(refreshed)) {
-              setLineFeedback('main', { error: t('echoflowApiOfficialLogin.needsRelogin') })
-            } else if (withFreeModels) {
-              await setup('free', isCurrent, { userId: refreshed.userId })
-            } else {
-              setLineFeedback('main', { notice: t('echoflowApiOfficialLogin.browserAuthSuccess') })
-            }
-          } else {
-            const error = result.message && result.message !== 'token_invalid'
-              ? result.message : t('echoflowApiOfficialLogin.browserAuthFailed')
-            setLineFeedback('main', { busy: undefined, error })
-          }
-        }).catch(caught => {
-          if (browserAuthAttemptRef.current !== attemptId || !isCurrent()) return
-          browserAuthStatusErrors.current += 1
-          if (browserAuthStatusErrors.current < BROWSER_AUTH_STATUS_ERROR_LIMIT) return
-          stopBrowserAuthPolling()
-          browserAuthAttemptRef.current = null
-          browserAuthStatusErrors.current = 0
-          setBrowserAuth(null)
-          setLineFeedback('main', { busy: undefined, error: withReason(t('echoflowApiOfficialLogin.browserAuthFailed'), caught) })
-          void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
-        }).finally(() => { checking = false })
-      }, 2000)
-    } catch (caught) {
-      if (!isCurrent()) return
-      const attemptId = browserAuthAttemptRef.current
-      if (attemptId) void echoflowApi.cancelDesktopAuth(attemptId).catch(() => {})
-      browserAuthAttemptRef.current = null
-      setBrowserAuth(null)
-      setLineFeedback('main', { busy: undefined, error: withReason(t('echoflowApiOfficialLogin.browserAuthFailed'), caught) })
+    setBrowserPhase('opening')
+    const attempt = startMainStationBrowserLogin(setBrowserPhase)
+    browserAuth.current = attempt
+    const result = await attempt.result
+    if (browserAuth.current !== attempt || !isCurrent()) return
+    browserAuth.current = null
+    setBrowserPhase(undefined)
+    if (result.status === 'authorized' && result.account) {
+      await confirmMainLogin(result.account, isCurrent, withFreeModels, 'browser')
+      return
     }
+    if (result.status === 'cancelled') {
+      setLineFeedback('main', { busy: undefined, notice: t('echoflowsihub.cancelled') })
+      return
+    }
+    let error = t('echoflowApiOfficialLogin.browserAuthFailed')
+    if (result.status === 'browser_unavailable') error = t('echoflowsihub.browserUnavailable')
+    else if (result.status === 'popup_blocked') error = t('echoflowsihub.popupBlocked')
+    else if (result.status === 'request_failed') error = withReason(error, result.cause)
+    else if (result.status === 'expired') error = t('echoflowApiOfficialLogin.browserAuthExpired')
+    else if (result.reason === 'denied') error = t('echoflowApiOfficialLogin.browserAuthDenied')
+    else if (result.reason === 'account_unverified') error = t('echoflowApiOfficialLogin.browserAuthUnverified')
+    else if (result.reason === 'save_failed') error = t('echoflowApiOfficialLogin.signInUnknown')
+    setLineFeedback('main', { busy: undefined, error })
   }
 
   const clearAttempt = (use: MainUse) => {
@@ -701,6 +694,7 @@ export function EchoFlowAPIOfficialLogin({
   }
 
   const mainConnected = isLive(account)
+  const canResume = browserPhase === 'waiting' || browserPhase === 'reopening' || browserPhase === 'reopenFailed' || browserPhase === 'popupBlocked'
   return (<>
     <div className={loginPane && !loginHost ? 'hidden' : 'divide-y divide-[var(--color-border-separator)] rounded-[var(--radius-xl)] border border-[var(--color-border)]'}>
       <SiHubDedicatedLogin account={accounts.dedicated} currency={currency} onStart={onStart}
@@ -720,15 +714,20 @@ export function EchoFlowAPIOfficialLogin({
         currency={currency} onStart={onStart} onAddFromToken={onAddFromToken} onChannelSaved={onChannelSaved}
         busy={!!busy || !!login || dedicatedLoginActive} refresh={mainConnected ? refreshAccount : undefined} createToken={createToken}
         onUseFreeToken={mainConnected ? tokenId => startMain('free', { tokenId }) : undefined}
-        login={!mainConnected && !browserAuth?.waiting && canUseAccountAuth && <>
-          <Button size="md" disabled={loginBlocked} onClick={() => void startBrowserAuth(true)}
-            icon={<ExternalLink size={14} strokeWidth={1.75} />} aria-describedby={consentId}>
+        login={!mainConnected && !browserPhase && canUseAccountAuth && <>
+          <Button size="md" disabled={loginBlocked} onClick={() => canConfirmNativeLogin ? signIn(true) : void startBrowserAuth(true)}
+            icon={canConfirmNativeLogin ? undefined : <ExternalLink size={14} strokeWidth={1.75} />} aria-describedby={consentId}>
             {t('echoflowsihub.signInFree')}
           </Button>
           {mainLogin}
         </>}
         actions={<>
           {mainConnected && mainLogin}
+          {!mainConnected && canConfirmNativeLogin && !browserPhase &&
+            <Button size="sm" variant="secondary" disabled={loginBlocked} aria-describedby={consentId}
+              icon={<ExternalLink size={14} strokeWidth={1.75} />} onClick={() => void startBrowserAuth(true)}>
+              {t('echoflowApiOfficialLogin.browserAuthFree')}
+            </Button>}
           {browserAuthLogin}
           <Button variant="secondary" size="sm" onClick={() => setCredentialEditor(true)}>
             {account ? t('echoflowApiOfficialLogin.updateToken') : t('echoflowApiOfficialLogin.manualBind')}
@@ -740,16 +739,28 @@ export function EchoFlowAPIOfficialLogin({
           {account && <p className="w-full text-xs text-[var(--color-text-secondary)]">{t('echoflowsihub.unbindHint')}</p>}
         </>}
         feedback={<>
-          {browserAuth?.waiting && <div className="flex flex-wrap items-center gap-2">
-            <span role="status" className="text-sm">{t('echoflowApiOfficialLogin.browserAuthWaiting')}</span>
+          {browserPhase && <div className="flex flex-wrap items-center gap-2">
+            <span role="status" className="text-sm">{t(browserPhase === 'confirming'
+              ? 'echoflowApiOfficialLogin.browserAuthConfirming' : 'echoflowApiOfficialLogin.browserAuthWaiting')}</span>
+            {canResume &&
+              <Button size="sm" variant="secondary" disabled={browserPhase === 'reopening'}
+                icon={<ExternalLink size={14} strokeWidth={1.75} />} onClick={() => browserAuth.current?.resume()}>
+                {t('echoflowApiOfficialLogin.browserAuthResume')}
+              </Button>}
             <Button size="sm" variant="secondary" onClick={cancelBrowserAuth}>{t('common.cancel')}</Button>
+            {canResume &&
+              <p className="w-full text-xs leading-5 text-[var(--color-text-secondary)]">{t('echoflowApiOfficialLogin.browserAuthConsole')}</p>}
+            {(browserPhase === 'reopenFailed' || browserPhase === 'popupBlocked') &&
+              <p role="alert" className="w-full text-sm text-[var(--color-error)]">
+                {t(browserPhase === 'popupBlocked' ? 'echoflowsihub.popupBlocked' : 'echoflowsihub.reopenFailed')}
+              </p>}
           </div>}
           {account?.live === false && <p className="text-xs">{t('echoflowApiOfficialLogin.needsRelogin')}</p>}
           {credentialEditor && credentialForm}
           {busy === 'setup' && <span role="status">{t('echoflowsihub.confirming')}</span>}
           {messages(feedback.main)}
         </>}>
-        {!mainConnected && !browserAuth?.waiting && canUseAccountAuth &&
+        {!mainConnected && !browserPhase && canUseAccountAuth &&
           <p id={consentId} className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('echoflowsihub.keyConsent')}</p>}
         {mainConnected && <MainStationModels key={account.userId} account={account} busy={!!busy || !!login}
           otherLoginActive={dedicatedLoginActive} attempts={attempts} onCancelSetup={clearAttempt}

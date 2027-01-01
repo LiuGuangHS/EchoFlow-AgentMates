@@ -708,7 +708,8 @@ export async function handleEchoFlowApi(
     if (action === 'desktop-auth-status' && req.method === 'GET') {
       const attemptId = _url.searchParams.get('attemptId') ?? ''
       if (!attemptId || attemptId.length > 128) return Response.json({ error: 'invalid_request' }, { status: 400 })
-      return Response.json(echoFlowDesktopAuthService.getDesktopAuthStatus(attemptId), { headers: { 'Cache-Control': 'no-store' } })
+      const includeProgress = _url.searchParams.get('progress') === '1'
+      return Response.json(echoFlowDesktopAuthService.getDesktopAuthStatus(attemptId, includeProgress), { headers: { 'Cache-Control': 'no-store' } })
     }
 
     if (action === 'desktop-auth-cancel' && req.method === 'POST') {

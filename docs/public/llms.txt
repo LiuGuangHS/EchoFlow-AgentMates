@@ -27,6 +27,6 @@ The index below is generated from the same bilingual docs as the website. Each l
 ## Optional related services
 
 - EchoFlow SiHub is optional. Main and Dedicated have independent accounts. Both quick-start actions open a draft and preserve the default model. See https://agentmates.echoflow.cn/en/start/account
-  - Main (https://api.echoflowai.cc) uses desktop-auth in the system browser. “Sign in for free models” uses the free allowance and stops when it runs out. Paid models require a separate choice. First use can create a long-lived app API key with no per-key quota or model restrictions. Signing in alone, browsing, and refreshing do not create a key.
+  - Main (https://api.echoflowai.cc) supports embedded login and desktop-auth in the system browser. If browser sign-in lands on the dashboard, use “Continue authorization” in the app. “Sign in for free models” uses the free allowance and stops when it runs out. Paid models require a separate choice. First use can create a long-lived app API key with no per-key quota or model restrictions. Signing in alone, browsing, and refreshing do not create a key.
   - Dedicated (https://expapi.echoflowai.cc) uses “Sign in and start” with OAuth and PKCE in the system browser. The app retrieves a channel key automatically. Messages use the Dedicated account's quota or balance. Personal API keys are managed separately in Advanced settings.
 - EchoFlow AI: https://ai.echoflow.cn — separate online applications.

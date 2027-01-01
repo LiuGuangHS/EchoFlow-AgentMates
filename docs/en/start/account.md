@@ -12,12 +12,16 @@ Open **Settings → Model Settings** in the [desktop app](./install.md). **EchoF
 ## Sign in to the main site
 
 :::steps
-1. On **EchoFlow SiHub Main**, click **Sign in for free models**. Your system browser opens the main site's desktop sign-in page (`desktop-auth`). Check the account and confirm. New users can [register in the Main console](https://api.echoflowai.cc/console/personal).
-2. Return to the app. It checks your Main account, device eligibility, and remaining allowance. If eligible, it prepares an API key and syncs the free models.
+1. On **EchoFlow SiHub Main**, click **Sign in for free models** and sign in on the embedded Main page. New users can [register in the Main console](https://api.echoflowai.cc/console/personal).
+2. The app verifies your Main account, closes the embedded page, and checks your device eligibility and remaining allowance. If eligible, it prepares an API key and syncs the free models.
 3. Once the app verifies the account and model, it automatically opens a chat draft without changing your default model. Review the text and project already in the draft before sending.
 :::
 
-To sign in without setting up models, open **More actions** (…) and choose **Sign in with browser only**. On desktop builds with native sign-in, click **Sign in to Main** to use the embedded login page. You can click **Use free models** later.
+If the app restores a previous Main sign-in, check the account before selecting **Use free models** or **Start chat** in the free models section. To use another Main account, choose **More actions → Switch account** and confirm the account in your system browser.
+
+For sign-in only, click **Sign in to Main** or **More actions** (…) → **Sign in with browser only**. You can click **Use free models** later.
+
+To use your system browser, choose **More actions → Sign in with browser for free models**. The primary button opens your browser directly when embedded sign-in is unavailable. Check your account and approve the desktop request (`desktop-auth`) on Main. **If you land on the Main dashboard**, return to the app, click **Continue authorization**, and approve the original request in the same browser. Start a new sign-in if the request expires.
 
 ### Manual binding
 

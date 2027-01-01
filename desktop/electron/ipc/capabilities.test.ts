@@ -75,6 +75,10 @@ describe('Electron IPC capabilities', () => {
     expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'echoflowsihub' })).toBe(true)
     expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'echoflowsihub', callback: 'https://invalid.test' })).toBe(false)
     expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'main', bounds: null })).toBe(true)
+    expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'main', returnIdentity: true })).toBe(true)
+    expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'main', returnIdentity: '42' })).toBe(false)
+    expect(validateElectronIpcPayload(open, { ...payload, returnIdentity: true })).toBe(false)
+    expect(validateElectronIpcPayload(open, { ...payload, endpoint: 'echoflowsihub', returnIdentity: true })).toBe(false)
     expect(validateElectronIpcPayload(resize, { attemptId, bounds: null })).toBe(true)
     expect(validateElectronIpcPayload(cancel, { attemptId })).toBe(true)
     for (const invalid of [{ endpoint: 'other' }, { attemptId: '../other' }, { url: 'https://example.test' }, { bounds: { ...bounds, x: Infinity } }, { bounds: { ...bounds, width: -1 } }]) {

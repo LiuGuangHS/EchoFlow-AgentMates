@@ -80,7 +80,11 @@ async function browserLogin(scenario: 'existing' | 'empty' | 'masked') {
     setAuthToken(null)
     const loopback = new Set([server.url.origin, bridge.url])
     let callbackPort = 0
+    let registrations = 0
     let exchanges = 0
+    let websiteSignedIn = false
+    const requestId = 'fixtureRequest42'
+    const approvalCode = 'Abcdefghijklmnop1234'
     const cookie = 'session=browser-fixture'
     const key = 'sk-fixture-call-token'
     const model = 'fixture-free-model'
@@ -102,10 +106,26 @@ async function browserLogin(scenario: 'existing' | 'empty' | 'masked') {
       switch (url.pathname) {
         case '/api/status': return ok({ currency_type: 'USD', quota_per_unit: 500000 })
         case '/api/desktop-auth/request':
+          registrations++
           callbackPort = JSON.parse(String(init?.body)).callback_port
-          return ok({ request_id: 'fixture-request', secret: 'fixture-secret' })
+          return ok({ request_id: requestId, secret: 'fixture-secret' })
+        case '/desktop-login':
+          if (url.searchParams.get('request') !== requestId) return rejected()
+          return websiteSignedIn ? ok({ confirmationRequired: true }) : Response.redirect(url.origin + '/login')
+        case '/login':
+          // Main can lose the original request on the way back from the sign-in form.
+          websiteSignedIn = true
+          return Response.redirect(url.origin + '/console')
+        case '/api/desktop-auth/approve': {
+          if (!websiteSignedIn || init?.method !== 'POST' || JSON.parse(String(init.body)).request_id !== requestId) return rejected()
+          const callback = new URL(`http://127.0.0.1:${callbackPort}/desktop-login/callback`)
+          callback.searchParams.set('request', requestId)
+          callback.searchParams.set('code', approvalCode)
+          return Response.redirect(callback)
+        }
         case '/api/desktop-auth/exchange':
           exchanges++
+          expect(JSON.parse(String(init?.body))).toMatchObject({ request_id: requestId, approval_code: approvalCode })
           return Response.json({ success: true, data: { id: 42 } }, { headers: { 'set-cookie': cookie + '; HttpOnly' } })
         case '/api/desktop-config/model-delivery':
           return headers.get('authorization') === 'Bearer ' + key ? ok({ free_models: freeModels }) : rejected()
@@ -151,10 +171,20 @@ async function browserLogin(scenario: 'existing' | 'empty' | 'masked') {
     const callsBeforeLogin = bridgeCalls
 
     const { attemptId, authUrl } = await echoflowApi.startDesktopAuth()
-    const callback = new URL(`http://127.0.0.1:${callbackPort}/desktop-login/callback`)
-    callback.searchParams.set('request', new URL(authUrl).searchParams.get('request')!)
-    callback.searchParams.set('code', 'Abcdefghijklmnop1234')
-    const receipt = await nativeFetch(callback)
+    const first = await fetch(authUrl)
+    const login = await fetch(first.headers.get('location')!)
+    expect(login.headers.get('location')).toBe(ECHOFLOW_BASE_URLS.main + '/console')
+    expect(await echoflowApi.desktopAuthStatus(attemptId)).toEqual({ status: 'pending', callbackReceived: false })
+    expect((await echoflowApi.getAccounts()).account).toMatchObject({ live: false })
+    expect(exchanges).toBe(0)
+    expect(created).toBe(0)
+    const resumed = await fetch(authUrl)
+    expect(await resumed.json()).toMatchObject({ data: { confirmationRequired: true } })
+    expect(registrations).toBe(1)
+    const approval = await fetch(ECHOFLOW_BASE_URLS.main + '/api/desktop-auth/approve', {
+      method: 'POST', body: JSON.stringify({ request_id: new URL(authUrl).searchParams.get('request') }),
+    })
+    const receipt = await nativeFetch(approval.headers.get('location')!)
     expect(receipt.status).toBe(200)
     await receipt.text()
     const deadline = performance.now() + 5000
