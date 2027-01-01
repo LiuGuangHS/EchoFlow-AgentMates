@@ -97,6 +97,10 @@ const CONTAINERS: Record<string, Classification> = {
     kind: 'not-session-state',
     reason: 'WeakMap keyed by the CLI message object, so entries die with the message.',
   },
+  translatedStreamFrames: {
+    kind: 'not-session-state',
+    reason: 'Keyed by the parsed frame. The next microtask removes its translation even when SDK diagnostics retain the frame.',
+  },
   rejectedAttachments: {
     kind: 'not-session-state',
     reason: 'WeakMap keyed by the pending question input. Replacing the input makes its rejection unreachable even when the session and request IDs repeat.',

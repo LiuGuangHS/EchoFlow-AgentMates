@@ -2251,6 +2251,30 @@ describe('WebSocket handler session isolation', () => {
     }
   })
 
+  it('expires a shared translation before a retained CLI frame is delivered again', async () => {
+    const sessionId = crypto.randomUUID()
+    const clients = [makeClientSocket(sessionId), makeClientSocket(sessionId)]
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+    const output = spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    for (const client of clients) handleWebSocket.open(client)
+
+    const delta = { type: 'text_delta', text: 'first' }
+    const frame = { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta } }
+    const deliver = () => {
+      for (const [, listener] of output.mock.calls) listener(frame)
+    }
+    deliver()
+    await Promise.resolve()
+    delta.text = 'next'
+    deliver()
+
+    for (const client of clients) {
+      const deltas = client.sent.map(raw => JSON.parse(raw)).filter(message => message.type === 'content_delta')
+      expect(deltas.map(message => message.text)).toEqual(['first', 'next'])
+    }
+  })
+
   it('suppresses an interrupted result for every client bound to the stopped session', () => {
     const sessionId = `stopped-turn-multi-client-${crypto.randomUUID()}`
     const first = makeClientSocket(sessionId)
