@@ -672,6 +672,13 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     return
   }
   const reason = firstLine(text || 'The member process exited')
+  // A fast failure can reach the roster before its delivery receipt. Keep the
+  // interrupted retry only if the SDK never accepted a new instruction.
+  const failedEntry = (entry: MemberEntry): MemberEntry => ({
+    ...withoutFailure(entry),
+    ...(worker.retryInterrupted ? { retryInterrupted: true } : {}),
+    isActive: false, lastError: reason,
+  })
   if (alive && answeredShutdown && !isTransientWorkerFailure(text)) {
     // Asked to shut down, it could not even take the turn to answer (its
     // context or its account no longer allows one), and a retry would fail
@@ -680,7 +687,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     worker.shutdownRequestedAt = undefined
     cancelAutoContinue(worker)
     await stopWorkerProcess(launch, worker)
-    await updateWorkerEntry(launch, worker, entry => ({ ...entry, isActive: false, terminated: true, lastError: reason }))
+    await updateWorkerEntry(launch, worker, entry => ({ ...failedEntry(entry), terminated: true }))
     await notifyFailure(launch, worker, `${worker.member.name} could not answer the shutdown request (${reason}), so the team runtime stopped it. Its conversation is kept.`)
     return
   }
@@ -690,7 +697,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     cancelAutoContinue(worker)
     // Arm the timer only after the roster lock was released successfully.
     const recorded = await updateWorkerEntry(launch, worker, entry => ({
-      ...entry, isActive: false, lastError: reason, autoRetry: { attempt, max: timing.autoContinueDelaysMs.length, nextAt: Date.now() + delay },
+      ...failedEntry(entry), autoRetry: { attempt, max: timing.autoContinueDelaysMs.length, nextAt: Date.now() + delay },
     }))
     if (launch.stopped || worker.userStop || worker.autoContinueAttempts !== attempt) return
     if (!recorded) {
@@ -704,10 +711,7 @@ async function handleWorkerResult(launch: TeamLaunch, worker: WorkerRuntime, mes
     return
   }
   const exhausted = alive && isTransientWorkerFailure(text)
-  await updateWorkerEntry(launch, worker, entry => {
-    const { autoRetry: _autoRetry, ...rest } = entry as MemberEntry & { autoRetry?: unknown }
-    return { ...rest, isActive: false, lastError: reason, ...(alive ? {} : { terminated: true }) }
-  })
+  await updateWorkerEntry(launch, worker, entry => ({ ...failedEntry(entry), ...(alive ? {} : { terminated: true }) }))
   await notifyFailure(launch, worker, alive
     ? exhausted ? `${reason} (automatic retries exhausted; message ${worker.member.name} to continue)` : reason
     : `${worker.member.name}'s process exited (${reason}). Messaging it restarts it from its saved conversation.`)
@@ -785,8 +789,11 @@ function rememberApprovals(launch: TeamLaunch, worker: WorkerRuntime): void {
 function acceptedMailEntry(worker: WorkerRuntime, entry: MemberEntry): MemberEntry {
   if (entry.mailDelivery?.state !== 'sending' || entry.terminated || worker.frozen) return entry
   if (worker.commandTurnPending) return { ...entry, isActive: true }
-  if (!worker.powerTurnPending || worker.userStop) return entry
-  return { ...withoutFailure(entry), isActive: true }
+  if (worker.userStop) return entry
+  if (worker.powerTurnPending) return { ...withoutFailure(entry), isActive: true }
+  // The result arrived but its roster write may still be queued. Retire the
+  // old error with its marker, without reactivating an already finished turn.
+  return entry.retryInterrupted && !worker.retryInterrupted ? withoutFailure(entry) : entry
 }
 
 /** The admission marker survives a crash between writing to the SDK and recording its reply. */
@@ -910,13 +917,7 @@ async function deliverToWorkerOnce(launch: TeamLaunch, worker: WorkerRuntime, me
     worker.shutdownTurnPending = true
   }
   const text = formatTeammateMessages(messages)
-  const interrupted = worker.retryInterrupted
   if (!await sendWorkerMail(launch, worker, messages, starts ? `${brief}\n\n${text}` : text, starts)) return false
-  if (interrupted && !worker.retryInterrupted) {
-    await updateWorkerEntry(launch, worker, ({ retryInterrupted: _interrupted, ...entry }) =>
-      entry.isActive ? withoutFailure(entry) : entry,
-    )
-  }
   if (starts) worker.brief = undefined
   await acknowledgeWorkerMail(launch, worker)
   return true

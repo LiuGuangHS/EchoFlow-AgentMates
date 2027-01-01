@@ -2402,7 +2402,37 @@ test('two restarts retire a lost automatic retry until an explicit instruction t
     expect(h.requests).toHaveLength(before)
     expect(await h.teamMember('reader')).toMatchObject({ lastError: error, retryInterrupted: true, extension: { keep: true } })
 
-    await messageMember(h, 'reader', 'user', 'Retry just this review')
+    // The SDK result can arrive before acceptance and wait longer for the roster lock.
+    const locks = await import('../../utils/lockfile.js')
+    const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
+    const { memberControl } = await import('./teamRuntimeControl.js')
+    const roster = getTeamFilePath(h.teamName)
+    const lock = locks.lock
+    const send = h.service.sendMessage.bind(h.service)
+    const releaseResult = Promise.withResolvers<void>()
+    let resultWaiting = false
+    using blocked = spyOn(locks, 'lock').mockImplementation(async (file, options) => {
+      if (file === roster && h.requests.length > before && !resultWaiting) {
+        resultWaiting = true
+        await releaseResult.promise
+      }
+      return lock(file, options)
+    })
+    using delayed = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      const accepted = await send(...args)
+      if (accepted && args[0] === h.memberIds.reader) await h.waitFor(() => resultWaiting, 'fast result')
+      return accepted
+    })
+    try {
+      await messageMember(h, 'reader', 'user', 'Retry just this review')
+      await h.waitFor(async () => resultWaiting && !memberControl((await h.teamMember('reader'))!).mailDelivery, 'receipt ahead of result')
+      const accepted = await h.teamMember('reader')
+      expect(accepted?.lastError).toBeUndefined()
+      expect(accepted).not.toHaveProperty('retryInterrupted')
+      expect(accepted?.isActive).toBe(false)
+    } finally {
+      releaseResult.resolve()
+    }
     await h.waitFor(() => h.requests.length > before, 'explicit retry')
     expect(h.requests.slice(before)).toMatchObject([{ agent: 'reader', resumed: h.memberIds.reader }])
     expect(h.requests.at(-1)?.prompt).toContain('Retry just this review')
