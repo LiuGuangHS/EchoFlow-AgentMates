@@ -18,7 +18,7 @@ import { loadConfig } from '../config.js'
 import { MessageDedup } from '../message-dedup.js'
 import { SessionStore } from '../session-store.js'
 import { AdapterHttpClient, type SessionListItem } from '../http-client.js'
-import { LEGACY_STOP, type AttachmentRef, type ServerMessage, type WsBridge } from '../ws-bridge.js'
+import { LEGACY_STOP, type AttachmentRef, type ClearResult, type ServerMessage, type WsBridge } from '../ws-bridge.js'
 
 const CHAT_ID = 'chat-1'
 const USER_ID = 'user-1'
@@ -95,6 +95,10 @@ class FakeBridge {
     this.sent.push({ content, attachments })
     this.sentLeaseIds.push(powerActivityLeaseId)
     return true
+  }
+
+  async sendClear(chatId: string, options?: { powerActivityLeaseId?: string }): Promise<ClearResult> {
+    return this.sendUserMessage(chatId, '/clear', undefined, options?.powerActivityLeaseId) ? 'cleared' : 'not_sent'
   }
 
   sendPermissionResponse(_chatId: string, requestId: string, allowed: boolean, rule?: string): boolean {
@@ -1440,6 +1444,62 @@ describe('ImChatRuntime session lifecycle', () => {
     await receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [] })
     expect(runtime.getRuntimeState(CHAT_ID).state).toBe('idle')
     expect(busy.at(-1)).toBe(false)
+  })
+
+  it.each(['cleared', 'failed', 'not_sent', 'unknown', 'unconfirmed', 'rebound', 'reconnected'] as const)(
+    'cleans up only the confirmed /clear target after %s', async outcome => {
+      const { runtime, bridge, sessionStore, notices, httpClient } = createRuntime()
+      sessionStore.set(CHAT_ID, 'original', tmpDir)
+      bridge.connectSession(CHAT_ID, 'original')
+      await runtime.handleServerMessage(CHAT_ID, { type: 'permission_request', requestId: 'keep', toolName: 'Read', input: {} })
+      const receipt = Promise.withResolvers<ClearResult>()
+      const clear = spyOn(bridge, 'sendClear').mockReturnValueOnce(receipt.promise)
+      const pending = inbound(runtime, '/clear')
+      try {
+        await Bun.sleep(0)
+        expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(1)
+        expect(notices.at(-1)).not.toContain('已清空')
+        if (outcome === 'rebound') reselect(sessionStore)
+        if (outcome === 'reconnected') bridge.connectSession(CHAT_ID, 'original')
+      } finally {
+        receipt.resolve(outcome === 'rebound' || outcome === 'reconnected' ? 'cleared' : outcome)
+        await pending
+      }
+      expect(clear).toHaveBeenCalledTimes(1)
+      expect(httpClient.createdSessions).toEqual([])
+      expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(outcome === 'cleared' ? 0 : 1)
+      if (outcome === 'cleared') expect(notices.at(-1)).toContain('已清空')
+      else expect(notices.at(-1)).not.toContain('已清空')
+      if (outcome === 'failed') expect(notices.at(-1)).toContain('清空失败')
+      if (outcome === 'unconfirmed') expect(notices.at(-1)).toContain('已发送')
+      if (outcome === 'unknown') expect(notices.at(-1)).toContain('未确认')
+      if (outcome === 'not_sent') expect(httpClient.releasedLeases).toEqual(httpClient.acquiredLeases)
+    },
+  )
+
+  it.each(['binding', 'socket'])('holds /clear if its queued %s is replaced', async change => {
+    const { runtime, bridge, sessionStore, notices, httpClient } = createRuntime()
+    sessionStore.set(CHAT_ID, 'original', tmpDir)
+    bridge.connectSession(CHAT_ID, 'original')
+    httpClient.acquireLeaseHook = async () => {
+      if (change === 'binding') reselect(sessionStore)
+      else bridge.connectSession(CHAT_ID, 'original')
+    }
+    await inbound(runtime, '/clear')
+    expect(bridge.sent).toEqual([])
+    expect(notices.at(-1)).toContain('绑定已变更')
+  })
+
+  it('keeps the original restore notice for /clear on an unscoped legacy binding', async () => {
+    const { runtime, bridge, notices } = createRuntime({ accountId: 'fixture' })
+    const legacy = new SessionStore(path.join(tmpDir, 'adapter-sessions.json'))
+    legacy.set(CHAT_ID, 'legacy', tmpDir)
+    const original = legacy.get(CHAT_ID)
+    expect(original?.sessionId).toBe('legacy')
+    await inbound(runtime, '/clear')
+    expect(notices.at(-1)).toContain('旧会话绑定缺少账号信息')
+    expect(legacy.get(CHAT_ID)).toEqual(original)
+    expect(bridge.sent).toEqual([])
   })
 
   it('forwards /clear into the live session instead of recreating it', async () => {

@@ -69,6 +69,127 @@ describe('WsBridge stop targets and approval instances', () => {
     return peers[0]!
   }
 
+  it.each(['cleared', 'failed', 'timeout', 'disconnect', 'same ID', 'reset'])('binds /clear to one request and socket: %s', async outcome => {
+    const peer = open('tg')
+    const delivered: ServerMessage[] = []
+    bridge.onServerMessage('chat', frame => { delivered.push(frame) })
+    peer.receive({ type: 'connected', sessionId: 'session', clearReceipts: true })
+    const result = bridge.sendClear('chat', undefined, outcome === 'timeout' ? 15 : 500)
+    const request = peer.sent[0] as { clearRequestId: string }
+    expect(request).toMatchObject({ type: 'user_message', content: '/clear' })
+    expect(request.clearRequestId).toBeString()
+    const receipt = { type: 'system_notification', subtype: 'session_cleared', clearRequestId: request.clearRequestId }
+    const failure = { type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'fixture' }
+    peer.receive({ type: 'system_notification', subtype: 'session_cleared' })
+    peer.receive({ ...receipt, clearRequestId: 'other' })
+    peer.receive({ ...receipt, sessionId: 'other' })
+    peer.receive({ ...failure, clearRequestId: 'other' })
+    peer.receive({ type: 'message_complete' })
+    if (outcome === 'cleared') peer.receive(receipt)
+    if (outcome === 'failed') peer.receive({ ...failure, clearRequestId: request.clearRequestId })
+    if (outcome === 'disconnect') peer.close(1000)
+    if (outcome === 'reset') bridge.resetSession('chat')
+    if (outcome === 'same ID') {
+      peer.receive(receipt)
+      peer.close(1006)
+      bridge.connectSession('chat', 'session')
+      peers[1]!.receive(receipt)
+      expect(peers[1]!.sent).toEqual([])
+    }
+    expect(await result).toBe(outcome === 'cleared' || outcome === 'failed' ? outcome : 'unknown')
+    peer.receive(receipt)
+    await Bun.sleep(0)
+    expect(peer.sent).toHaveLength(1)
+    expect(delivered.some(frame => frame.clearRequestId || frame.code === 'SESSION_CLEAR_FAILED')).toBe(false)
+  })
+
+  it('sends /clear on a legacy connection without inferring success from a broadcast', async () => {
+    const peer = open('tg')
+    const delivered: string[] = []
+    bridge.onServerMessage('chat', frame => { delivered.push(frame.type) })
+    peer.receive({ type: 'connected', sessionId: 'session' })
+    const result = bridge.sendClear('chat')
+    peer.receive({ type: 'system_notification', subtype: 'session_cleared' })
+    peer.receive({ type: 'message_complete' })
+    expect(await result).toBe('unconfirmed')
+    expect(peer.sent).toEqual([{ type: 'user_message', content: '/clear' }])
+    await Bun.sleep(0)
+    expect(delivered).toEqual(['connected'])
+  })
+
+  it('keeps /clear receipts in delivery order and ignores a previous request and another chat', async () => {
+    const peer = open('qq')
+    bridge.connectSession('other', 'session')
+    const other = peers[1]!
+    const connected = { type: 'connected', sessionId: 'session', clearReceipts: true }
+    peer.receive(connected)
+    other.receive(connected)
+    const id = (index: number) => (peer.sent[index] as { clearRequestId: string }).clearRequestId
+    const receipt = (index: number) => ({ type: 'system_notification', subtype: 'session_cleared', clearRequestId: id(index) })
+    const first = bridge.sendClear('chat', undefined, 10)
+    expect(await first).toBe('unknown')
+    const events: string[] = []
+    const hold = Promise.withResolvers<void>()
+    bridge.onServerMessage('chat', async frame => {
+      if (frame.type === 'content_delta') await hold.promise
+      events.push(frame.type)
+    })
+    const second = bridge.sendClear('chat', { replyAnchor: 'thread', powerActivityLeaseId: 'lease' }, 500)
+    expect(id(0)).not.toBe(id(1))
+    expect(await bridge.sendClear('chat')).toBe('not_sent')
+    expect(bridge.sendUserMessage('chat', '/clear')).toBe(false)
+    expect(peer.sent[1]).toMatchObject({ replyAnchor: 'thread', powerActivityLeaseId: 'lease' })
+    other.receive(receipt(1))
+    peer.receive(receipt(0))
+    peer.receive({ type: 'message_complete' })
+    peer.receive({ type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'other client' })
+    peer.receive({ type: 'status', state: 'idle' })
+    peer.receive({ type: 'content_delta', text: 'previous' })
+    void second.then(result => events.push(result))
+    peer.receive(receipt(1))
+    peer.receive({ type: 'message_complete' })
+    peer.receive({ type: 'permission_request', toolName: 'Read', requestId: 'new', requestInstanceId: 'next' })
+    await Bun.sleep(0)
+    expect(events).toEqual([])
+    hold.resolve()
+    expect(await second).toBe('cleared')
+    await Bun.sleep(0)
+    expect(events).toEqual(['content_delta', 'cleared', 'message_complete', 'permission_request'])
+    expect(peer.sent).toHaveLength(2)
+    expect(other.sent).toEqual([])
+    bridge.sendPermissionResponse('chat', 'new', true)
+    expect(peer.sent[2]).toMatchObject({ requestInstanceId: 'next' })
+  })
+
+  it('never replays /clear if the transport throws after writing', async () => {
+    const peer = open('tg')
+    peer.receive({ type: 'connected', clearReceipts: true })
+    const send = peer.send.bind(peer)
+    peer.send = raw => {
+      send(raw)
+      throw new Error('fixture lost receipt')
+    }
+    expect(await bridge.sendClear('chat')).toBe('unknown')
+    peer.close(1006)
+    bridge.connectSession('chat', 'session')
+    expect(peer.sent).toHaveLength(1)
+    expect(peers[1]!.sent).toEqual([])
+  })
+
+  it('does not let a duplicate /clear receipt retire a newer approval on the same socket', async () => {
+    const peer = open('tg')
+    peer.receive({ type: 'connected', clearReceipts: true })
+    const result = bridge.sendClear('chat')
+    const { clearRequestId } = peer.sent[0] as { clearRequestId: string }
+    const receipt = { type: 'system_notification', subtype: 'session_cleared', clearRequestId }
+    peer.receive(receipt)
+    peer.receive({ type: 'permission_request', toolName: 'Read', requestId: 'after', requestInstanceId: 'new' })
+    peer.receive(receipt)
+    expect(await result).toBe('cleared')
+    bridge.sendPermissionResponse('chat', 'after', true)
+    expect(peer.sent[1]).toMatchObject({ requestInstanceId: 'new' })
+  })
+
   it('binds a four-argument callback to the visible approval instance while the next prompt is queued', async () => {
     const peer = open('tg')
     const pending = new Map<string, Set<string>>()

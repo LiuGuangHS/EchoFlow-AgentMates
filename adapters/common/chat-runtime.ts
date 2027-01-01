@@ -264,6 +264,64 @@ const STOP_ALIASES = new Set(['/stop', '停止'])
 const STOP_TARGET_CHANGED = '停止目标已变化，请核对当前任务后重试。'
 const CLEAR_ALIASES = new Set(['/clear', '清空'])
 
+/** Pin the command before the inbound queue, then pin the restored socket through the receipt. */
+export function prepareClear(bridge: WsBridge, store: SessionStore, chatId: string) {
+  const socket = bridge.getSessionSignal(chatId)
+  let target: SessionBinding | SessionStoreError
+  try {
+    target = captureSessionBinding(chatId, bridge, store)
+  } catch (error) {
+    if (!(error instanceof SessionStoreError)) throw error
+    target = error
+  }
+  return async (options: {
+    restore: (id: string) => Promise<SessionRestoreResult>
+    authorized: () => boolean
+    onCleared: () => void
+    emoji?: boolean
+    lease?: InboundPowerLease
+    replyAnchor?: string | null
+  }): Promise<string | undefined> => {
+    if (!options.authorized()) return
+    if (target instanceof SessionStoreError) return target.message
+    try {
+      if (socket) target.assertReady()
+      else target.assertUnchanged()
+    } catch (error) {
+      if (error instanceof SessionStoreError) return error.message
+      throw error
+    }
+
+    const result = await options.restore(chatId)
+    if (!options.authorized()) return
+    if (result.status !== 'restored') return sessionRestoreNotice(result)
+    if ((socket && socket !== result.owner) || !sameSessionBinding(result.session, target.session)) return BINDING_CHANGED_NOTICE
+    // The same connected frame negotiates both stop targets and clear receipts.
+    if (bridge.getStopTurnId(chatId) === undefined) {
+      await bridge.waitForStopHandshake(chatId)
+      if (!options.authorized()) return
+    }
+    const notice = sessionCommandNotice(chatId, bridge, store, result)
+    if (notice) return notice
+
+    const outcome = await bridge.sendClear(chatId, {
+      powerActivityLeaseId: options.lease?.id,
+      replyAnchor: options.replyAnchor,
+      isCurrent: () => !sessionCommandNotice(chatId, bridge, store, result),
+    })
+    if (options.lease && outcome !== 'not_sent' && outcome !== 'unknown') options.lease.transferred = true
+    if (!options.authorized()) return
+    if (outcome === 'not_sent') return (options.emoji ? '⚠️ ' : '') + '无法发送 /clear，请先发送 /new 重新连接会话。'
+    if (outcome === 'unconfirmed') return '已发送 /clear，当前主机无法确认清空结果，请核对原会话。'
+    if (outcome === 'unknown') return '清空结果未确认，请核对原会话。'
+    if (outcome === 'failed') return '清空失败，请检查原会话。'
+    const changed = sessionCommandNotice(chatId, bridge, store, result)
+    if (changed) return changed
+    options.onCleared()
+    return (options.emoji ? '🧹 ' : '') + '已清空当前会话上下文。'
+  }
+}
+
 type StopResult = { sent: boolean; notice: string; receiptSocket?: AbortSignal }
 
 /** Capture before the inbound queue. Recheck the binding and socket after restoration, at send time. */
@@ -417,14 +475,15 @@ export class ImChatRuntime {
     if (!isAllowedUser(this.port.platform, message.userId)) return this.handlePairing({ ...message, text }, hasAttachments)
 
     const stop = !hasAttachments && STOP_ALIASES.has(text) ? prepareStop(this.bridge, this.sessionStore, chatId) : undefined
+    const clear = !hasAttachments && CLEAR_ALIASES.has(text) ? prepareClear(this.bridge, this.sessionStore, chatId) : undefined
     // A reply can wait for a power lease while a new prompt reuses the same ID.
     const decision = hasAttachments ? null : captureImPermissionCommands(this.pendingPermissions.get(chatId))(text)
     return enqueueInboundPowerActivity(
       this.httpClient,
       chatId,
-      lease => this.routeInbound({ ...message, text }, hasAttachments, decision, lease, stop),
+      lease => this.routeInbound({ ...message, text }, hasAttachments, decision, lease, stop, clear),
       async err => {
-        if (!stop) this.port.setBusy?.(chatId, false)
+        if (!stop && !clear) this.port.setBusy?.(chatId, false)
         const detail = err instanceof Error ? err.message : String(err)
         console.error(`${this.port.logPrefix} Failed to handle message for ${chatId}:`, err)
         await this.notifySafely(chatId, `处理消息失败：${detail}`)
@@ -444,6 +503,7 @@ export class ImChatRuntime {
     decision: PermissionDecision | null,
     lease?: InboundPowerLease,
     stop?: ReturnType<typeof prepareStop>,
+    clear?: ReturnType<typeof prepareClear>,
   ): Promise<void> {
     const { chatId, userId, text } = message
 
@@ -464,7 +524,21 @@ export class ImChatRuntime {
       await this.port.sendNotice(chatId, notice)
       return
     }
-    if (!hasAttachments && (await this.tryHandleCommand(chatId, userId, text, lease))) return
+    if (clear) {
+      const notice = await clear({
+        restore: id => this.ensureExistingSession(id),
+        authorized: () => isAllowedUser(this.port.platform, userId),
+        onCleared: () => {
+          this.clearTransientChatState(chatId)
+          this.getRuntimeState(chatId).state = 'thinking'
+        },
+        lease,
+        replyAnchor: replyAnchor.getStore(),
+      })
+      if (notice) await this.port.sendNotice(chatId, notice)
+      return
+    }
+    if (!hasAttachments && (await this.tryHandleCommand(chatId, text))) return
 
     if (decision) {
       if (!isAllowedUser(this.port.platform, userId)) return
@@ -512,7 +586,7 @@ export class ImChatRuntime {
   }
 
   /** Returns true when `text` was a command and has been fully handled. */
-  private async tryHandleCommand(chatId: string, userId: string | number, text: string, lease?: InboundPowerLease): Promise<boolean> {
+  private async tryHandleCommand(chatId: string, text: string): Promise<boolean> {
     if (HELP_ALIASES.has(text)) {
       await this.port.sendNotice(chatId, formatImHelp())
       return true
@@ -532,24 +606,6 @@ export class ImChatRuntime {
           ? text.slice('新会话 '.length).trim()
           : ''
       await this.startNewSession(chatId, arg || undefined)
-      return true
-    }
-    if (CLEAR_ALIASES.has(text)) {
-      const result = await this.ensureExistingSession(chatId)
-      if (!isAllowedUser(this.port.platform, userId)) return true
-      const notice = sessionCommandNotice(chatId, this.bridge, this.sessionStore, result)
-      if (notice) {
-        await this.port.sendNotice(chatId, notice)
-        return true
-      }
-      this.clearTransientChatState(chatId)
-      const sent = this.bridge.sendUserMessage(chatId, '/clear', undefined, lease?.id, replyAnchor.getStore())
-      if (sent && lease) lease.transferred = true
-      if (sent) this.getRuntimeState(chatId).state = 'thinking'
-      await this.port.sendNotice(
-        chatId,
-        sent ? '已清空当前会话上下文。' : '无法发送 /clear，请先发送 /new 重新连接会话。',
-      )
       return true
     }
     return false

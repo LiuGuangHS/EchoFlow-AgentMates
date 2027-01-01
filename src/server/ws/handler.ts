@@ -1275,7 +1275,9 @@ export const handleWebSocket = {
 
     const msg: ServerMessage = {
       type: 'connected', sessionId,
-      ...(ws.data.clientKind !== 'pet' && { stopTurnId: currentStopTurnId(sessionId), teamStopApproval: true, inputAttemptIds: true }),
+      ...(ws.data.clientKind !== 'pet' && {
+        stopTurnId: currentStopTurnId(sessionId), teamStopApproval: true, inputAttemptIds: true, clearReceipts: true,
+      }),
     }
     sendMessage(ws, msg)
     // The persisted transcript is authoritative for a custom title, while the
@@ -1329,6 +1331,11 @@ export const handleWebSocket = {
         typeof rawMessage === 'string' ? rawMessage : rawMessage.toString()
       ) as ClientMessage
 
+      if (message.type === 'user_message' && message.clearRequestId !== undefined &&
+          (message.content !== '/clear' || typeof message.clearRequestId !== 'string' ||
+            !/^[\w-]{1,128}$/.test(message.clearRequestId))) {
+        delete message.clearRequestId
+      }
       if (message.type === 'user_message' && message.replyAnchor != null &&
           (typeof message.replyAnchor !== 'string' || !message.replyAnchor.length || message.replyAnchor.length > 256)) {
         delete message.replyAnchor
@@ -1376,6 +1383,7 @@ export const handleWebSocket = {
           const clientMessageId = cliInputId(ws, message)
           sendMessage(ws, {
             type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Data migration is in progress', replyAnchor: message.replyAnchor,
+            clearRequestId: message.clearRequestId,
             ...(clientMessageId && { clientMessageId, retryable: true }),
           })
           const { sessionId } = ws.data
@@ -1438,7 +1446,7 @@ export const handleWebSocket = {
           }
           if (!ws.data.nativeAgentNode && runtimeHost?.driverOf(sessionId) === 'dsh-native') {
             releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
-            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+            sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE', message.clearRequestId)
             sendMessage(ws, { type: 'status', state: 'idle' })
             break
           }
@@ -2066,6 +2074,7 @@ async function handleUserMessage(
   if (sessionRewinds.has(sessionId)) {
     sendMessage(ws, {
       type: 'error', replyAnchor: message.replyAnchor, code: 'USER_TURN_FAILED', retryable: true,
+      clearRequestId: message.clearRequestId,
       clientMessageId: delivery ? undefined : cliInputId(ws, message),
       message: 'The conversation is being rewound. Please retry when it finishes.',
     })
@@ -2086,11 +2095,11 @@ async function handleUserMessage(
 
   if (desktopSlashCommand?.commandName === 'clear') {
     if (isSideChatId(sessionId)) {
-      sendError(ws, 'Close the temporary chat instead of clearing it', 'SIDE_CHAT_CLEAR_UNAVAILABLE')
+      sendError(ws, 'Close the temporary chat instead of clearing it', 'SIDE_CHAT_CLEAR_UNAVAILABLE', message.clearRequestId)
       sendMessage(ws, { type: 'status', state: 'idle' })
       return
     }
-    await handleDesktopClearCommand(ws, message.replyAnchor)
+    await handleDesktopClearCommand(ws, message.replyAnchor, message.clearRequestId)
     return
   }
 
@@ -3123,6 +3132,7 @@ function applyDeferredRuntimeRestartAfterActiveTurn(
 async function handleDesktopClearCommand(
   ws: SessionConnection,
   replyAnchor?: string | null,
+  clearRequestId?: string,
 ) {
   cancelPlanApprovals(ws.data.sessionId)
   const turnToCancel = activeUserTurns.get(ws.data.sessionId)
@@ -3131,7 +3141,7 @@ async function handleDesktopClearCommand(
     turnToCancel.localController?.abort()
   }
   await enqueueRuntimeTransition(ws.data.sessionId, () =>
-    performDesktopClearCommand(ws, turnToCancel, replyAnchor),
+    performDesktopClearCommand(ws, turnToCancel, replyAnchor, clearRequestId),
   )
 }
 
@@ -3139,13 +3149,14 @@ async function performDesktopClearCommand(
   ws: SessionConnection,
   turnToCancel: ActiveUserTurnState | undefined,
   replyAnchor?: string | null,
+  clearRequestId?: string,
 ) {
   const { sessionId } = ws.data
   const native = ws.data.runtimeHost?.driverOf(sessionId) === 'dsh-native'
   if (!ws.data.nativeAgentNode && (native ||
       (!conversationService.hasSession(sessionId) &&
         (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding?.driverId === 'dsh-native'))) {
-    sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE')
+    sendError(ws, 'This session requires the local desktop.', 'SESSION_ENGINE_UNAVAILABLE', clearRequestId)
     sendMessage(ws, { type: 'status', state: 'idle' })
     return
   }
@@ -3182,13 +3193,15 @@ async function performDesktopClearCommand(
     clearPrewarmState(sessionId)
   }
 
+  let resume: ServerMessage | undefined
   try {
     const host = ws.data.runtimeHost
     const runtime = host?.hasSession(sessionId) ? host.getSession(sessionId) : undefined
-    if (runtime) await host?.closeSession(sessionId, true)
+    if (runtime) {
+      await host?.closeSession(sessionId, true)
+      resume = { type: native ? 'native_agent_session' : 'antigravity_session', state: 'resume', modelId: runtime.modelId }
+    }
     await sessionService.clearSessionTranscript(sessionId, workDir || undefined, permissionMode)
-    ws.data.browserSessions?.forget(sessionId)
-    if (runtime) sendToSession(sessionId, { type: native ? 'native_agent_session' : 'antigravity_session', state: 'resume', modelId: runtime.modelId })
   } catch (err) {
     sessionClearInProgress.delete(sessionId)
     resumeAgentFinalizationAfterFailedClear(sessionId, agentTasks)
@@ -3196,10 +3209,21 @@ async function performDesktopClearCommand(
     await emitStoppedForNonAgentTasksAfterRuntimeExit(sessionId)
     const errMsg = err instanceof Error ? err.message : String(err)
     for (const client of activeSessions.get(sessionId) ?? []) {
-      sendMessage(client, { type: 'error', message: errMsg, code: 'SESSION_CLEAR_FAILED', replyAnchor: client === ws ? replyAnchor : undefined })
+      sendMessage(client, {
+        type: 'error', message: errMsg, code: 'SESSION_CLEAR_FAILED',
+        ...(client === ws && { replyAnchor, clearRequestId }),
+      })
     }
     sendToSession(sessionId, { type: 'status', state: 'idle' })
     return
+  }
+
+  // The transcript is committed. A failed notification cannot undo that write.
+  try {
+    ws.data.browserSessions?.forget(sessionId)
+    if (resume) sendToSession(sessionId, resume)
+  } catch (error) {
+    console.error('[WS] Failed to notify clients after clearing the transcript:', error)
   }
 
   sessionTranscriptEpochs.set(
@@ -3214,11 +3238,14 @@ async function performDesktopClearCommand(
   cleanupStreamState(sessionId)
   sessionClearInProgress.delete(sessionId)
 
-  sendToSession(sessionId, {
-    type: 'system_notification',
-    subtype: 'session_cleared',
-    message: 'Conversation cleared',
-  })
+  // The transcript change is shared. Only the original connection can
+  // acknowledge this specific request, even if another client reuses the ID.
+  for (const client of activeSessions.get(sessionId) ?? []) {
+    sendMessage(client, {
+      type: 'system_notification', subtype: 'session_cleared', message: 'Conversation cleared',
+      clearRequestId: client === ws ? clearRequestId : undefined,
+    })
+  }
   sendToSession(sessionId, {
     type: 'message_complete',
     usage: { input_tokens: 0, output_tokens: 0 },
@@ -7311,8 +7338,8 @@ function sendMessage(ws: SessionConnection, message: ServerMessage) {
   if (reconcile) syncPermissionRequests(ws, 'snapshot')
 }
 
-function sendError(ws: SessionConnection, message: string, code: string) {
-  sendMessage(ws, { type: 'error', message, code })
+function sendError(ws: SessionConnection, message: string, code: string, clearRequestId?: string) {
+  sendMessage(ws, { type: 'error', message, code, clearRequestId })
 }
 
 function getDisconnectCleanupDelayMs(sessionId: string): number {

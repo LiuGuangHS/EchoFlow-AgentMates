@@ -29,7 +29,7 @@ import {
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
-import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareClear, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import {
   captureImPermissionCommands, formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState,
 } from '../common/permission-sync.js'
@@ -37,7 +37,7 @@ import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   captureSessionBinding, matchesSocketBinding,
-  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  restoreStoredSessionBinding, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { normalizeAccountJid } from './storageAdoption.js'
@@ -489,6 +489,8 @@ async function routeUserMessage(
 
   const command = hasMedia ? '' : text.trim()
   const stop = command === '/stop' ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const clear = command === '/clear'
+    ? prepareClear(bridge, sessionStore, chatId) : undefined
   const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
     if (!currentAccount() || !isAllowedUser('whatsapp', userId)) return
@@ -520,18 +522,16 @@ async function routeUserMessage(
       await sendWhatsAppText(chatId, await buildStatusText(chatId))
       return
     }
-    if (command === '/clear') {
-      const result = await ensureExistingSession(chatId)
-      if (!currentAccount() || !isAllowedUser('whatsapp', userId)) return
-      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
-      if (notice) {
-        await sendWhatsAppText(chatId, notice)
-        return
-      }
-      clearTransientChatState(chatId)
-      const sent = bridge.sendUserMessage(chatId, '/clear')
-      if (sent) getRuntimeState(chatId).state = 'thinking'
-      await sendWhatsAppText(chatId, sent ? '已清空当前会话上下文。' : '无法发送 /clear，请先发送 /new 重新连接会话。')
+    if (clear) {
+      const notice = await clear({
+        restore: ensureExistingSession,
+        authorized: () => !!currentAccount() && isAllowedUser('whatsapp', userId),
+        onCleared: () => {
+          clearTransientChatState(chatId)
+          getRuntimeState(chatId).state = 'thinking'
+        },
+      })
+      if (notice) await sendWhatsAppText(chatId, notice)
       return
     }
 

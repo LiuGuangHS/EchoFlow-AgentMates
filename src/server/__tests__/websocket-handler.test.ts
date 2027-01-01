@@ -1852,7 +1852,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true, inputAttemptIds: true },
+      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true, inputAttemptIds: true, clearReceipts: true },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -3863,6 +3863,103 @@ describe('WebSocket handler session isolation', () => {
     )
     resolveArchive()
     await flushMicrotasks()
+  })
+
+  it.each(['success', 'write failure', 'disconnected', 'post-write notification failure'])(
+    'correlates /clear only on its original socket after %s', async outcome => {
+      const sessionId = crypto.randomUUID()
+      const origin = makeClientSocket(sessionId)
+      const peer = makeClientSocket(sessionId)
+      const frames = (client: typeof origin) => client.sent.map(raw => JSON.parse(raw))
+      const write = Promise.withResolvers<void>()
+      const started = Promise.withResolvers<void>()
+      spyOn(conversationService, 'hasSession').mockReturnValue(true)
+      spyOn(conversationService, 'getSessionWorkDir').mockReturnValue('/tmp/fixture')
+      spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+      spyOn(conversationService, 'clearOutputCallbacks').mockImplementation(() => {})
+      const clear = spyOn(sessionService, 'clearSessionTranscript').mockImplementation(() => {
+        started.resolve()
+        return write.promise
+      })
+      handleWebSocket.open(origin)
+      handleWebSocket.open(peer)
+      const clearRequestId = crypto.randomUUID()
+      handleWebSocket.message(origin, JSON.stringify({ type: 'user_message', content: '/clear', clearRequestId, replyAnchor: 'private' }))
+      await started.promise
+      if (outcome === 'post-write notification failure') {
+        Object.assign(origin.data, {
+          browserSessions: { forget() { throw new Error('fixture notification failed') } },
+        })
+      }
+      const replacement = makeClientSocket(sessionId)
+      try {
+        expect(frames(origin).some(row => row.clearRequestId || row.subtype === 'session_cleared')).toBe(false)
+        if (outcome === 'disconnected') {
+          handleWebSocket.close(origin, 1000, 'fixture')
+          handleWebSocket.open(replacement)
+        }
+      } finally {
+        if (outcome === 'write failure') write.reject(new Error('fixture disk full'))
+        else write.resolve()
+        await flushMicrotasks(40)
+      }
+      const result = outcome === 'write failure'
+        ? { type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'fixture disk full' }
+        : { type: 'system_notification', subtype: 'session_cleared', message: 'Conversation cleared' }
+      expect(clear).toHaveBeenCalledTimes(1)
+      expect(frames(peer)).toContainEqual(result)
+      const broadcast = frames(peer)
+      const index = broadcast.findIndex(frame => frame.code === 'SESSION_CLEAR_FAILED' || frame.subtype === 'session_cleared')
+      expect(broadcast[index + 1]).toEqual(outcome === 'write failure'
+        ? { type: 'status', state: 'idle' }
+        : { type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+      expect(frames(peer).some(row => row.clearRequestId || row.replyAnchor)).toBe(false)
+      if (outcome === 'disconnected') {
+        expect(frames(replacement)).toContainEqual(result)
+        expect(frames(replacement).some(row => row.clearRequestId)).toBe(false)
+        expect(frames(origin).some(row => row.clearRequestId)).toBe(false)
+      } else {
+        expect(frames(origin).filter(row => row.clearRequestId)).toEqual([{
+          ...result, clearRequestId, ...(outcome === 'write failure' && { replyAnchor: 'private' }),
+        }])
+      }
+      expect(frames(origin)[0]).toMatchObject({ type: 'connected', clearReceipts: true })
+    },
+  )
+
+  it('reports simultaneous /clear attempts with identical IDs to the right connections', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'stopSession').mockImplementation(() => {})
+    spyOn(conversationService, 'clearOutputCallbacks').mockImplementation(() => {})
+    const write = spyOn(sessionService, 'clearSessionTranscript')
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('second write failed'))
+    const request = JSON.stringify({ type: 'user_message', content: '/clear', clearRequestId: 'same' })
+    handleWebSocket.open(first)
+    handleWebSocket.open(second)
+    handleWebSocket.message(first, request)
+    handleWebSocket.message(second, request)
+    await flushMicrotasks(60)
+    expect(write).toHaveBeenCalledTimes(2)
+    const receipts = (client: typeof first) => client.sent.map(raw => JSON.parse(raw)).filter(frame => frame.clearRequestId)
+    expect(receipts(first)).toEqual([expect.objectContaining({ subtype: 'session_cleared', clearRequestId: 'same' })])
+    expect(receipts(second)).toEqual([expect.objectContaining({ code: 'SESSION_CLEAR_FAILED', clearRequestId: 'same' })])
+  })
+
+  it('correlates a rejected /clear without reflecting malformed or unrelated IDs', () => {
+    const ws = makeClientSocket(crypto.randomUUID())
+    migrationMaintenance.begin()
+    const send = (content: string, clearRequestId: unknown) =>
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content, clearRequestId }))
+    send('/clear', 'valid-id')
+    send('/clear', ['bad'])
+    send('/clear', 'a'.repeat(129))
+    send('hello', 'unrelated')
+    const errors = ws.sent.map(raw => JSON.parse(raw))
+    expect(errors.map(row => row.code)).toEqual(Array(4).fill('MIGRATION_IN_PROGRESS'))
+    expect(errors.map(row => row.clearRequestId)).toEqual(['valid-id', undefined, undefined, undefined])
   })
 
   it('persists stopped Agent bookends when transcript clear fails', async () => {

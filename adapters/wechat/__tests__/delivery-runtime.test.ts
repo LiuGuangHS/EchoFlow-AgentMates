@@ -787,7 +787,13 @@ class WechatPeer extends EventEmitter {
   readyState = 1
   sent: unknown[] = []
 
-  send(raw: string) { this.sent.push(JSON.parse(raw)) }
+  send(raw: string) {
+    const frame = JSON.parse(raw)
+    this.sent.push(frame)
+    if (frame.content === '/clear') {
+      this.emit('message', JSON.stringify({ type: 'system_notification', subtype: 'session_cleared', clearRequestId: frame.clearRequestId }))
+    }
+  }
 
   close(code: number) {
     this.readyState = 3
@@ -819,6 +825,7 @@ it.each(['after /new', 'during /new', 'during /clear'])(
     const socket = spyOn(ws, 'default').mockImplementation(() => {
       if (stage === 'during /new' && !peers.length) rebind()
       const peer = new WechatPeer()
+      queueMicrotask(() => peer.emit('message', JSON.stringify({ type: 'connected', clearReceipts: true })))
       peers.push(peer)
       return peer
     })

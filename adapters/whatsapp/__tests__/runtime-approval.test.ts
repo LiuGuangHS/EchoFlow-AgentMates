@@ -1,7 +1,9 @@
 import { expect, mock, spyOn, test } from 'bun:test'
+import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as sockets from 'ws'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import type { WhatsAppSocket } from '../session.js'
 import { enqueue } from '../../common/chat-queue.js'
@@ -413,6 +415,41 @@ test('WhatsApp completes a split image once across a failed /new', async () => {
     await runtime.handleServerMessage(chat, { type: 'message_complete' })
     const images = socket.sendMessage.mock.calls.filter(([, message]) => message.image)
     expect(images.map(([jid, message]) => [jid, message.caption])).toEqual([[chat, 'original']])
+  })
+})
+
+test('WhatsApp completes a split reply once after a failed /clear receipt and its idle frame', async () => {
+  await withRuntime(async (runtime, socket, root) => {
+    runtime.sessionStore.set(chat, 'original', root)
+    const peer = new EventEmitter()
+    const receive = (frame: object) => peer.emit('message', JSON.stringify(frame))
+    const send = mock((raw: string) => {
+      const { clearRequestId } = JSON.parse(raw)
+      receive({ type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'disk full', clearRequestId })
+      receive({ type: 'status', state: 'idle' })
+    })
+    const ws = sockets as unknown as { default: () => EventEmitter }
+    const transport = spyOn(ws, 'default').mockImplementation(() =>
+      Object.assign(peer, { readyState: 1, send, close() { peer.emit('close') } }))
+    try {
+      runtime.bridge.connectSession(chat, 'original')
+    } finally {
+      transport.mockRestore()
+    }
+    runtime.bridge.onServerMessage(chat, frame => runtime.handleServerMessage(chat, frame))
+    receive({ type: 'connected', sessionId: 'original', clearReceipts: true })
+    const first = 'A'.repeat(4000)
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: first })
+    await runtime.handleIncomingMessage({ key: { id: 'clear', remoteJid: chat }, message: { conversation: '/clear' } })
+    await runtime.handleServerMessage(chat, { type: 'content_delta', text: 'tail' })
+    await runtime.handleServerMessage(chat, { type: 'message_complete' })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(socket.sendMessage.mock.calls).toEqual([
+      [chat, { text: expect.stringContaining('清空失败') }], [chat, { text: first }], [chat, { text: 'tail' }],
+    ])
+    expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
+      type: 'user_message', content: '/clear', clearRequestId: expect.any(String),
+    })
   })
 })
 

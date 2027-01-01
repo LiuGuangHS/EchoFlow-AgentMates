@@ -42,6 +42,10 @@ let dingtalkDelivery: {
   finishedCards: string[]
 } | undefined
 const snapshotIds = new Map<string, string[]>()
+let clearFixture: {
+  legacy: boolean
+  receive(socket: Bun.ServerWebSocket<{ sessionId: string }>, requestId?: string): void
+} | undefined
 const sentPrompts: Array<{ sessionId: string; content: string; leaseAccepted: boolean }> = []
 const activeLeases = new Set<string>()
 const attachmentLeases: Array<{ platform: Platform; protected: boolean }> = []
@@ -121,7 +125,7 @@ beforeAll(async () => {
     },
     websocket: {
       open(socket) {
-        socket.send(JSON.stringify({ type: 'connected' }))
+        socket.send(JSON.stringify({ type: 'connected', ...(!clearFixture?.legacy && { clearReceipts: true }) }))
         socket.send(JSON.stringify({
           type: 'permission_requests_snapshot', toolRequestIds: snapshotIds.get(socket.data.sessionId) ?? [],
           turnActive: socket.data.sessionId === 'history-active',
@@ -132,6 +136,10 @@ beforeAll(async () => {
         if (message.type === 'user_message') {
           const leaseAccepted = typeof message.powerActivityLeaseId === 'string' && activeLeases.delete(message.powerActivityLeaseId)
           sentPrompts.push({ sessionId: socket.data.sessionId, content: message.content, leaseAccepted })
+          if (message.content === '/clear') {
+            if (clearFixture) clearFixture.receive(socket, message.clearRequestId)
+            else socket.send(JSON.stringify({ type: 'system_notification', subtype: 'session_cleared', clearRequestId: message.clearRequestId }))
+          }
         }
       },
     },
@@ -825,6 +833,94 @@ for (const platform of platforms) {
       } finally { stopSpy.mockRestore() }
       await send(platform, '/cancel')
       expect(await adapter.sessionSelectionController.handleInput(chatId, '1')).toBe(false)
+    })
+
+    it.each(['success', 'failure', 'disconnect', 'legacy', 'rebound'])('waits for its own /clear receipt on %s', async outcome => {
+      const adapter = adapterFor(platform)
+      const chatId = chatFor(platform)
+      adapter.bridge.resetSession(chatId)
+      adapter.clearTransientChatState(chatId)
+      await send(platform, '/help')
+      const id = 'clear-' + platform + '-' + outcome
+      adapter.sessionStore.set(chatId, id, temporaryRoot)
+      const previous = adapter.sessionStore.get(chatId)
+      expect(previous?.sessionId).toBe(id)
+      snapshotIds.set(id, ['keep'])
+      const received = Promise.withResolvers<{ socket: Bun.ServerWebSocket<{ sessionId: string }>; requestId?: string }>()
+      let attempts = 0
+      clearFixture = {
+        legacy: outcome === 'legacy',
+        receive(socket, requestId) {
+          attempts++
+          received.resolve({ socket, requestId })
+        },
+      }
+      let pending: Promise<void> | undefined
+      try {
+        await send(platform, '/status')
+        await adapter.handleServerMessage(chatId, { type: 'permission_request', requestId: 'keep', toolName: 'Read', input: {} })
+        expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(1)
+        const before = adapter.getRuntimeState(chatId).state
+        const start = notices.length
+        pending = send(platform, '/clear')
+        const { socket, requestId } = await received.promise
+        const success = { type: 'system_notification', subtype: 'session_cleared', message: 'Conversation cleared' }
+        const complete = JSON.stringify({ type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+        socket.send(JSON.stringify(success))
+        socket.send(complete)
+        socket.send(JSON.stringify({ type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'other client' }))
+        socket.send(JSON.stringify({ type: 'status', state: 'idle' }))
+        socket.send(JSON.stringify({ ...success, clearRequestId: 'unrelated' }))
+        socket.send(complete)
+        await Bun.sleep(10)
+        expect(notices.slice(start).join('')).not.toContain('已清空')
+        expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(1)
+        expect(adapter.getRuntimeState(chatId).state).toBe(before)
+        if (outcome === 'legacy') {
+          expect(requestId).toBeUndefined()
+        } else {
+          expect(requestId).toBeString()
+          if (outcome === 'rebound') adapter.sessionStore.set(chatId, id, temporaryRoot)
+          if (outcome === 'disconnect') socket.close(1000, 'fixture')
+          else if (outcome === 'failure') {
+            socket.send(JSON.stringify({ type: 'error', message: 'disk full', code: 'SESSION_CLEAR_FAILED', clearRequestId: requestId }))
+            socket.send(JSON.stringify({ type: 'status', state: 'idle' }))
+          } else {
+            socket.send(JSON.stringify({ ...success, clearRequestId: requestId }))
+            socket.send(complete)
+          }
+        }
+        await pending
+        expect(attempts).toBe(1)
+        expect(sentPrompts.filter(prompt => prompt.sessionId === id)).toEqual([
+          { sessionId: id, content: '/clear', leaseAccepted: true },
+        ])
+        if (outcome !== 'rebound') expect(adapter.sessionStore.get(chatId)).toEqual(previous)
+        expect(adapter.getRuntimeState(chatId).pendingPermissionCount).toBe(outcome === 'success' ? 0 : 1)
+        if (outcome === 'success') {
+          // The legacy terminal frame can arrive after the IM notice has been delivered.
+          const deadline = performance.now() + 1000
+          while (adapter.getRuntimeState(chatId).state !== 'idle' && performance.now() < deadline) await Bun.sleep(1)
+          expect(adapter.getRuntimeState(chatId).state).toBe('idle')
+        }
+        if (outcome === 'failure') expect(adapter.getRuntimeState(chatId).state).toBe(before)
+        const replies = notices.slice(start)
+        expect(replies).toHaveLength(1)
+        if (outcome === 'success') expect(replies[0]).toContain('已清空')
+        else {
+          expect(replies[0]).not.toContain('已清空')
+          if (outcome === 'failure') expect(replies[0]).toContain('清空失败')
+          if (outcome === 'legacy') expect(replies[0]).toContain('已发送')
+          if (outcome === 'disconnect') expect(replies[0]).toContain('未确认')
+        }
+      } finally {
+        clearFixture = undefined
+        snapshotIds.delete(id)
+        adapter.bridge.resetSession(chatId)
+        await pending
+        adapter.clearTransientChatState(chatId)
+        adapter.sessionStore.delete(chatId)
+      }
     })
 
     it('sets busy synchronously on successful normal and clear sends, while failed sends stay idle', async () => {

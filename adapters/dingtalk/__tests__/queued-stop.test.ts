@@ -7,6 +7,7 @@ import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import * as sockets from 'ws'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { testQueuedPermission, testQueuedStops, user } from '../../common/__tests__/queued-stop-fixture.js'
+import { AdapterHttpClient } from '../../common/http-client.js'
 import * as migration from '../../common/migration-lifecycle.js'
 import { SessionStore } from '../../common/session-store.js'
 
@@ -116,6 +117,30 @@ testQueuedPermission({
   await send('1', 4)
   expect(notices.at(-1)).toContain('请勿重复提交')
   expect(frames).toHaveLength(1)
+})
+
+testQueuedPermission({
+  ...cardAdapter,
+  start(fixture) {
+    fixture.spies.push(spyOn(AdapterHttpClient.prototype, 'acquirePowerActivityLease').mockResolvedValue(false))
+    return cardAdapter.start(fixture)
+  },
+}, 'keeps the original approval card actionable once when a legacy host cannot confirm /clear', async ({ receive, send, frames, notices }) => {
+  await receive({ ...request, requestId: 'req', requestInstanceId: 'original' })
+  const card = cards[0]!
+  await send('/clear', 2)
+  const notice = notices.at(-1)
+  await press(3, card.outTrackId, card.denyValue)
+  await press(4, card.outTrackId, card.denyValue)
+  expect({ notice, frames }).toEqual({
+    notice: expect.stringContaining('无法确认清空结果'),
+    frames: [
+      { type: 'user_message', content: '/clear' },
+      { type: 'permission_response', requestId: 'req', requestInstanceId: 'original', allowed: false },
+    ],
+  })
+  expect(notice).not.toContain('已清空')
+  expect(notices.at(-1)).toContain('请勿重复提交')
 })
 
 testQueuedPermission(cardAdapter, 'rejects queued replies and expired card actions after a snapshot leaves only the new request', async ({

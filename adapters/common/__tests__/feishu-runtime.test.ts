@@ -79,10 +79,14 @@ beforeAll(async () => {
       open(socket) {
         if (onSocketOpen) return onSocketOpen(socket)
         socket.subscribe(socket.data.sessionId)
-        socket.send(JSON.stringify({ type: 'connected' }))
+        socket.send(JSON.stringify({ type: 'connected', clearReceipts: true }))
       },
       message(socket, raw) {
-        received.push({ sessionId: socket.data.sessionId, message: JSON.parse(String(raw)) })
+        const message = JSON.parse(String(raw))
+        received.push({ sessionId: socket.data.sessionId, message })
+        if (message.content === '/clear') {
+          socket.send(JSON.stringify({ type: 'system_notification', subtype: 'session_cleared', clearRequestId: message.clearRequestId }))
+        }
       },
     },
   })

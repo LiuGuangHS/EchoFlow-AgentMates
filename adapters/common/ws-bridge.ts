@@ -83,11 +83,20 @@ export type MessageHandler = (msg: ServerMessage) => void
 
 export const LEGACY_STOP = Symbol('legacy stop')
 
+export type ClearResult = 'cleared' | 'failed' | 'not_sent' | 'unknown' | 'unconfirmed'
+
 type Session = {
   sessionId: string
   ws: WebSocket
   replyOwner: string
   inputAttemptIds: boolean
+  clearReceipts?: boolean
+  pendingClear?: {
+    id: string
+    phase: 'sending' | 'sent' | 'received'
+    isCurrent: () => boolean
+    finish: (result: ClearResult) => void
+  }
   reconnectAttempts: number
   reconnectTimer: ReturnType<typeof setTimeout> | null
   /** Last traffic either way; heartbeats do not count. */
@@ -199,6 +208,14 @@ export class WsBridge {
   ): boolean {
     const lease = currentInboundPowerLease(chatId)
     const payload: Record<string, unknown> = { type: 'user_message', content }
+    if (content === '/clear' && !attachments?.length) {
+      const pending = this.sessions.get(chatId)?.pendingClear
+      if (pending) {
+        if (pending.phase !== 'sending') return false
+        pending.phase = 'sent'
+        payload.clearRequestId = pending.id
+      }
+    }
     if (replyAnchor !== undefined) payload.replyAnchor = replyAnchor
     if (attachments && attachments.length > 0) {
       payload.attachments = attachments
@@ -208,6 +225,39 @@ export class WsBridge {
     const sent = this.send(chatId, payload)
     if (sent && lease && leaseId === lease.id) lease.transferred = true
     return sent
+  }
+
+  /** One attempt on this socket. Never carry a pending clear across a reconnect. */
+  sendClear(
+    chatId: string,
+    options: { powerActivityLeaseId?: string; replyAnchor?: string | null; isCurrent?: () => boolean } = {},
+    timeoutMs = 10_000,
+  ): Promise<ClearResult> {
+    const session = this.sessions.get(chatId)
+    if (!session || session.closed.signal.aborted || session.pendingClear) return Promise.resolve('not_sent')
+    const { powerActivityLeaseId, replyAnchor, isCurrent = () => true } = options
+    const send = () => powerActivityLeaseId || replyAnchor !== undefined
+      ? this.sendUserMessage(chatId, '/clear', undefined, powerActivityLeaseId, replyAnchor)
+      : this.sendUserMessage(chatId, '/clear')
+    return new Promise(resolve => {
+      const id = crypto.randomUUID()
+      const disconnected = () => finish('unknown')
+      const finish = (result: ClearResult) => {
+        clearTimeout(timer)
+        session.closed.signal.removeEventListener('abort', disconnected)
+        if (session.pendingClear?.id === id) session.pendingClear = undefined
+        resolve(result)
+      }
+      const timer = setTimeout(disconnected, timeoutMs)
+      session.closed.signal.addEventListener('abort', disconnected, { once: true })
+      if (session.clearReceipts) session.pendingClear = { id, phase: 'sending', finish, isCurrent }
+      try {
+        if (!send()) finish('not_sent')
+        else if (!session.clearReceipts) finish('unconfirmed')
+      } catch {
+        finish('unknown')
+      }
+    })
   }
 
   /** Respond to a permission request.
@@ -382,6 +432,9 @@ export class WsBridge {
       session.reconnectAttempts = 0
     })
 
+    // The host sends a clear result immediately followed by message_complete or
+    // idle. An unowned pair must not finish this chat's live response.
+    let ignoredTerminal: 'message_complete' | 'status' | undefined
     ws.on('message', (raw) => {
       let msg: ServerMessage
       try {
@@ -392,18 +445,40 @@ export class WsBridge {
       }
       if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string' || !validServerMessage(msg)) return
       if (this.sessions.get(chatId) !== session) return
-      if ((msg.type === 'connected' || msg.type === 'session_state' || msg.type === 'status') &&
+      const cleared = msg.type === 'system_notification' && msg.subtype === 'session_cleared'
+      const failed = msg.type === 'error' && (msg.code === 'SESSION_CLEAR_FAILED' || msg.clearRequestId !== undefined)
+      if ((msg.type === 'connected' || msg.type === 'session_state' || msg.type === 'status' || cleared || failed) &&
           msg.sessionId !== undefined && msg.sessionId !== sessionId) return
       session.lastInboundAt = this.now()
       if (msg.type === 'pong') return
-      if (trackImPermissionInstance(session.pendingRequests, msg) === 'stale') {
-        if (msg.type === 'permission_resolved' && msg.requestInstanceId === undefined) {
-          try { this.requestSyncState(chatId) } catch { /* Reconnect will refresh pending requests. */ }
+      const skip = ignoredTerminal
+      ignoredTerminal = undefined
+      if (skip === msg.type && (skip === 'message_complete' || msg.state === 'idle')) return
+      const pending = (cleared || failed) && session.pendingClear
+      if (cleared || failed) {
+        ignoredTerminal = cleared ? 'message_complete' : 'status'
+        if (!pending || pending.phase !== 'sent' || msg.clearRequestId !== pending.id) return
+        if (!pending.isCurrent()) {
+          pending.finish('unknown')
+          return
         }
-        return
+        pending.phase = 'received'
+        if (cleared) {
+          ignoredTerminal = undefined
+          // Track the wire order even if the preceding IM delivery is still queued.
+          replaceImPermissionIds(session.pendingRequests, new Set())
+          session.pendingComputerUseRequests.clear()
+        }
+      } else {
+        if (trackImPermissionInstance(session.pendingRequests, msg) === 'stale') {
+          if (msg.type === 'permission_resolved' && msg.requestInstanceId === undefined) {
+            try { this.requestSyncState(chatId) } catch { /* Reconnect will refresh pending requests. */ }
+          }
+          return
+        }
+        this.trackInbound(session, msg)
+        if (!this.handlers.has(chatId)) return
       }
-      this.trackInbound(session, msg)
-      if (!this.handlers.has(chatId)) return
 
       // Serialize per-chat handler calls: chain each message onto the previous
       // one so a slow handler (e.g. one awaiting im.message.create) fully
@@ -419,6 +494,10 @@ export class WsBridge {
           // the current handler so restoration's temporary buffer cannot trap
           // initial status/permission frames after the live handler replaces it.
           if (this.sessions.get(chatId) !== session) return
+          if (pending) {
+            if (pending === session.pendingClear) pending.finish(cleared ? 'cleared' : 'failed')
+            return
+          }
           return this.handlers.get(chatId)?.(msg)
         })
         .catch((err) => {
@@ -502,7 +581,7 @@ export class WsBridge {
     }
     session.ws.send(JSON.stringify(message))
     session.lastActivityAt = this.now()
-    if (message.type === 'user_message') {
+    if (message.type === 'user_message' && message.content !== '/clear') {
       if (!session.turnActive && typeof session.stopTurnId === 'symbol') session.stopTurnId = Symbol('legacy stop')
       session.turnActive = true
       if (session.openingSnapshot === 'pending') session.openingSnapshot = 'sent'
@@ -516,6 +595,7 @@ export class WsBridge {
     switch (msg.type) {
       case 'connected':
         session.inputAttemptIds = msg.inputAttemptIds === true
+        session.clearReceipts = msg.clearReceipts === true
         session.stopTurnId = readStopTurnId(session, msg)
         if (typeof session.stopTurnId === 'string') session.turnActive = true
         break
@@ -591,6 +671,7 @@ export class WsBridge {
     for (const [chatId, session] of this.sessions) {
       if (
         session.ws.readyState !== WebSocket.OPEN ||
+        session.pendingClear ||
         session.turnActive ||
         session.cliRunning ||
         session.pendingRequests.size > 0 ||

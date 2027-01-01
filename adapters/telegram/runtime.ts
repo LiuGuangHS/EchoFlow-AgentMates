@@ -12,7 +12,7 @@ import { AbortController as GrammyController, type AbortSignal as GrammySignal }
 import { Bot, InlineKeyboard, type Context } from 'grammy'
 import * as path from 'node:path'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage } from '../common/ws-bridge.js'
-import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareClear, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { loadConfig } from '../common/config.js'
 import {
@@ -31,7 +31,7 @@ import { SessionStore, type SessionEntry } from '../common/session-store.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   captureSessionBinding, matchesSocketBinding,
-  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  restoreStoredSessionBinding, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { SessionSelectionController } from '../common/session-selection.js'
@@ -79,6 +79,7 @@ async function withGrammySignal<T>(
 
 type TelegramContext = Context & {
   queuedStop?: ReturnType<typeof prepareStop>
+  queuedClear?: ReturnType<typeof prepareClear>
   permissionCommands?: ReturnType<typeof captureImPermissionCommands>
 }
 type TelegramPermissionPrompt = { messageId?: number }
@@ -116,6 +117,7 @@ bot.use((ctx, next) => {
   const chatId = String(ctx.chat.id)
   // The command handler runs inside this update's queue slot, after the lease.
   if (ctx.hasCommand('stop')) ctx.queuedStop = prepareStop(bridge, sessionStore, chatId)
+  if (ctx.hasCommand('clear')) ctx.queuedClear = prepareClear(bridge, sessionStore, chatId)
   if (ctx.message?.text) ctx.permissionCommands = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => { await next() }, (_, message) => ctx.reply(message))
 })
@@ -556,25 +558,20 @@ registerAuthorizedTelegramCommand(bot, 'status', isAuthorizedTelegramUser, async
   await ctx.reply(await buildStatusText(chatId))
 })
 
-registerAuthorizedTelegramCommand(bot, 'clear', isAuthorizedTelegramUser, (ctx) => {
-  const chatId = String(ctx.chat!.id)
-  return adapterMigrationLifecycle.track((async () => {
-    const result = await ensureExistingSession(chatId)
-    if (!ctx.from || !isAuthorizedTelegramUser(ctx.from.id)) return
-    const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
-    if (notice) {
-      await ctx.reply(notice)
-      return
-    }
-    clearTransientChatState(chatId)
-    const sent = bridge.sendUserMessage(chatId, '/clear')
-    if (!sent) {
-      await ctx.reply('⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')
-      return
-    }
-    getRuntimeState(chatId).state = 'thinking'
-    await ctx.reply('🧹 已清空当前会话上下文。')
-  })())
+bot.command('clear', async ctx => {
+  if (!await ensureAuthorizedTelegramPrivateChat(ctx, isAuthorizedTelegramUser) || !ctx.queuedClear || !ctx.from) return
+  const chatId = String(ctx.chat.id)
+  const userId = ctx.from.id
+  const notice = await ctx.queuedClear({
+    restore: ensureExistingSession,
+    authorized: () => isAuthorizedTelegramUser(userId),
+    onCleared: () => {
+      clearTransientChatState(chatId)
+      getRuntimeState(chatId).state = 'thinking'
+    },
+    emoji: true,
+  })
+  if (notice) await ctx.reply(notice)
 })
 
 for (const command of ['allow', 'always', 'allow-always', 'deny'] as const) {

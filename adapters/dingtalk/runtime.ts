@@ -10,7 +10,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import path from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
-import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareClear, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -35,7 +35,7 @@ import {
 } from '../common/project-selection-router.js'
 import {
   captureSessionBinding, matchesSocketBinding,
-  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  restoreStoredSessionBinding, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { ECHOFLOW_PRODUCT_NAME } from '../common/brand.js'
@@ -618,6 +618,8 @@ async function routeUserMessage(
   const hasAttachments = typeof attachmentsOrLoader === 'function' || attachmentsOrLoader.length > 0
   const stop = !hasAttachments && (trimmed === '/stop' || trimmed === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const clear = !hasAttachments && (trimmed === '/clear' || trimmed === '清空')
+    ? prepareClear(bridge, sessionStore, chatId) : undefined
   const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
     if (!isAllowedUser('dingtalk', userId)) return
@@ -647,21 +649,17 @@ async function routeUserMessage(
       await sendText(chatId, await buildStatusText(chatId))
       return
     }
-    if (!hasAttachments && (trimmed === '/clear' || trimmed === '清空')) {
-      const result = await ensureExistingSession(chatId)
-      if (!isAllowedUser('dingtalk', userId)) return
-      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
-      if (notice) {
-        await sendText(chatId, notice)
-        return
-      }
-      clearTransientChatState(chatId)
-      if (!bridge.sendUserMessage(chatId, '/clear')) {
-        await sendText(chatId, '⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')
-        return
-      }
-      getRuntimeState(chatId).state = 'thinking'
-      await sendText(chatId, '🧹 已清空当前会话上下文。')
+    if (clear) {
+      const notice = await clear({
+        restore: ensureExistingSession,
+        authorized: () => isAllowedUser('dingtalk', userId),
+        onCleared: () => {
+          clearTransientChatState(chatId)
+          getRuntimeState(chatId).state = 'thinking'
+        },
+        emoji: true,
+      })
+      if (notice) await sendText(chatId, notice)
       return
     }
     if (stop) {

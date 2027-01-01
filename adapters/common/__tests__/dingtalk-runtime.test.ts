@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
+import * as sockets from 'ws'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
 import { enqueue } from '../chat-queue.js'
@@ -1036,9 +1038,22 @@ test('stop, clear and status without a bound session say there is no active sess
 
 test('clear drops pending approvals and sends /clear, or reports when the connection is gone', async () => {
   await openChat()
-  bindOpenSession()
+  const peer = new EventEmitter()
+  Object.assign(peer, {
+    readyState: 1,
+    close() {},
+    send(raw: string) {
+      const { clearRequestId } = JSON.parse(raw)
+      peer.emit('message', JSON.stringify({ type: 'system_notification', subtype: 'session_cleared', clearRequestId }))
+    },
+  })
+  const transport = spyOn(sockets as unknown as { default: () => typeof peer }, 'default').mockImplementation(() => peer)
+  spies.push(Object.assign(transport, { OPEN: 1, CLOSED: 3 }))
+  runtime.sessionStore.set(chatId, 'sess-1', root)
+  runtime.bridge.connectSession(chatId, 'sess-1')
+  peer.emit('message', JSON.stringify({ type: 'connected', sessionId: 'sess-1', clearReceipts: true }))
   await requestPermission('req-clear')
-  const send = spyOn(runtime.bridge, 'sendUserMessage').mockReturnValue(true)
+  const send = spyOn(runtime.bridge, 'sendUserMessage')
   spies.push(send)
   await runtime.handleRobotMessage(dmMessage('/clear') as any)
 

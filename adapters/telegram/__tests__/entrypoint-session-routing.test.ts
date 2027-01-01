@@ -154,14 +154,22 @@ describe('Telegram entrypoint session routing', () => {
           const peers = sockets.get(socket.data.sessionId) ?? new Set()
           peers.add(socket)
           sockets.set(socket.data.sessionId, peers)
-          socket.send(JSON.stringify({ type: 'connected' }))
+          socket.send(JSON.stringify({ type: 'connected', clearReceipts: true }))
           socket.send(JSON.stringify({ type: 'permission_requests_snapshot', turnActive: socket.data.sessionId === 'running', toolRequestIds: approvalSnapshots.get(socket.data.sessionId) ?? [], computerUseRequestIds: [] }))
         },
         message(socket, raw) {
           const message = JSON.parse(String(raw))
           messages.push({ sessionId: socket.data.sessionId, message })
           if (typeof message.powerActivityLeaseId === 'string' && activeLeases.delete(message.powerActivityLeaseId)) acceptedLeases.push(message.powerActivityLeaseId)
-          if (message.content === '/clear') socket.send(JSON.stringify({ type: 'message_complete' }))
+          if (message.content === '/clear') {
+            if (socket.data.sessionId === 'clear-failure') {
+              socket.send(JSON.stringify({ type: 'system_notification', subtype: 'session_cleared' }))
+              socket.send(JSON.stringify({ type: 'error', code: 'SESSION_CLEAR_FAILED', message: 'disk full', clearRequestId: message.clearRequestId }))
+              return
+            }
+            socket.send(JSON.stringify({ type: 'system_notification', subtype: 'session_cleared', clearRequestId: message.clearRequestId }))
+            socket.send(JSON.stringify({ type: 'message_complete' }))
+          }
         },
         close(socket) { sockets.get(socket.data.sessionId)?.delete(socket) },
       },
@@ -427,6 +435,23 @@ describe('Telegram entrypoint session routing', () => {
     await text(712, 'outsider download', { photo: true, userId: 99 })
     expect(protectedDownloads).toHaveLength(downloadsBefore + 1)
     expect(requests).toHaveLength(requestsBefore)
+  })
+
+  it('reports Telegram /clear write failure once and keeps the prior approval', async () => {
+    const chatId = nextId++
+    const sessionId = 'clear-failure'
+    sessionPaths.set(sessionId, project)
+    store.set(String(chatId), sessionId, project)
+    await text(chatId, '/status')
+    broadcast(sessionId, { type: 'permission_request', requestId: 'keep', toolName: 'Read', input: {} })
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('keep'))
+    const before = texts(chatId).length
+    await text(chatId, '/clear')
+    expect(texts(chatId).slice(before)).toEqual([expect.stringContaining('清空失败')])
+    await text(chatId, '/allow keep')
+    const sent = () => messages.filter(item => item.sessionId === sessionId).map(item => item.message)
+    await eventually(() => expect(sent().some(item => item.type === 'permission_response')).toBe(true))
+    expect(sent().filter(item => item.content === '/clear')).toHaveLength(1)
   })
 
   it.each(['status', 'stop', 'clear'] as const)('preserves the session and project when /%s cannot reconnect, then retries the original session', async (command) => {

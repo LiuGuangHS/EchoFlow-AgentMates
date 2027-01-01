@@ -5,7 +5,7 @@ import { adapterMigrationLifecycle, registerAdapterShutdown } from '../common/mi
 import * as path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WsBridge, isRuntimeGuideRejection, type ServerMessage, type AttachmentRef } from '../common/ws-bridge.js'
-import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareClear, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
@@ -26,7 +26,7 @@ import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
   captureSessionBinding, matchesSocketBinding,
-  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  restoreStoredSessionBinding, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
@@ -1039,6 +1039,8 @@ async function routeUserMessage(
 
   const stop = !hasAttachments && (text === '/stop' || text === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const clear = !hasAttachments && (text === '/clear' || text === '清空')
+    ? prepareClear(bridge, sessionStore, chatId) : undefined
   const video = stop && videoJobs.get(chatId)
   const permissionDecision = hasAttachments ? null : captureImPermissionCommands(pendingPermissions.get(chatId))(text)
   let startVideo: (() => void) | undefined
@@ -1073,18 +1075,16 @@ async function routeUserMessage(
       await sendText(chatId, notice)
       return
     }
-    if (!hasAttachments && (text === '/clear' || text === '清空')) {
-      const result = await ensureExistingSession(chatId)
-      if (!isAllowedUser('wechat', chatId)) return
-      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
-      if (notice) {
-        await sendText(chatId, notice)
-        return
-      }
-      clearTransientChatState(chatId)
-      const sent = bridge.sendUserMessage(chatId, '/clear')
-      if (sent) getRuntimeState(chatId).state = 'thinking'
-      await sendText(chatId, sent ? '已清空当前会话上下文。' : '无法发送 /clear，请先发送 /new 重新连接会话。')
+    if (clear) {
+      const notice = await clear({
+        restore: ensureExistingSession,
+        authorized: () => isAllowedUser('wechat', chatId),
+        onCleared: () => {
+          clearTransientChatState(chatId)
+          getRuntimeState(chatId).state = 'thinking'
+        },
+      })
+      if (notice) await sendText(chatId, notice)
       return
     }
     if (permissionDecision) {

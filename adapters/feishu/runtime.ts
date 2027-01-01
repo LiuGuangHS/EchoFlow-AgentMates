@@ -23,7 +23,7 @@ import {
 } from '../common/format.js'
 import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
 import { sameSessionBinding, SessionStore, type SessionEntry } from '../common/session-store.js'
-import { createBoundSession, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
+import { createBoundSession, prepareClear, prepareStop, SessionRebuild } from '../common/chat-runtime.js'
 import {
   captureImPermissionCommands,
   formatImPermissionSubmissionNotice,
@@ -44,7 +44,7 @@ import {
 } from '../common/project-selection-router.js'
 import {
   captureSessionBinding, checkSessionBinding, matchesSocketBinding,
-  restoreStoredSessionBinding, sessionCommandNotice, sessionRestoreNotice,
+  restoreStoredSessionBinding, sessionRestoreNotice,
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
@@ -1066,6 +1066,8 @@ async function handleMessage(data: any): Promise<void> {
   const safeMessageId = messageId
   const stop = !hasAttachments && (msgText === '/stop' || msgText === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const clear = !hasAttachments && (msgText === '/clear' || msgText === '清空')
+    ? prepareClear(bridge, sessionStore, chatId) : undefined
   const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
 
   // All user input (commands + normal chat) goes through a single per-chat
@@ -1101,22 +1103,17 @@ async function handleMessage(data: any): Promise<void> {
       await sendText(chatId, await buildStatusText(chatId))
       return
     }
-    if (!hasAttachments && (msgText === '/clear' || msgText === '清空')) {
-      const result = await ensureExistingSession(chatId)
-      if (!isAllowedUser('feishu', senderOpenId)) return
-      const notice = sessionCommandNotice(chatId, bridge, sessionStore, result)
-      if (notice) {
-        await sendText(chatId, notice)
-        return
-      }
-      clearTransientChatState(chatId)
-      const sent = bridge.sendUserMessage(chatId, '/clear')
-      if (sent) getRuntimeState(chatId).state = 'thinking'
-      if (!sent) {
-        await sendText(chatId, '⚠️ 无法发送 /clear，请先发送 /new 重新连接会话。')
-        return
-      }
-      await sendText(chatId, '🧹 已清空当前会话上下文。')
+    if (clear) {
+      const notice = await clear({
+        restore: ensureExistingSession,
+        authorized: () => isAllowedUser('feishu', senderOpenId),
+        onCleared: () => {
+          clearTransientChatState(chatId)
+          getRuntimeState(chatId).state = 'thinking'
+        },
+        emoji: true,
+      })
+      if (notice) await sendText(chatId, notice)
       return
     }
     if (stop) {
