@@ -223,6 +223,8 @@ When connected to a computer, that computer runs its tasks and manages its crede
 
 Open **模型配置** (Model configuration) to see the computer's providers. Computers with full catalog support list configured SiHub Main free models, paid Main models, and Dedicated models, even when the provider is not the default. Viewing the list does not change the computer's defaults. If authorization expires, [sign in to the relevant account](../start/account.md) on the computer, then tap **重新读取** (Reload) on the phone. Older computers may only show configured models.
 
+Before sending the first message, the phone waits for the computer to confirm your SiHub provider and model. If the account changed, the model was removed, or an older desktop app cannot confirm the selection, keep your draft. Check the account and app version on the computer, then reload the list on the phone, select a model and send the message manually.
+
 If the selected provider's catalog fails to load, **Reload** retries that provider without switching back to the computer's default. If the connection drops during draft optimization, tap **优化草稿** (Optimize draft) again to request a new suggestion.
 
 If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
