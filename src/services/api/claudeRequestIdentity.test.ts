@@ -818,22 +818,42 @@ test.each([2, 3])('standalone Chat shares %i attempts across image and field rej
   })
 })
 
-test.each(['shared', 'ordinary'])('standalone Chat forwards a long rate-limit delay (%s)', async mode => {
+test.each([
+  ['shared', 429, { 'retry-after': '60' }, 60_000],
+  ['ordinary', 429, { 'retry-after': '60' }, 60_000],
+  ['shared', 429, { 'retry-after-ms': '60000' }, 60_000],
+  ['ordinary', 429, { 'retry-after-ms': '60000' }, 60_000],
+  ['shared', 503, { 'retry-after': '60' }, 60_000],
+  ['ordinary', 503, { 'retry-after': '60' }, 60_000],
+  ['ordinary', 503, { 'retry-after-ms': '60000', 'retry-after': '1' }, 60_000],
+  ['ordinary', 503, { 'retry-after': 'Thu, 01 Jan 2099 00:00:00 GMT', 'retry-after-ms': '10' }, null],
+  ['shared', 429, { 'retry-after-ms': '2147483648' }, null],
+] as const)('standalone Chat forwards a long rate-limit delay (%s) on HTTP %d via %j', async (mode, status, headers, expected) => {
   const apiAttemptBudget = mode === 'shared' ? { remaining: 2 } : undefined
   let sends = 0
   await withStandaloneChat(() => {
     sends++
     return Response.json({ error: { message: 'busy' } }, {
-      status: 429, headers: { 'retry-after': '60', 'x-should-retry': 'true' },
+      status, headers: { ...headers, 'x-should-retry': 'true' },
     })
   }, async () => {
+    const delegated: boolean[] = []
     const run = withRetry(
-      () => getAnthropicClient({ model, maxRetries: 0 }),
+      () => getAnthropicClient({
+        model, maxRetries: 0,
+        fetchOverride: async (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : String(input))
+          delegated.push(url.searchParams.has('_am_once'))
+          return fetch(input, init)
+        },
+      }),
       async client => { await client.beta.messages.create({ model, messages, max_tokens: 32 }) },
       { model, thinkingConfig: { type: 'disabled' }, apiAttemptBudget },
     )
     try {
-      expect(await run.next()).toMatchObject({ done: false, value: { retryInMs: 60_000 } })
+      if (expected === null) await expect(run.next()).rejects.toMatchObject({ originalError: { status } })
+      else expect(await run.next()).toMatchObject({ done: false, value: { retryInMs: expected } })
+      expect(delegated).toEqual([mode === 'shared'])
       expect(sends).toBe(1)
       if (apiAttemptBudget) expect(apiAttemptBudget.remaining).toBe(1)
     } finally {

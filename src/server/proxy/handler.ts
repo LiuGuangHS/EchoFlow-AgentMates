@@ -149,6 +149,7 @@ type ProxyNetworkSettings = NetworkSettings & {
   bindingSignal?: AbortSignal
   native?: NativeModelBinding
   singleAttempt?: boolean
+  standalone?: boolean
   standaloneBudget?: ApiAttemptBudget
   retryHeaders?: Headers
 }
@@ -258,7 +259,7 @@ async function fetchUpstreamWithTimeout(
     })
     // Conversion can fail even on HTTP 200. Keep the retry directives for
     // this attempt so that a generated error respects the same restrictions.
-    settings.retryHeaders = proxyRetryHeaders(response, settings.singleAttempt)
+    settings.retryHeaders = proxyRetryHeaders(response, settings.standalone || settings.singleAttempt)
     return response
   } finally {
     timeout?.clear()
@@ -483,6 +484,8 @@ async function forwardProxyRequest(
   const target = new URL(req.url)
   const key = target.searchParams.get(FREE_SINGLE_ATTEMPT_QUERY)
   const listener = standaloneRetryKey(target.origin)
+  // Ordinary standalone callers also need the wait headers, without a send budget.
+  networkSettings.standalone = !!listener
   if (listener && key) {
     const budget = listener.pending.get(key)
     if (!budget) return expiredProviderResponse()
@@ -1802,7 +1805,10 @@ async function handleCloud(
       anthropicResponseBody: errorBody,
       responseHeaders: upstream.headers,
     })
-    return Response.json(errorBody, { status: upstream.status, headers: proxyRetryHeaders(upstream) })
+    return Response.json(errorBody, {
+      status: upstream.status,
+      headers: proxyRetryHeaders(upstream, networkSettings.standalone),
+    })
   }
 
   // Only the first request is traced; continuations carry the same body plus a token.

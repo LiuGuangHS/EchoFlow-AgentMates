@@ -73,6 +73,7 @@ const DEFAULT_MAX_RETRIES = 10
 const FLOOR_OUTPUT_TOKENS = 3000
 const MAX_529_RETRIES = 3
 const LOCAL_SERVICE_REFUSED_MAX_RETRIES = 2
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 export { getCompatibilityRetryAfterMs }
 export const BASE_DELAY_MS = 500
 
@@ -476,13 +477,13 @@ type LocalRetryKey = '1' | NonNullable<ReturnType<typeof standaloneRetryKey>>
 
 // Only our own listener or the exact desktop-spawned free binding may
 // delegate retries. A loopback URL or a proxy-managed key alone is insufficient.
-function localRetryKey(client: RetryClient): LocalRetryKey | undefined {
+function localRetryKey(client: RetryClient, allowDesktop = true): LocalRetryKey | undefined {
   if (client.apiKey !== 'proxy-managed' || !isLocalProtocolProxy(client.baseURL)) return
   const base = new URL(client.baseURL)
   if (base.username || base.password || base.search || base.hash ||
       !/^\/proxy(?:\/providers\/[^/]+)?$/.test(base.pathname)) return
   const standaloneKey = standaloneRetryKey(base.origin)
-  if (standaloneKey) return standaloneKey
+  if (standaloneKey || !allowDesktop) return standaloneKey
   const prefix = '/proxy/providers/' + FREE_BUDGET_REFERENCE
   if (base.protocol === 'http:' && base.hostname === '127.0.0.1' && base.port &&
       base.pathname.startsWith(prefix) &&
@@ -657,18 +658,19 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       }
       const retryWithoutImages =
         !retryContext.withoutImages && options.shouldRetryWithoutImages?.(error)
-      // Check before fast-mode or generic retries can replay a rejected
-      // request. The stream caller handles short 404 waits before fallback.
-      if (
-        error instanceof APIError &&
-        (error.status === 404 || retryWithoutImages) &&
-        getCompatibilityRetryAfterMs(error.headers) !== undefined
-      ) {
-        throw new CannotRetryError(error, retryContext)
-      }
-      const relayWait = relayKey && error instanceof APIError
+      // The standalone listener forwards waits even when the caller owns no budget.
+      const relay = relayKey ?? (client instanceof Anthropic && localRetryKey(client, false))
+      const compatibilityFallback = retryWithoutImages || (error instanceof APIError && error.status === 404)
+      const requested = error instanceof APIError && (relay || compatibilityFallback)
         ? getCompatibilityRetryAfterMs(error.headers)
         : undefined
+      // The stream caller handles short 404 waits. Oversized timers can fire immediately.
+      const persistent = isPersistentRetryEnabled() && isTransientCapacityError(error)
+      const maxWait = persistent ? PERSISTENT_RESET_CAP_MS : MAX_TIMER_DELAY_MS
+      if (requested !== undefined && (compatibilityFallback || requested > maxWait)) {
+        throw new CannotRetryError(error, retryContext)
+      }
+      const relayWait = requested === undefined ? undefined : Math.ceil(requested)
       const overloaded = is529Error(error)
       if (!overloaded) consecutive529Errors = 0
       lastError = error
@@ -685,7 +687,8 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       // keep-alive path instead of fast-mode cache-preservation anyway.
       if (
         wasFastModeActive &&
-        !isPersistentRetryEnabled() &&
+        relayWait === undefined &&
+        !persistent &&
         error instanceof APIError &&
         (error.status === 429 || overloaded)
       ) {
@@ -700,7 +703,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
           continue
         }
 
-        const retryAfterMs = relayWait ?? getRetryAfterMs(error)
+        const retryAfterMs = getRetryAfterMs(error)
         if (retryAfterMs !== null && retryAfterMs < SHORT_RETRY_THRESHOLD_MS) {
           // Short retry-after: wait and retry with fast mode still active
           // to preserve prompt cache (same model name on retry).
@@ -758,7 +761,7 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
         consecutive529Errors++
         if (consecutive529Errors >= MAX_529_RETRIES) {
           // Check if fallback model is specified
-          if (options.fallbackModel) {
+          if (options.fallbackModel && relayWait === undefined) {
             logEvent('tengu_api_opus_fallback_triggered', {
               original_model:
                 options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -789,8 +792,6 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       }
 
       // Only retry if the error indicates we should
-      const persistent =
-        isPersistentRetryEnabled() && isTransientCapacityError(error)
       if (
         (attempt > maxRetries && !persistent) ||
         !hasApiAttemptsLeft(options.apiAttemptBudget)
@@ -863,34 +864,17 @@ export async function* withRetry<T, Client extends RetryClient = Anthropic>(
       // Get retry-after header if available
       const retryAfter = getRetryAfter(error)
       let delayMs: number
-      if (persistent && error instanceof APIError && error.status === 429) {
+      if (persistent) {
         persistentAttempt++
-        // Window-based limits (e.g. 5hr Max/Pro) include a reset timestamp.
-        // Wait until reset rather than polling every 5 min uselessly.
-        const resetDelay = getRateLimitResetDelayMs(error)
-        delayMs =
-          resetDelay ??
-          Math.min(
-            getRetryDelay(
-              persistentAttempt,
-              retryAfter,
-              PERSISTENT_MAX_BACKOFF_MS,
-            ),
-            PERSISTENT_RESET_CAP_MS,
-          )
-      } else if (persistent) {
-        persistentAttempt++
-        // Retry-After is a server directive and bypasses maxDelayMs inside
-        // getRetryDelay (intentional — honoring it is correct). Cap at the
-        // 6hr reset-cap here so a pathological header can't wait unbounded.
-        delayMs = Math.min(
-          getRetryDelay(
-            persistentAttempt,
-            retryAfter,
-            PERSISTENT_MAX_BACKOFF_MS,
-          ),
+        // Window-based rate limits can also specify a reset time.
+        const resetDelay = error instanceof APIError && error.status === 429
+          ? getRateLimitResetDelayMs(error)
+          : null
+        delayMs = resetDelay ?? Math.min(
+          getRetryDelay(persistentAttempt, retryAfter, PERSISTENT_MAX_BACKOFF_MS),
           PERSISTENT_RESET_CAP_MS,
         )
+        if (relayWait !== undefined) delayMs = Math.max(delayMs, relayWait)
       } else {
         delayMs = relayWait ?? getRetryDelay(attempt, retryAfter)
       }

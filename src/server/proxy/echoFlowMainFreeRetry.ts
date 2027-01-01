@@ -134,7 +134,7 @@ export function echoFlowMainFreeRetryDelayMs(
   if (failure.retryForbidden || !RETRYABLE_CODES.has(failure.code)) return undefined
   if (retry < 1 || retry > policy.maxRetries) return undefined
   const requested = failure.retryAfterMs
-  if (requested !== undefined && Number.isFinite(requested) && requested > 0) {
+  if (requested !== undefined && requested > 0) {
     if (requested > policy.maxDelayMs) return undefined
     return requested
   }
@@ -270,26 +270,20 @@ export function classifyEchoFlowMainFreeFailure(message: string): EchoFlowMainFr
   return 'UNKNOWN'
 }
 
-/** `Retry-After` in seconds, or `retry-after-ms` when the relay sends it. */
+/** Both headers are minimum waits. Keep numeric overflow above the retry cap. */
 export function echoFlowMainFreeRetryAfterMs(headers: Headers | undefined): number | undefined {
   if (!headers) return undefined
-  // A malformed millisecond value must not mask a valid Retry-After.
   const numeric = /^(?:\d+|\d*\.\d+)$/
   const millis = headers.get('retry-after-ms')
-  if (millis && numeric.test(millis)) {
-    const value = Number(millis)
-    if (Number.isFinite(value) && value > 0) return value
-  }
+  let delayMs = millis && numeric.test(millis) ? Number(millis) : 0
   const seconds = headers.get('retry-after')
-  if (!seconds) return undefined
-  if (numeric.test(seconds)) {
-    const delayMs = Number(seconds) * 1000
-    return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
+  if (seconds && numeric.test(seconds)) {
+    delayMs = Math.max(delayMs, Number(seconds) * 1000)
+  } else if (seconds && /^[a-z]+[, ].*\d\d:\d\d:\d\d/i.test(seconds)) {
+    const remaining = Date.parse(seconds) - Date.now()
+    if (remaining > delayMs) delayMs = remaining
   }
-  // Date.parse also accepts plain numbers as dates on some engines.
-  if (!/^[a-z]+[, ].*\d\d:\d\d:\d\d/i.test(seconds)) return undefined
-  const delayMs = Date.parse(seconds) - Date.now()
-  return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : undefined
+  return delayMs > 0 ? delayMs : undefined
 }
 
 /**

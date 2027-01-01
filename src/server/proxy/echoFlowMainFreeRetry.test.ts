@@ -34,6 +34,8 @@ describe('main free-tier retry decision', () => {
   test('honors a Retry-After inside the cap and refuses one beyond it', () => {
     expect(echoFlowMainFreeRetryDelayMs({ code: 'RATE_LIMIT', retryAfterMs: 20_000 }, 1)).toBe(20_000)
     expect(echoFlowMainFreeRetryDelayMs({ code: 'RATE_LIMIT', retryAfterMs: 20_001 }, 1)).toBeUndefined()
+    const overflow = echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': '9'.repeat(320) }))
+    expect(echoFlowMainFreeRetryDelayMs({ code: 'RATE_LIMIT', retryAfterMs: overflow }, 1)).toBeUndefined()
   })
 
   test('retries a saturated relay 429 but not exhausted free quota', () => {
@@ -101,6 +103,9 @@ describe('main free-tier failure classification', () => {
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': '3' }))).toBe(3_000)
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '1500' }))).toBe(1_500)
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '1invalid', 'retry-after': '60' }))).toBe(60_000)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '1', 'retry-after': '60' }))).toBe(60_000)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '60000', 'retry-after': '1' }))).toBe(60_000)
+    expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '100', 'retry-after': 'invalid' }))).toBe(100)
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after-ms': '0.5' }))).toBe(0.5)
     expect(echoFlowMainFreeRetryAfterMs(new Headers({ 'retry-after': '0.5' }))).toBe(500)
     for (const delay of ['60000ms', '-1', '0', 'invalid', 'Wed, 21 Oct 2015 07:28:00 GMT']) {
