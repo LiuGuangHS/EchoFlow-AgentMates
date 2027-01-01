@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { LRUCache } from 'lru-cache'
 import { ApiError } from '../middleware/errorHandler.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { requireDelegationWorktree } from './sessionDelegationWorktrees.js'
@@ -52,9 +53,12 @@ export type SessionCompletionState = Pick<CollaborationMember, 'state' | 'comple
 export type CollaborationCallerScope = { callerSessionId: string }
 export type CollaborationCreateResult = { sessionId: string; workDir?: string; messageId: string; title?: string; state: CollaborationState; delivery: CollaborationMessage['status']; deliveryOutcome?: CollaborationMessage['deliveryOutcome']; error?: string; errorCode?: string }
 type DeliveryReceipt = 'queued' | 'consumed' | void
+type ResultRetention = () => boolean
 export type SessionCollaborationDependencies = {
   statePath: string
+  assertCurrentOwner?(): void
   sessions: {
+    captureResultRetention?(): ResultRetention
     list(options: { query?: string; limit: number; offset: number; signal?: AbortSignal; allowedIds?: ReadonlySet<string> }): Promise<unknown>
     read(sessionId: string, options: { cursor?: string; limit: number; signal?: AbortSignal }): Promise<unknown>
     exists(sessionId: string): Promise<boolean>
@@ -148,33 +152,63 @@ export function projectCollaborationHistory(value: unknown, options: { limit?: n
 
 export class SessionCollaborationService {
   private store: Store = { version: 1, revision: 0, members: {}, messages: [] }
-  private ready: Promise<void>
+  private storeRead?: Promise<void>
+  private firstRead = true
   private tail: Promise<unknown> = Promise.resolve()
   private pumping: Promise<void> | null = null
   private listeners = new Set<() => void>()
   private userInputs = new Map<string, number>()
+  private turnRetention = new Map<string, ResultRetention>()
+  // Failed results have no completionResultId and a later success replaces
+  // that id. Keep only ids, bounded like the SDK replay window.
+  private readonly withheldResults = new LRUCache<string, true>({ max: 2_000 })
   private heldCreations = new Set<string>()
   private changeOperations = new Map<string, Promise<void>>()
   private userAdmissions = new Map<string, {
     token: symbol
     isCurrent: () => boolean
     inputStarted: boolean
-    previous: { state: CollaborationState; stopped: boolean; permissionResolved?: boolean }
+    retention?: ResultRetention
+    previous: { state: CollaborationState; stopped: boolean; permissionResolved?: boolean; retention?: ResultRetention }
   }>()
   private missingDecisionCallers = new Set<string>()
 
-  constructor(private readonly deps: SessionCollaborationDependencies) {
-    this.ready = readFile(deps.statePath, 'utf8').then(text => { this.store = migrateCollaborationStore(JSON.parse(text)) })
-      .catch(error => { if (error?.code !== 'ENOENT') throw error })
+  constructor(private readonly deps: SessionCollaborationDependencies) {}
+
+  // A failed authority check or an uncertain rename also invalidates the
+  // earlier read. Never retry from the rolled-back in-memory receipts.
+  private readonly failStartup = (error: unknown): never => {
+    this.storeRead = undefined
+    throw error
+  }
+
+  private get ready(): Promise<void> {
+    if (!this.storeRead) {
+      const allowMissing = this.firstRead
+      this.firstRead = false
+      this.storeRead = readFile(this.deps.statePath, 'utf8').then(text => {
+        const stored = migrateCollaborationStore(JSON.parse(text))
+        if (stored.revision < this.store.revision) throw new Error('Collaboration state revision moved backwards')
+        this.store = stored
+      }).catch(error => {
+        // Only a clean first open can establish a brand new store. A missing
+        // file after an I/O failure cannot prove that no delivery took place.
+        if (allowMissing && error?.code === 'ENOENT') return
+        this.failStartup(error)
+      })
+    }
+    return this.storeRead
   }
 
   /** Startup reads decisions without recovering, persisting or dispatching work. */
-  async loadForPowerActivity(): Promise<void> {
+  async loadForPowerActivity(options: { reload?: boolean } = {}): Promise<void> {
+    if (options.reload) this.storeRead = undefined
     await this.ready
     const callers = [...new Set(Object.values(this.store.batches ?? {})
       .filter(batch => ['review', 'failed', 'launching'].includes(batch.state)).map(batch => batch.callerSessionId))]
     const missing = await Promise.all(callers.map(async id =>
       !await (this.deps.sessions.existsForPower?.(id) ?? this.deps.sessions.exists(id)) ? id : null))
+      .catch(this.failStartup)
     this.missingDecisionCallers = new Set(missing.filter((id): id is string => id !== null))
   }
 
@@ -207,11 +241,12 @@ export class SessionCollaborationService {
       })
   }
 
-  private async mutate<T>(fn: () => T): Promise<T> {
+  private async mutate<T>(fn: () => T, recheckWrite?: () => boolean | void): Promise<T> {
     const operation = this.tail.then(async () => {
       await this.ready
       const previous = structuredClone(this.store)
       const previousAdmissions = new Map(this.userAdmissions)
+      const previousRetention = new Map(this.turnRetention)
       try {
         const result = fn()
         if (JSON.stringify(previous) === JSON.stringify(this.store)) return structuredClone(result)
@@ -223,11 +258,28 @@ export class SessionCollaborationService {
         }
         await mkdir(dirname(this.deps.statePath), { recursive: true })
         const temporary = `${this.deps.statePath}.${randomUUID()}.tmp`
-        await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
-        await rename(temporary, this.deps.statePath)
+        try {
+          // A recheck may reject a stale owner or redact a pending result.
+          // Only a redaction changes the staged bytes.
+          recheckWrite?.()
+          await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
+          if (recheckWrite?.() === true) {
+            await writeFile(temporary, JSON.stringify(this.store), { mode: 0o600 })
+            recheckWrite()
+          }
+          await rename(temporary, this.deps.statePath)
+        } catch (error) {
+          await rm(temporary, { force: true }).catch(() => {})
+          throw error
+        }
         for (const listener of this.listeners) listener()
         return structuredClone(result)
-      } catch (error) { this.store = previous; this.userAdmissions = previousAdmissions; throw error }
+      } catch (error) {
+        this.store = previous
+        this.userAdmissions = previousAdmissions
+        this.turnRetention = previousRetention
+        throw error
+      }
     })
     this.tail = operation.catch(() => {})
     return operation
@@ -1030,6 +1082,7 @@ export class SessionCollaborationService {
     this.userInputs.set(sessionId, (this.userInputs.get(sessionId) ?? 0) + 1)
     await this.mutate(() => {
       this.userAdmissions.delete(sessionId)
+      this.turnRetention.delete(sessionId)
       const member = this.ensureMember(sessionId); member.stopped = true; member.state = 'stopped'
       // Applying changes issue their own runtime Stop. Only pending changes are
       // cancelled here, so an internal stop cannot cancel the active transition.
@@ -1045,6 +1098,7 @@ export class SessionCollaborationService {
 
   private fenceDeletedSession(sessionId: string): void {
     this.userAdmissions.delete(sessionId)
+    this.turnRetention.delete(sessionId)
     const member = this.store.members[sessionId]
     if (member) { member.stopped = true; member.state = 'stopped' }
     for (const batch of Object.values(this.store.batches ?? {})) {
@@ -1078,7 +1132,15 @@ export class SessionCollaborationService {
       const ids = Object.values(this.store.members).filter(member => member.rootSessionId === root).map(member => member.sessionId)
       const targets = new Set(ids)
       for (const change of Object.values(this.store.modelChanges ?? {})) if (change.state === 'pending' && change.selections.some(item => targets.has(item.sessionId))) { change.state = 'cancelled'; change.revision++ }
-      for (const id of ids) { this.userAdmissions.delete(id); const member = this.ensureMember(id); member.stopped = true; member.state = 'stopped'; delete member.continuationId; delete member.continuationSourceSessionId }
+      for (const id of ids) {
+        this.userAdmissions.delete(id)
+        this.turnRetention.delete(id)
+        const member = this.ensureMember(id)
+        member.stopped = true
+        member.state = 'stopped'
+        delete member.continuationId
+        delete member.continuationSourceSessionId
+      }
       for (const message of this.store.messages) {
         if (targets.has(message.targetSessionId)) interruptDelivery(message, 'cancelled')
       }
@@ -1121,18 +1183,22 @@ export class SessionCollaborationService {
   }
 
   /** Reserve manual worker capacity using the same serialized state as background dispatch. */
-  async admitUserTurn(sessionId: string, canAdmit: () => boolean = () => true): Promise<{ release(): Promise<void> }> {
+  async admitUserTurn(
+    sessionId: string, canAdmit: () => boolean = () => true, retention = this.deps.sessions.captureResultRetention?.(),
+  ): Promise<{ release(): Promise<void> }> {
     await this.ready; await this.tail
     const token = Symbol(sessionId)
     await this.mutate(() => {
       if (Object.values(this.store.modelChanges ?? {}).some(change => (change.state === 'pending' || change.state === 'applying') && change.selections.some(item => item.sessionId === sessionId))) throw ApiError.conflict('Model change in progress; wait before sending a new message')
       if (!canAdmit()) throw ApiError.conflict('Session turn was cancelled before admission')
       const member = this.ensureMember(sessionId)
-      const previous = this.userAdmissions.get(sessionId)?.previous ?? { state: member.state, stopped: member.stopped }
+      const previous = this.userAdmissions.get(sessionId)?.previous ?? {
+        state: member.state, stopped: member.stopped, retention: this.turnRetention.get(sessionId),
+      }
       if (!this.hasWorkerCapacity(sessionId)) throw new ApiError(409, 'All three worker slots are occupied. Wait for a worker to finish before sending this turn.', 'SESSION_WORKER_CAPACITY')
       member.state = 'running'
       member.stopped = false
-      this.userAdmissions.set(sessionId, { token, previous, isCurrent: canAdmit, inputStarted: false })
+      this.userAdmissions.set(sessionId, { token, previous, isCurrent: canAdmit, inputStarted: false, retention })
     })
     return { release: async () => {
       await this.mutate(() => {
@@ -1141,6 +1207,8 @@ export class SessionCollaborationService {
         this.userAdmissions.delete(sessionId)
         const member = this.store.members[sessionId]
         const { previous } = admission
+        if (previous.retention) this.turnRetention.set(sessionId, previous.retention)
+        else this.turnRetention.delete(sessionId)
         if (member?.state === 'running' || (member?.state === 'blocked' && previous.stopped)) {
           member.stopped = previous.stopped
           // The preparing turn itself looked running at approval time.
@@ -1151,13 +1219,24 @@ export class SessionCollaborationService {
     } }
   }
 
+  // A guide or injected message may share an unfinished turn. It can only
+  // narrow that turn's permission, never replace it with a newer grant.
+  private observeRetention(sessionId: string, retention?: ResultRetention) {
+    if (!retention) return
+    if (!retention()) this.turnRetention.set(sessionId, () => false)
+    else if (!this.turnRetention.has(sessionId)) this.turnRetention.set(sessionId, retention)
+  }
+
   /** Invoke after admitting real user input, before delivering queued collaboration messages. */
-  async onUserInput(sessionId: string, options: { dispatch?: boolean } = {}): Promise<void> {
+  async onUserInput(sessionId: string, options: { dispatch?: boolean; retention?: ResultRetention } = {}): Promise<void> {
+    const retention = options.retention ?? this.deps.sessions.captureResultRetention?.()
     this.userInputs.set(sessionId, (this.userInputs.get(sessionId) ?? 0) + 1)
     await this.mutate(() => {
       if (Object.values(this.store.modelChanges ?? {}).some(change => change.state === 'applying' && change.selections.some(item => item.sessionId === sessionId))) return
       const admission = this.userAdmissions.get(sessionId)
       if (admission) this.userAdmissions.set(sessionId, { ...admission, inputStarted: true })
+      this.observeRetention(sessionId, admission?.retention)
+      this.observeRetention(sessionId, retention)
       const member = this.ensureMember(sessionId); member.stopped = false; member.state = 'running'
       delete member.continuationId; delete member.continuationSourceSessionId
       for (const message of this.store.messages) if (message.targetSessionId === sessionId && message.status === 'queued') { delete message.error; delete message.errorCode }
@@ -1197,12 +1276,20 @@ export class SessionCollaborationService {
 
   async onSessionState(
     sessionId: string, state: CollaborationState, result?: string, eventId?: string, scheduledResult?: true,
+    retention = result === undefined ? undefined : this.deps.sessions.captureResultRetention?.(),
   ): Promise<void> {
+    const terminal = state === 'completed' || state === 'failed'
+    const resultKey = terminal && eventId ? JSON.stringify([sessionId, eventId]) : undefined
+    // Terminals rejected by a Stop or a replacement reservation also must
+    // stay rejected if the transport replays them after the next commit.
+    let withheld = true
+    let redact: (() => boolean) | undefined
     await this.mutate(() => {
       const member = this.ensureMember(sessionId)
       // Replayed terminal events cannot move a completion into another day, or
       // complete a newer turn that has already started on this session.
       if (state === 'completed' && eventId && member.completionResultId === eventId) return
+      if (resultKey && this.withheldResults.has(resultKey)) return
       const admission = this.userAdmissions.get(sessionId)
       if ((state === 'running' || state === 'idle') && eventId !== undefined) {
         // A matching decision releases only the permission wait. A reservation
@@ -1212,7 +1299,8 @@ export class SessionCollaborationService {
         }
         if (!member.stopped && member.state === 'blocked') {
           member.state = admission ? 'running' : state
-          delete member.result
+          // A withheld permission notice never replaced the previous result.
+          if (this.turnRetention.get(sessionId)?.() !== false) delete member.result
         }
         return
       }
@@ -1224,25 +1312,53 @@ export class SessionCollaborationService {
         if (state !== 'running' && admission.isCurrent()) return
         this.userAdmissions.delete(sessionId)
       }
-      const changed = member.state !== state || member.result !== result
-      if (state === 'completed' && !member.stopped && (changed || eventId || !member.completedAt)) {
+      if (member.stopped) return
+      if (this.turnRetention.has(sessionId)) this.observeRetention(sessionId, retention)
+      const input = this.turnRetention.get(sessionId)
+      if (terminal) this.turnRetention.delete(sessionId)
+      // Host events need an observed input or delivery. A late result arriving
+      // on its own cannot borrow the current setting after a restart.
+      const canPersist = () => (input?.() ?? !retention) && (retention?.() ?? true)
+      withheld = result !== undefined && !canPersist()
+      const body = withheld ? undefined : result
+      const changed = member.state !== state || member.result !== body
+      if (state === 'completed' && (changed || eventId || !member.completedAt)) {
         member.completedAt = (this.deps.now?.() ?? new Date()).toISOString()
         member.completionResultId = eventId
         if (scheduledResult) member.scheduledResult = true
         else delete member.scheduledResult
       }
-      if (!member.stopped) member.state = state
-      if (result !== undefined) member.result = result
-      if (changed && !member.stopped && member.rootSessionId !== sessionId && ['completed', 'blocked', 'failed'].includes(state)) {
-        this.append(sessionId, member.rootSessionId, result || `Session ${sessionId} is ${state}.`, state as 'completed' | 'blocked' | 'failed', eventId)
+      member.state = state
+      const notice = `Session ${sessionId} is ${state}.`
+      let report: CollaborationMessage | undefined
+      if (changed && member.rootSessionId !== sessionId && ['completed', 'blocked', 'failed'].includes(state)) {
+        report = this.append(sessionId, member.rootSessionId, body || notice, state as 'completed' | 'blocked' | 'failed', eventId)
       }
+      if (body !== undefined) {
+        const previousResult = member.result
+        member.result = body
+        redact = () => {
+          if (withheld || canPersist()) return false
+          withheld = true
+          if (previousResult === undefined) delete member.result
+          else member.result = previousResult
+          if (report) report.content = notice
+          return true
+        }
+      }
+    }, () => {
+      // Even a withheld result carries completion metadata that could replace
+      // a newer host's receipt.
+      if (result !== undefined) this.deps.assertCurrentOwner?.()
+      return redact?.() ?? false
     })
+    if (withheld && resultKey) this.withheldResults.set(resultKey, true)
     await this.processPendingModelChanges()
     await this.pump()
   }
 
   /** Call once during host startup, before accepting new work. Never clears persisted Stop fences. */
-  async recover(): Promise<void> {
+  async recover(assertOwner = this.deps.assertCurrentOwner): Promise<void> {
     await this.loadForPowerActivity()
     await this.mutate(() => {
       for (const member of Object.values(this.store.members)) {
@@ -1255,7 +1371,7 @@ export class SessionCollaborationService {
       for (const batch of Object.values(this.store.batches ?? {})) if (batch.state === 'launching') { batch.state = 'failed'; batch.revision++; batch.error = 'Startup was interrupted; review before retrying' }
       for (const change of Object.values(this.store.modelChanges ?? {})) if (change.state === 'applying' || change.state === 'pending') { change.state = 'failed'; change.revision++; change.error = 'Runtime change was interrupted; sessions remain paused' }
       for (const sessionId of this.missingDecisionCallers) this.fenceDeletedSession(sessionId)
-    })
+    }, assertOwner).catch(this.failStartup)
   }
 
   private pump(): Promise<void> {
@@ -1279,6 +1395,7 @@ export class SessionCollaborationService {
           const running = liveState ? liveState === 'running' : member.state === 'running'
           const activeWorkers = Object.values(this.store.members).filter(other => other.rootSessionId === member.rootSessionId && other.sessionId !== other.rootSessionId && (other.state === 'running' || other.state === 'blocked')).length
           if (!running && member.sessionId !== member.rootSessionId && activeWorkers >= 3) continue
+          this.observeRetention(member.sessionId, this.deps.sessions.captureResultRetention?.())
           message.status = 'accepted'
           member.state = 'running'
           return { message, running }

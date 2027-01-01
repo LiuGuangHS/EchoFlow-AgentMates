@@ -15,7 +15,8 @@ import { ApiError } from '../middleware/errorHandler.js'
 import { assertJsonFileUnchanged, normalizeJsonObject, publishJsonFile, readRecoverableJsonFile, withJsonFileLease, type CommitJsonUpdate, type JsonFileSnapshot } from './recoverableJsonFile.js'
 import { ensurePersistentStorageUpgraded, ensureSettingsFileUpgraded } from './persistentStorageMigrations.js'
 import { assertProviderSettingsReady } from './providerSettingsCommit.js'
-import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import { getInitialSettings } from '../../utils/settings/settings.js'
+import { observeSessionRetention, resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { addFileGlobRuleToGitignore } from '../../utils/git/gitignore.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { getProcessEnvWithTerminalShellEnvironment } from '../../utils/terminalShellEnvironment.js'
@@ -188,7 +189,9 @@ export class SettingsService {
   private async withWriteLock(
     filePath: string,
     task: (current: Record<string, unknown>, previous: JsonFileSnapshot) => Promise<void>,
+    patch?: Record<string, unknown>,
   ): Promise<void> {
+    const retentionRoot = patch && Object.hasOwn(patch, 'cleanupPeriodDays') ? this.getConfigDir() : undefined
     const previousWrite = SettingsService.writeLocks.get(filePath) ?? Promise.resolve()
     const nextWrite = previousWrite
       .catch(() => {})
@@ -196,7 +199,14 @@ export class SettingsService {
       .then(() => withJsonFileLease(filePath, async () => {
         const snapshot: JsonFileSnapshot = {}
         const current = await this.readJsonFile(filePath, snapshot)
+        const days = patch?.cleanupPeriodDays
         await task(current, snapshot)
+        if (retentionRoot && days !== current.cleanupPeriodDays) {
+          // Read the effective policy before a second publication can hide a
+          // brief disable. Never borrow the active root's settings for a late commit.
+          if (retentionRoot === this.getConfigDir()) getInitialSettings()
+          else if (days === 0) observeSessionRetention(retentionRoot, false)
+        }
       }))
 
     SettingsService.writeLocks.set(filePath, nextWrite)
@@ -279,7 +289,7 @@ export class SettingsService {
         SettingsService.suggestions = new AbortController()
         pending.abort()
       }
-    })
+    }, settings)
   }
 
   /**
@@ -326,7 +336,7 @@ export class SettingsService {
     await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
       await this.writeJsonFile(filePath, merged, previous)
-    })
+    }, settings)
   }
 
   /** 更新项目本地设置（浅合并） */
@@ -339,7 +349,7 @@ export class SettingsService {
     await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
       await this.writeJsonFile(filePath, merged, previous)
-    })
+    }, settings)
     if (root) {
       void addFileGlobRuleToGitignore('.claude/settings.local.json', root)
     }

@@ -2,9 +2,11 @@ import { join } from 'node:path'
 import { realpath } from 'node:fs/promises'
 import type { SessionRuntimeSelection } from '../../shared/sessionDelegation.js'
 import { delegationWorktrees, requireDelegationWorktree } from './sessionDelegationWorktrees.js'
-import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { getSessionRetentionDisabledEpoch } from '../../utils/settings/settingsCache.js'
 import { listLeadTeamMemberIdentities } from '../../utils/swarm/teamHelpers.js'
 import { sessionService } from './sessionService.js'
+import { isSideChatId } from './sideChatRegistry.js'
 import { SearchService } from './searchService.js'
 import { SettingsService } from './settingsService.js'
 import { conversationService, ControlRequestOutcomeUnknownError } from './conversationService.js'
@@ -50,10 +52,34 @@ async function worktrees(callerSessionId: string, selected?: string, proposedDir
 }
 
 let endpoint = { serverHost: '127.0.0.1', serverPort: 0 }
-type CollaborationOwner = { path: string; service: SessionCollaborationService; ready: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
+type CollaborationOwner = { root: string; service: SessionCollaborationService; ready?: Promise<void>; loaded: boolean; recovery?: Promise<void>; recovering: boolean }
 let current: CollaborationOwner | undefined
 let unsubscribe: (() => void) | undefined
 let pendingTurnEvents = 0
+
+export function getSessionRetentionState() {
+  const enabled = sessionService.shouldPersistSession()
+  return { enabled, disabledEpoch: getSessionRetentionDisabledEpoch() }
+}
+
+function captureResultRetention() {
+  const start = getSessionRetentionState()
+  if (!start.enabled) return () => false
+  const owner = current
+  const root = getEchoFlowConfigDir()
+  return () => {
+    if (current !== owner || getEchoFlowConfigDir() !== root) return false
+    const now = getSessionRetentionState()
+    return now.enabled && now.disabledEpoch === start.disabledEpoch
+  }
+}
+
+function eventRetention(event: SessionTurnEvent) {
+  if (event.type === 'user-input' || event.type === 'input-committed' ||
+      (event.type === 'output' && (isRootResult(event.message) || event.message.request?.subtype === 'can_use_tool'))) {
+    return captureResultRetention()
+  }
+}
 
 /** Startup reads persisted decisions; polling never recovers or dispatches work. */
 export function hasSessionCollaborationPowerActivity(): boolean {
@@ -66,24 +92,33 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
   unsubscribe?.()
   // A scheduled task may finish before the first renderer/session access.
   // Read persisted decisions now, including in migration validation mode.
-  void getSessionCollaborationOwner().ready.catch(error => console.error('[SessionCollaboration] State load failed', error))
+  void loadOwner(getSessionCollaborationOwner()).catch(error => console.error('[SessionCollaboration] State load failed', error))
   let eventTail: Promise<void> = Promise.resolve()
   const terminalWrites = new Map<string, Promise<void>>()
   const unbind = bindMobileTerminalWrites(terminalWrites)
   const removeGuard = registerSessionTurnAdmissionGuard(async (sessionId, canAdmit) => {
+    if (isSideChatId(sessionId)) return { release: async () => {} }
+    const owner = getSessionCollaborationOwner()
+    const retention = captureResultRetention()
     // Previously emitted lifecycle events belong before this new reservation.
     await eventTail
-    return (await getSessionCollaborationService()).admitUserTurn(sessionId, canAdmit)
+    assertCurrentOwner(owner)
+    return (await getSessionCollaborationService()).admitUserTurn(sessionId, canAdmit, retention)
   }, async sessionId => {
+    if (isSideChatId(sessionId)) return true
     await eventTail
     return (await getSessionCollaborationService()).hasWorkerCapacity(sessionId)
   })
   let disposed = false
   const removeObserver = observeSessionTurns(event => {
+    if (isSideChatId(event.sessionId)) return
+    // Queued events belong to the root and policy active at emission.
+    const owner = getSessionCollaborationOwner()
+    const retention = eventRetention(event)
     pendingTurnEvents += 1
     const settled = eventTail.then(async () => {
-      if (disposed) return
-      await handleSessionCollaborationEvent(await getSessionCollaborationService(), event)
+      if (disposed || current !== owner || owner.root !== getEchoFlowConfigDir()) return
+      await handleSessionCollaborationEvent(await getSessionCollaborationService(), event, retention)
     }).catch(error => console.error('[SessionCollaboration] Event failed', error)).finally(() => {
       if (terminalWrites.get(event.sessionId) === settled) terminalWrites.delete(event.sessionId)
       pendingTurnEvents -= 1
@@ -107,10 +142,11 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
 
 function getSessionCollaborationOwner(): CollaborationOwner {
   // Legacy adoption belongs to the startup transaction, never to a writer.
-  const path = join(getEchoFlowInternalDir(), 'session-collaboration', 'state.json')
-  if (!current || current.path !== path) {
+  const root = getEchoFlowConfigDir()
+  if (!current || current.root !== root) {
     const service = new SessionCollaborationService({
-      statePath: path,
+      statePath: join(getEchoFlowInternalDir(root), 'session-collaboration', 'state.json'),
+      assertCurrentOwner: () => assertCurrentOwner(owner),
       models: {
         list: listSessionModels,
         parentRuntime: getCollaborationRuntime,
@@ -118,6 +154,7 @@ function getSessionCollaborationOwner(): CollaborationOwner {
         validate: validateSessionRuntime,
       },
       sessions: {
+        captureResultRetention,
         async verifyUserInstruction(sessionId, evidence) {
           const page = await sessionService.getSessionHistoryPage(sessionId, { limit: 100, projectContext: false })
           return matchesDelegationUserInstruction(page.messages, evidence)
@@ -236,38 +273,67 @@ function getSessionCollaborationOwner(): CollaborationOwner {
         async stop(sessionId) { stopSessionTurn(sessionId) },
       },
     })
-    const owner: CollaborationOwner = { path, service, ready: Promise.resolve(), loaded: false, recovering: false }
+    const owner: CollaborationOwner = { root, service, loaded: false, recovering: false }
     current = owner
     powerActivityClock.changed()
-    owner.ready = service.loadForPowerActivity().then(() => {
-      owner.loaded = true
-      if (current === owner) powerActivityClock.changed()
-    })
   }
   return current
+}
+
+function loadOwner(owner: CollaborationOwner): Promise<void> {
+  return owner.ready ??= owner.service.loadForPowerActivity({ reload: true }).then(() => {
+    owner.loaded = true
+    if (current === owner) powerActivityClock.changed()
+  }, error => {
+    owner.ready = undefined
+    throw error
+  })
+}
+
+function assertCurrentOwner(owner: CollaborationOwner) {
+  if (current !== owner || owner.root !== getEchoFlowConfigDir()) throw ApiError.conflict('Collaboration host changed')
+}
+
+async function recoverOwner(owner: CollaborationOwner): Promise<void> {
+  try {
+    await owner.service.recover()
+  } catch (error) {
+    // An atomic replacement may have succeeded despite the error. Require
+    // fresh evidence before a subsequent request can recover this owner.
+    owner.loaded = false
+    owner.ready = undefined
+    owner.recovery = undefined
+    throw error
+  } finally {
+    owner.recovering = false
+    if (current === owner) powerActivityClock.changed()
+  }
 }
 
 /** Reading the task list must never initiate collaboration recovery or dispatch. */
 export async function readSessionCompletionStates() {
   const owner = getSessionCollaborationOwner()
-  await owner.ready
+  if (!owner.loaded) await loadOwner(owner)
+  await owner.recovery
+  assertCurrentOwner(owner)
   return owner.service.listCompletionStates()
 }
 
 export async function getSessionCollaborationService(): Promise<SessionCollaborationService> {
   const owner = getSessionCollaborationOwner()
-  await owner.ready
+  // Join an active recovery before yielding. Its rejection invalidates the
+  // successful read that allowed it to start.
+  if (!owner.loaded) await loadOwner(owner)
+  assertCurrentOwner(owner)
   // Validation may inspect the loaded state but must not rewrite it. Normal
   // API/admission access owns recovery, and migration drain waits for its writes.
   if (!migrationMaintenance.isActive && !owner.recovery) {
     owner.recovering = true
     powerActivityClock.changed()
-    owner.recovery = migrationMaintenance.track(owner.service.recover().then(() => {
-      owner.recovering = false
-      if (current === owner) powerActivityClock.changed()
-    }))
+    owner.recovery = migrationMaintenance.track(recoverOwner(owner))
   }
   await owner.recovery
+  assertCurrentOwner(owner)
   return owner.service
 }
 
@@ -281,15 +347,19 @@ function isRootResult(message: Record<string, unknown>) {
 type SessionApprovals = Map<string, Map<string, string | undefined>>
 const observedApprovals = new WeakMap<SessionCollaborationService, SessionApprovals>()
 
-export async function handleSessionCollaborationEvent(service: SessionCollaborationService, event: SessionTurnEvent): Promise<boolean> {
+export async function handleSessionCollaborationEvent(
+  service: SessionCollaborationService, event: SessionTurnEvent, retention = eventRetention(event),
+): Promise<boolean> {
+  if (isSideChatId(event.sessionId)) return false
   // A renderer input arrives before the CLI is started. Only reopen its fence
   // here; the shared admission's committed event proves the SDK can accept the
   // pending collaboration inbox without racing process startup.
   if (event.type !== 'output') {
     if (event.type === 'stopped' || event.type === 'deleted') observedApprovals.get(service)?.delete(event.sessionId)
-    if (event.type === 'user-input') await service.onUserInput(event.sessionId, { dispatch: false })
-    else if (event.type === 'input-committed') await service.onSessionState(event.sessionId, 'running')
-    else if (event.type === 'stopped') await service.onStopped(event.sessionId)
+    if (event.type === 'user-input') await service.onUserInput(event.sessionId, { dispatch: false, retention })
+    else if (event.type === 'input-committed') {
+      await service.onSessionState(event.sessionId, 'running', undefined, undefined, undefined, retention)
+    } else if (event.type === 'stopped') await service.onStopped(event.sessionId)
     else if (event.type === 'deleted') await service.onDeleted(event.sessionId)
     return false
   }
@@ -313,7 +383,7 @@ export async function handleSessionCollaborationEvent(service: SessionCollaborat
     }
     const succeeded = !message.is_error && (!message.subtype || message.subtype === 'success')
     await service.onSessionState(event.sessionId, succeeded ? 'completed' : 'failed',
-      String(message.result ?? message.errors?.join('\n') ?? '').slice(0, 8000), message.uuid, event.scheduledResult)
+      String(message.result ?? message.errors?.join('\n') ?? '').slice(0, 8000), message.uuid, event.scheduledResult, retention)
     collaborationStateChanged = true
   } else if (message.type === 'control_request' && message.request?.subtype === 'can_use_tool') {
     if (typeof message.request_id !== 'string' || !message.request_id) return false
@@ -322,7 +392,8 @@ export async function handleSessionCollaborationEvent(service: SessionCollaborat
     pending.set(message.request_id, message.request.request_instance_id)
     sessions.set(event.sessionId, pending)
     observedApprovals.set(service, sessions)
-    await service.onSessionState(event.sessionId, 'blocked', `Waiting for permission: ${message.request.tool_name ?? 'tool'}`, message.request_id)
+    await service.onSessionState(event.sessionId, 'blocked',
+      `Waiting for permission: ${message.request.tool_name ?? 'tool'}`, message.request_id, undefined, retention)
     collaborationStateChanged = true
   } else if (message.type === 'control_response' || message.type === 'control_cancel_request') {
     const requestId = message.response?.request_id ?? message.request_id

@@ -1,14 +1,35 @@
+import { getEchoFlowConfigDir } from '../echoFlowConfigRoot.js'
 import type { SettingSource } from './constants.js'
 import type { SettingsJson } from './types.js'
 import type { SettingsWithErrors, ValidationError } from './validation.js'
 
 let sessionSettingsCache: SettingsWithErrors | null = null
+let sessionSettingsRoot: string | undefined
+
+// Keep the last effective disable across cache resets and re-enabling. Only
+// roots that have actually disabled retention need an entry.
+const retentionByRoot = new Map<string, { enabled: boolean; disabledEpoch: number }>()
+
+export function getSessionRetentionDisabledEpoch(): number {
+  return retentionByRoot.get(getEchoFlowConfigDir())?.disabledEpoch ?? 0
+}
+
+export function observeSessionRetention(root: string, enabled: boolean): void {
+  const previous = retentionByRoot.get(root)
+  if (enabled === (previous?.enabled ?? true)) return
+  const epoch = previous?.disabledEpoch ?? 0
+  retentionByRoot.set(root, { enabled, disabledEpoch: enabled ? epoch : epoch + 1 })
+}
 
 export function getSessionSettingsCache(): SettingsWithErrors | null {
+  if (sessionSettingsCache && sessionSettingsRoot !== getEchoFlowConfigDir()) resetSettingsCache()
   return sessionSettingsCache
 }
 
 export function setSessionSettingsCache(value: SettingsWithErrors): void {
+  const root = getEchoFlowConfigDir()
+  observeSessionRetention(root, value.settings.cleanupPeriodDays !== 0)
+  sessionSettingsRoot = root
   sessionSettingsCache = value
 }
 

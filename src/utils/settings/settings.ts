@@ -532,6 +532,7 @@ function writeSettingsPatch(
     }
 
     assertUnambiguousJson(content)
+    const previousDays = (existingSettings as SettingsJson).cleanupPeriodDays
     if (typeof settings === 'function') {
       if (!settings(existingSettings as Record<string, unknown>)) return false
     } else {
@@ -571,6 +572,7 @@ function writeSettingsPatch(
     }
     markInternalWrite(filePath)
     resetSettingsCache()
+    if (previousDays !== (existingSettings as SettingsJson).cleanupPeriodDays) getInitialSettings()
     return true
   } finally {
     release()
