@@ -794,6 +794,108 @@ test.each(['pending', 'accepted'])('v1 %s is checked against retained session by
   }
 })
 
+async function stageV1Pending(f: Awaited<ReturnType<typeof fixture>>) {
+  const permissions = { ...hooks.permissions!, preserve: async () => { throw new Error('interrupted') } }
+  await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, permissions } })).rejects.toThrow('interrupted')
+  const intent = join(history(f.local), 'pending.json')
+  const { digest, provider } = JSON.parse(await fs.readFile(intent, 'utf8'))
+  const legacy = JSON.stringify({ version: 1, digest, provider })
+  await fs.writeFile(intent, legacy)
+  return { intent, legacy }
+}
+
+test.each(['transcript', 'subagent', 'empty index'])('v1 pending checks indexed paths even when both copies are absent: %s', async kind => {
+  const f = await fixture()
+  const directory = history(f.local)
+  const providers = await fs.readFile(join(f.local, 'providers.json'))
+  if (kind === 'empty index') {
+    for (const dir of [f.old, f.sibling]) {
+      const db = new Database(join(dir, 'db', 'index-v1.sqlite'))
+      try { db.exec('DELETE FROM sessions; DELETE FROM source_files') } finally { db.close() }
+    }
+  } else if (kind === 'subagent') {
+    const db = new Database(join(f.old, 'db', 'index-v1.sqlite'))
+    try {
+      db.run(`INSERT INTO activity_sources (path, parent_session_id, project_path, is_subagent, size_bytes,
+        mtime_ms, prefix_hash, parser_version, state, updated_at_ms) VALUES (?, ?, 'example', 1, 5, 1, '', 1, 'ready', 1)`,
+        [join(f.shared, child), session])
+    } finally { db.close() }
+  }
+  const { intent, legacy } = await stageV1Pending(f)
+  const run = () => migrateStartupStorage({ ...f, hooks })
+  if (kind === 'empty index') {
+    expect((await run()).state).toBe('ready')
+    expect(JSON.parse(await fs.readFile(join(directory, 'accepted.json'), 'utf8')).transcripts).toEqual([])
+    expect(await fs.exists(join(f.root, transcript))).toBe(false)
+    return
+  }
+
+  const missing = kind === 'transcript' ? join('projects', 'example') : child
+  await fs.rename(join(f.shared, missing), join(home, 'saved-source'))
+  await fs.rename(join(directory, 'sources', missing), join(home, 'saved-copy'))
+  await expect(run()).rejects.toThrow(/indexed sessions changed/i)
+  expect(await fs.readFile(intent, 'utf8')).toBe(legacy)
+  expect(await fs.exists(join(directory, 'accepted.json'))).toBe(false)
+  expect(await fs.readFile(join(f.local, 'providers.json'))).toEqual(providers)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
+
+  await fs.rename(join(home, 'saved-source'), join(f.shared, missing))
+  await fs.rename(join(home, 'saved-copy'), join(directory, 'sources', missing))
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, child), 'utf8')).toBe('child')
+})
+
+test.each(['pending prefix', 'parent case', 'leaf case', 'case collision'])('v1 pending matches indexed workflow transcripts: %s', async kind => {
+  const f = await fixture()
+  const directory = history(f.local)
+  const workflow = join('subagents', 'workflows', 'wf01')
+  const relative = join('projects', 'example', session, workflow, 'agent-a1.jsonl')
+  const source = join(f.shared, relative)
+  const retained = join(directory, 'sources', relative)
+  const partial = kind === 'pending prefix'
+  const contents = original + (partial ? '{"type":"assistant"' : '')
+  await fs.mkdir(dirname(source), { recursive: true })
+  await fs.writeFile(source, contents)
+
+  const parent = kind === 'parent case' ? session.toUpperCase() : session
+  const name = kind === 'leaf case' || kind === 'case collision' ? 'agent-A1.jsonl' : 'agent-a1.jsonl'
+  const indexed = join(f.shared, 'projects', 'example', parent, workflow, name)
+  const db = new Database(join(f.old, 'db', 'index-v1.sqlite'))
+  try {
+    const insert = `INSERT INTO activity_sources (path, parent_session_id, project_path, is_subagent,
+      size_bytes, mtime_ms, prefix_hash, indexed_bytes, parser_version, state, updated_at_ms)
+      VALUES (?, ?, 'example', 1, ?, 1, '', ?, 1, ?, 1)`
+    const prefix = Buffer.byteLength(original)
+    db.run(insert, [indexed, parent, Buffer.byteLength(contents), prefix, partial ? 'pending' : 'ready'])
+    if (kind === 'case collision') db.run(insert, [source, parent, prefix, prefix, 'ready'])
+    if (partial) db.run(insert, [join(dirname(source), 'agent-unindexed.jsonl'), parent, 1, 0, 'pending'])
+  } finally { db.close() }
+
+  const { intent, legacy } = await stageV1Pending(f)
+  const run = () => migrateStartupStorage({ ...f, hooks })
+  if (kind === 'leaf case') {
+    await fs.writeFile(retained, contents.replace('offline', 'altered'))
+  } else if (kind !== 'case collision') {
+    await fs.unlink(source)
+    await fs.unlink(retained)
+  }
+  const expected = kind === 'case collision' ? /duplicate Windows snapshot path/i : /indexed sessions changed/i
+  await expect(run()).rejects.toThrow(expected)
+  expect(await fs.readFile(intent, 'utf8')).toBe(legacy)
+  expect(await fs.exists(join(directory, 'accepted.json'))).toBe(false)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  await expect(assertNoPendingWindowsImport(f.binding)).rejects.toThrow(/pending/i)
+  await expect(acquireStorageWriter(f.binding)).rejects.toThrow(/pending/i)
+  if (kind === 'case collision') return
+
+  if (kind !== 'leaf case') await fs.writeFile(source, contents)
+  await fs.writeFile(retained, contents)
+  expect((await run()).state).toBe('ready')
+  expect(await fs.readFile(join(f.root, relative), 'utf8')).toBe(contents)
+  expect(JSON.parse(await fs.readFile(join(directory, 'accepted.json'), 'utf8')).transcripts).toEqual([transcript])
+})
+
 test('a v1 receipt cannot treat missing retained sessions as an empty index', async () => {
   const fixtureData = await fixture()
   const { local, root, shared } = fixtureData

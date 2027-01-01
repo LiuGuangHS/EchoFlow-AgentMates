@@ -3005,12 +3005,28 @@ function addIndexedSessions(database: DatabaseSync, shared: string, transcripts:
   }
 }
 
-async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, SplitTranscriptIndex>> {
+async function indexedSessionPaths(
+  binding: StorageBinding, shared: string, v1ChildParents?: Map<string, string>,
+): Promise<Map<string, SplitTranscriptIndex>> {
   const transcripts = new Map<string, SplitTranscriptIndex>()
   for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
     const directory = path.join(shared, name, 'db')
     await assertLegacyIndex(directory, binding, undefined, database => {
       addIndexedSessions(database, shared, transcripts, false)
+      // Only v3+ indexes record subagent transcripts. Metadata sidecars are optional.
+      if (!v1ChildParents || Number(database.prepare('PRAGMA user_version').get()?.user_version) < 3) return
+      // An unfinished last line leaves a pending row even after complete lines were indexed.
+      const rows = database.prepare(`SELECT path, parent_session_id, project_path FROM activity_sources
+        WHERE is_subagent = 1 AND (state = 'ready' OR (state = 'pending' AND indexed_bytes > 0))`).all()
+      for (const { path: file, parent_session_id: id, project_path: project } of rows) {
+        if (typeof file !== 'string' || !path.isAbsolute(file) || typeof project !== 'string' || typeof id !== 'string') continue
+        const relative = path.relative(shared, file)
+        const parts = relative.toLowerCase().split(path.sep)
+        if (!safeRelative(relative) || relative.includes(':') || parts[0] !== 'projects' ||
+            parts[1] !== project.toLowerCase() || parts[2] !== id.toLowerCase() || parts[3] !== 'subagents' ||
+            !/^agent-.+\.jsonl$/.test(parts.at(-1)!)) continue
+        v1ChildParents.set(relative, parts.slice(0, 3).join(path.sep) + '.jsonl')
+      }
     })
   }
   return transcripts
@@ -3184,9 +3200,10 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
     if (previous?.version === 1 && ['preservedDesktopState', 'transcripts', 'sessions'].some(key => Object.hasOwn(previous, key))) {
       throw new Error('Conflicting Windows snapshot receipt extensions')
     }
+    const v1ChildParents = previous?.version === 1 ? new Map<string, string>() : undefined
     let indexed: Map<string, SplitTranscriptIndex>
     if (kind === 'split') {
-      indexed = await indexedSessionPaths(binding, shared)
+      indexed = await indexedSessionPaths(binding, shared, v1ChildParents)
     } else {
       const verified = new Map<string, FileIdentity>()
       indexed = new Map()
@@ -3208,6 +3225,19 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
     const transcripts = [...indexed.keys()].sort()
     assertSplitTranscripts(transcripts)
     const sessions = await indexedSessionFiles(shared, transcripts, indexed)
+    // A v1 intent has no session manifest. Both copies can omit the same indexed file.
+    if (v1ChildParents) {
+      // Fold only lookup keys. Different indexed spellings must not claim the same file.
+      const missing = new Set(transcripts.map(file => file.toLowerCase()))
+      for (const [file, parent] of v1ChildParents) {
+        if (!missing.has(parent)) continue
+        const key = file.toLowerCase()
+        if (missing.has(key)) throw new Error('Duplicate Windows snapshot path')
+        missing.add(key)
+      }
+      for (const file of sessions) missing.delete(file.relative.toLowerCase())
+      if (missing.size) throw new Error('Windows indexed sessions changed after snapshot')
+    }
     const sessionDigest = splitDigest(sessions)
     if (previous && (previous.version === 1
       ? splitDigest(await retainedSessionFiles(snapshots)) !== sessionDigest
