@@ -526,7 +526,8 @@ export const ELECTRON_IPC_VALIDATORS = {
   [ELECTRON_IPC_CHANNELS.zoomSet]: zoomPayload,
   [ELECTRON_IPC_CHANNELS.appearanceSetApplied]: appliedAppearance,
   [ELECTRON_IPC_CHANNELS.echoFlowLoginOpen]: value => isRecord(value)
-    && hasOnlyKeys(value, ['endpoint', 'attemptId', 'bounds'])
+    && hasOnlyKeys(value, ['endpoint', 'attemptId', 'bounds', 'returnIdentity'])
+    && (!('returnIdentity' in value) || (value.endpoint === 'main' && value.returnIdentity === true))
     && (value.endpoint === 'main' || value.endpoint === 'dedicated' || value.endpoint === 'echoflowsihub')
     && echoFlowAttemptId(value.attemptId) && echoFlowLoginBounds(value.bounds),
   [ELECTRON_IPC_CHANNELS.echoFlowLoginSetBounds]: value => isRecord(value)

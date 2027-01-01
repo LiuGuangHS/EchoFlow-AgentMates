@@ -311,6 +311,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     await exchangeReady
     expect(receipt.body).not.toContain('登录成功')
     expect(service.getDesktopAuthStatus(started.attemptId)).toEqual({ status: 'pending' })
+    expect(service.getDesktopAuthStatus(started.attemptId, true)).toEqual({ status: 'pending', callbackReceived: true })
     expect(service.cancelDesktopAuth(started.attemptId).status).toBe('cancelled')
     releaseExchange?.(jsonWithCookies(
       { success: true, data: { id: 851842, username: 'browser-user' } },
@@ -328,6 +329,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
       expect((await httpGet(callback + extra)).status).toBe(400)
     }
     expect(service.getDesktopAuthStatus(attemptId)).toEqual({ status: 'pending' })
+    expect(service.getDesktopAuthStatus(attemptId, true)).toEqual({ status: 'pending', callbackReceived: false })
     expect((await httpGet(callback)).status).toBe(200)
     expect((await waitForResult(attemptId)).status).toBe('authorized')
     expect(calls.filter(call => call.url.endsWith('/exchange'))).toHaveLength(1)
@@ -457,7 +459,16 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     const { attemptId, callback } = await startAttempt()
     await httpGet(callback)
     expect((await waitForResult(attemptId)).status).toBe('failed')
+    expect(service.getDesktopAuthStatus(attemptId, true).reason).toBe('account_unverified')
     expect(accountService.liveSessionCredential('main')).toBeNull()
+  })
+
+  test('reports a local save failure separately from station rejection without exposing a write error', async () => {
+    service = new EchoFlowDesktopAuthService({ setCredential: async () => { throw new Error('fixture write error') } })
+    const { attemptId, callback } = await startAttempt()
+    await httpGet(callback)
+    expect(await waitForResult(attemptId)).toEqual({ status: 'failed', message: 'failed to store the verified session' })
+    expect(service.getDesktopAuthStatus(attemptId, true)).toMatchObject({ status: 'failed', reason: 'save_failed' })
   })
 
   test.each(['/api/desktop-auth/exchange', '/api/user/self'])('rejects conflicting account ids from %s', async path => {
@@ -492,6 +503,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     await httpGet(callback)
     const result = await waitForResult(attemptId)
     expect(result.status).toBe('failed')
+    expect(service.getDesktopAuthStatus(attemptId, true).reason).toBe('exchange_failed')
     expect(result.message).not.toContain('fixture-sensitive-detail')
     expect(attempts).toBe(1)
     expect(accountService.liveSessionCredential('main')).toBeNull()
@@ -535,6 +547,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
     const { attemptId, callback } = await startAttempt()
     await httpGet(callback)
     expect((await waitForResult(attemptId)).status).toBe('failed')
+    expect(service.getDesktopAuthStatus(attemptId, true).reason).toBe(status === 429 ? 'denied' : 'exchange_failed')
     expect(exchanges).toBe(1)
     expect(accountService.liveSessionCredential('main')).toBeNull()
   })
@@ -609,6 +622,7 @@ describe('EchoFlowDesktopAuthService loopback browser authorization', () => {
       status = service.getDesktopAuthStatus(started.attemptId)
     }
     expect(status.status).toBe('failed')
+    expect(service.getDesktopAuthStatus(started.attemptId, true).reason).toBe('denied')
     await expect(connectTcp(port)).rejects.toThrow()
   }, 15_000)
 })

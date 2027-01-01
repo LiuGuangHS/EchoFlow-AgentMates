@@ -9,7 +9,11 @@ import registration from '../../src/server/__tests__/fixtures/echoflowsihub-oaut
 import { ELECTRON_EVENT_CHANNELS, ELECTRON_IPC_CHANNELS } from './ipc/channels'
 import { isElectronIpcChannel, validateElectronIpcPayload } from './ipc/capabilities'
 import { EchoFlowLoginViewHost } from './services/echoFlowLoginView'
-import { ECHOFLOW_LOGIN_PROFILES, EchoFlowLoginSession } from './services/echoFlowLogin'
+import {
+  ECHOFLOW_LOGIN_PROFILES, EchoFlowLoginSession, loginBootstrapVerdict, readPageIdentity, siteCookieHeader,
+  type EchoFlowLoginSessionDeps,
+} from './services/echoFlowLogin'
+import { resolveSiteIdentity } from './services/echoFlowSiteIdentity'
 import { openEchoFlowSiHubLogin } from './services/echoFlowSiHubLogin'
 import { normalizeExternalUrl } from './services/shell'
 import { createElectronHost } from '../src/lib/desktopHost/electronHost'
@@ -68,22 +72,27 @@ function loginIpc() {
   const remote = { activeId: 'local' }
   const station = vi.fn<typeof fetch>()
   const clearCookies = vi.fn(async (_endpoint: string) => {})
+  const readCookies = vi.fn(async (): Promise<{ name: string; value: string }[]> => [])
   const clearStorage = vi.fn(async (_endpoint: string) => {})
   const session = new EchoFlowLoginSession({
     profiles: ECHOFLOW_LOGIN_PROFILES, clearCookies, clearStorage,
     createWindow: vi.fn(), readCredential: vi.fn(), verifySession: vi.fn(),
   })
   const clear = vi.fn(session.clear.bind(session))
-  let acceptMain!: () => void
-  const native = vi.fn((_endpoint: string, signal: AbortSignal) => new Promise(resolve => {
+  let acceptMain!: (userId?: string) => void
+  const native = vi.fn((_endpoint: string, signal: AbortSignal, verified?: (userId: string) => void) => new Promise(resolve => {
     signal.addEventListener('abort', () => resolve('cancelled'), { once: true })
-    acceptMain = () => resolve('authenticated')
+    acceptMain = userId => {
+      if (userId) verified?.(userId)
+      resolve('authenticated')
+    }
   }))
   const context = {
     ELECTRON_IPC_CHANNELS, ELECTRON_EVENT_CHANNELS, ECHOFLOW_SIHUB_NAME: 'SiHub',
     isElectronIpcChannel, validateElectronIpcPayload, EchoFlowLoginViewHost, openEchoFlowSiHubLogin, createSiHubLoginDiagnostics,
     ipcMain: { handle: handlers.set.bind(handlers) }, BrowserWindow: { fromWebContents: () => owner },
     mainWindow: owner, isQuitting: false, browserWindows: new Set(), petWindowController: null,
+    readEchoFlowSiteCookies: readCookies,
     dataMigration: null, areStorageWritesFrozen: () => false, hostOperations: new Set(),
     getRemoteHosts: () => remote, echoFlowRestores: new Map(), getEchoFlowLoginSession: () => ({ open: native, clear }),
     fetch: station, AbortSignal,
@@ -116,7 +125,8 @@ function loginIpc() {
     },
   })
   return {
-    event, context, owner, remote, native, external, send, request, diagnostic, getServerUrl, acceptMain: () => acceptMain(),
+    event, context, owner, remote, native, external, send, request, diagnostic, getServerUrl, acceptMain: (id?: string) => acceptMain(id),
+    openMain: echoFlow.openMainLogin!, readCookies,
     open: (endpoint: Parameters<typeof echoFlow.openLogin>[0], id: string) => echoFlow.openLogin(endpoint, id, null),
     reopen: echoFlow.reopenLoginBrowser!, onBrowserOpened: echoFlow.onEchoFlowSiHubBrowserOpened!,
     check: echoFlow.checkLogin!, cancel: echoFlow.cancelLogin, restored: echoFlow.whenAccountRestored,
@@ -378,6 +388,71 @@ describe('Electron preview security boundary', () => {
     } finally {
       await ipc.dispose()
     }
+  })
+
+  it('returns the verified main user id only to the requesting embedded login', async () => {
+    const ipc = loginIpc()
+    try {
+      const first = ipc.openMain('first', null)
+      await nextTurn()
+      ipc.acceptMain('42')
+      await expect(first).resolves.toEqual({ status: 'authenticated', userId: '42' })
+      const second = ipc.openMain('second', null)
+      await nextTurn()
+      ipc.acceptMain()
+      await expect(second).resolves.toBe('unknown')
+      expect(ipc.external).not.toHaveBeenCalled()
+      expect(ipc.station).not.toHaveBeenCalled()
+    } finally {
+      await ipc.dispose()
+    }
+  })
+
+  it('requires confirmation for a site session left behind before the embedded sign-in began', async () => {
+    const ipc = loginIpc()
+    try {
+      ipc.readCookies.mockResolvedValueOnce([{ name: 'session', value: 'previous' }])
+      const login = ipc.openMain('recovered', null)
+      await nextTurn()
+      ipc.acceptMain('42')
+      await expect(login).resolves.toEqual({ status: 'authenticated', userId: '42', requiresConfirmation: true })
+    } finally {
+      await ipc.dispose()
+    }
+  })
+
+  it.each([true, false])('verifies the real /console login read and local account receipt (self reports identity: %s)', async useSelf => {
+    const source = mainSource.slice(mainSource.indexOf('async function readEchoFlowLoginCredential('),
+      mainSource.indexOf('const echoFlowLoginView ='))
+    const user = { id: 42, username: 'fixture' }
+    const self = vi.fn(async () => useSelf
+      ? Response.json({ success: true, data: user })
+      : Response.json({ success: false }, { status: 401 }))
+    const save = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ account: { endpoint: 'main', userId: '42', live: true } }))
+    const scope = {
+      ECHOFLOW_LOGIN_PROFILES, siteCookieHeader, resolveSiteIdentity, readPageIdentity, loginBootstrapVerdict,
+      app: { getLocale: () => 'zh-CN' }, fetch: save, AbortSignal, SITE_NETWORK_FORWARD_TIMEOUT_MS: 20_000,
+      session: { fromPartition: () => ({ getUserAgent: () => 'test-client', fetch: self }) },
+      readEchoFlowSiteCookies: async () => [{ name: 'session', value: 'fixture' }],
+      getServerRuntime: () => ({ getServerUrl: async () => 'http://127.0.0.1:3456' }),
+      echoFlowSiteBridgeToken: 'fixture-bridge',
+    }
+    const deps = runInNewContext(transpile(source + '\n({ readCredential: readEchoFlowLoginCredential, verifySession: bootstrapEchoFlowAccount })',
+      { target: ScriptTarget.ES2022 }), scope) as Pick<EchoFlowLoginSessionDeps, 'readCredential' | 'verifySession'>
+    const stored = vi.fn(async () => JSON.stringify(user))
+    const window = { webContents: {
+      getURL: () => ECHOFLOW_LOGIN_PROFILES.main.origin + '/console', executeJavaScript: stored,
+    } } as unknown as Parameters<typeof deps.readCredential>[1]
+    const credential = await deps.readCredential('main', window)
+    expect(self).toHaveBeenCalledOnce()
+    expect(stored).toHaveBeenCalledTimes(useSelf ? 0 : 1)
+    expect(credential).toMatchObject({ userId: '42', kind: 'session' })
+    expect(await deps.verifySession('main', credential!, () => true, false)).toBe('ok')
+    expect(save).toHaveBeenCalledOnce()
+    expect(JSON.parse(String(save.mock.calls[0]![1].body))).toMatchObject({
+      endpoint: 'main', userId: '42', kind: 'session', cookie: 'session=fixture',
+    })
   })
 
   it('keeps a pending native login and its receipt when SiHub is cancelled', async () => {

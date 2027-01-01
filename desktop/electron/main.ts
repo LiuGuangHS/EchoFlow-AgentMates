@@ -624,7 +624,7 @@ async function bootstrapEchoFlowAccount(
       : { endpoint, kind: 'bearer', accessToken: credential.accessToken, userId: credential.userId }),
     signal: AbortSignal.timeout(SITE_NETWORK_FORWARD_TIMEOUT_MS + 5_000),
   })
-  const verdict = await loginBootstrapVerdict(response)
+  const verdict = await loginBootstrapVerdict(response, { endpoint, userId: credential.userId })
   if (verdict === 'ok') console.info('[echoFlowLogin] credential-verified:', JSON.stringify({ endpoint, kind: credential.kind }))
   return verdict
 }
@@ -1310,7 +1310,12 @@ function registerIpcHandlers() {
     return nativeMenuNavigation.take()
   })
   registerHandler(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, async (event, payload) => {
-    const { endpoint, attemptId, bounds } = payload as { endpoint: EchoFlowLoginEndpoint | 'echoflowsihub'; attemptId: string; bounds: PreviewBounds | null }
+    const { endpoint, attemptId, bounds, returnIdentity } = payload as {
+      endpoint: EchoFlowLoginEndpoint | 'echoflowsihub'
+      attemptId: string
+      bounds: PreviewBounds | null
+      returnIdentity?: true
+    }
     const owner = desktopSettingsWindow(event)
     // Controls carry only an attempt id. Never let another endpoint claim a live id.
     if (echoFlowLoginAttempts.has(attemptId)) return 'cancelled'
@@ -1319,7 +1324,18 @@ function registerIpcHandlers() {
     echoFlowLoginAttempts.set(attemptId, attempt)
     try {
       if (endpoint !== 'echoflowsihub') {
-        return await host.open(owner, attemptId, bounds, signal => getEchoFlowLoginSession().open(endpoint, signal), endpoint)
+        const receipt: { userId?: string; requiresConfirmation?: true } = {}
+        const result = await host.open(owner, attemptId, bounds, async signal => {
+          // A previous login may have reached the site console before the pane
+          // was cancelled. Let the user verify that identity before Key setup.
+          if (returnIdentity && await readEchoFlowSiteCookies('main').then(items => items.length > 0, () => true)) {
+            receipt.requiresConfirmation = true
+          }
+          return getEchoFlowLoginSession().open(endpoint, signal, userId => { receipt.userId = userId })
+        }, endpoint)
+        if (!returnIdentity || result !== 'authenticated') return result
+        if (!receipt.userId) return 'unknown'
+        return { status: 'authenticated', ...receipt }
       }
       attempt.oauthResult = host.open(owner, attemptId, null, async signal => {
         const diagnostics = createSiHubLoginDiagnostics(line => appendHostDiagnostic(electronHostDiagnosticsFile(process.env), line))

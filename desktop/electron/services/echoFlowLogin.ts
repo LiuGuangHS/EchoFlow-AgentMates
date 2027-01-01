@@ -75,8 +75,20 @@ export type EchoFlowWindowOpenResult =
  */
 export type EchoFlowLoginVerification = 'ok' | 'rejected' | 'unavailable' | 'unknown'
 
-export async function loginBootstrapVerdict(response: Response): Promise<EchoFlowLoginVerification> {
-  if (response.ok) return 'ok'
+export async function loginBootstrapVerdict(
+  response: Response,
+  expected?: { endpoint: EchoFlowLoginEndpoint; userId: string },
+): Promise<EchoFlowLoginVerification> {
+  if (response.ok) {
+    if (!expected) return 'ok'
+    const receipt = await response.json().catch(() => null) as {
+      account?: { userId?: unknown; endpoint?: unknown; live?: unknown }
+    } | null
+    const account = receipt?.account
+    if (!account || account.userId !== expected.userId || account.live === false ||
+        (account.endpoint !== undefined && account.endpoint !== expected.endpoint)) return 'unknown'
+    return 'ok'
+  }
   const body = await response.json().catch(() => null) as { error?: unknown } | null
   if (response.status === 400 && body?.error === 'token_invalid') return 'rejected'
   // Only a known pre-commit gateway failure may be retried automatically.
@@ -84,7 +96,7 @@ export async function loginBootstrapVerdict(response: Response): Promise<EchoFlo
   return 'unknown'
 }
 
-type Verification = { sent: boolean; result: Promise<EchoFlowLoginVerification> }
+type Verification = { userId: string; sent: boolean; result: Promise<EchoFlowLoginVerification> }
 type Restore = { signal?: AbortSignal; abort: AbortController; verification?: Verification; result: Promise<EchoFlowLoginVerification> }
 
 export interface EchoFlowLoginWindow {
@@ -284,6 +296,7 @@ type LoginAttempt = {
   blankReloaded?: boolean
   checkingBlank?: boolean
   verification?: Verification
+  verifiedUserId?: string
   cleanup?: Promise<void>
   identityRejections: number
   lastCredentialKey?: string
@@ -312,9 +325,18 @@ export class EchoFlowLoginSession {
     this.loadRetryLimit = deps.loadRetries ?? DEFAULT_LOAD_RETRIES
   }
 
-  async open(endpoint: EchoFlowLoginEndpoint = 'main', signal?: AbortSignal): Promise<EchoFlowLoginResult> {
+  async open(
+    endpoint: EchoFlowLoginEndpoint = 'main',
+    signal?: AbortSignal,
+    onVerified?: (userId: string) => void,
+  ): Promise<EchoFlowLoginResult> {
     if (signal?.aborted || this.signingOut.has(endpoint)) return 'cancelled'
-    if (this.active) return this.focusAttempt(this.active, endpoint)
+    const resultFor = async (target: LoginAttempt, resultPromise: Promise<EchoFlowLoginResult>) => {
+      const result = await resultPromise
+      if (result === 'authenticated' && target.verifiedUserId && !signal?.aborted) onVerified?.(target.verifiedUserId)
+      return result
+    }
+    if (this.active) return resultFor(this.active, this.focusAttempt(this.active, endpoint))
 
     let attempt: LoginAttempt | undefined
     const generation = this.generations.get(endpoint)
@@ -332,10 +354,13 @@ export class EchoFlowLoginSession {
     try {
       const verdict = await Promise.race([restore.result, cancelled])
       if (this.generations.get(endpoint) !== generation) return 'cancelled'
-      if (verdict === 'ok') return 'authenticated'
+      if (verdict === 'ok') {
+        if (restore.verification && !signal?.aborted) onVerified?.(restore.verification.userId)
+        return 'authenticated'
+      }
       if (verdict === 'unknown') return 'unknown'
       if (signal?.aborted) return 'cancelled'
-      if (this.active) return this.focusAttempt(this.active, endpoint)
+      if (this.active) return resultFor(this.active, this.focusAttempt(this.active, endpoint))
 
       let resolve!: LoginAttempt['resolve']
       const result = new Promise<EchoFlowLoginResult>(done => { resolve = done })
@@ -344,7 +369,7 @@ export class EchoFlowLoginSession {
         loadId: 0, loadRetries: 0, blankPolls: 0, identityRejections: 0, lastIdentityAttemptAt: 0,
       }
       void this.startWindow(attempt)
-      return await result
+      return await resultFor(attempt, result)
     } finally {
       signal?.removeEventListener('abort', onAbort)
     }
@@ -423,7 +448,7 @@ export class EchoFlowLoginSession {
       sent = true
       return true
     }, fromRestore))().catch(() => sent ? 'unknown' as const : 'unavailable' as const)
-    return { get sent() { return sent }, result }
+    return { userId: credential.userId, get sent() { return sent }, result }
   }
 
   private async clearEndpointState(endpoint: EchoFlowLoginEndpoint): Promise<void> {
@@ -626,11 +651,14 @@ export class EchoFlowLoginSession {
     }
     if (reason) console.warn(`[echoFlowLogin] ${reason}`)
 
+    const { verification, profile, cleanup } = attempt
+    // A write can settle after the view closed. Reconcile it without granting
+    // the renderer permission to continue with the next operation.
+    if (result === 'authenticated') attempt.verifiedUserId = verification?.userId
     const complete = (outcome: EchoFlowLoginResult) => {
       this.active = undefined
       attempt.resolve(outcome)
     }
-    const { verification, profile, cleanup } = attempt
     if (cleanup) {
       // Do not let a new login race a partition wipe already in progress.
       void cleanup.then(() => complete(result))

@@ -55,7 +55,7 @@ EchoFlow AgentMates 自带一个名为 `agentmates` 的 CLI runtime，桌面端�
 
 2. **[选择并连接模型](./models.md)**
 
-   [EchoFlow SiHub](./account.md) 的主站和专线分别登录。主站点「登录并使用福利」，专线点「登录并使用」。在系统浏览器确认后，桌面端会核对账号和模型，打开会话草稿。也可以用 Claude、ChatGPT、Grok 或 DeepSeek 官方账号、第三方 API Key、LM Studio 或 Ollama 本地模型，或 Magpie 网关。
+   [EchoFlow SiHub](./account.md) 的主站和专线分别登录。主站点「登录并使用福利」，在内置页面登录。专线点「登录并使用」，在系统浏览器确认授权。桌面端会核对账号和模型，打开会话草稿。也可以用 Claude、ChatGPT、Grok 或 DeepSeek 官方账号、第三方 API Key、LM Studio 或 Ollama 本地模型，或 Magpie 网关。
 
 3. **[跑通第一条会话](./first-session.md)**
 

@@ -1,4 +1,5 @@
-import { api, ApiError } from './client'
+import { api, ApiError, getApiUrl, getAuthToken } from './client'
+import { isLocalSiHubHost } from './models'
 import { supportsSiHubSignIn } from '../lib/providerModels'
 import type {
   ApiFormat,
@@ -139,8 +140,28 @@ export type EchoFlowAccountGroup = {
 
 export type EchoFlowDesktopAuthStatus = {
   status: 'pending' | 'authorized' | 'failed' | 'expired' | 'cancelled'
+  callbackReceived?: boolean
+  reason?: 'denied' | 'exchange_failed' | 'account_unverified' | 'save_failed'
   account?: EchoFlowAccount
   message?: string
+}
+
+const cancelDesktopAuthPath = '/api/echoflow/desktop-auth-cancel'
+
+// A host change publishes the new URL and token before aborting the old
+// connection. A pending loopback listener still belongs to the original host.
+export function captureDesktopAuthCleanup() {
+  if (!isLocalSiHubHost()) return
+  const url = getApiUrl(cancelDesktopAuthPath)
+  const token = getAuthToken()
+  return async (attemptId: string) => {
+    const response = await fetch(url, {
+      method: 'POST', redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: JSON.stringify({ attemptId }), signal: AbortSignal.timeout(5000),
+    })
+    await response.body?.cancel()
+  }
 }
 
 export type EchoFlowSiHubBrowserAuthStart = {
@@ -241,9 +262,9 @@ export const echoflowApi = {
   startDesktopAuth: () =>
     api.post<{ attemptId: string; authUrl: string; expiresAt: number }>('/api/echoflow/desktop-auth-start', {}),
   desktopAuthStatus: (attemptId: string) =>
-    api.get<EchoFlowDesktopAuthStatus>(`/api/echoflow/desktop-auth-status?attemptId=${encodeURIComponent(attemptId)}`),
+    api.get<EchoFlowDesktopAuthStatus>(`/api/echoflow/desktop-auth-status?attemptId=${encodeURIComponent(attemptId)}&progress=1`),
   cancelDesktopAuth: (attemptId: string) =>
-    api.post<EchoFlowDesktopAuthStatus>('/api/echoflow/desktop-auth-cancel', { attemptId }),
+    api.post<EchoFlowDesktopAuthStatus>(cancelDesktopAuthPath, { attemptId }),
   createProviderFromToken: (input: EchoFlowProviderCreateInput) =>
     api.post<{ provider: SavedProvider }>('/api/echoflow/provider', input),
   testProviderFromToken: (input: EchoFlowProviderTestInput) =>

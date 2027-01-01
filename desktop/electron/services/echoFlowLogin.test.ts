@@ -27,6 +27,17 @@ it.each([
   await expect(loginBootstrapVerdict(new Response(body, { status }))).resolves.toBe(expected)
 })
 
+it.each([
+  [{ userId: '42', endpoint: 'main', live: true }, 'ok'],
+  [{ userId: '43', endpoint: 'main', live: true }, 'unknown'],
+  [{ userId: '42', endpoint: 'dedicated', live: true }, 'unknown'],
+  [{ userId: '42', endpoint: 'main', live: false }, 'unknown'],
+  [null, 'unknown'],
+] as const)('confirms the signed-in identity in a successful account write (%j)', async (account, verdict) => {
+  const reply = Response.json({ account })
+  expect(await loginBootstrapVerdict(reply, { endpoint: 'main', userId: '42' })).toBe(verdict)
+})
+
 function pendingVerification() {
   let resolve!: (verdict: EchoFlowLoginVerification) => void
   const promise = new Promise<EchoFlowLoginVerification>(done => { resolve = done })
@@ -196,6 +207,50 @@ describe('EchoFlow site login session', () => {
     await expect(result).resolves.toBe('authenticated')
     expect(verifySession).toHaveBeenCalledWith('main', credential)
     expect(window.closedCount).toBe(1)
+  })
+
+  it('waits for a verified account when the login page lands directly on /console', async () => {
+    const verification = pendingVerification()
+    const { login, window, verifySession, credential } = makeLogin({ verifySession: () => verification.promise })
+    const verified = vi.fn()
+    const result = login.open('main', undefined, verified)
+    await waitFor(() => window.loadCount === 1)
+    window.pageUrl = MAIN_LOGIN_PROFILE.origin + '/console'
+    window.finishLoad()
+    window.signIn(credential)
+    await waitFor(() => verifySession.mock.calls.length === 1)
+    expect(verified).not.toHaveBeenCalled()
+    expect(window.closedCount).toBe(0)
+    verification.resolve('ok')
+    await expect(result).resolves.toBe('authenticated')
+    expect(verified.mock.calls).toEqual([[credential.userId]])
+    expect(window.closedCount).toBe(1)
+  })
+
+  it.each(['ok', 'unknown'] as const)('reports a restored account only for a confirmed verification (%s)', async verdict => {
+    const { login, createWindow, credential } = makeLogin({ persisted: true, verifySession: async () => verdict })
+    const verified = vi.fn()
+    expect(await login.open('main', undefined, verified)).toBe(verdict === 'ok' ? 'authenticated' : 'unknown')
+    if (verdict === 'ok') expect(verified.mock.calls).toEqual([[credential.userId]])
+    else expect(verified).not.toHaveBeenCalled()
+    expect(createWindow).not.toHaveBeenCalled()
+  })
+
+  it.each(['closed', 'timeout'])('preserves a committed account without issuing a setup receipt after the view %s', async reason => {
+    const verification = pendingVerification()
+    const verified = vi.fn()
+    const { login, window, credential, verifySession } = makeLogin({
+      verifySession: () => verification.promise, loginTimeoutMs: reason === 'timeout' ? 100 : 2000,
+    })
+    const result = login.open('main', undefined, verified)
+    await waitFor(() => window.loadCount === 1)
+    window.signIn(credential)
+    await waitFor(() => verifySession.mock.calls.length === 1)
+    if (reason === 'closed') window.close()
+    await waitFor(() => window.closedCount > 0)
+    verification.resolve('ok')
+    await expect(result).resolves.toBe('authenticated')
+    expect(verified).not.toHaveBeenCalled()
   })
 
   it('loads the profile of the endpoint it was opened for', async () => {

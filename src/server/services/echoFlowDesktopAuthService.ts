@@ -23,15 +23,20 @@ const MAX_ATTEMPTS = 20
 export const DESKTOP_AUTH_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 export const DESKTOP_AUTH_ACCEPT_LANGUAGE = 'zh-CN'
 
+type AuthFailure = 'denied' | 'exchange_failed' | 'account_unverified' | 'save_failed'
+
 export type DesktopAuthStatus = {
   status: 'pending' | 'authorized' | 'failed' | 'expired' | 'cancelled'
+  callbackReceived?: boolean
+  reason?: AuthFailure
   account?: EchoFlowAccount
   message?: string
 }
 
 type TerminalStatus =
   | { status: 'authorized'; account: EchoFlowAccount }
-  | { status: 'failed' | 'expired' | 'cancelled'; message?: string }
+  | { status: 'failed'; reason: AuthFailure; message: string }
+  | { status: 'expired' | 'cancelled'; message?: string }
 
 type Attempt = DesktopAuthStatus & {
   id: string
@@ -126,11 +131,13 @@ export class EchoFlowDesktopAuthService {
 
   private async complete(attempt: Attempt, code: string): Promise<void> {
     const { signal } = attempt.abortController
+    let reason: AuthFailure = 'exchange_failed'
     let message = 'could not confirm the browser authorization'
     try {
       const exchange = await this.exchange(attempt, code)
       if (!exchange || !this.pending(attempt)) return
       const { userId, cookie } = exchange
+      reason = 'account_unverified'
       message = 'the session could not be verified with the station'
       const me = await this.fetchWithTimeout(`${attempt.baseUrl}/api/user/self`, {
         method: 'GET',
@@ -147,19 +154,20 @@ export class EchoFlowDesktopAuthService {
       if (!this.pending(attempt)) return
       const reported = accountId(data)
       if (!me.ok || success !== true || !reported || (userId !== undefined && userId !== reported)) {
-        this.finish(attempt, { status: 'failed', message })
+        this.finish(attempt, { status: 'failed', reason, message })
         return
       }
+      reason = 'save_failed'
       message = 'failed to store the verified session'
       const account = await this.saveSession(attempt, reported, cookie)
       if (!this.pending(attempt)) return
       if (!account || account.userId !== reported || account.live === false || (account.endpoint && account.endpoint !== 'main')) {
-        this.finish(attempt, { status: 'failed', message })
+        this.finish(attempt, { status: 'failed', reason, message })
         return
       }
       this.finish(attempt, { status: 'authorized', account })
     } catch {
-      if (this.pending(attempt)) this.finish(attempt, { status: 'failed', message })
+      if (this.pending(attempt)) this.finish(attempt, { status: 'failed', reason, message })
     }
   }
 
@@ -200,13 +208,16 @@ export class EchoFlowDesktopAuthService {
         continue
       }
       if (refused || !response.ok || success !== true) {
-        const message = response.status >= 500 ? 'could not confirm the browser authorization' : 'browser authorization was refused'
-        this.finish(attempt, { status: 'failed', message })
+        const denied = data.status === 'denied' || response.status === 401 || response.status === 403
+        this.finish(attempt, {
+          status: 'failed', reason: denied ? 'denied' : 'exchange_failed',
+          message: denied ? 'browser authorization was refused' : 'could not confirm the browser authorization',
+        })
         return
       }
       const cookie = cookieHeaderFrom(response)
       if (!cookie) {
-        this.finish(attempt, { status: 'failed', message: 'the station did not return a session cookie' })
+        this.finish(attempt, { status: 'failed', reason: 'exchange_failed', message: 'the station did not return a session cookie' })
         return
       }
       return { cookie, userId: accountId(data) }
@@ -226,12 +237,14 @@ export class EchoFlowDesktopAuthService {
     return true
   }
 
-  getDesktopAuthStatus(attemptId: string): DesktopAuthStatus {
+  getDesktopAuthStatus(attemptId: string, includeProgress = false): DesktopAuthStatus {
     this.sweep()
     const attempt = this.attempts.get(attemptId)
     if (!attempt) return { status: 'expired' }
     return {
       status: attempt.status,
+      ...(includeProgress && attempt.status === 'pending' ? { callbackReceived: attempt.received } : {}),
+      ...(includeProgress && attempt.reason ? { reason: attempt.reason } : {}),
       ...(attempt.account ? { account: attempt.account } : {}),
       ...(attempt.message ? { message: attempt.message } : {}),
     }
@@ -255,6 +268,7 @@ export class EchoFlowDesktopAuthService {
     if (attempt.status !== 'pending') return
     attempt.finishedAt = Date.now()
     attempt.status = update.status
+    if (update.status === 'failed') attempt.reason = update.reason
     if (update.status === 'authorized') attempt.account = update.account
     else if (update.message) attempt.message = update.message
     if (attempt.timer) clearTimeout(attempt.timer)

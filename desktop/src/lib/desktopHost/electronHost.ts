@@ -99,6 +99,8 @@ export function createElectronHost(bridge: ElectronHostBridge): DesktopHost {
       zoom: true,
     },
     echoFlow: {
+      openMainLogin: (attemptId, bounds) =>
+        invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, { endpoint: 'main', attemptId, bounds, returnIdentity: true }),
       openLogin: (endpoint, attemptId, bounds) => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginOpen, { endpoint, attemptId, bounds }),
       setLoginBounds: (attemptId, bounds) => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginSetBounds, { attemptId, bounds }),
       checkLogin: attemptId => invoke(ELECTRON_IPC_CHANNELS.echoFlowLoginCheck, { attemptId }),
