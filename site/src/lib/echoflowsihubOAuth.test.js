@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import * as oauth from 'oauth4webapi'
 import { onRequest } from '../../cloud-functions/oauth/[action].js'
 import { middleware } from '../../middleware.js'
 
-const origin = 'https://code.echoflow.cn'
+const origin = 'https://agentmates.echoflow.cn'
+const legacyOrigin = 'https://code.echoflow.cn'
 const env = { ECHOFLOWSIHUB_OAUTH_CLIENT_SECRET: 'fixture_only' }
 const state = oauth.generateRandomState()
 const verifier = oauth.generateRandomCodeVerifier()
 const codeChallenge = await oauth.calculatePKCECodeChallenge(verifier)
 
-function call(path, body, headers = {}, clientIp = '192.0.2.1') {
-  const request = new Request(origin + '/oauth/' + path, {
+function call(path, body, headers = {}, clientIp = '192.0.2.1', base = origin) {
+  const request = new Request(base + '/oauth/' + path, {
     method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...headers },
   })
   // The EdgeOne Node runtime exposes the pre-parsed JSON on its enhanced Request.
@@ -59,7 +61,7 @@ test('uses the Makers public host for launch, callback and login behind the inte
 })
 
 test('uses the first forwarded protocol across Makers hops for the OAuth routes', async () => {
-  const headers = { 'eo-pages-host': 'code.echoflow.cn', 'x-forwarded-proto': 'HTTPS , http' }
+  const headers = { 'eo-pages-host': 'agentmates.echoflow.cn', 'x-forwarded-proto': 'HTTPS , http' }
   const forwarded = (path, init) => onRequest({
     request: new Request('http://internal.example/oauth/' + path, { headers, ...init }),
     env, clientIp: '192.0.2.41',
@@ -78,7 +80,10 @@ test('refuses preview hosts, plain HTTP and untrusted forwarding headers', async
     [origin, { 'eo-pages-host': 'preview.example' }],
     [origin, { 'eo-pages-host': 'code.echoflow.cn', 'x-forwarded-proto': 'http' }],
     [origin, { 'eo-pages-host': 'code.echoflow.cn,preview.example' }],
+    [origin, { 'eo-pages-host': 'agentmates.echoflow.cn.preview.example' }],
+    [origin, { 'eo-pages-host': 'agentmates.echoflow.cn', 'x-forwarded-proto': 'http, https' }],
     ['https://preview.example', { 'x-forwarded-host': 'code.echoflow.cn' }],
+    ['http://agentmates.echoflow.cn', {}],
     ['http://code.echoflow.cn', {}],
   ]) {
     const request = new Request(base + '/oauth/launch', { headers })
@@ -168,6 +173,48 @@ test('uses raw Basic only at the fixed issuer and returns a narrow no-store resp
   assert.equal(requests[2].options.body.get('token'), 'fixture_refresh')
 })
 
+test('pins each exchange to the host that issued the ticket and carries grants across upgrades', async t => {
+  const redirects = []
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    redirects.push(options.body.get('redirect_uri'))
+    return Response.json({
+      access_token: 'fixture_access', refresh_token: 'fixture_refresh', token_type: 'Bearer', expires_in: 120,
+    })
+  })
+  const legacy = (action, body) => call(action, body, {}, '192.0.2.45', legacyOrigin)
+  const { ticket } = await (await legacy('start', { state, codeChallenge })).json()
+  const grant = { state, code: 'fixture', verifier, ticket }
+  assert.equal((await call('token', grant)).status, 400)
+  const { refresh_token: refreshToken } = await (await legacy('token', grant)).json()
+  assert.ok(refreshToken)
+  assert.equal((await call('refresh', { refreshToken })).status, 200)
+  const next = await (await call('start', { state, codeChallenge })).json()
+  const nextGrant = { ...grant, ticket: next.ticket }
+  assert.equal((await legacy('token', nextGrant)).status, 400)
+  assert.equal((await call('token', nextGrant)).status, 200)
+  assert.deepEqual(redirects, [legacyOrigin + '/oauth/callback', null, origin + '/oauth/callback'])
+})
+
+test('both domains refresh and revoke grants signed before the domain migration', async t => {
+  // Reproduce the previous release's wire format independently of the current signer.
+  const previous = JSON.stringify(['app_81d7e757b3248c5a7a2c', 'refresh', 'fixture_old'])
+  const proof = createHmac('sha256', env.ECHOFLOWSIHUB_OAUTH_CLIENT_SECRET).update(previous).digest('base64url')
+  const body = { refreshToken: proof + '.fixture_old' }
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/revoke')) {
+      assert.equal(options.body.get('token'), 'fixture_old')
+      return Response.json({})
+    }
+    assert.equal(options.body.get('refresh_token'), 'fixture_old')
+    return Response.json({ access_token: 'fixture_access', token_type: 'Bearer', expires_in: 120 })
+  })
+  for (const base of [legacyOrigin, origin]) {
+    assert.equal((await call('refresh', body, {}, '192.0.2.46', base)).status, 200)
+    assert.equal((await call('revoke', body, {}, '192.0.2.46', base)).status, 200)
+  }
+  assert.equal(upstream.mock.callCount(), 4)
+})
+
 test('legacy token errors keep their OAuth mapping even when the issuer returns 404', async t => {
   const upstream = t.mock.method(globalThis, 'fetch')
   for (const [status, error, expectedStatus, expectedError] of [
@@ -211,8 +258,8 @@ test('callback returns a nonce-protected auto-open page with an encoded manual d
   assert.doesNotMatch(JSON.stringify([...response.headers]), /fixture_only|fixture-code|<\/script>/)
 })
 
-test('browser callback is sent once to the local opener that confirms the login state', async () => {
-  const response = await callback('state=' + state + '&code=fixture-code')
+async function checkBrowserCallback(host) {
+  const response = await callback('state=' + state + '&code=fixture-code', host)
   const script = /<script nonce="[^"]+">([\s\S]+?)<\/script>/.exec(await response.text())[1]
   const sent = []
   const opener = { postMessage: (data, target) => sent.push({ ...data, target }) }
@@ -238,10 +285,15 @@ test('browser callback is sent once to the local opener that confirms the login 
   assert.equal(sent.length, 2)
   assert.deepEqual(sent[1], {
     source: 'echoflow-sihub-oauth',
-    callback: origin + '/oauth/callback?code=fixture-code&state=' + state,
+    callback: host + '/oauth/callback?code=fixture-code&state=' + state,
     target: localOrigin,
   })
-})
+}
+
+for (const host of [origin, legacyOrigin]) {
+  test('browser callback is sent once to the local opener that confirms the login state at ' + host,
+    () => checkBrowserCallback(host))
+}
 
 test('callback denial forwards only access_denied and state', async () => {
   const description = 'sensitive-provider-description'
@@ -283,7 +335,7 @@ test('callback middleware responds at the edge without forwarding authorization 
   assert.equal((await callback('state=' + state + '&code=fixture-code', 'https://preview.example')).status, 400)
   assert.equal((await callback('state=' + state + '&code=fixture-code', origin, 'POST')).status, 400)
   assert.equal((await callback('code=' + 'x'.repeat(8192))).status, 400)
-  assert.equal((await callback('state=' + state + '&code=fixture-code', 'https://agentmates.echoflow.cn')).status, 200)
+  assert.equal((await callback('state=' + state + '&code=fixture-code', legacyOrigin)).status, 200)
 })
 
 test('legacy domain 301s public pages while preserving OAuth POST and update endpoints', () => {

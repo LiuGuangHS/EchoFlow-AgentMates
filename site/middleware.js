@@ -1,7 +1,7 @@
 export const config = { matcher: ['/', '/((?!_edgeone|assets|images|favicon).*)'] }
 
 const primaryOrigin = 'https://agentmates.echoflow.cn'
-const callbackOrigin = 'https://code.echoflow.cn'
+const legacyOrigin = 'https://code.echoflow.cn'
 const releaseDownloadBase = 'https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/download/'
 const issuer = 'https://expapi.echoflowai.cc'
 const channelFiles = ['latest.yml', 'latest-mac.yml', 'latest-linux.yml', 'latest-linux-arm64.yml']
@@ -48,14 +48,14 @@ function invalidCallback() {
   })
 }
 
-function callbackPage(state, code, denied) {
+function callbackPage(origin, state, code, denied) {
   const wake = new URL('echoflowcode://oauth/callback')
   if (denied) wake.searchParams.set('error', 'access_denied')
   else wake.searchParams.set('code', code)
   wake.searchParams.set('state', state)
 
   const wakeUrl = wake.href
-  const callbackUrl = new URL('/oauth/callback', callbackOrigin)
+  const callbackUrl = new URL('/oauth/callback', origin)
   callbackUrl.search = wake.search
   const nonceBytes = crypto.getRandomValues(new Uint8Array(18))
   const nonce = Array.from(nonceBytes, byte => byte.toString(16).padStart(2, '0')).join('')
@@ -110,17 +110,15 @@ function handleCallback(request, expectedOrigin) {
 
   if (params.has('error')) {
     if (error !== 'access_denied') return invalidCallback()
-    return callbackPage(state, undefined, true)
+    return callbackPage(expectedOrigin, state, undefined, true)
   }
   if (!code?.trim()) return invalidCallback()
-  return callbackPage(state, code, false)
+  return callbackPage(expectedOrigin, state, code, false)
 }
 
 export function middleware({ request, next, rewrite, redirect }) {
   const url = new URL(request.url)
   const origin = requestOrigin(request)
-  const legacyOrigin = new URL(callbackOrigin).origin
-  const currentOrigin = new URL(primaryOrigin).origin
   const isSafeMethod = request.method === 'GET' || request.method === 'HEAD'
   const updateMatch = /^\/update\/([^/]+)$/.exec(url.pathname)
   const updateFile = updateMatch ? decodeURIComponent(updateMatch[1]) : null
@@ -148,7 +146,7 @@ export function middleware({ request, next, rewrite, redirect }) {
     return Response.redirect(target.href, 301)
   }
   if (url.pathname === '/oauth/callback') {
-    return handleCallback(request, origin === currentOrigin ? currentOrigin : primaryOrigin)
+    return handleCallback(request, primaryOrigin)
   }
   return next()
 }
