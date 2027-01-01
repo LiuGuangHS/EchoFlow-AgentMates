@@ -62,11 +62,11 @@ export class TelegramMediaService {
       return { buffer, mime, kind }
     }, this.options)
     const target = this.store.resolvePath('telegram', sessionId, name)
-    await this.store.write(target, buffer)
+    const savedPath = await this.store.write(target, buffer)
     return {
       kind,
       name,
-      path: target,
+      path: savedPath,
       size: buffer.length,
       mimeType: mime ?? (kind === 'image' ? 'image/png' : 'application/octet-stream'),
       buffer,

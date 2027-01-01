@@ -91,11 +91,11 @@ export class WhatsAppMediaService {
     const kind = mimeType.startsWith('image/') ? 'image' : 'file'
     const name = resolveMediaName(content, mimeType)
     const target = this.store.resolvePath('whatsapp', sessionId, name)
-    await this.store.write(target, buffer)
+    const savedPath = await this.store.write(target, buffer)
     return {
       kind,
       name,
-      path: target,
+      path: savedPath,
       size: buffer.length,
       mimeType,
       buffer,

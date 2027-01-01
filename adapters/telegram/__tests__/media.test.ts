@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test'
+import type { Bot } from 'grammy'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
@@ -58,6 +59,18 @@ describe('TelegramMediaService', () => {
     expect(local.buffer.toString()).toBe('PHOTODATA')
     const onDisk = await fs.readFile(local.path)
     expect(onDisk.toString()).toBe('PHOTODATA')
+  })
+
+  it('returns the published path when another download claims the suggested name', async () => {
+    const store = new AttachmentStore({ root: tmpRoot })
+    const suggested = store.resolvePath('telegram', 'sess-1', 'abc.jpg')
+    await fs.writeFile(suggested, 'earlier')
+    using pathHint = spyOn(store, 'resolvePath').mockReturnValue(suggested)
+    const service = new TelegramMediaService(makeMockBot() as unknown as Bot, store)
+    const local = await service.downloadFile('fid_123', 'sess-1')
+    expect(local.name).toBe('abc.jpg')
+    expect(await fs.readFile(local.path, 'utf8')).toBe('PHOTODATA')
+    expect(await fs.readFile(suggested, 'utf8')).toBe('earlier')
   })
 
   it('sendPhoto calls bot.api.sendPhoto with InputFile-like payload', async () => {

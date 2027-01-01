@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
 import * as fs from 'node:fs/promises'
+import { writeFileSync } from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { FeishuMediaService } from '../media.js'
+import { extractInboundPayload } from '../extract-payload.js'
 import { AttachmentStore } from '../../common/attachment/attachment-store.js'
 
 function makeMockClient() {
@@ -69,6 +71,66 @@ describe('FeishuMediaService', () => {
     expect(call.path.message_id).toBe('om_msg_1')
     expect(call.path.file_key).toBe('img_key_1')
     expect(call.params.type).toBe('image')
+  })
+
+  it('preserves both references when a post contains two files with the same display name', async () => {
+    const files = ['A', 'B'].map(file_key => ({ tag: 'file', file_key, file_name: 'report.pdf' }))
+    const content = JSON.stringify({ zh_cn: { content: [files] } })
+    const { pendingDownloads } = extractInboundPayload(content, 'post')
+    const release = Promise.withResolvers<void>()
+    const get = async ({ path }: { path: { file_key: string } }) => {
+      if (path.file_key === 'B') await release.promise
+      return Buffer.from(path.file_key)
+    }
+    const store = new AttachmentStore({ root: tmpRoot })
+    const media = new FeishuMediaService({ im: { messageResource: { get } } } as any, store)
+    const downloads = pendingDownloads.map(item =>
+      media.downloadResource({ ...item, sessionId: 's', messageId: 'm' }),
+    )
+    const first = await downloads[0].finally(() => release.resolve())
+    const second = await downloads[1]
+    expect([first.name, second.name]).toEqual(['report.pdf', 'report.pdf'])
+    expect(await Promise.all([first, second].map(file => fs.readFile(file.path, 'utf8')))).toEqual(['A', 'B'])
+    expect(first.path).not.toBe(second.path)
+  })
+
+  it.each(['throw', 'reject'])('cleans the SDK temporary file after a writeFile %s', async failure => {
+    const get = async () => ({
+      writeFile(file: string) {
+        writeFileSync(file, 'partial')
+        if (failure === 'throw') throw Error('SDK failure')
+        return Promise.reject(Error('SDK failure'))
+      },
+    })
+    const store = new AttachmentStore({ root: tmpRoot })
+    const media = new FeishuMediaService({ im: { messageResource: { get } } } as any, store)
+    const old = store.resolvePath('feishu', 's', 'report.pdf')
+    await fs.writeFile(old, 'old')
+    await expect(media.downloadResource({
+      kind: 'file', messageId: 'm', fileKey: 'f', sessionId: 's', fileName: 'report.pdf',
+    })).rejects.toThrow('SDK failure')
+    expect(await fs.readdir(path.dirname(old))).toEqual(['report.pdf'])
+    expect(await fs.readFile(old, 'utf8')).toBe('old')
+  })
+
+  it('protects a slow SDK transfer while another store sweeps the same root', async () => {
+    const other = new AttachmentStore({ root: tmpRoot })
+    const get = async () => ({
+      async writeFile(file: string) {
+        await fs.writeFile(file, 'slow')
+        const past = new Date(Date.now() - 11 * 60_000)
+        await fs.utimes(file, past, past)
+        expect(await other.gc()).toEqual({ removed: 0, bytes: 0 })
+      },
+    })
+    const store = new AttachmentStore({ root: tmpRoot })
+    const media = new FeishuMediaService({ im: { messageResource: { get } } } as any, store)
+    const local = await media.downloadResource({
+      kind: 'file', messageId: 'm', fileKey: 'f', sessionId: 's', fileName: 'archive.part',
+    })
+    expect(local.name).toBe('archive.part')
+    expect(await fs.readFile(local.path, 'utf8')).toBe('slow')
+    expect(await fs.readdir(path.dirname(local.path))).toEqual([path.basename(local.path)])
   })
 
   it('uploadImage returns an image_key and sends the buffer through', async () => {

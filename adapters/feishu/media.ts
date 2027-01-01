@@ -1,4 +1,3 @@
-import { adapterMigrationLifecycle } from '../common/migration-lifecycle.js'
 /**
  * Feishu media service — wraps im.messageResource / im.image / im.file
  * so adapters/feishu/index.ts stays focused on flow control.
@@ -128,15 +127,19 @@ export class FeishuMediaService {
       if (Buffer.isBuffer(resp?.data)) return resp.data
       if (Buffer.isBuffer(resp)) return resp
       if (typeof resp?.writeFile !== 'function') throw Error('[FeishuMedia] Unknown downloadResource response shape')
-      const part = target + '.' + crypto.randomUUID() + '.part'
-      return adapterMigrationLifecycle.track(Promise.resolve(resp.writeFile(part))
-        .then(() => fs.readFile(part)).finally(() => fs.rm(part, { force: true })))
+      const staged = await this.store.withTemporaryFile(target, async part => {
+        if (!signal.aborted) await resp.writeFile(part)
+        if (!signal.aborted) return fs.readFile(part)
+      })
+      // Cancellation belongs to the transport, after the tracked disk cleanup.
+      if (staged === undefined) throw signal.reason
+      return staged
     }, this.options)
-    await this.store.write(target, buffer)
+    const savedPath = await this.store.write(target, buffer)
     return {
       kind,
       name,
-      path: target,
+      path: savedPath,
       size: buffer.length,
       mimeType: guessMime(name, kind),
       buffer,
