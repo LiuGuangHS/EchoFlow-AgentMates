@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { LEGACY_SIDECAR_PREFIX, LEGACY_UPSTREAM } from '../../src/shared/brandCompatibility'
 import { createSandboxedTestEnvironment } from './test-environment'
-import { removeWindowsInstallerFixture, runWindowsSmokeFixture } from './windows-installer-fixture'
+import { removeWindowsInstallerFixture, resolveNsisCompiler, runWindowsSmokeFixture } from './windows-installer-fixture'
 import { renderInstallProcessHelperNsh } from '../../desktop/scripts/generate-install-process-helper-nsh'
 
 // The process probes include installer.nsh but never invoke storage recovery.
@@ -25,6 +25,32 @@ function decodeFileWrites(nsh: string): string {
 }
 
 describe('Windows assisted installer', () => {
+  test('uses the cached NSIS compiler for this build and respects explicit overrides', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'nsis-cache-'))
+    try {
+      const cache = path.join(root, 'electron-builder', 'Cache')
+      const compiler = (directory: string) => {
+        const bin = path.join(cache, directory, 'Bin')
+        mkdirSync(bin, { recursive: true })
+        const file = path.join(bin, 'makensis.exe')
+        writeFileSync(file, '')
+        return file
+      }
+      const env = { LOCALAPPDATA: root }
+      expect(() => resolveNsisCompiler(env)).toThrow('Missing cached NSIS compiler')
+      const legacy = compiler('nsis/nsis-3.0.4.1-nsis-3.0.4.1')
+      expect(resolveNsisCompiler(env)).toBe(legacy)
+      const current = compiler('nsis-3.0.4.1/nsis-3.0.4.1-a1b2c')
+      expect(resolveNsisCompiler(env)).toBe(current)
+      expect(resolveNsisCompiler({ ELECTRON_BUILDER_CACHE: cache })).toBe(current)
+      compiler('nsis-3.0.4.1/nsis-3.0.4.1-d3e4f')
+      expect(() => resolveNsisCompiler(env)).toThrow('CC_HAHA_TEST_MAKENSIS')
+      expect(resolveNsisCompiler({ ...env, CC_HAHA_TEST_MAKENSIS: legacy })).toBe(legacy)
+    } finally {
+      removeWindowsInstallerFixture(root)
+    }
+  })
+
   test('keeps native scope selection and stops installation on recovery failure', () => {
     const { build } = JSON.parse(readFileSync('desktop/package.json', 'utf8'))
     expect(build.nsis).toMatchObject({
@@ -56,10 +82,7 @@ describe('Windows assisted installer', () => {
   })
 
   test.skipIf(process.platform !== 'win32')('resolves the native per-user folder repeatedly and respects the directory override', () => {
-    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
-      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
-      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
-    )
+    const compiler = resolveNsisCompiler()
     const root = mkdtempSync(path.join(tmpdir(), 'scope-path-'))
     try {
       const env = createSandboxedTestEnvironment(path.join(root, 'home'))
@@ -284,10 +307,7 @@ Check-Result 0 @(0) 'unexpected old uninstaller' '/currentuser'
   }, 50_000)
 
   test.skipIf(process.platform !== 'win32')('handles blocked helper writes and old-uninstaller results in native NSIS', () => {
-    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
-      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
-      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
-    )
+    const compiler = resolveNsisCompiler()
     const templates = process.env.CC_HAHA_TEST_NSIS_TEMPLATES
       ?? path.resolve('desktop/node_modules/app-builder-lib/templates/nsis')
     if (!existsSync(compiler) || !existsSync(path.join(templates, 'include/getProcessInfo.nsh'))) {
@@ -399,10 +419,7 @@ SectionEnd
   })
 
   test.skipIf(process.platform !== 'win32')('drops an inherited foreign PSModulePath before PowerShell children start in native NSIS', async () => {
-    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
-      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
-      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
-    )
+    const compiler = resolveNsisCompiler()
     const templates = process.env.CC_HAHA_TEST_NSIS_TEMPLATES
       ?? path.resolve('desktop/node_modules/app-builder-lib/templates/nsis')
     if (!existsSync(compiler) || !existsSync(path.join(templates, 'include/allowOnlyOneInstallerInstance.nsh'))) {

@@ -8,7 +8,7 @@ import { parse } from 'yaml'
 import { discoverDesktopStorage, initializeDesktopStorage } from '../../desktop/electron/services/desktopStorageStartup'
 import { assertWindowsMigrationInventory } from '../../src/server/migrationInventoryWindows'
 import { buildEchoFlowOwnershipMarker } from '../../src/utils/echoFlowConfigRoot'
-import { removeWindowsInstallerFixture, runWindowsSmokeFixture } from './windows-installer-fixture'
+import { removeWindowsInstallerFixture, resolveNsisCompiler, runWindowsSmokeFixture } from './windows-installer-fixture'
 import { createSandboxedTestEnvironment } from './test-environment'
 
 describe('Windows installer recovery prerequisites', () => {
@@ -726,10 +726,7 @@ $cleanupProbes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $
   })
 
   test.skipIf(process.platform !== 'win32')('native fresh install and registered upgrades reject occupied new targets and junctions', () => {
-    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
-      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
-      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
-    )
+    const compiler = resolveNsisCompiler()
     const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
     const functions = ['AgentMatesFinalInstallDir', 'AgentMatesIsAbsentOrEmptyDirectory', 'AgentMatesCheckInstallTarget', 'AgentMatesUninstallerParent']
       .map(name => installer.match(new RegExp(`Function ${name}\\r?\\n[\\s\\S]*?FunctionEnd`))![0])
@@ -868,10 +865,7 @@ SectionEnd
   })
 
   test.skipIf(process.platform !== 'win32')('executes the actual no-CLR fast path with isolated Local and Roaming fixtures', () => {
-    const compiler = process.env.CC_HAHA_TEST_MAKENSIS ?? path.join(
-      process.env.LOCALAPPDATA ?? '', 'electron-builder', 'Cache', 'nsis',
-      'nsis-3.0.4.1-nsis-3.0.4.1', 'Bin', 'makensis.exe',
-    )
+    const compiler = resolveNsisCompiler()
     if (!existsSync(compiler)) throw new Error('Native recovery regression requires the cached NSIS compiler or CC_HAHA_TEST_MAKENSIS')
     const installer = readFileSync('desktop/build/installer.nsh', 'utf8')
     const functions = ['AgentMatesIsStrictDefaultMode', 'AgentMatesIsAbsentOrEmptyDirectory', 'AgentMatesCanSkipLegacyRecovery']

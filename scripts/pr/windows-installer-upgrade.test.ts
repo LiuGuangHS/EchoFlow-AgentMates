@@ -217,6 +217,7 @@ test('Windows upgrade smoke binds both generations, preserves the limited legacy
   expect(smoke).toContain('upgrade-windows-$Arch.json')
 })
 
+// Allow the fixture's 30s PowerShell deadline to fire before Bun tears it down.
 test.skipIf(process.platform !== 'win32')('Windows upgrade retries reads without replaying legacy writes or misrouting projects', async () => {
   await runWindowsSmokeFixture(bundle, ['New-UpgradeSession', 'Assert-UpgradeLaunch', 'Invoke-InstalledApplicationSmoke'], String.raw`
 $testRoot = $evidenceDir = $PSScriptRoot
@@ -296,7 +297,7 @@ foreach ($failure in @('session list', 'project')) {
   }
 }
 `)
-}, 15_000)
+}, 35_000)
 
 test.skipIf(process.platform !== 'win32')('checks both installer identities and retained profiles in PowerShell without running installers', () => {
   const source = readFileSync('desktop/scripts/windows-installer-smoke.ps1', 'utf8')
