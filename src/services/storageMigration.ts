@@ -2856,40 +2856,52 @@ export async function assertNoPendingWindowsImport(binding: StorageBinding): Pro
 
 /** A populated Windows desktop already owns Local. The two unmarked shared
  * namespaces are historical snapshots, never complete profiles to move or retire. */
-async function windowsSplitSources(input: StorageMigrationInput): Promise<boolean> {
+async function windowsSplitSources(input: StorageMigrationInput): Promise<'split' | 'retained-split' | undefined> {
   const { binding, sources, hooks } = input
   if ((hooks.platform ?? process.platform) !== 'win32' || input.legacySelection || !process.env.LOCALAPPDATA ||
-      binding.root !== path.join(process.env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName)) return false
+      binding.root !== path.join(process.env.LOCALAPPDATA, PRODUCT_IDENTITY.storageName) ||
+      binding.internalDir !== path.join(binding.root, INTERNAL_DIR)) return
   const shared = path.join(homedir(), '.claude')
   const names = new Set<string>([LEGACY_INTERNAL_DIR, INTERNAL_DIR])
   for (const source of sources) {
-    if (source.markerRoot !== shared || source.archive || source.controls || source.approval) return false
+    if (source.markerRoot !== shared || source.archive || source.controls || source.approval) return
     if (source.layout === 'desktop-state') continue
-    if (source.layout || !legacyInternalScope(source) || !names.delete(path.basename(source.directory))) return false
+    if (source.layout || !legacyInternalScope(source) || !names.delete(path.basename(source.directory))) return
   }
-  if (names.size || await present(path.join(shared, 'app.json'))) return false
+  if (names.has(INTERNAL_DIR) || await present(path.join(shared, 'app.json'))) return
   for (const source of sources) assertSourceScope(source, binding)
-  for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
-    const directory = path.join(shared, name)
+  // After acceptance the provider namespace may have been removed. Only its
+  // private copy can supply the missing bytes, never a new import or a retry.
+  const retained = names.has(LEGACY_INTERNAL_DIR)
+  const history = splitHistory(binding)
+  if (retained) {
+    if (await present(path.join(shared, LEGACY_INTERNAL_DIR))) return
+    const state = await splitReceiptState(history)
+    if (state === 'pending') throw new Error('Windows profile import is pending')
+    if (!state) return
+  }
+  const legacy = retained ? path.join(history, 'sources', LEGACY_INTERNAL_DIR) : path.join(shared, LEGACY_INTERNAL_DIR)
+  for (const directory of [legacy, path.join(shared, INTERNAL_DIR)]) {
     await assertUnlinkedDirectoryPath(directory)
-    if (!await present(path.join(directory, 'db')) || await present(path.join(directory, 'index-v1.sqlite'))) return false
+    if (!await present(path.join(directory, 'db')) || await present(path.join(directory, 'index-v1.sqlite'))) return
     await assertUnlinkedDirectoryPath(path.join(directory, 'db'))
   }
   if (await present(path.join(shared, INTERNAL_DIR, 'providers.json')) ||
-    !await present(path.join(shared, LEGACY_INTERNAL_DIR, 'providers.json'))) return false
+    !await present(path.join(legacy, 'providers.json'))) return
   await ownership(binding.root)
   await assertUnlinkedDirectoryPath(binding.internalDir)
-  return true
+  return retained ? 'retained-split' : 'split'
 }
 
-type WindowsSnapshotKind = 'split' | 'shared' | 'custom'
+type WindowsSnapshotKind = 'split' | 'retained-split' | 'shared' | 'custom'
 
 // The 0.7.7 desktop indexes and optional collaboration records need the same
 // read locks as the two-index importer, without any provider merge.
 async function windowsSnapshotKind(input: StorageMigrationInput): Promise<WindowsSnapshotKind | undefined> {
   const { binding, hooks, sources } = input
   if ((hooks.platform ?? process.platform) !== 'win32' || input.legacySelection) return
-  if (await windowsSplitSources(input)) return 'split'
+  const split = await windowsSplitSources(input)
+  if (split) return split
   const legacy = sources.find(source => legacyInternalScope(source) && path.basename(source.directory) === LEGACY_INTERNAL_DIR)
   if (!legacy) return
   const parent = legacy.markerRoot
@@ -3006,12 +3018,12 @@ function addIndexedSessions(database: DatabaseSync, shared: string, transcripts:
 }
 
 async function indexedSessionPaths(
-  binding: StorageBinding, shared: string, v1ChildParents?: Map<string, string>,
+  input: StorageMigrationInput, shared: string, v1ChildParents?: Map<string, string>,
 ): Promise<Map<string, SplitTranscriptIndex>> {
   const transcripts = new Map<string, SplitTranscriptIndex>()
-  for (const name of [LEGACY_INTERNAL_DIR, INTERNAL_DIR]) {
-    const directory = path.join(shared, name, 'db')
-    await assertLegacyIndex(directory, binding, undefined, database => {
+  for (const source of input.sources) {
+    if (source.layout === 'desktop-state') continue
+    await assertLegacyIndex(path.join(source.directory, 'db'), input.binding, undefined, database => {
       addIndexedSessions(database, shared, transcripts, false)
       // Only v3+ indexes record subagent transcripts. Metadata sidecars are optional.
       if (!v1ChildParents || Number(database.prepare('PRAGMA user_version').get()?.user_version) < 3) return
@@ -3160,25 +3172,36 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
   const intent = path.join(history, 'pending.json')
   const accepted = path.join(history, 'accepted.json')
   const ready = { state: 'ready' as const, issues: [] }
+  const retainedLegacy = kind === 'retained-split'
   const checkOrigin = (receipt: SplitReceipt) => {
-    if ((receipt.version === 3 ? receipt.origin : 'split') !== kind) throw new Error('Windows snapshot source layout changed')
+    const origin = receipt.version === 3 ? receipt.origin : 'split'
+    if (origin !== (retainedLegacy ? 'split' : kind)) throw new Error('Windows snapshot source layout changed')
   }
   const verifyAccepted = async () => {
     if (await present(intent)) throw new Error('Conflicting Windows snapshot receipts')
-    const { receipt } = await readSplitReceipt(accepted, splitDigest(await splitInventory(input)))
+    // Keep the surviving index, desktop state and sessions bound to the live
+    // shared home. The receipt covers the combined inventory byte for byte.
+    const inventory = retainedLegacy
+      ? { ...input, sources: [{ directory: path.join(snapshots, LEGACY_INTERNAL_DIR), markerRoot: snapshots }, ...input.sources] }
+      : input
+    const { receipt, identity } = await readSplitReceipt(accepted, splitDigest(await splitInventory(inventory)))
     checkOrigin(receipt)
     if (receipt.version === 1) {
       const retained = await retainedSessionFiles(snapshots)
-      const paths = [...(await indexedSessionPaths(binding, shared)).keys()]
+      const paths = [...(await indexedSessionPaths(inventory, shared)).keys()]
       if (splitDigest(await indexedSessionFiles(shared, paths)) !== splitDigest(retained)) throw new Error('Windows indexed sessions changed after snapshot')
     } else if (splitDigest(await indexedSessionFiles(shared, receipt.transcripts)) !== receipt.sessions) {
       throw new Error('Windows indexed sessions changed after snapshot')
+    }
+    if (retainedLegacy) {
+      if (await present(path.join(shared, LEGACY_INTERNAL_DIR)) || await present(intent)) throw new Error('Windows legacy storage changed after snapshot')
+      await checkFile(accepted, identity)
     }
     if (kind === 'custom') await ensureEchoFlowConfigRoot(binding.root, binding)
     return ready
   }
   // Sidecars share the accepted root. Never replay a snapshot over subsequent user edits.
-  if (await present(accepted)) return verifyAccepted()
+  if (retainedLegacy || await present(accepted)) return verifyAccepted()
   const { release } = await lockStorageMigration(binding)
   let snapshot: WindowsSnapshotLock | undefined
   try {
@@ -3203,7 +3226,7 @@ async function importWindowsSplitProfile(input: StorageMigrationInput, kind: Win
     const v1ChildParents = previous?.version === 1 ? new Map<string, string>() : undefined
     let indexed: Map<string, SplitTranscriptIndex>
     if (kind === 'split') {
-      indexed = await indexedSessionPaths(binding, shared, v1ChildParents)
+      indexed = await indexedSessionPaths(input, shared, v1ChildParents)
     } else {
       const verified = new Map<string, FileIdentity>()
       indexed = new Map()

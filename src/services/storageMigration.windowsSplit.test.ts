@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { original, seedWindowsSplitProfile, session, transcript } from '../../scripts/quality-gate/package-smoke/windowsSplit'
 import { captureSourceFingerprint, serializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
 import { LEGACY_FINGERPRINT_PREFIXES } from '../shared/brandCompatibility'
@@ -1193,6 +1193,60 @@ test('Windows imports indexed sessions once, keeps the selected provider and pre
   expect(JSON.parse(await fs.readFile(join(f.local, 'providers.json'), 'utf8')).providers).toEqual([])
   await fs.appendFile(join(f.old, 'settings.json'), ' ')
   await expect(run()).rejects.toThrow(/changed/)
+})
+
+test.each([1, 2])('accepted Windows split v%i verifies the missing provider directory from history without replay', async version => {
+  const f = await fixture()
+  await migrateStartupStorage({ ...f, hooks })
+  const file = join(history(f.local), 'accepted.json')
+  const { digest, provider } = JSON.parse(await fs.readFile(file, 'utf8'))
+  if (version === 1) await fs.writeFile(file, JSON.stringify({ version, digest, provider }))
+  const receipt = await fs.readFile(file)
+  const local = join(f.local, 'providers.json')
+  const edited = '{"activeId":null,"providers":[]}'
+  await fs.writeFile(local, edited)
+  await fs.unlink(join(f.root, transcript))
+  await fs.rename(f.old, join(home, 'retired-provider-index'))
+  const sources = await discoverHeadlessStorageSources(f.binding)
+  const restart = () => migrateStartupStorage({ binding: f.binding, sources, hooks })
+  expect((await restart()).state).toBe('ready')
+
+  for (const path of [
+    join(history(f.local), 'sources', basename(f.old), 'settings.json'),
+    join(f.sibling, 'db', 'index-v1.sqlite-wal'),
+    join(f.shared, 'window-state.json'),
+    join(f.shared, child),
+  ]) {
+    const before = await fs.readFile(path)
+    await fs.appendFile(path, ' ')
+    await expect(restart()).rejects.toThrow(/changed after snapshot/)
+    await fs.writeFile(path, before)
+  }
+  expect((await restart()).state).toBe('ready')
+  expect(await fs.exists(f.old)).toBe(false)
+  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  expect(await fs.readFile(local, 'utf8')).toBe(edited)
+  expect(await fs.readFile(file)).toEqual(receipt)
+})
+
+test('a lone Windows index cannot use an unfinished, foreign or unproven split import', async () => {
+  const f = await fixture()
+  await migrateStartupStorage({ ...f, hooks })
+  await fs.rename(f.old, join(home, 'retired-provider-index'))
+  const sources = await discoverHeadlessStorageSources(f.binding)
+  const restart = () => migrateStartupStorage({ binding: f.binding, sources, hooks })
+  const accepted = join(history(f.local), 'accepted.json')
+  const pending = join(history(f.local), 'pending.json')
+  const bytes = await fs.readFile(accepted)
+  const { digest, sessions, transcripts } = JSON.parse(bytes.toString())
+  await fs.writeFile(accepted, JSON.stringify({ version: 3, origin: 'shared', digest, sessions, transcripts }))
+  await expect(restart()).rejects.toThrow(/source layout changed/)
+  await fs.writeFile(accepted, bytes)
+  await fs.rename(accepted, pending)
+  await expect(restart()).rejects.toThrow(/pending/)
+  await expect(acquireStorageWriter(f.binding)).rejects.toThrow(/pending/)
+  await fs.rename(history(f.local), join(home, 'removed-history'))
+  await expect(restart()).rejects.toThrow(/no provider-owned sibling/)
 })
 
 test.each(['pending', 'accepted'])('Windows snapshot (%s) cannot fall back to retiring a replacement shared subtree', async phase => {

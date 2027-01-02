@@ -180,7 +180,7 @@ describe('default headless migration admission', () => {
       const binding = resolveStorageBinding({ roots: [target], env: {} })
       await fs.mkdir(binding.internalDir, { recursive: true })
       await put(path.join(target, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker()))
-      const { shared } = await seedWindowsSplitProfile(home, binding.internalDir)
+      const { shared, old, sibling } = await seedWindowsSplitProfile(home, binding.internalDir)
       const app = {
         getPath: name => name === 'home' ? home : name === 'exe' ? path.join(home, 'install', 'app') : target,
         commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
@@ -241,6 +241,15 @@ describe('default headless migration admission', () => {
         assert.equal(await fs.exists(path.join(target, transcript)), false)
         await fs.writeFile(receipt, original)
       }
+      // The old provider directory can disappear after Local has accepted both indexes.
+      await fs.rename(old, path.join(home, 'retired-provider-index'))
+      const wal = path.join(sibling, 'db', 'index-v1.sqlite-wal')
+      const before = await fs.readFile(wal)
+      const retained = await launch()
+      await retained.release()
+      assert.equal(await fs.exists(old), false)
+      assert.equal(await fs.exists(path.join(target, transcript)), false)
+      assert.deepEqual(await fs.readFile(wal), before)
       await fs.rename(shared, path.join(home, 'archived-shared'))
       const archived = await launch()
       await archived.release()

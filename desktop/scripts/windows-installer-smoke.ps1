@@ -70,7 +70,7 @@ function Remove-SmokeFixture {
 
 function New-SmokeResults {
   $results = [ordered]@{}
-  foreach ($name in @('installer-identity', 'native-helper-regressions', 'packaged-smoke', 'packaged-recovery', 'legacy-profile-refusal', 'legacy-profile-startup', 'previous-version-upgrade', 'packaged-profile-no-clr', 'elevated-refusal-no-clr', 'cleanup')) {
+  foreach ($name in @('installer-identity', 'native-helper-regressions', 'packaged-smoke', 'packaged-recovery', 'accepted-split-restart', 'legacy-profile-refusal', 'legacy-profile-startup', 'previous-version-upgrade', 'packaged-profile-no-clr', 'elevated-refusal-no-clr', 'cleanup')) {
     $results[$name] = [ordered]@{ status = 'unexercised'; reason = 'Not reached.'; evidence = 'No completed assertion.' }
   }
   return $results
@@ -1101,6 +1101,11 @@ function Assert-UpgradeTranscripts {
 # The published host writes its own shared indexes. Exercise historical
 # split databases and markerless Chromium state in a separate disposable home.
 function Invoke-SplitProfileSmoke {
+  if (-not $PreviousInstaller) {
+    # A dev build can exercise an already-owned Local profile without an older installer.
+    $previousVersion = $desktopPackage.version
+    $previousIdentity = $productIdentity
+  }
   $previousRoot = Join-Path $testRoot 'previous-version'
   $localAppData = Join-Path $previousRoot 'Local'
   $appData = Join-Path $previousRoot 'Roaming'
@@ -1146,7 +1151,13 @@ function Invoke-SplitProfileSmoke {
     }
     $wal = Join-Path $sharedHome 'echoflow-code\db\index-v1.sqlite-wal'
     $walHash = (Get-FileHash -LiteralPath $wal -Algorithm SHA256).Hash
-    foreach ($launch in @('startup', 'relaunch')) {
+    $old = Join-Path $sharedHome 'cc-haha'
+    $accepted = Join-Path $internalDir 'migration-history\windows-split-v1\accepted.json'
+    foreach ($launch in @('startup', 'relaunch', 'retired-provider')) {
+      if ($launch -eq 'retired-provider') {
+        $receiptHash = (Get-FileHash -LiteralPath $accepted -Algorithm SHA256).Hash
+        Move-Item -LiteralPath $old -Destination (Join-Path $previousRoot 'retired-provider')
+      }
       $null = Invoke-InstalledApplicationSmoke -FilePath $appExe -InstallDirectory $installDir -IsolatedUserProfile $userProfile -ConfigDir $profileDir -ExpectedVersion $desktopPackage.version -Session $splitSession
       Assert-PreviousVersionProfile -Stage $launch -RetainedBrowserHash $browserHash
       if ((Get-FileHash -LiteralPath $appearance -Algorithm SHA256).Hash -ne $appearanceHash -or
@@ -1162,6 +1173,13 @@ function Invoke-SplitProfileSmoke {
         throw 'Windows split storage failed provider, project isolation or original WAL verification'
       }
       Write-SmokeDiagnostic "Verified split profile on $launch with active and imported providers, parent and subagent transcript hashes, retained WAL SHA-256 $walHash"
+    }
+    if ((Test-Path -LiteralPath $old) -or (Get-FileHash -LiteralPath $accepted -Algorithm SHA256).Hash -ne $receiptHash) {
+      throw 'Restart recreated the retired provider directory or replaced the accepted snapshot receipt'
+    }
+    $results['accepted-split-restart'] = [ordered]@{
+      status = 'passed'; reason = 'Installed desktop reopened the saved session after the old provider directory was moved away.'
+      evidence = "Window, server, providers, transcripts and WAL verified on three starts. Accepted receipt SHA-256 $receiptHash"
     }
   } finally {
     $env:LOCALAPPDATA = $originalEnvironment[0]
@@ -1576,6 +1594,11 @@ try {
     throw 'The fresh install changed its default profile sentinel on second launch.'
   }
   Write-SmokeDiagnostic ('Fresh default profile retained its sentinel on second launch.')
+  if (-not $PreviousInstaller) {
+    $activeCheck = 'accepted-split-restart'
+    Invoke-SplitProfileSmoke
+    $activeCheck = 'packaged-smoke'
+  }
   Move-Item -LiteralPath $freshStorage -Destination (Join-Path $testRoot 'fresh-storage')
   $activeCheck = 'packaged-recovery'
   Invoke-LegacyRecoveryDiagnostic
