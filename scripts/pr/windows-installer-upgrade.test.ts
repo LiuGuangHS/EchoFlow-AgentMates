@@ -198,6 +198,7 @@ test('Windows upgrade smoke binds both generations, preserves the limited legacy
   expect(smoke).toContain('sentinelSha256 = $profiles[0].sentinelHash')
   expect(smoke).toContain('windowsSplit.ts')
   const split = smoke.slice(smoke.indexOf('function Invoke-SplitProfileSmoke'), smoke.indexOf('function Invoke-PreviousVersionUpgrade'))
+  expect(split).toMatch(/New-Item -ItemType Directory -Path \(Join-Path \$userProfile 'AppData\\Roaming'\) -Force[\s\S]+?Invoke-InstalledApplicationSmoke/)
   expect(split).toContain("Join-Path $sharedHome 'appearance-state.json'")
   expect(split).toContain('Get-FileHash -LiteralPath $savedAppearance -Algorithm SHA256).Hash -ne $appearanceHash')
   expect(split).toContain('Get-FileHash -LiteralPath $localAppearance -Algorithm SHA256).Hash -eq $appearanceHash')
@@ -241,7 +242,9 @@ function Write-InstalledApplicationDiagnostics {}
 function Invoke-ProcessHelperCleanup {}
 function Start-Process {
   [IO.File]::WriteAllText((Join-Path $config 'desktop-server-state.json'), '{"lastPort":34567}')
-  [IO.File]::WriteAllText($env:${legacyEnvName('ELECTRON_WINDOW_SMOKE_LOG')}, '{"reason":"after-final-show","visible":true,"destroyed":false}')
+  $snapshot = if ($failure -eq 'bootstrap') { '{"reason":"storage-bootstrap: missing profile","missingWindow":true}' }
+    else { '{"reason":"after-final-show","visible":true,"destroyed":false}' }
+  [IO.File]::WriteAllText($env:${legacyEnvName('ELECTRON_WINDOW_SMOKE_LOG')}, $snapshot)
   $app = [pscustomobject]@{ HasExited = $false }
   $app | Add-Member ScriptMethod WaitForExit { return $true }
   $app | Add-Member ScriptMethod Dispose {}
@@ -277,12 +280,16 @@ function Invoke-RestMethod($Uri) {
   }
 }
 $listed = $scopedRows = @($row)
-foreach ($failure in @('read', 'put', 'stop')) {
+foreach ($failure in @('read', 'put', 'stop', 'bootstrap')) {
   $calls = @{ put = 0; stop = 0; read = 0 }
   try {
     $version = Invoke-InstalledApplicationSmoke -FilePath old.exe -InstallDirectory $testRoot -IsolatedUserProfile $env:USERPROFILE -ConfigDir $config -PreviousVersion -ExpectedVersion '0.7.7' -Session $session -TimeoutSeconds 3
     if ($failure -ne 'read' -or $version -cne '999.0.0-local' -or $calls.read -ne 2) { throw 'Missing readback' }
   } catch {
+    if ($failure -eq 'bootstrap' -and $_.Exception.Message -ceq 'storage-bootstrap: missing profile') {
+      if ($calls.put -or $calls.stop -or $calls.read) { throw 'Accessed session after storage failure' }
+      continue
+    }
     if ($failure -eq 'read' -or $_.Exception.Message -cne "lost $failure response") { throw }
   }
   $expectedStops = if ($failure -eq 'put') { 0 } else { 1 }

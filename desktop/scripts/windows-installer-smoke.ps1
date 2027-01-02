@@ -711,13 +711,16 @@ function Invoke-InstalledApplicationSmoke {
         throw "Installed application exited before readiness with process exit code $($application.ExitCode)."
       }
 
-      $windowShown = if (Test-Path -LiteralPath $windowLog -PathType Leaf) {
-        Select-String -LiteralPath $windowLog -Encoding UTF8 -SimpleMatch '"reason":"after-final-show"' | Select-Object -Last 1
+      $windowEvent = if (Test-Path -LiteralPath $windowLog -PathType Leaf) {
+        Select-String -LiteralPath $windowLog -Encoding UTF8 -SimpleMatch -Pattern '"reason":"after-final-show"', '"reason":"storage-bootstrap:' | Select-Object -Last 1
       }
-      if (-not $windowShown) {
+      if (-not $windowEvent) {
         $lastFailure = 'Electron did not record after-final-show'
         Start-Sleep -Milliseconds 250
         continue
+      }
+      if ($windowEvent.Line.Contains('"reason":"storage-bootstrap:')) {
+        throw ($windowEvent.Line | ConvertFrom-Json).reason
       }
 
       if (-not (Test-Path -LiteralPath $serverStateFile -PathType Leaf)) {
@@ -728,7 +731,7 @@ function Invoke-InstalledApplicationSmoke {
 
       try {
         if ($Session) {
-          $snapshot = $windowShown.Line | ConvertFrom-Json
+          $snapshot = $windowEvent.Line | ConvertFrom-Json
           if ($snapshot.reason -cne 'after-final-show' -or $snapshot.visible -isnot [bool] -or -not $snapshot.visible -or
               $snapshot.destroyed -isnot [bool] -or $snapshot.destroyed) {
             throw 'Waiting for a visible Electron window'
@@ -1118,7 +1121,8 @@ function Invoke-SplitProfileSmoke {
     $env:APPDATA = $appData
     $env:USERPROFILE = $userProfile
     $env:HOME = $userProfile
-    New-Item -ItemType Directory -Path $userProfile -Force | Out-Null
+    # Electron resolves the Windows Roaming known folder before binding the redirected Local profile.
+    New-Item -ItemType Directory -Path (Join-Path $userProfile 'AppData\Roaming') -Force | Out-Null
     $profiles = @(New-PreviousVersionProfile -Kind Local -Directory $profileDir -Version $previousVersion)
     # The old package can leave Chromium storage without an app marker alongside populated Local.
     $browser = Join-Path $appData $productIdentity.legacyDesktopPackageNames[0]
